@@ -499,6 +499,9 @@ export const handleAppRoutes = (
     }
 
     // Read-only SQL
+    if ((sub === "/sql/schema" || sub === "/sql/query") && env.SQL_ENABLED !== "true") {
+      return jsonResponse({ error: "sql_disabled", message: "SQL is temporarily disabled" }, 403)
+    }
     if (sub === "/sql/schema" && method === "GET") {
       return jsonResponse(yield* getWorkspaceSqlSchema(actor, wsParam))
     }

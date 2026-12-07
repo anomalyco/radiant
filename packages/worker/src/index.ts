@@ -37,7 +37,7 @@ export default {
 
     const program = Effect.gen(function* () {
       if (route.path === "/mcp") {
-        return yield* handleMcpRequest(request, route)
+        return yield* handleMcpRequest(request, route, env.SQL_ENABLED === "true")
       }
       const oauthRes = yield* handleOAuthRoutes(request, route, env)
       if (oauthRes) return oauthRes
