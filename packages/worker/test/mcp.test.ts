@@ -48,7 +48,7 @@ describe("Worker MCP Streamable HTTP endpoint (/mcp)", () => {
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       })
       const res = await Effect.runPromise(
-        Effect.provide(handleMcpRequest(req, buildRouteContext(new URL(req.url), "")), layer),
+        Effect.provide(handleMcpRequest(req, buildRouteContext(new URL(req.url), ""), true), layer),
       )
       expect(res.status).toBe(200)
       return (await res.json()) as { result: Record<string, unknown> }
@@ -117,5 +117,42 @@ describe("Worker MCP Streamable HTTP endpoint (/mcp)", () => {
       rows: Array<{ category: string }>
     }
     expect(afterJson.rows[0]!.category).toBe("Uncategorized")
+  })
+
+  test("hides and refuses the SQL tools unless SQL is enabled", async () => {
+    const layer = makeTestLayer()
+    const token = await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          const u = yield* upsertOidcUser({ issuer: "iss", sub: "m2", email: "dax@anoma.ly", name: "Dax" })
+          const actor: Actor = { type: "user", userId: u.id, email: u.email, name: u.name, clientName: "web" }
+          const ws = yield* createWorkspace(actor, { name: "SQL Off" })
+          return (yield* createApiToken(actor, ws.id, { name: "test-agent", role: "admin" })).token
+        }),
+        layer,
+      ),
+    )
+    const callMcp = async (method: string, params?: Record<string, unknown>) => {
+      const req = new Request("https://radiant.example/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      })
+      const res = await Effect.runPromise(
+        Effect.provide(handleMcpRequest(req, buildRouteContext(new URL(req.url), "")), layer),
+      )
+      return (await res.json()) as { result: Record<string, unknown> }
+    }
+
+    const listed = await callMcp("tools/list")
+    const names = (listed.result.tools as Array<{ name: string }>).map((tool) => tool.name)
+    expect(names).not.toContain("sql_query")
+    expect(names).not.toContain("sql_schema")
+
+    for (const name of ["sql_query", "sql_schema"]) {
+      const call = await callMcp("tools/call", { name, arguments: { sql: "SELECT 1" } })
+      expect(call.result.isError).toBe(true)
+      expect((call.result.content as Array<{ text: string }>)[0]!.text).toBe(`${name} is temporarily disabled`)
+    }
   })
 })

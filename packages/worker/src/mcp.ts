@@ -59,14 +59,19 @@ import {
 import type { TxPatch, WorkspaceRole } from "@radiant/database/schema"
 import { jsonResponse, type AppServices, type RouteContext } from "./env"
 
-const SERVER_INSTRUCTIONS = [
+const SQL_TOOLS = new Set(["sql_schema", "sql_query"])
+
+const SERVER_INSTRUCTION_LINES = [
   "Radiant syncs Plaid bank accounts and transactions into PlanetScale MySQL with non-destructive overlays, declarative rules, instant non-LIFO undo, structured aggregations, and read-only SQL.",
   "Sign convention: effective transactions use standard accounting sign (negative = outflow/spending, positive = inflow/income). Amounts are integer minor units (cents); decimal 'amount' = amount_cents / 100.0.",
   "Raw Plaid tables are never mutated. Every edit, bulk reclassification, split, manual entry, or rule change creates an overlay_batch that can be undone out of order with overlay_undo.",
   "Before creating a rule, call rule_preview to inspect matching transactions and before/after diffs.",
   "For complex analytics (window functions, CTEs, cohorts, rolling averages), call sql_schema first, then sql_query over the workspace-scoped views (transactions, transactions_unsplit, splits, raw_transactions, accounts, balance_snapshots, rules, overlay_batches).",
   "To connect or re-authenticate a bank account, call plaid_create_connect_link and share the returned connect_url with the user.",
-].join(" ")
+]
+
+const serverInstructions = (sqlEnabled: boolean) =>
+  (sqlEnabled ? SERVER_INSTRUCTION_LINES : SERVER_INSTRUCTION_LINES.filter((line) => !line.includes("sql_query"))).join(" ")
 
 interface ToolDef {
   readonly name: string
@@ -796,6 +801,7 @@ const formatToolError = (err: unknown): string => {
 export const handleMcpRequest = (
   request: Request,
   route: RouteContext,
+  sqlEnabled = false,
 ): Effect.Effect<Response, unknown, AppServices> =>
   Effect.gen(function* () {
     if (request.method !== "POST") {
@@ -847,7 +853,7 @@ export const handleMcpRequest = (
           protocolVersion,
           capabilities: { tools: {} },
           serverInfo: { name: "radiant", version: "0.1.0" },
-          instructions: SERVER_INSTRUCTIONS,
+          instructions: serverInstructions(sqlEnabled),
         },
       })
     }
@@ -856,7 +862,7 @@ export const handleMcpRequest = (
       return jsonResponse({
         jsonrpc: "2.0",
         id,
-        result: { tools: MCP_TOOLS },
+        result: { tools: sqlEnabled ? MCP_TOOLS : MCP_TOOLS.filter((tool) => !SQL_TOOLS.has(tool.name)) },
       })
     }
 
@@ -866,6 +872,14 @@ export const handleMcpRequest = (
         rpc.params?.arguments && typeof rpc.params.arguments === "object"
           ? (rpc.params.arguments as Record<string, unknown>)
           : {}
+
+      if (!sqlEnabled && SQL_TOOLS.has(toolName)) {
+        return jsonResponse({
+          jsonrpc: "2.0",
+          id,
+          result: { isError: true, content: [{ type: "text", text: `${toolName} is temporarily disabled` }] },
+        })
+      }
 
       const outcome = yield* Effect.result(dispatchTool(actor, route.baseUrl, toolName, toolArgs))
       if (outcome._tag === "Failure") {

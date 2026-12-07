@@ -45,6 +45,8 @@ export default defineConfig(({ mode }) => {
         ACCOUNT_CLIENT_ID: bindings.text("radiant"),
         PLAID_ENV: bindings.text(dev ? "sandbox" : "production"),
         ENCRYPTION_KEY_VERSION: bindings.text("v1"),
+        // sql_query / sql_schema stay off until the SqlGuard fix ships.
+        SQL_ENABLED: bindings.text("false"),
         PLAID_SYNC_QUEUE: bindings.queue({ name: queueName }),
         ASSETS: bindings.assets(),
         DATABASE_URL: bindings.secret(),

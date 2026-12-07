@@ -81,6 +81,8 @@ export interface Env {
   readonly ACCOUNT_CLIENT_ID: string
   readonly PLAID_ENV: string
   readonly ENCRYPTION_KEY_VERSION: string
+  /** "true" turns on sql_schema / sql_query over MCP and REST; anything else keeps them off. */
+  readonly SQL_ENABLED?: string
   readonly DATABASE_URL: string
   readonly DATABASE_READ_URL?: string
   readonly ENCRYPTION_KEY: string
