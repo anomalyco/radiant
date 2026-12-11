@@ -94,4 +94,45 @@ describe("SqlGuard — AST validation & workspace isolation", () => {
       ),
     )
   })
+
+  test("enforces lexical CTE scoping to prevent physical table bypasses while supporting valid recursive CTEs", async () => {
+    const cteBypassAttacks = [
+      // Non-recursive self-reference resolves to physical table in SQL engines
+      "WITH effective_transaction AS (SELECT * FROM effective_transaction) SELECT * FROM effective_transaction",
+      // Forward reference to a CTE defined later resolves to physical table
+      "WITH a AS (SELECT * FROM effective_transaction), effective_transaction AS (SELECT 1) SELECT * FROM a",
+      // Subquery-scoped CTE must not leak into the outer query before the subquery
+      "SELECT * FROM effective_transaction WHERE EXISTS (WITH effective_transaction AS (SELECT 1) SELECT * FROM effective_transaction)",
+      // Subquery-scoped CTE must not leak into the outer query after the subquery closes
+      "SELECT * FROM (WITH effective_transaction AS (SELECT 1 AS id) SELECT * FROM effective_transaction) sub JOIN effective_transaction ON 1 = 1",
+      // Recursive CTE anchor term (before UNION) must not bypass table checks
+      "WITH RECURSIVE effective_transaction AS (SELECT * FROM effective_transaction UNION ALL SELECT * FROM effective_transaction) SELECT * FROM effective_transaction",
+    ]
+
+    for (const sql of cteBypassAttacks) {
+      const res = await Effect.runPromise(
+        Effect.result(rewriteWorkspaceSql({ sql, workspaceId: "ws_alpha" })),
+      )
+      expect(res._tag).toBe("Failure")
+    }
+
+    // Valid recursive CTE and chained CTEs remain allowed
+    const recursive = await Effect.runPromise(
+      rewriteWorkspaceSql({
+        sql: "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 5) SELECT n FROM nums",
+        workspaceId: "ws_alpha",
+      }),
+    )
+    expect(recursive.params).toEqual([])
+    expect(recursive.sql).toContain("FROM nums")
+
+    // Valid CTE shadowing a logical view still scopes the inner view reference
+    const shadowed = await Effect.runPromise(
+      rewriteWorkspaceSql({
+        sql: "WITH transactions AS (SELECT id, amount_cents FROM transactions WHERE amount_cents < 0) SELECT * FROM transactions",
+        workspaceId: "ws_alpha",
+      }),
+    )
+    expect(shadowed.params).toEqual(["ws_alpha", "ws_alpha"])
+  })
 })

@@ -446,13 +446,37 @@ const tokenizeSql = (sql: string): Effect.Effect<ReadonlyArray<Token>, SqlGuardE
   return Effect.succeed(tokens)
 }
 
-const collectCteNames = (tokens: ReadonlyArray<Token>): Set<string> => {
-  const ctes = new Set<string>()
+interface CteVisibilitySpan {
+  readonly name: string
+  readonly start: number
+  readonly end: number
+}
+
+const findEnclosingScopeEnd = (tokens: ReadonlyArray<Token>, startIdx: number): number => {
+  let depth = 0
+  for (let k = startIdx; k < tokens.length; k++) {
+    const raw = tokens[k]!.raw
+    if (raw === "(") depth++
+    else if (raw === ")") {
+      if (depth === 0) return k
+      depth--
+    }
+  }
+  return tokens.length
+}
+
+const collectCteSpans = (tokens: ReadonlyArray<Token>): ReadonlyArray<CteVisibilitySpan> => {
+  const spans: Array<CteVisibilitySpan> = []
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i]!.kind !== "word" || tokens[i]!.upper !== "WITH") continue
+    const scopeEnd = findEnclosingScopeEnd(tokens, i)
     let j = i + 1
-    if (tokens[j]?.kind === "word" && tokens[j]!.upper === "RECURSIVE") j++
-    while (j < tokens.length) {
+    let isRecursive = false
+    if (tokens[j]?.kind === "word" && tokens[j]!.upper === "RECURSIVE") {
+      isRecursive = true
+      j++
+    }
+    while (j < scopeEnd) {
       const nameTok = tokens[j]
       if (!nameTok || (nameTok.kind !== "word" && nameTok.kind !== "quoted_ident")) break
       const cteName = nameTok.value.toLowerCase()
@@ -460,7 +484,7 @@ const collectCteNames = (tokens: ReadonlyArray<Token>): Set<string> => {
       if (tokens[j]?.raw === "(") {
         let depth = 1
         j++
-        while (j < tokens.length && depth > 0) {
+        while (j < scopeEnd && depth > 0) {
           if (tokens[j]!.raw === "(") depth++
           else if (tokens[j]!.raw === ")") depth--
           j++
@@ -468,20 +492,42 @@ const collectCteNames = (tokens: ReadonlyArray<Token>): Set<string> => {
       }
       if (tokens[j]?.kind !== "word" || tokens[j]!.upper !== "AS") break
       j++
+      if (tokens[j]?.kind === "word" && tokens[j]!.upper === "NOT") j++
+      if (tokens[j]?.kind === "word" && tokens[j]!.upper === "MATERIALIZED") j++
       if (tokens[j]?.raw !== "(") break
-      ctes.add(cteName)
+      const bodyStart = j
       let depth = 1
+      let recursiveUnionIdx: number | null = null
       j++
-      while (j < tokens.length && depth > 0) {
+      while (j < scopeEnd && depth > 0) {
         if (tokens[j]!.raw === "(") depth++
         else if (tokens[j]!.raw === ")") depth--
+        else if (
+          isRecursive &&
+          depth === 1 &&
+          recursiveUnionIdx === null &&
+          tokens[j]!.kind === "word" &&
+          tokens[j]!.upper === "UNION"
+        ) {
+          recursiveUnionIdx = j
+        }
         j++
       }
-      if (tokens[j]?.raw === ",") { j++; continue }
+      const bodyEnd = j
+      if (bodyEnd > bodyStart + 1) {
+        // Non-recursive CTEs are only in scope after their body closes; recursive CTEs
+        // are in scope only starting after the top-level UNION (never in the anchor term).
+        const visibleFrom = isRecursive && recursiveUnionIdx !== null ? recursiveUnionIdx + 1 : bodyEnd
+        spans.push({ name: cteName, start: visibleFrom, end: scopeEnd })
+      }
+      if (tokens[j]?.raw === ",") {
+        j++
+        continue
+      }
       break
     }
   }
-  return ctes
+  return spans
 }
 
 export interface RewrittenSql {
@@ -563,7 +609,10 @@ export const rewriteWorkspaceSql = (input: {
       })
     }
 
-    const cteNames = collectCteNames(trimmed)
+    const cteSpans = collectCteSpans(trimmed)
+    const isCteInScope = (lowerName: string, tokenIndex: number): boolean =>
+      cteSpans.some((span) => span.name === lowerName && tokenIndex >= span.start && tokenIndex < span.end)
+
     const outParts: Array<string> = []
     const finalParams: Array<SqlParam> = []
     let userParamIdx = 0
@@ -571,9 +620,13 @@ export const rewriteWorkspaceSql = (input: {
     const inFromListDepth: Array<number> = []
     let parenDepth = 0
 
-    const pushDerivedTable = (tableName: string, hasExplicitAlias: boolean): Effect.Effect<void, SqlGuardError> => {
+    const pushDerivedTable = (
+      tableName: string,
+      hasExplicitAlias: boolean,
+      tokenIndex: number,
+    ): Effect.Effect<void, SqlGuardError> => {
       const lower = tableName.toLowerCase()
-      if (cteNames.has(lower)) {
+      if (isCteInScope(lower, tokenIndex)) {
         outParts.push(tableName)
         return Effect.void
       }
@@ -648,7 +701,7 @@ export const rewriteWorkspaceSql = (input: {
             (next !== undefined &&
               (next.kind === "word" || next.kind === "quoted_ident") &&
               !CLAUSE_KEYWORDS.has(next.upper))
-          yield* pushDerivedTable(tok.value, hasExplicitAlias)
+          yield* pushDerivedTable(tok.value, hasExplicitAlias, i)
           expectTableRef = false
           continue
         }
