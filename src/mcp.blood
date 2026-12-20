@@ -1,0 +1,303 @@
+/// Minimal MCP JSON-RPC 2.0 surface exposing strictly non-overlay raw tools.
+namespace radiant.blood
+
+pub fn handle_mcp(
+    config: ServerConfig,
+    authorization: Option<str>,
+    body: str,
+) -> http.Response needs { sql.Db, PlaidClient, std.sys.Clock, std.sys.Random } {
+    let auth: AuthContext = try {
+        authenticate_bearer_header(authorization)?
+    } catch {
+        err => return error_response(err)
+    }
+    try {
+        mcp_dispatch(config, auth, body)?
+    } catch {
+        _e => raw_json_response(
+            200u16,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#.clone(),
+        )
+    }
+}
+
+priv fn rpc_result(id_raw: str, result_json: str) -> http.Response {
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}"
+    raw_json_response(200u16, body)
+}
+
+priv fn rpc_error(id_raw: str, code: i64, message: str) -> http.Response {
+    let quoted_message: str = std.json.encode<str>(message)
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${code},\"message\":${quoted_message}}}"
+    raw_json_response(200u16, body)
+}
+
+priv fn mcp_tool_result(id_raw: str, text_json: str) -> http.Response {
+    let quoted: str = std.json.encode<str>(text_json)
+    let result: str = "{\"content\":[{\"type\":\"text\",\"text\":${quoted}}],\"isError\":false}"
+    rpc_result(id_raw, result)
+}
+
+priv fn mcp_tool_error(id_raw: str, message: str) -> http.Response {
+    let quoted_message: str = std.json.encode<str>(message)
+    let result: str = "{\"content\":[{\"type\":\"text\",\"text\":${quoted_message}}],\"isError\":true}"
+    rpc_result(id_raw, result)
+}
+
+priv fn mcp_tools_json() -> str {
+    r#"{"tools":[
+{"name":"workspaces_list","description":"List workspaces available to the authenticated user","inputSchema":{"type":"object","properties":{}}},
+{"name":"accounts_list","description":"List raw Plaid accounts in a workspace","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"}}}},
+{"name":"balances_summary","description":"Summarize raw account balances by currency and account type","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"}}}},
+{"name":"transactions_list","description":"List raw Plaid transactions with optional filters","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"account_id":{"type":"string"},"date_from":{"type":"string"},"date_to":{"type":"string"},"pending":{"type":"boolean"},"include_removed":{"type":"boolean"},"include_superseded":{"type":"boolean"},"limit":{"type":"integer"},"offset":{"type":"integer"}}}},
+{"name":"transaction_get","description":"Get one raw Plaid transaction by id","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"tx_id":{"type":"string"}},"required":["tx_id"]}},
+{"name":"raw_feed","description":"Read the incremental raw feed of items, accounts, and transactions","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"since":{"type":"string"},"limit":{"type":"integer"}}}},
+{"name":"plaid_create_connect_link","description":"Create a one-time Plaid connect handoff link","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"mode":{"type":"string"},"item_id":{"type":"string"},"ttl_ms":{"type":"integer"}}}},
+{"name":"plaid_items_list","description":"List Plaid items in a workspace","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"}}}},
+{"name":"plaid_sync","description":"Trigger a Plaid sync for one item","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"item_id":{"type":"string"},"refresh":{"type":"boolean"},"trigger":{"type":"string"}},"required":["item_id"]}},
+{"name":"plaid_sync_runs","description":"List Plaid sync runs for a workspace or item","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"item_id":{"type":"string"},"limit":{"type":"integer"}}}}
+]}"#.clone()
+}
+
+priv fn mcp_known_tool(name: str) -> bool {
+    name == "workspaces_list"
+        || name == "accounts_list"
+        || name == "balances_summary"
+        || name == "transactions_list"
+        || name == "transaction_get"
+        || name == "raw_feed"
+        || name == "plaid_create_connect_link"
+        || name == "plaid_items_list"
+        || name == "plaid_sync"
+        || name == "plaid_sync_runs"
+}
+
+priv fn arg_str(args: std.json.Cursor, key: str) -> Option<str> fails { AppError } {
+    try {
+        args.opt_str(key)?
+    } catch {
+        _e => fail .BadRequest { message: "Invalid tool arguments for ${key}" }
+    }
+}
+
+priv fn arg_u64(args: std.json.Cursor, key: str) -> Option<u64> fails { AppError } {
+    try {
+        args.opt_u64(key)?
+    } catch {
+        _e => fail .BadRequest { message: "Invalid tool arguments for ${key}" }
+    }
+}
+
+priv fn arg_bool(args: std.json.Cursor, key: str) -> Option<bool> fails { AppError } {
+    try {
+        args.opt_bool(key)?
+    } catch {
+        _e => fail .BadRequest { message: "Invalid tool arguments for ${key}" }
+    }
+}
+
+priv fn arg_required_str(args: std.json.Cursor, key: str) -> str fails { AppError } {
+    match arg_str(args, key)? {
+        Option.Some(v) => {
+            if v.len() == 0u64 {
+                fail .BadRequest { message: "Missing required tool argument: ${key}" }
+            }
+            v
+        }
+        Option.None => fail .BadRequest { message: "Missing required tool argument: ${key}" },
+    }
+}
+
+priv fn resolve_mcp_ws(
+    auth: AuthContext,
+    args: std.json.Cursor,
+    min_role: WorkspaceRole,
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let explicit: Option<str> = arg_str(args, "workspace_id")?
+    let ws_id: str = match explicit {
+        Option.Some(v) => v,
+        Option.None => match auth.workspace_id.clone() {
+            Option.Some(v) => v,
+            Option.None => {
+                let listed: Vec<WorkspaceListing> = list_workspaces(auth.user_id.clone())?
+                if listed.len() == 0u64 {
+                    fail .NotFound { resource: "workspace" }
+                }
+                listed[0u64].id.clone()
+            }
+        },
+    }
+    let _ = authorize_workspace(auth, ws_id.clone(), min_role)?
+    ws_id
+}
+
+priv fn mcp_tool_call(
+    config: ServerConfig,
+    auth: AuthContext,
+    tool_name: str,
+    args: std.json.Cursor,
+) -> str needs { sql.Db, PlaidClient, std.sys.Clock, std.sys.Random } fails { AppError } {
+    if tool_name == "workspaces_list" {
+        let workspaces: Vec<WorkspaceListing> = list_workspaces(auth.user_id)?
+        let views: Vec<WorkspaceListingView> = []
+        for w in workspaces {
+            views.push(listing_view(w))
+        }
+        return std.json.encode<Vec<WorkspaceListingView>>(views)
+    }
+    if tool_name == "accounts_list" {
+        let ws: str = resolve_mcp_ws(auth, args, .Viewer)?
+        let accounts: Vec<Account> = list_accounts(ws)?
+        let views: Vec<AccountView> = []
+        for a in accounts {
+            views.push(account_view(a))
+        }
+        return std.json.encode<Vec<AccountView>>(views)
+    }
+    if tool_name == "balances_summary" {
+        let ws: str = resolve_mcp_ws(auth, args, .Viewer)?
+        let summary: BalancesSummary = balances_summary(ws)?
+        return std.json.encode<BalancesSummaryView>(balances_summary_view(summary))
+    }
+    if tool_name == "transactions_list" {
+        let ws: str = resolve_mcp_ws(auth, args, .Viewer)?
+        let limit: u64 = match arg_u64(args, "limit")? { Option.Some(v) => v, Option.None => 100u64 }
+        let offset: u64 = match arg_u64(args, "offset")? { Option.Some(v) => v, Option.None => 0u64 }
+        let include_removed: bool = match arg_bool(args, "include_removed")? { Option.Some(v) => v, Option.None => false }
+        let include_superseded: bool = match arg_bool(args, "include_superseded")? { Option.Some(v) => v, Option.None => false }
+        let filter: RawTxFilter = RawTxFilter {
+            account_id: arg_str(args, "account_id")?
+            date_from: arg_str(args, "date_from")?
+            date_to: arg_str(args, "date_to")?
+            pending: arg_bool(args, "pending")?
+            include_removed: include_removed
+            include_superseded: include_superseded
+            limit: limit
+            offset: offset
+        }
+        let txs: Vec<RawTransaction> = query_raw_transactions(ws, filter)?
+        let views: Vec<RawTransactionView> = []
+        for t in txs {
+            views.push(raw_tx_view(t))
+        }
+        return std.json.encode<Vec<RawTransactionView>>(views)
+    }
+    if tool_name == "transaction_get" {
+        let ws: str = resolve_mcp_ws(auth, args, .Viewer)?
+        let tx_id: str = arg_required_str(args, "tx_id")?
+        let tx: RawTransaction = get_raw_transaction(ws, tx_id)?
+        return std.json.encode<RawTransactionView>(raw_tx_view(tx))
+    }
+    if tool_name == "raw_feed" {
+        let ws: str = resolve_mcp_ws(auth, args, .Viewer)?
+        let since: Option<str> = arg_str(args, "since")?
+        let limit: u64 = match arg_u64(args, "limit")? { Option.Some(v) => v, Option.None => 100u64 }
+        let feed: RawFeed = raw_feed_since(ws, since, limit)?
+        return std.json.encode<RawFeedView>(raw_feed_view(feed))
+    }
+    if tool_name == "plaid_create_connect_link" {
+        let ws: str = resolve_mcp_ws(auth.clone(), args, .Member)?
+        let mode_raw: str = match arg_str(args, "mode")? { Option.Some(v) => v, Option.None => "new".clone() }
+        let mode: ConnectMode = match ConnectMode.parse(mode_raw.clone()) {
+            Option.Some(m) => m,
+            Option.None => fail .Validation { message: "mode must be new or update" },
+        }
+        let item_id: Option<str> = arg_str(args, "item_id")?
+        let ttl_ms: u64 = match arg_u64(args, "ttl_ms")? { Option.Some(v) => v, Option.None => 600000u64 }
+        let handoff: ConnectHandoff = create_connect_handoff_link(ws, auth.user_id, mode, item_id, config.base_url.clone(), ttl_ms)?
+        return std.json.encode<ConnectHandoffView>(handoff_view(handoff))
+    }
+    if tool_name == "plaid_items_list" {
+        let ws: str = resolve_mcp_ws(auth, args, .Viewer)?
+        let items: Vec<Item> = list_items(ws)?
+        let views: Vec<ItemView> = []
+        for i in items {
+            views.push(item_view(i))
+        }
+        return std.json.encode<Vec<ItemView>>(views)
+    }
+    if tool_name == "plaid_sync" {
+        let ws: str = resolve_mcp_ws(auth, args, .Member)?
+        let item_id: str = arg_required_str(args, "item_id")?
+        let refresh: bool = match arg_bool(args, "refresh")? { Option.Some(v) => v, Option.None => false }
+        let trigger_raw: str = match arg_str(args, "trigger")? { Option.Some(v) => v, Option.None => "manual".clone() }
+        let trigger: SyncTrigger = match SyncTrigger.parse(trigger_raw.clone()) {
+            Option.Some(t) => t,
+            Option.None => fail .Validation { message: "Invalid sync trigger" },
+        }
+        let summary: SyncRunSummary = sync_item(ws, item_id, trigger, refresh, config.crypto.clone())?
+        return std.json.encode<SyncRunSummaryView>(summary_view(summary))
+    }
+    if tool_name == "plaid_sync_runs" {
+        let ws: str = resolve_mcp_ws(auth, args, .Viewer)?
+        let item_filter: Option<str> = arg_str(args, "item_id")?
+        let limit: u64 = match arg_u64(args, "limit")? { Option.Some(v) => v, Option.None => 50u64 }
+        let runs: Vec<SyncRun> = list_sync_runs(ws, item_filter, limit)?
+        let views: Vec<SyncRunView> = []
+        for r in runs {
+            views.push(sync_run_view(r))
+        }
+        return std.json.encode<Vec<SyncRunView>>(views)
+    }
+    fail .NotFound { resource: "tool" }
+}
+
+priv fn mcp_dispatch(
+    config: ServerConfig,
+    auth: AuthContext,
+    body: str,
+) -> http.Response needs { sql.Db, PlaidClient, std.sys.Clock, std.sys.Random } fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(body))
+    let id_cursor: Option<std.json.Cursor> = root.opt_field("id")?
+    let id_raw: str = match id_cursor {
+        Option.Some(c) => std.bytes.to_str(c.raw()?) ?? "null",
+        Option.None => "null".clone(),
+    }
+    let method: str = match root.opt_field("method")? {
+        Option.Some(c) => c.as_str()?,
+        Option.None => "".clone(),
+    }
+    if method.len() == 0u64 {
+        return rpc_error(id_raw, -32600i64, "Invalid Request".clone())
+    }
+    if id_cursor is Option.None && method.starts_with("notifications/") {
+        return http.Response { status: 202u16, content_type: "application/json".clone(), headers: "".clone(), body: "".clone() }
+    }
+    if method == "initialize" {
+        let result: str = r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"radiant-blood","version":"0.1.0"}}"#
+        return rpc_result(id_raw, result.clone())
+    }
+    if method == "ping" {
+        return rpc_result(id_raw, "{}".clone())
+    }
+    if method == "tools/list" {
+        return rpc_result(id_raw, mcp_tools_json())
+    }
+    if method == "tools/call" {
+        let params: std.json.Cursor = match root.opt_field("params")? {
+            Option.Some(p) => p,
+            Option.None => return rpc_error(id_raw, -32602i64, "Missing params".clone()),
+        }
+        let tool_name: str = match params.opt_field("name")? {
+            Option.Some(c) => c.as_str()?,
+            Option.None => return rpc_error(id_raw, -32602i64, "Missing tool name".clone()),
+        }
+        if !mcp_known_tool(tool_name.clone()) {
+            return rpc_error(id_raw, -32602i64, "Unknown tool: ${tool_name}")
+        }
+        let args: std.json.Cursor = match params.opt_field("arguments")? {
+            Option.Some(c) => c,
+            Option.None => std.json.Cursor.new(std.bytes.of_str("{}")),
+        }
+        let outcome: Result<str, AppError> = try {
+            Result<str, AppError>.Ok { value: mcp_tool_call(config, auth, tool_name, args)? }
+        } catch {
+            err => Result<str, AppError>.Err { error: err }
+        }
+        match outcome {
+            Result.Ok { value } => return mcp_tool_result(id_raw, value),
+            Result.Err { error } => return mcp_tool_error(id_raw, AppError.message(error)),
+        }
+    }
+    rpc_error(id_raw, -32601i64, "Method not found".clone())
+}
