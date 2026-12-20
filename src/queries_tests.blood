@@ -1,0 +1,324 @@
+/// Typed v2 queries over the 12-table provider-neutral schema.
+namespace radiant.blood
+
+priv fn vq_init() needs { sql.Db } {
+    try { init_schema_v2()? } catch { _e => assert false }
+}
+
+priv fn vq_key(seed: u8) -> str {
+    let raw: [u8; 32] = [seed; 32]
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+priv fn vq_keys() -> CryptoKeys fails { AppError } {
+    CryptoKeys.from_b64(vq_key(9u8), "v1", Option<str>.None, Option<str>.None)?
+}
+
+priv fn vq_currency(code: str) -> Currency {
+    Currency { code: code.clone() }
+}
+
+priv fn vq_account(
+    ext_id: str,
+    name: str,
+    mask: str,
+    acct_type: str,
+    subtype: str,
+    current: Option<i64>,
+    available: Option<i64>,
+    limit: Option<i64>,
+) -> NormAccount {
+    NormAccount {
+        external_account_id: ext_id.clone()
+        institution_id: "q_ins".clone()
+        institution_name: "Query Bank".clone()
+        name: name.clone()
+        official_name: Option.Some(name.clone())
+        mask: Option.Some(mask.clone())
+        account_type: acct_type.clone()
+        subtype: Option.Some(subtype.clone())
+        currency: vq_currency("USD")
+        current_cents: current
+        available_cents: available
+        limit_cents: limit
+        raw_json: "{}".clone()
+    }
+}
+
+priv fn vq_tx(
+    ext_id: str,
+    ext_account_id: str,
+    status: TxStatus,
+    cents: i64,
+    date: str,
+    name: str,
+    raw_json: str,
+) -> NormTx {
+    NormTx {
+        external_tx_id: ext_id.clone()
+        external_account_id: ext_account_id.clone()
+        status: status.clone()
+        amount: Money { cents: cents, currency: vq_currency("USD") }
+        date: IsoDate { raw: date.clone() }
+        authorized_date: Option<IsoDate>.None
+        name: name.clone()
+        merchant_name: Option<str>.None
+        raw_category: Option<str>.None
+        raw_json: raw_json.clone()
+    }
+}
+
+test "v2 queries connections, accounts, balance summary/history, and sync runs" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                vq_init()
+                let keys: CryptoKeys = vq_keys()?
+                let conn_id: str = v2_save_new_connection(
+                    "ws_q1", "usr_q1", .Plaid, "q_item", "q_ins", "Query Bank",
+                    ProviderSecret.Plaid { access_token: "q-access".clone() }, "{\"item\":1}", keys,
+                )?
+                let chk: NormAccount = vq_account(
+                    "q_chk", "Checking", "1111", "depository", "checking",
+                    Option.Some(540025i64), Option.Some(530000i64), Option<i64>.None,
+                )
+                let cc: NormAccount = vq_account(
+                    "q_cc", "Sapphire", "2222", "credit", "credit card",
+                    Option.Some(40025i64), Option<i64>.None, Option.Some(2500000i64),
+                )
+                let lease1: SyncLease = acquire_sync_lease("ws_q1", conn_id.clone(), .Initial, 60000u64, keys)?
+                let batch1: SyncBatch = SyncBatch {
+                    accounts: [chk.clone(), cc.clone()]
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("q-cur-1".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                }
+                let _ = commit_sync(move lease1, batch1)?
+
+                let conns: Vec<V2Connection> = v2_list_connections("ws_q1")?
+                assert conns.len() == 1u64
+                assert conns[0u64].id == conn_id
+                assert conns[0u64].provider is .Plaid
+                assert conns[0u64].external_item_id == "q_item"
+                assert conns[0u64].institution_name == "Query Bank"
+                assert conns[0u64].sync_dirty == false
+                assert conns[0u64].disconnected_at is Option.None
+                match conns[0u64].sync_cursor.clone() {
+                    Option.Some(SyncCursor.Plaid { cursor }) => assert cursor == Option.Some("q-cur-1".clone())
+                    _ => assert false
+                }
+                match conns[0u64].status.clone() {
+                    ConnectionStatus.Healthy { last_synced_at } => assert last_synced_at is Option.Some
+                    _ => assert false
+                }
+                let conn: V2Connection = v2_get_connection("ws_q1", conn_id.clone())?
+                assert conn.id == conn_id
+                assert conn.raw_json == "{\"item\":1}"
+                let missing_conn: str = try {
+                    let _ = v2_get_connection("ws_q1", "missing")?
+                    "ok"
+                } catch { e => AppError.code(e) }
+                assert missing_conn == "not_found"
+
+                let accounts: Vec<V2Account> = v2_list_accounts("ws_q1")?
+                assert accounts.len() == 2u64
+                assert accounts[0u64].name == "Checking"
+                assert accounts[0u64].account_type == "depository"
+                assert accounts[0u64].connection_id == conn_id
+                assert accounts[0u64].provider is .Plaid
+                assert accounts[0u64].current_cents == Option.Some(540025i64)
+                assert accounts[0u64].available_cents == Option.Some(530000i64)
+                assert accounts[0u64].limit_cents is Option.None
+                assert accounts[1u64].name == "Sapphire"
+                assert accounts[1u64].account_type == "credit"
+                assert accounts[1u64].current_cents == Option.Some(40025i64)
+                assert accounts[1u64].limit_cents == Option.Some(2500000i64)
+
+                let summary: V2BalancesSummary = v2_balances_summary("ws_q1")?
+                assert summary.by_currency.len() == 1u64
+                assert summary.by_currency[0u64].currency == "USD"
+                assert summary.by_currency[0u64].assets_cents == 540025i64
+                assert summary.by_currency[0u64].liabilities_cents == 40025i64
+                assert summary.by_currency[0u64].net_worth_cents == 500000i64
+                assert summary.by_type.len() == 2u64
+                assert summary.accounts.len() == 2u64
+
+                let chk_id: str = accounts[0u64].id.clone()
+                let hist1: Vec<V2BalanceSnapshot> = v2_balance_history("ws_q1", chk_id.clone(), 10u64)?
+                assert hist1.len() == 1u64
+                assert hist1[0u64].current_cents == Option.Some(540025i64)
+
+                RbTestClockControl.advance(std.time.millis(60000i64))
+                let chk2: NormAccount = vq_account(
+                    "q_chk", "Checking", "1111", "depository", "checking",
+                    Option.Some(550025i64), Option.Some(540000i64), Option<i64>.None,
+                )
+                let lease2: SyncLease = acquire_sync_lease("ws_q1", conn_id.clone(), .Manual, 60000u64, keys)?
+                let batch2: SyncBatch = SyncBatch {
+                    accounts: [chk2, cc]
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("q-cur-2".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                }
+                let _ = commit_sync(move lease2, batch2)?
+                let hist2: Vec<V2BalanceSnapshot> = v2_balance_history("ws_q1", chk_id.clone(), 10u64)?
+                assert hist2.len() == 2u64
+                assert hist2[0u64].current_cents == Option.Some(550025i64)
+                let hist_limited: Vec<V2BalanceSnapshot> = v2_balance_history("ws_q1", chk_id.clone(), 1u64)?
+                assert hist_limited.len() == 1u64
+                assert hist_limited[0u64].current_cents == Option.Some(550025i64)
+                let hist_all: Vec<V2BalanceSnapshot> = v2_balance_history("ws_q1", "".clone(), 10u64)?
+                assert hist_all.len() == 3u64
+
+                let runs: Vec<V2SyncRun> = v2_list_sync_runs("ws_q1", Option<str>.None, 10u64)?
+                assert runs.len() == 2u64
+                assert runs[0u64].trigger is .Manual
+                assert runs[0u64].status is .Succeeded
+                assert runs[0u64].connection_id == conn_id
+                assert runs[0u64].added_count == 0u64
+                match runs[0u64].cursor_after.clone() {
+                    Option.Some(SyncCursor.Plaid { cursor }) => assert cursor == Option.Some("q-cur-2".clone())
+                    _ => assert false
+                }
+                assert runs[1u64].trigger is .Initial
+                let runs_one: Vec<V2SyncRun> = v2_list_sync_runs("ws_q1", Option<str>.None, 1u64)?
+                assert runs_one.len() == 1u64
+                let runs_conn: Vec<V2SyncRun> = v2_list_sync_runs("ws_q1", Option.Some(conn_id.clone()), 10u64)?
+                assert runs_conn.len() == 2u64
+                let runs_missing: Vec<V2SyncRun> = v2_list_sync_runs("ws_q1", Option.Some("missing".clone()), 10u64)?
+                assert runs_missing.len() == 0u64
+
+                let _ = v2_disconnect_connection("ws_q1", conn_id.clone(), keys)?
+                assert v2_list_connections("ws_q1")?.len() == 0u64
+                let gone: V2Connection = v2_get_connection("ws_q1", conn_id)?
+                match gone.status {
+                    ConnectionStatus.Disconnected { .. } => ()
+                    _ => assert false
+                }
+            }
+        }
+    }
+}
+
+test "v2 transactions filters, get, pending superseded and removed" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                vq_init()
+                let keys: CryptoKeys = vq_keys()?
+                let conn_id: str = v2_save_new_connection(
+                    "ws_q2", "usr_q2", .Plaid, "q_item_2", "q_ins", "Query Bank",
+                    ProviderSecret.Plaid { access_token: "q-access-2".clone() }, "{}", keys,
+                )?
+                let acc: NormAccount = vq_account(
+                    "q_acc", "Checking", "3333", "depository", "checking",
+                    Option.Some(50000i64), Option<i64>.None, Option<i64>.None,
+                )
+                let p1_raw: str = "{\"transaction_id\":\"ptx_p1\",\"amount\":12.75,\"pending\":true}"
+                let p2_raw: str = "{\"transaction_id\":\"ptx_p2\",\"amount\":20.0,\"pending\":false}"
+                let old_raw: str = "{\"transaction_id\":\"ptx_old\",\"amount\":3.0,\"pending\":false}"
+                let p1: NormTx = vq_tx("q_p1", "q_acc", TxStatus.Pending, 1275i64, "2026-01-02", "PENDING COFFEE", p1_raw)
+                let p2: NormTx = vq_tx(
+                    "q_p2", "q_acc",
+                    TxStatus.Posted { replaces_pending_ext_id: Option<str>.None },
+                    2000i64, "2026-01-05", "GROCERIES", p2_raw,
+                )
+                let old_tx: NormTx = vq_tx(
+                    "q_old", "q_acc",
+                    TxStatus.Posted { replaces_pending_ext_id: Option<str>.None },
+                    300i64, "2026-01-01", "OLD", old_raw,
+                )
+                let lease1: SyncLease = acquire_sync_lease("ws_q2", conn_id.clone(), .Initial, 60000u64, keys)?
+                let batch1: SyncBatch = SyncBatch {
+                    accounts: [acc]
+                    upserted: [p1, p2, old_tx]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c1".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                }
+                let _ = commit_sync(move lease1, batch1)?
+
+                RbTestClockControl.advance(std.time.millis(60000i64))
+                let p3_raw: str = "{\"transaction_id\":\"ptx_p3\",\"amount\":12.75,\"pending\":false}"
+                let p3: NormTx = vq_tx(
+                    "q_p3", "q_acc",
+                    TxStatus.Posted { replaces_pending_ext_id: Option.Some("q_p1".clone()) },
+                    1275i64, "2026-01-06", "POSTED COFFEE", p3_raw,
+                )
+                let lease2: SyncLease = acquire_sync_lease("ws_q2", conn_id.clone(), .Manual, 60000u64, keys)?
+                let batch2: SyncBatch = SyncBatch {
+                    accounts: []
+                    upserted: [p3]
+                    removed: ["q_old".clone()]
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c2".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                }
+                let _ = commit_sync(move lease2, batch2)?
+
+                let all: Vec<V2Transaction> = v2_query_transactions("ws_q2", V2TxFilter {})?
+                assert all.len() == 2u64
+                assert all[0u64].external_tx_id == "q_p3"
+                assert all[0u64].amount_cents == 1275i64
+                assert all[0u64].currency == "USD"
+                assert all[0u64].raw_json == p3_raw
+                match all[0u64].status.clone() {
+                    TxStatus.Posted { replaces_pending_ext_id } => assert replaces_pending_ext_id == Option.Some("q_p1".clone())
+                    _ => assert false
+                }
+                assert all[1u64].external_tx_id == "q_p2"
+                assert all[1u64].raw_json == p2_raw
+                match all[1u64].status.clone() {
+                    TxStatus.Posted { replaces_pending_ext_id } => assert replaces_pending_ext_id is Option.None
+                    _ => assert false
+                }
+
+                let q_acc_id: str = sql.scalar_str("SELECT id FROM raw_account WHERE workspace_id = 'ws_q2' AND external_account_id = 'q_acc'", [])?
+                let by_acc: Vec<V2Transaction> = v2_query_transactions("ws_q2", V2TxFilter { account_id: Option.Some(q_acc_id.clone()) })?
+                assert by_acc.len() == 2u64
+                let by_wrong_acc: Vec<V2Transaction> = v2_query_transactions("ws_q2", V2TxFilter { account_id: Option.Some("missing".clone()) })?
+                assert by_wrong_acc.len() == 0u64
+                let by_conn: Vec<V2Transaction> = v2_query_transactions("ws_q2", V2TxFilter { connection_id: Option.Some(conn_id.clone()) })?
+                assert by_conn.len() == 2u64
+                let from_date: Vec<V2Transaction> = v2_query_transactions("ws_q2", V2TxFilter { date_from: Option.Some("2026-01-06".clone()) })?
+                assert from_date.len() == 1u64 && from_date[0u64].external_tx_id == "q_p3"
+                let to_date: Vec<V2Transaction> = v2_query_transactions("ws_q2", V2TxFilter { date_to: Option.Some("2026-01-05".clone()) })?
+                assert to_date.len() == 1u64 && to_date[0u64].external_tx_id == "q_p2"
+                let posted_only: Vec<V2Transaction> = v2_query_transactions("ws_q2", V2TxFilter { pending: Option.Some(false) })?
+                assert posted_only.len() == 2u64
+                let pending_only: Vec<V2Transaction> = v2_query_transactions("ws_q2", V2TxFilter { pending: Option.Some(true) })?
+                assert pending_only.len() == 0u64
+                let pending_superseded: Vec<V2Transaction> = v2_query_transactions("ws_q2", V2TxFilter { pending: Option.Some(true), include_superseded: true })?
+                assert pending_superseded.len() == 1u64
+                assert pending_superseded[0u64].external_tx_id == "q_p1"
+                match pending_superseded[0u64].status.clone() {
+                    TxStatus.Superseded { by_tx_id } => assert by_tx_id == all[0u64].id
+                    _ => assert false
+                }
+                let with_superseded: Vec<V2Transaction> = v2_query_transactions("ws_q2", V2TxFilter { include_superseded: true })?
+                assert with_superseded.len() == 3u64
+                let with_removed: Vec<V2Transaction> = v2_query_transactions("ws_q2", V2TxFilter { include_removed: true, include_superseded: true })?
+                assert with_removed.len() == 4u64
+                let paged: Vec<V2Transaction> = v2_query_transactions("ws_q2", V2TxFilter { limit: 1u64, offset: 1u64 })?
+                assert paged.len() == 1u64 && paged[0u64].external_tx_id == "q_p2"
+
+                let p3_id: str = all[0u64].id.clone()
+                let fetched: V2Transaction = v2_get_transaction("ws_q2", p3_id)?
+                assert fetched.external_tx_id == "q_p3"
+                assert fetched.raw_json == p3_raw
+                let old_id: str = sql.scalar_str("SELECT id FROM raw_transaction WHERE workspace_id = 'ws_q2' AND external_tx_id = 'q_old'", [])?
+                let fetched_old: V2Transaction = v2_get_transaction("ws_q2", old_id)?
+                match fetched_old.status.clone() {
+                    TxStatus.Removed { at } => assert at.len() > 0u64
+                    _ => assert false
+                }
+                let missing_tx: str = try {
+                    let _ = v2_get_transaction("ws_q2", "missing")?
+                    "ok"
+                } catch { e => AppError.code(e) }
+                assert missing_tx == "not_found"
+            }
+        }
+    }
+}
