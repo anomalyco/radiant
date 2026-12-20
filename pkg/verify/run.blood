@@ -1,0 +1,361 @@
+namespace verify
+
+/// The runner: one trial walks a tape of actions against a model and the thing under test, and a
+/// sweep walks fresh trials, stopping at the first bug or harvesting every distinct one. A suite
+/// hands the runner one `Judge`: its data and a walk of one tape, concrete end to end, that runs
+/// one trial and reports how it ended. The runner keeps everything else: the step audit, the failure shapes, the
+/// trial loop, the shrink, and the count of known bugs the trials met masked.
+/// Whether a step's failure kind is masked as known on its transition. Internal to the
+/// runner.
+priv fn masked(mask: Option<FailureKind>, kind: FailureKind) -> bool {
+    match (mask) {
+        .Some(value) => value == kind,
+        .None => false,
+    }
+}
+
+/// What one step's audit said: clean, a bug the transition masked as known, or the failure hit
+/// that ends the trial. A masked step is counted, never dropped: a campaign whose bugs were all
+/// masked says so instead of reporting a clean pass.
+pub enum StepVerdict {
+    Clean,
+    Masked,
+    Failed { hit: FailureHit },
+}
+
+/// One step's whole audit, in the order a trial reports it: two things under test that
+/// disagree; the answer the model's expectation refuses; the state audit's own bug. The
+/// state audit runs every step, after the answer, so a step that breaks both reports its
+/// answer first. A failure the step masks as known ends nothing.
+pub fn judge_step<O: std.Ord>(suite: str, op: str, at: u64, e: Expect<O>, answer: O, diverge: bool, broken: Vec<FailureId>, mask: Option<FailureKind>) -> StepVerdict {
+    let saw_masked: bool = false
+    if diverge {
+        if masked(mask, FailureKind.DiffDiverge) {
+            saw_masked = true
+        } else {
+            return StepVerdict.Failed { hit: FailureHit { at, id: FailureId.in_suite(suite, op, FailureKind.DiffDiverge), detail: "fast and slow disagree on ${op}" } }
+        }
+    }
+    if !expect_holds(e, answer) {
+        let kind: FailureKind = expect_kind(e)
+        if masked(mask, kind) {
+            saw_masked = true
+        } else {
+            return StepVerdict.Failed { hit: FailureHit { at, id: FailureId.in_suite(suite, op, move kind), detail: expect_detail(e, op) } }
+        }
+    }
+    for i: u64 in 0..broken.len() {
+        let id: FailureId = stamp(broken[i], suite)
+        if masked(mask, id.kind) {
+            saw_masked = true
+        } else {
+            let kind_text: str = id.kind.text()
+            return StepVerdict.Failed { hit: FailureHit { at, detail: "${id.op} ${kind_text} after ${op}", id } }
+        }
+    }
+    if saw_masked { StepVerdict.Masked } else { StepVerdict.Clean }
+}
+
+/// How far a sweep goes: stop at the first bug, or run every trial and harvest every distinct
+/// bug, each shrunk under its own id.
+@derive(Copy)
+pub enum SweepMode {
+    FirstFailure,
+    HarvestAll,
+}
+
+/// What a sweep found: the trials it ran, the known bugs they met masked, one report per distinct
+/// bug in the order the trials met them, and the other bugs the shrinks met that no trial
+/// reported.
+pub struct Harvest {
+    trials: u64,
+    /// Total masked steps across accepted trials (saturating at `std.u64.MAX`).
+    masked: u64,
+    reports: Vec<FailureReport>,
+    secondary: Vec<FailureId>,
+}
+
+/// Whether `id` is one of `ids`. Internal to the runner.
+priv fn has_id(ids: Vec<FailureId>, id: FailureId) -> bool {
+    for i: u64 in 0..ids.len() {
+        if FailureId.same(ids[i], id) { return true }
+    }
+    false
+}
+
+/// Moves every id from `src` not already present in `dst` into `dst`, preserving order.
+priv fn push_unique_ids(mut dst: Vec<FailureId>, move src: Vec<FailureId>) {
+    let s: Vec<FailureId> = src
+    s.reverse()
+    while s.len() > 0 {
+        let id: FailureId = try { s.pop()? } catch { std.NotFound {} => break }
+        if !has_id(dst, id) { dst.push(id) }
+    }
+}
+
+/// Fresh trials from `cfg.seed`, each failing trial whose bug is new shrunk under its own id and
+/// reported. `FirstFailure` stops at the first report; `HarvestAll` runs every trial, so one
+/// sweep over several planted bugs reports each of them.
+pub fn sweep<J: Judge>(name: str, cfg: RunConfig, mode: SweepMode, judge: J) -> Harvest {
+    let reports: Vec<FailureReport> = []
+    let ids: Vec<FailureId> = []
+    let met: Vec<FailureId> = []
+    let masked: u64 = 0
+    let accepted: u64 = 0
+    loop (k: u64 = 0) {
+        if k >= cfg.trials { break () }
+        if mode is SweepMode.FirstFailure && reports.len() > 0 { break () }
+        let trial_seed: u64 = cfg.seed.wrapping_add(k)
+        let st: StatefulTape = StatefulTape.fresh(trial_seed, cfg.max_steps)
+        let run: TrialRun = Judge.run_trial(judge, mut st)
+        if !st.t.rejected {
+            accepted = accepted + 1
+            masked = masked.saturating_add(run.masked)
+            let end: TrialEnd = run.end
+            if end is TrialEnd.Failed { hit } {
+                if !has_id(ids, hit.id) {
+                    let draws: Vec<u64> = std.mem.replace<Vec<u64>>(mut st.t.draws, [])
+                    let draws_before: u64 = draws.len()
+                    let res: ShrinkOut = shrink_inner<J>(judge, hit.id, cfg.max_steps, cfg.shrink_replays, move draws)
+                    let found: Shrunk = res.shrunk
+                    push_unique_ids(mut met, found.secondary)
+                    let report_steps: u64 = if res.has_hit { res.steps } else { step_count_of(run.frames, hit.at) }
+                    let report_detail: str = if res.has_hit { res.detail } else { hit.detail }
+                    // For `ModelJudge`, keep one authoritative suite identity (`hit.id.suite`)
+                    // across the shrink lock, report, and `bt1_` token so `format_tape_report`
+                    // reproduces the same `FailureId` even when the campaign name differs.
+                    let token: str = if run.protocol is TapeProtocol.ModelJudge {
+                        std.tape.replay_token(hit.id.suite_name() ?? "", trial_seed, found.draws)
+                    } else {
+                        std.tape.replay_token(name, trial_seed, found.draws)
+                    }
+                    // Both dedup table `ids` and `FailureReport` own a copy of `hit.id`.
+                    ids.push(hit.id.clone())
+                    reports.push(FailureReport {
+                        id: hit.id,
+                        seed: trial_seed,
+                        trial: k,
+                        steps: report_steps,
+                        draws_before: draws_before,
+                        draws_after: found.draws.len(),
+                        replays: found.replays,
+                        stopped: found.stopped,
+                        masked: masked,
+                        token,
+                        detail: report_detail,
+                        protocol: run.protocol,
+                    })
+                }
+            }
+        }
+        continue(k + 1)
+    }
+    let secondary: Vec<FailureId> = []
+    met.reverse()
+    while met.len() > 0 {
+        let m: FailureId = try { met.pop()? } catch { std.NotFound {} => break }
+        if !has_id(ids, m) { secondary.push(m) }
+    }
+    Harvest { trials: accepted, masked: masked, reports: reports, secondary: secondary }
+}
+
+/// A sweep that stops at its first bug: every trial passed, which is `Sampled` evidence and never
+/// a proof, or that bug `Violated` with its shrunk tape as the witness and the other bugs its
+/// shrink met.
+pub fn campaign<J: Judge>(name: str, cfg: RunConfig, judge: J) -> Proof<StepFrame> {
+    let h: Harvest = sweep<J>(name, cfg, SweepMode.FirstFailure, judge)
+    if h.reports.len() == 0 {
+        if cfg.trials > 0u64 && h.trials == 0u64 {
+            Proof.Unknown { detail: "${name}: all ${cfg.trials} trials were rejected (0 accepted), so nothing was sampled" }
+        } else {
+            Proof.Sampled { trials: h.trials, masked: h.masked }
+        }
+    } else {
+        // A sweep that filed a failure must never report clean: a lost report can only be Unknown.
+        let r: FailureReport = try { h.reports.swap_remove(0)? } catch {
+            std.NotFound {} => return Proof.Unknown { detail: "${name}: a sweep filed a failure report but lost it before reporting, so nothing is proved" },
+        }
+        // Both `Proof.Violated` and its embedded `FailureReport` own `id` and `detail`.
+        Proof.Violated { id: r.id.clone(), detail: r.detail.clone(), witness: Witness.Tape { report: r }, secondary: h.secondary }
+    }
+}
+
+/// Outcome of one closure-based `simulate` trial.
+pub enum Check {
+    Pass,
+    Fail { op: str, kind: str, detail: str },
+    Reject,
+}
+
+/// Clean trial verdict for closure-based `simulate` campaigns.
+pub fn check_pass() -> Check { Check.Pass }
+
+/// Failing trial verdict naming the failing operation, failure kind, and human-readable detail.
+pub fn check_fail(op: str, kind: str, detail: str) -> Check {
+    // Public API borrows strings; returned `Check.Fail` owns them.
+    Check.Fail { op: op.clone(), kind: kind.clone(), detail: detail.clone() }
+}
+
+/// Discards the current trial (same effect as `t.reject()`), excluding it from reachability stats.
+pub fn check_reject() -> Check { Check.Reject }
+
+/// Options for closure-based `simulate` / `simulate_with` campaigns, with sensible defaults.
+@derive(Copy)
+pub struct SimOptions {
+    seed: u64 = 1,
+    trials: u64 = 128,
+    shrink_replays: u64 = 256,
+}
+
+/// Resolves one trial's `(Check, ReachTracker)` into its failing `(FailureId, detail)`, if any.
+priv fn resolve_check_hit(suite: str, move chk: Check, rt: ReachTracker) -> Option<(FailureId, str)> {
+    match chk {
+        Check.Fail { op, kind, detail } => .Some((FailureId.in_suite(suite, op, FailureKind.Custom(kind)), detail)),
+        Check.Pass => match rt.immediate_failure() {
+            .Some(rf) => {
+                let id: FailureId = reach_failure_id(suite, rf)
+                Option.Some { value: (id, rf.detail) }
+            },
+            .None => Option.None,
+        },
+        Check.Reject => Option.None,
+    }
+}
+
+/// Runs a closure-based simulation campaign with an explicit `mut ReachTracker`:
+/// - Each trial runs with a fresh `std.Tape` (seeded deterministically from `opts.seed + k`) and a
+///   fresh per-trial `ReachTracker`.
+/// - Any `Check.Fail` or immediate reachability breach (`always` false, `always_or_unreachable`
+///   false, `unreachable` hit) stops the campaign and ShortLex-shrinks the failing `std.Tape` into
+///   a minimal `bt1_` token (verified under `StrictReplay`).
+/// - Non-rejected passing trials merge their reachability hits and watermarks into `reach`.
+/// - After all trials finish, `reach.check_all()` enforces campaign-end contracts (`always`
+///   evaluated at least once, `sometimes` true at least once, `reachable` hit at least once).
+pub fn simulate_with(
+    name: str,
+    opts: SimOptions,
+    mut reach: ReachTracker,
+    body: |mut std.Tape, mut ReachTracker| -> Check from {},
+) -> Proof<StepFrame> {
+    let ran: u64 = 0u64
+    for k: u64 in 0..opts.trials {
+        let trial_seed: u64 = opts.seed.wrapping_add(k)
+        let t: std.Tape = std.tape.fresh(trial_seed)
+        let trial_rt: ReachTracker = ReachTracker.new()
+        let chk: Check = body(mut t, mut trial_rt)
+        if t.rejected || chk is Check.Reject { continue }
+        ran = ran + 1u64
+        if resolve_check_hit(name, chk, trial_rt) is .Some((hit_id, hit_detail)) {
+            reach.merge(trial_rt)
+            let raw_draws: Vec<u64> = tape_used_draws(t)
+            let draws_before: u64 = raw_draws.len()
+            let res: ShrinkOut = shrink_tape_fn(name, hit_id, opts.shrink_replays, raw_draws, body)
+            let shrunk = res.shrunk
+            let final_detail: str = if res.has_hit { res.detail } else { hit_detail }
+            // Both `FailureReport` and `Proof.Violated` own `id` and `detail`.
+            let report: FailureReport = FailureReport {
+                id: hit_id.clone(),
+                seed: trial_seed,
+                trial: k,
+                steps: shrunk.draws.len(),
+                draws_before,
+                draws_after: shrunk.draws.len(),
+                replays: shrunk.replays,
+                stopped: shrunk.stopped,
+                masked: 0,
+                token: std.tape.replay_token(name, trial_seed, shrunk.draws),
+                detail: final_detail.clone(),
+                protocol: TapeProtocol.Simulate,
+            }
+            return Proof.Violated {
+                id: hit_id,
+                detail: final_detail,
+                witness: Witness.Tape { report },
+                secondary: shrunk.secondary,
+            }
+        }
+        reach.merge(trial_rt)
+    }
+    let reach_fails: Vec<ReachFailure> = reach.check_all()
+    if reach_fails.len() > 0 {
+        let id: FailureId = reach_failure_id(name, reach_fails[0])
+        let secondary: Vec<FailureId> = []
+        for i: u64 in 1..reach_fails.len() {
+            let sid: FailureId = reach_failure_id(name, reach_fails[i])
+            if !FailureId.same(sid, id) && !has_id(secondary, sid) { secondary.push(sid) }
+        }
+        // Report configured attempted trials (`opts.trials`) so re-running `simulate` with the
+        // reported seed and trial count reproduces the same accepted sequence and failure.
+        let detail: str = "${name}: ${reach_fails[0].detail} (seed=${opts.seed}, ${opts.trials} trials)"
+        // Both `FailureReport` and `Proof.Violated` own `id` and `detail`.
+        let report: FailureReport = FailureReport {
+            id: id.clone(),
+            seed: opts.seed,
+            trial: opts.trials,
+            steps: 0,
+            draws_before: 0,
+            draws_after: 0,
+            replays: 0,
+            stopped: false,
+            masked: 0,
+            token: "",
+            detail: detail.clone(),
+            protocol: TapeProtocol.Simulate,
+        }
+        Proof.Violated {
+            id,
+            detail,
+            witness: Witness.Tape { report },
+            secondary,
+        }
+    } else if opts.trials > 0u64 && ran == 0u64 {
+        Proof.Unknown { detail: "${name}: all ${opts.trials} trials were rejected (0 accepted), so nothing was sampled" }
+    } else {
+        Proof.Sampled { trials: ran, masked: 0 }
+    }
+}
+
+/// Ergonomic closure-based simulation campaign with automatic `ReachTracker` verification and
+/// ShortLex `std.Tape` witness shrinking to minimal `bt1_` tokens.
+pub fn simulate(
+    name: str,
+    opts: SimOptions,
+    body: |mut std.Tape, mut ReachTracker| -> Check from {},
+) -> Proof<StepFrame> {
+    let reach: ReachTracker = ReachTracker.new()
+    simulate_with(name, opts, mut reach, body)
+}
+
+/// Replays a `bt1_` token produced by `simulate` / `simulate_with` strictly (`StrictReplay`) on a
+/// fresh per-trial `ReachTracker`, returning `Err` on token or witness drift, or `Ok(Check)`
+/// resolved strictly from that replay (so prior failures already in `reach` cannot mask a passing
+/// replay). Accepted replays merge their observations into `reach`.
+pub fn replay_simulate(
+    token: str,
+    mut reach: ReachTracker,
+    body: |mut std.Tape, mut ReachTracker| -> Check from {},
+) -> Result<Check, str> {
+    if token.len == 0 {
+        return .Err("empty replay token: campaign-end reachability failures have no single-trial bt1_ witness; re-run simulate/simulate_with with the reported seed and trials")
+    }
+    let rp: std.tape.Replay = try { std.tape.decode_token(token)? } catch {
+        std.Malformed { at } => return .Err("malformed bt1 token at byte ${at}"),
+        std.Overflow { .. } => return .Err("overflow decoding bt1 token"),
+    }
+    let t: std.Tape = std.Tape.replaying_strict(rp.draws)
+    let trial_rt: ReachTracker = ReachTracker.new()
+    let chk: Check = body(mut t, mut trial_rt)
+    if std.tape.check_exact(t) is .Some(why) {
+        return .Err(why)
+    }
+    if t.rejected || chk is Check.Reject { return .Ok(Check.Reject) }
+    let out: Check = match chk {
+        Check.Pass => match trial_rt.immediate_failure() {
+            .Some(rf) => Check.Fail { op: "reach", kind: reach_failure_kind(rf).text(), detail: rf.detail },
+            .None => Check.Pass,
+        },
+        _ => chk,
+    }
+    reach.merge(trial_rt)
+    Result.Ok(out)
+}

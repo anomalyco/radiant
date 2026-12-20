@@ -1,0 +1,197 @@
+/// Shared constant-time 64-bit-limb Montgomery arithmetic (CIOS; Koç, Acar and Kaliski 1996)
+/// over caller-supplied slices, shared by `ecdsa.blood`, `rsa.blood`, and `rsa_sign.blood`.
+///
+/// Allocates no heap memory and holds no secret-bearing scratch buffers of its own; callers pass
+/// scratch storage (`t`) and are responsible for wiping it when holding secret material (for
+/// example `rsa_ct_wipe` in `rsa_sign.blood`).
+namespace tls
+
+/// `a + b + carry` for a carry of `0` or `1`: sum in `lo`, carry out in `hi`.
+/// Callers must pass only `0` or `1` for `carry` (no runtime `requires` guard on a secret carry).
+/// Delegates to `std.crypto.ct_add_carry_u64` so `--release` lowers chained limb adds directly to
+/// `add`/`adc` and `adds`/`adcs` without cross-shard calls (`--opt 0`/`--dev` lower comparisons to
+/// branches, matching `ct_add_carry_u64`).
+@inline(always)
+@overflow(wrap)
+priv fn mont_adc(a: u64, b: u64, carry: u64) -> std.u64.Wide {
+    let (lo, hi) = std.crypto.ct_add_carry_u64(a, b, carry)
+    std.u64.Wide { hi, lo }
+}
+
+/// `a - b - borrow` for a borrow of `0` or `1`: difference in `lo`, borrow out in `hi`.
+/// Callers must pass only `0` or `1` for `borrow` (so at most one partial borrow is `1`; no
+/// runtime `requires` guard on a secret borrow). Mirrors `std.crypto.ct_add_carry_u64` with
+/// unsigned wrap comparisons so `--release` folds to `sub`/`sbb`/`setb` and `subs`/`sbcs`/`cset`
+/// (`--opt 0`/`--dev` lower comparisons to branches; the `p256`/`p384` x86-64 release targets are
+/// checked by `binsec -checkct`).
+@inline(always)
+@overflow(wrap)
+priv fn mont_sbb(a: u64, b: u64, borrow: u64) -> std.u64.Wide {
+    let diff: u64 = a - b
+    let out: u64 = diff - borrow
+    let b1: u64 = if a < b { 1u64 } else { 0u64 }
+    let b2: u64 = if diff < borrow { 1u64 } else { 0u64 }
+    std.u64.Wide { hi: b1 | b2, lo: out }
+}
+
+/// `acc + a * b + carry` as a 128-bit result with branchless carries.
+/// Always fits: `(2^64 - 1)^2 + 2(2^64 - 1) = 2^128 - 1`.
+/// Runs two separate zero-carry adds because `carry` is a full 64-bit limb (both adds may carry).
+@inline(always)
+@overflow(wrap)
+priv fn mont_mac(acc: u64, a: u64, b: u64, carry: u64) -> std.u64.Wide {
+    let prod: std.u64.Wide = a.mul_wide(b)
+    let (sum, c1) = std.crypto.ct_add_carry_u64(prod.lo, acc, 0u64)
+    let (out, c2) = std.crypto.ct_add_carry_u64(sum, carry, 0u64)
+    std.u64.Wide { hi: prod.hi + c1 + c2, lo: out }
+}
+
+/// `-1 / n0 mod 2^64` for an odd `n0`, via five branchless Newton steps `x <- x(2 - n0 * x)`.
+/// Since `n0^2 = 1 (mod 8)`, `x = n0` starts with 3 accurate bits and five doublings pass 64.
+priv fn mont_n0inv(n0: u64) -> u64 requires n0 & 1 == 1 {
+    let x: u64 = n0
+    for _: u64 in 0..5 { x = x.wrapping_mul(2u64.wrapping_sub(n0.wrapping_mul(x))) }
+    0u64.wrapping_sub(x)
+}
+
+/// `out[0..k] = a[0..k] + b[0..k]`, returning the carry out (`0` or `1`).
+@inline
+priv fn mont_add_into(mut out: [u64], a: [u64], b: [u64], k: u64) -> u64
+    requires out.len >= k && a.len >= k && b.len >= k {
+    let carry: u64 = 0
+    for i in 0..k {
+        let w: std.u64.Wide = mont_adc(a[i], b[i], carry)
+        out[i] = w.lo
+        carry = w.hi
+    }
+    carry
+}
+
+/// `out[0..k] = a[0..k] - b[0..k]`, returning the borrow out (`0` or `1`; `1` iff `a < b`).
+@inline
+priv fn mont_sub_into(mut out: [u64], a: [u64], b: [u64], k: u64) -> u64
+    requires out.len >= k && a.len >= k && b.len >= k {
+    let borrow: u64 = 0
+    for i in 0..k {
+        let w: std.u64.Wide = mont_sbb(a[i], b[i], borrow)
+        out[i] = w.lo
+        borrow = w.hi
+    }
+    borrow
+}
+
+/// Copies `src[0..k]` over `dst[0..k]` when `bit` is `1`, leaving `dst` unchanged when `0`.
+@inline
+priv fn mont_copy_if(bit: u64, mut dst: [u64], src: [u64], k: u64)
+    requires dst.len >= k && src.len >= k {
+    let mask: u64 = std.crypto.ct_mask_u64(bit)
+    for i in 0..k { dst[i] = std.crypto.ct_pick_u64(mask, src[i], dst[i]) }
+}
+
+/// Writes `a[0..k]` when `bit` is `1` and `b[0..k]` when `0` into `out[0..k]`.
+@inline
+priv fn mont_select_into(bit: u64, mut out: [u64], a: [u64], b: [u64], k: u64)
+    requires out.len >= k && a.len >= k && b.len >= k {
+    let mask: u64 = std.crypto.ct_mask_u64(bit)
+    for i in 0..k { out[i] = std.crypto.ct_pick_u64(mask, a[i], b[i]) }
+}
+
+/// `1` when all of `a[0..k]` are zero, `0` otherwise, without branching.
+priv fn mont_is_zero(a: [u64], k: u64) -> u64 requires a.len >= k {
+    let acc: u64 = 0
+    for i in 0..k { acc = acc | a[i] }
+    std.crypto.ct_is_zero_u64(acc)
+}
+
+/// Whether `a[0..k]` and `b[0..k]` are equal, without early exit.
+priv fn mont_eq(a: [u64], b: [u64], k: u64) -> bool requires a.len >= k && b.len >= k {
+    let diff: u64 = 0
+    for i in 0..k { diff = diff | (a[i] ^ b[i]) }
+    std.crypto.ct_is_zero_u64(diff) == 1
+}
+
+/// Whether `a[0..k] < b[0..k]`, scanning all `k` limbs with branchless borrows.
+priv fn mont_less(a: [u64], b: [u64], k: u64) -> bool requires a.len >= k && b.len >= k {
+    let borrow: u64 = 0
+    for i in 0..k { borrow = mont_sbb(a[i], b[i], borrow).hi }
+    std.crypto.ct_is_zero_u64(borrow ^ 1) == 1
+}
+
+/// Clears `x` and loads the big-endian unsigned magnitude `be` into `x`, least-significant limb first.
+priv fn mont_load_be(mut x: [u64], be: [u8]) requires be.len <= 8 * x.len {
+    for i in 0..x.len { x[i] = 0 }
+    for i in 0..be.len {
+        let at: u64 = be.len - 1 - i
+        x[at / 8] = x[at / 8] | (be[i].to_u64() << (8 * (at % 8)))
+    }
+}
+
+/// Writes the low `out.len` bytes of `x`, most-significant byte first.
+priv fn mont_store_be_slice(x: [u64], mut out: [u8]) requires out.len <= 8 * x.len {
+    for i in 0..out.len {
+        let at: u64 = out.len - 1 - i
+        out[i] = ((x[at / 8] >> (8 * (at % 8))) & 0xff).to_u8()
+    }
+}
+
+/// Appends the low `len` bytes of `x`, most-significant byte first.
+priv fn mont_store_be(x: [u64], len: u64, mut out: std.bytes.Bytes) requires len <= 8 * x.len {
+    out.reserve(len)
+    for i in 0..len {
+        let at: u64 = len - 1 - i
+        out.push_byte(((x[at / 8] >> (8 * (at % 8))) & 0xff).to_u8())
+    }
+}
+
+/// Constant-time CIOS Montgomery product: `t[0..=k] = a * b / R mod n` (unreduced, `< 2n`) for
+/// `R = 2^(64k)`, `n0inv = mont_n0inv(n[0])`, and at least one of `a`, `b` below `n`.
+/// Finish with [[mont_reduce]]. `t` must not alias `a`, `b`, or `n`.
+@inline
+priv fn mont_mul_raw(mut t: [u64], a: [u64], b: [u64], n: [u64], k: u64, n0inv: u64)
+    requires k >= 1 && a.len >= k && b.len >= k && n.len >= k && t.len > k {
+    for i in 0..k + 1 { t[i] = 0 }
+    for i in 0..k {
+        let carry: u64 = 0
+        for j in 0..k {
+            let w: std.u64.Wide = mont_mac(t[j], a[j], b[i], carry)
+            t[j] = w.lo
+            carry = w.hi
+        }
+        let top: std.u64.Wide = mont_adc(t[k], carry, 0)
+        let q: u64 = t[0].wrapping_mul(n0inv)
+        carry = mont_mac(t[0], q, n[0], 0).hi
+        for j in 1..k {
+            let w: std.u64.Wide = mont_mac(t[j], q, n[j], carry)
+            t[j - 1] = w.lo
+            carry = w.hi
+        }
+        let end: std.u64.Wide = mont_adc(top.lo, carry, 0)
+        t[k - 1] = end.lo
+        t[k] = top.hi.wrapping_add(end.hi)
+    }
+}
+
+/// Branchless reduction `out = t[0..=k] mod n` for `t < 2n`, clearing `out[k..out.len]`.
+/// `out` must not alias `t` or `n`.
+@inline
+priv fn mont_reduce(mut out: [u64], t: [u64], n: [u64], k: u64)
+    requires out.len >= k && t.len > k && n.len >= k {
+    let borrow: u64 = mont_sub_into(mut out, t, n, k)
+    let keep_t: u64 = std.crypto.ct_is_zero_u64(t[k]) & borrow
+    mont_copy_if(keep_t, mut out, t, k)
+    for i in k..out.len { out[i] = 0 }
+}
+
+/// Branchless `x = 2x mod n` for `x < n`, using caller scratch `t` (`t.len > k`).
+@inline
+priv fn mont_double_mod(mut x: [u64], n: [u64], mut t: [u64], k: u64)
+    requires x.len >= k && n.len >= k && t.len > k {
+    let carry: u64 = 0
+    for i in 0..k {
+        let hi: u64 = x[i] >> 63
+        t[i] = (x[i] << 1) | carry
+        carry = hi
+    }
+    t[k] = carry
+    mont_reduce(mut x, t, n, k)
+}

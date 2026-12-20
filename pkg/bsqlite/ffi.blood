@@ -1,0 +1,1714 @@
+namespace bsqlite
+
+@export("bsqlite_abi_version")
+pub fn c_bs_abi_version() -> u32 { 1 }
+
+@export("bsqlite_open")
+pub fn c_bs_open(path: [u8], flags: u32, mut db: u64) -> i32 {
+    db = 0
+    if flags != ABI_READER && flags != ABI_WRITER { return ABI_MISUSE }
+    if path.len == 0 { return ABI_MISUSE }
+    let name = try { abi_sql(path)? } catch { e => return abi_code(e) }
+    // A private database calls no file service: either provider only
+    // satisfies the signature.
+    if name == ":memory:" {
+        if std.os.target() is .Wasm { return provide { std.sys.MemFs } { abi_open_volume([], flags, mut db) } }
+        return provide { std.sys.SystemFs } { abi_open_volume([], flags, mut db) }
+    }
+    if std.os.target() is .Wasm { return abi_code(.Unsupported) }
+    else {
+        provide { std.sys.SystemFs } {
+            match (try abi_open(name, flags)) {
+                .Ok(c) => publish_db(move c, mut db),
+                .Err(e) => abi_code(e),
+            }
+        }
+    }
+}
+
+@export("bsqlite_open_image")
+pub fn c_bs_open_image(image: [u8], flags: u32, mut db: u64) -> i32 {
+    db = 0
+    if std.os.target() is .Wasm { provide { std.sys.MemFs } { abi_open_volume(image, flags, mut db) } }
+    else { provide { std.sys.SystemFs } { abi_open_volume(image, flags, mut db) } }
+}
+
+@export("bsqlite_close")
+pub fn c_bs_close(db: u64) -> i32 {
+    if std.os.target() is .Wasm { provide { std.sys.MemFs } { close_handle(db) } }
+    else { provide { std.sys.SystemFs } { close_handle(db) } }
+}
+
+fn close_handle(db: u64) -> i32 needs { std.sys.Fs } {
+    let c = match claim_db(db) { .Err(rc) => return rc, .Ok(held) => move held }
+    if c.data[0].db.family is .Some(f) && f.children != 0 {
+        put_db(move c)
+        return ABI_BUSY
+    }
+    let DbClaim { lease, data } = move c
+    abi_close(move data)
+    std.hot.box_retire(move lease)
+    ABI_OK
+}
+
+@export("bsqlite_export_image")
+pub fn c_bs_export_image(db: u64, mut out: [u8], mut needed: u64) -> i32 {
+    if std.os.target() is .Wasm { provide { std.sys.MemFs } { call_parent(db, .Export, [], mut out, mut needed) } }
+    else { provide { std.sys.SystemFs } { call_parent(db, .Export, [], mut out, mut needed) } }
+}
+
+@export("bsqlite_prepare")
+pub fn c_bs_prepare(db: u64, sql: [u8], mut stmt: u64) -> i32 {
+    let none: [u8; 0] = []
+    if std.os.target() is .Wasm { provide { std.sys.MemFs } { call_parent(db, .Prepare, sql, mut none, mut stmt) } }
+    else { provide { std.sys.SystemFs } { call_parent(db, .Prepare, sql, mut none, mut stmt) } }
+}
+
+@export("bsqlite_exec")
+pub fn c_bs_exec(db: u64, sql: [u8]) -> i32 {
+    let none: [u8; 0] = []
+    let ignored = 0u64
+    if std.os.target() is .Wasm { provide { std.sys.MemFs, std.sys.SystemClock } { call_parent_live(db, .Exec, sql, mut none, mut ignored) } }
+    else { provide { std.sys.SystemFs, std.sys.SystemClock } { call_parent_live(db, .Exec, sql, mut none, mut ignored) } }
+}
+
+@export("bsqlite_step")
+pub fn c_bs_step(stmt: u64) -> i32 {
+    if std.os.target() is .Wasm { provide { std.sys.MemFs, std.sys.SystemClock } { step_child_live(stmt) } }
+    else { provide { std.sys.SystemFs, std.sys.SystemClock } { step_child_live(stmt) } }
+}
+
+const DRAIN_FALLBACK_KEEP: i32 = 0
+const DRAIN_ROWS: i32 = 1
+const DRAIN_INELIGIBLE: i32 = 2
+const DRAIN_ROWS_STEP_NEXT: i32 = 3
+const DRAIN_NEED_BYTES: i32 = 4
+const DRAIN_RANGE_ROWS: i32 = 5
+const DRAIN_RANGE_ROWS_STEP_NEXT: i32 = 6
+const DRAIN_RANGE_B1: i32 = 7
+const DRAIN_RANGE_B1_STEP_NEXT: i32 = 8
+const DRAIN_STALE: i32 = 9
+const DRAIN_ROWS_CLEAN_DONE: i32 = 10
+
+@cold
+fn clear_child_diag_cold(mut child: AbiPrepared) {
+    clear_diag(mut child.last, mut child.meta)
+}
+
+@cold
+fn clear_db_diag_cold(mut c: AbiConnection) {
+    clear_diag(mut c.last, mut c.meta)
+}
+
+@cold
+fn read_column_err_cold(mut child: AbiPrepared, column: u32, tag: u64) -> i32 {
+    abi_column_err(mut child, column, tag)
+}
+
+@cold
+fn copy_bytes_long(mut dst: [u8], src: [u8]) {
+    let _ = std.slice.copy_bytes(mut dst, src)
+}
+
+@inline @overflow(wrap)
+fn copy_bytes_exact(mut dst: [u8], src: [u8]) {
+    let n = dst.len
+    if n != src.len || n == 0 { return }
+    if n >= 16 {
+        if n <= 32 {
+            std.simd.u8x16.store(std.simd.u8x16.load(src, 0), mut dst, 0)
+            std.simd.u8x16.store(std.simd.u8x16.load(src, n - 16), mut dst, n - 16)
+        } else if n <= 64 {
+            std.simd.u8x16.store(std.simd.u8x16.load(src, 0), mut dst, 0)
+            std.simd.u8x16.store(std.simd.u8x16.load(src, 16), mut dst, 16)
+            std.simd.u8x16.store(std.simd.u8x16.load(src, n - 32), mut dst, n - 32)
+            std.simd.u8x16.store(std.simd.u8x16.load(src, n - 16), mut dst, n - 16)
+        } else {
+            copy_bytes_long(mut dst, src)
+        }
+    } else if n >= 8 {
+        std.bytes.store_u64_le_slice(mut dst, 0, std.bytes.load_u64_le(src, 0))
+        std.bytes.store_u64_le_slice(mut dst, n - 8, std.bytes.load_u64_le(src, n - 8))
+    } else if n >= 4 {
+        std.bytes.store_u32_le_slice(mut dst, 0, std.bytes.load_u32_le(src, 0))
+        std.bytes.store_u32_le_slice(mut dst, n - 4, std.bytes.load_u32_le(src, n - 4))
+    } else if n >= 2 {
+        dst[0] = src[0]
+        dst[1] = src[1]
+        dst[n - 1] = src[n - 1]
+    } else {
+        dst[0] = src[0]
+    }
+}
+
+@inline @overflow(wrap)
+priv fn try_write_owned_row(row: [OwnedVal], dst: u64, mut tags: [u8], mut vals: [u64],
+                            mut bytes: [u8], mut byte_pos: u64) -> bool {
+    let w = row.len
+    if w > tags.len || dst > tags.len - w || w > vals.len || dst > vals.len - w || byte_pos > bytes.len {
+        return false
+    }
+    let bp = byte_pos
+    for j in 0..w {
+        let out_idx = dst + j
+        match row[j] {
+            .Text(b) | .Blob(b) => {
+                tags[out_idx] = if row[j] is .Text { ABI_TEXT.to_u8() } else { ABI_BLOB.to_u8() }
+                let s = b.view_of()
+                let n = s.len
+                if n == 0 {
+                    vals[out_idx] = 0u64
+                } else {
+                    if n >= bytes.len - bp { return false }
+                    let end = bp + n
+                    copy_bytes_exact(mut bytes[bp..end], s)
+                    bytes[end] = 0u8
+                    vals[out_idx] = (bp << 32) | n
+                    bp = end + 1
+                }
+            }
+            .Int(i) => {
+                tags[out_idx] = ABI_INTEGER.to_u8()
+                vals[out_idx] = i.to_u64()
+            }
+            .Null => {
+                tags[out_idx] = ABI_NULL.to_u8()
+                vals[out_idx] = 0u64
+            }
+            .Real(f) => {
+                tags[out_idx] = ABI_FLOAT.to_u8()
+                vals[out_idx] = f.to_bits()
+            }
+        }
+    }
+    byte_pos = bp
+    true
+}
+
+@inline @overflow(wrap)
+priv fn copy_range_buf2(st: Statement, src_row: u32, dst_row: u32, take: u32,
+                        mut tags: [u8], mut vals: [u64]) {
+    let take64 = take.to_u64()
+    if take64 == 0 { return }
+    let rb = st.rb_vals.view_of()
+    let s0 = src_row.to_u64() << 1
+    let d0 = dst_row.to_u64() << 1
+    let need = take64 << 1
+    if need > rb.len || s0 > rb.len - need || need > tags.len || d0 > tags.len - need ||
+        need > vals.len || d0 > vals.len - need {
+        return
+    }
+    for i in 0..take64 {
+        let s = s0 + (i << 1)
+        let d = d0 + (i << 1)
+        tags[d] = ABI_INTEGER.to_u8()
+        tags[d + 1] = ABI_INTEGER.to_u8()
+        vals[d] = rb[s].to_u64()
+        vals[d + 1] = rb[s + 1].to_u64()
+    }
+}
+
+@overflow(wrap)
+priv fn drain_flat_cursor(mut c: ReadCursor, w: u64, max_rows: u32,
+                          mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                          mut out_rows: u32, mut out_bytes: u32) -> i32 {
+    if w == 0 || c.order_rows.width != w { return DRAIN_INELIGIBLE }
+    let pos = c.order_rows.pos
+    let end = c.order_rows.end
+    let slots = c.order_rows.slots.view_of()
+    if end > slots.len { return DRAIN_INELIGIBLE }
+    if pos >= end || c.remaining == 0 {
+        return DRAIN_FALLBACK_KEEP
+    }
+    let avail = std.num.min(end - pos, c.remaining)
+    // Leave the final row before `end` for `bsqlite_step` so `pull_flat` flips
+    // `c.resume` to `.End` only when the caller actually consumes it.
+    if pos + avail == end { avail -= 1 }
+    let cap = std.num.min(avail, max_rows.to_u64())
+    if cap == 0 { return DRAIN_FALLBACK_KEEP }
+    let byte_cap = std.num.min(bytes.len, 0xffff_ffffu64)
+    let all_vals = c.order_rows.vals.view_of()
+    let bp = 0u64
+    let n = 0u64
+    let need_bytes = false
+    if w == 2 && cap <= (std.num.min(tags.len, vals.len) >> 1) && pos <= slots.len && cap <= slots.len - pos {
+        let max_idx2 = all_vals.len >> 1
+        while n < cap {
+            let idx = slots[pos + n].idx.to_u64()
+            if idx >= max_idx2 { break }
+            let base = idx << 1
+            let out_idx = n << 1
+            match all_vals[base + 1] {
+                .Int(iv) => match all_vals[base] {
+                    .Text(b) => {
+                        let s = b.view_of()
+                        let sl = s.len
+                        let packed = 0u64
+                        if sl != 0 {
+                            if sl >= byte_cap - bp {
+                                if byte_cap == 0 { need_bytes = true }
+                                break
+                            }
+                            let end_b = bp + sl
+                            copy_bytes_exact(mut bytes[bp..end_b], s)
+                            bytes[end_b] = 0u8
+                            packed = (bp << 32) | sl
+                            bp = end_b + 1
+                        }
+                        tags[out_idx] = ABI_TEXT.to_u8()
+                        vals[out_idx] = packed
+                        tags[out_idx + 1] = ABI_INTEGER.to_u8()
+                        vals[out_idx + 1] = iv.to_u64()
+                        n += 1
+                        continue
+                    }
+                    _ => ()
+                }
+                _ => ()
+            }
+            if !try_write_owned_row(all_vals[base..(base + 2)], out_idx,
+                                    mut tags, mut vals, mut bytes[0..byte_cap], mut bp) {
+                if byte_cap == 0 { need_bytes = true }
+                break
+            }
+            n += 1
+        }
+    } else {
+        let max_idx = all_vals.len / w
+        while n < cap {
+            let idx = slots[pos + n].idx.to_u64()
+            if idx >= max_idx { break }
+            let base = idx * w
+            if !try_write_owned_row(all_vals[base..(base + w)], n * w,
+                                    mut tags, mut vals, mut bytes[0..byte_cap], mut bp) {
+                if byte_cap == 0 { need_bytes = true }
+                break
+            }
+            n += 1
+        }
+    }
+    if n == 0 {
+        return if need_bytes { DRAIN_NEED_BYTES } else { DRAIN_FALLBACK_KEEP }
+    }
+    c.order_rows.pos = pos + n
+    c.remaining -= n
+    out_rows = n.to_u32()
+    out_bytes = bp.to_u32()
+    if end - c.order_rows.pos <= 1 || c.remaining == 0 {
+        return DRAIN_ROWS_STEP_NEXT
+    }
+    DRAIN_ROWS
+}
+
+@overflow(wrap)
+priv fn drain_stored_cursor(mut c: ReadCursor, w: u64, max_rows: u32,
+                            mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                            mut out_rows: u32, mut out_bytes: u32) -> i32 {
+    if w == 0 || c.rows.len() == 0 || c.remaining == 0 {
+        return DRAIN_FALLBACK_KEEP
+    }
+    let cap = std.num.min(std.num.min(c.rows.len(), c.remaining), max_rows.to_u64())
+    let byte_cap = std.num.min(bytes.len, 0xffff_ffffu64)
+    let bp = 0u64
+    let n = 0u64
+    let need_bytes = false
+    while n < cap {
+        let top = c.rows.len() - 1
+        if c.rows[top].vals.len() != w { break }
+        if !try_write_owned_row(c.rows[top].vals.view_of(), n * w,
+                                mut tags, mut vals, mut bytes[0..byte_cap], mut bp) {
+            if byte_cap == 0 { need_bytes = true }
+            break
+        }
+        let _ = try c.rows.pop()
+        n += 1
+    }
+    if n == 0 {
+        return if need_bytes { DRAIN_NEED_BYTES } else { DRAIN_FALLBACK_KEEP }
+    }
+    c.remaining -= n
+    out_rows = n.to_u32()
+    out_bytes = bp.to_u32()
+    if c.rows.len() == 0 || c.remaining == 0 {
+        return DRAIN_ROWS_STEP_NEXT
+    }
+    DRAIN_ROWS
+}
+
+/// Resume one 2-column `FastRange` row (flushing any previously committed
+/// `rb_pos` first) and copy up to `max_rows - 1` pre-decoded successor rows
+/// from `st.rb_vals` without advancing `st.rb_pos`. Row 0 is already committed
+/// in `s.frame[0]`; rows `1..out_rows` stay uncommitted in `st.rb_vals` until
+/// the caller reports how many it actually consumed via `advance`.
+priv fn drain_range2_with_db(mut db: Database, mut st: Statement, max_rows: u32,
+                             mut tags: [u8], mut vals: [u64], mut out_rows: u32) -> i32 {
+    if !try_resume_range(mut db, mut st) {
+        if db.session.frame_owner == st.serial && db.session.frame.len() == 1 {
+            if db.session.frame[0].leaf is .Some(cur) && !(cur.src is .Pooled) {
+                return DRAIN_INELIGIBLE
+            }
+        }
+        return DRAIN_FALLBACK_KEEP
+    }
+    for j in 0..2u64 {
+        match st.cells[j] {
+            .Int(i) => {
+                tags[j] = ABI_INTEGER.to_u8()
+                vals[j] = i.to_u64()
+            }
+            _ => {
+                tags[j] = ABI_NULL.to_u8()
+                vals[j] = 0u64
+            }
+        }
+    }
+    if st.rb_len > 0 && max_rows > 1 && (st.rb_len.to_u64() << 1) <= st.rb_vals.len() {
+        let room = max_rows - 1
+        let take = if st.rb_len < room { st.rb_len } else { room }
+        copy_range_buf2(st, 0u32, 1u32, take, mut tags, mut vals)
+        out_rows = 1 + take
+        return if take == st.rb_len && st.rb_len.to_u64() < RANGE_BUF_CAP {
+            DRAIN_RANGE_B1_STEP_NEXT
+        } else {
+            DRAIN_RANGE_B1
+        }
+    }
+    out_rows = 1
+    DRAIN_RANGE_B1_STEP_NEXT
+}
+
+priv fn drain_child_with_db(mut child: AbiPrepared, w: u64, max_rows: u32, next_pos: u32,
+                            mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                            mut out_rows: u32, mut out_bytes: u32, mut out_status: i32) -> i32 {
+    let dt = match std.hot.try_box_ticket(child.parent, DB_KEY) {
+        .Busy => return ABI_BUSY,
+        .Invalid => return ABI_MISUSE,
+        .Claimed(t) => move t,
+    }
+    let (owner, dbs) = std.hot.box_open(move dt)
+    let saved_gate = dbs[0].gate_val
+    db_gate_set(dbs[0], saved_gate | GATE_BUSY)
+    if dbs[0].db.session.pager.phase is .Poisoned {
+        db_gate_sync(mut dbs[0], true)
+        std.hot.box_restore(move owner, move dbs)
+        return ABI_IO
+    }
+    if child.stmt.rb_pos != next_pos { child.stmt.rb_pos = next_pos }
+    let p = dbs[0].db.session.pager
+    let eligible = leased_owner(child.stmt, dbs[0].db) &&
+        child.stmt.active_kind == .Reader &&
+        p.fast_paths && !(p.phase is .Opening | .Poisoned) &&
+        !(p.lease.guard is .Watch | .Absent) &&
+        p.live_sql is .None && p.real_now_ns is .None &&
+        dbs[0].db.session.active_readers != 0 &&
+        dbs[0].db.session.draining.len() == 0 &&
+        catalog_current(dbs[0].db.session)
+    let is_range = false
+    if eligible {
+        if child.stmt.plan.body is .Select(plan_box) {
+            let plan = plan_box.view()
+            if plan.range.count == w && w > 0 && w <= LOCAL_FIELDS {
+                is_range = true
+                let is_idx = dbs[0].db.session.frame_owner == child.stmt.serial &&
+                    dbs[0].db.session.frame.len() == 1 &&
+                    dbs[0].db.session.frame[0].resume is .Index
+                if w == 2 && !is_idx {
+                    out_status = drain_range2_with_db(mut dbs[0].db, mut child.stmt, max_rows,
+                                                      mut tags, mut vals, mut out_rows)
+                } else {
+                    flush_range_buf(mut dbs[0].db.session, mut child.stmt)
+                }
+                if out_rows == 0 && dbs[0].db.session.frame_owner == child.stmt.serial &&
+                    dbs[0].db.session.frame.len() == 1 {
+                    match dbs[0].db.session.frame[0].resume {
+                        .Ordered => {
+                            out_status = drain_range_batch(
+                                mut dbs[0].db, mut child.stmt, plan.range, max_rows,
+                                mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes,
+                            )
+                        }
+                        .Index => {
+                            out_status = drain_index_batch(
+                                mut dbs[0].db, mut child.stmt, plan, max_rows,
+                                mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes,
+                            )
+                        }
+                        _ => { out_status = DRAIN_INELIGIBLE }
+                    }
+                }
+            }
+        } else if child.stmt.reading.len() == 1 {
+            if child.stmt.reading[0].cursor.resume is .Flat {
+                out_status = drain_flat_cursor(mut child.stmt.reading[0].cursor, w, max_rows,
+                                               mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes)
+            } else if child.stmt.reading[0].cursor.resume is .Stored {
+                out_status = drain_stored_cursor(mut child.stmt.reading[0].cursor, w, max_rows,
+                                                 mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes)
+            }
+        }
+        if out_rows > 0 {
+            clear_pager_err(mut dbs[0].db.session.pager)
+            if !(child.last is .Good) { clear_diag(mut child.last, mut child.meta) }
+            if !(dbs[0].last is .Good) { clear_diag(mut dbs[0].last, mut dbs[0].meta) }
+        }
+    }
+    if is_range && out_rows > 0 {
+        if child.stmt.rb_len != 0 && child.stmt.rb_kind is .Int2 {
+            let next_gate = db_gate_write(mut dbs[0], 0, true)
+            child.stmt.rb_gate = if (next_gate & GATE_STEP_MASK) == 0 { next_gate } else { 1 }
+        } else {
+            if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
+            if (saved_gate & GATE_STEP_MASK) == GATE_STEP_SLOW {
+                db_gate_set(dbs[0], saved_gate)
+            } else {
+                let _ = db_gate_write(mut dbs[0], GATE_STEP_SLOW, true)
+            }
+        }
+    } else if is_range {
+        if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
+        db_gate_sync(mut dbs[0], true)
+    } else {
+        if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
+        let flags = db_gate_flags(dbs[0])
+        let changed = flags != (saved_gate & GATE_STEP_MASK)
+        let _ = db_gate_write(mut dbs[0], flags, changed)
+    }
+    std.hot.box_restore(move owner, move dbs)
+    ABI_OK
+}
+
+fn drain_child(handle: u64, ncol: u32, max_rows: u32, advance: u32,
+               mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+               mut out_rows: u32, mut out_bytes: u32, mut out_status: i32) -> i32 {
+    out_rows = 0
+    out_bytes = 0
+    out_status = DRAIN_INELIGIBLE
+    let ct = match std.hot.try_box_ticket(handle, CHILD_KEY) {
+        .Busy => return ABI_BUSY,
+        .Invalid => return ABI_MISUSE,
+        .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ct)
+    let ftag = family_tag(stmts[0].stmt)
+    if ftag == CLOSE_ONLY {
+        std.hot.box_restore(move token, move stmts)
+        return ABI_IO
+    }
+    if ftag != stmts[0].stmt.owner {
+        std.hot.box_restore(move token, move stmts)
+        return ABI_MISUSE
+    }
+    let saved_pos = stmts[0].stmt.rb_pos
+    let next_pos = saved_pos
+    if advance != 0 {
+        if !(stmts[0].stmt.state is .Pull) || saved_pos > stmts[0].stmt.rb_len ||
+            advance > stmts[0].stmt.rb_len - saved_pos {
+            std.hot.box_restore(move token, move stmts)
+            return ABI_MISUSE
+        }
+        next_pos = saved_pos + advance
+    }
+    if max_rows == 0 {
+        // ncol == 0 probes pager poison and catalog validity without altering
+        // the gate; ncol != 0 also forces the next bsqlite_step to flush
+        // `rb_pos` and re-check the backing cursor.
+        if ncol == 0 {
+            let prc = match std.hot.try_box_ticket(stmts[0].parent, DB_KEY) {
+                .Busy => ABI_BUSY,
+                .Invalid => ABI_MISUSE,
+                .Claimed(dt) => {
+                    let (owner, dbs) = std.hot.box_open(move dt)
+                    let res = if dbs[0].db.session.pager.phase is .Poisoned {
+                        ABI_IO
+                    } else {
+                        if stmts[0].stmt.state is .Pull && stmts[0].stmt.active_kind == .Reader &&
+                            (stmts[0].stmt.plan.body is .Select || stmts[0].stmt.reading.len() != 0 || stmts[0].stmt.eager_done) &&
+                            !catalog_current(dbs[0].db.session) {
+                            out_status = DRAIN_STALE
+                        }
+                        ABI_OK
+                    }
+                    std.hot.box_restore(move owner, move dbs)
+                    res
+                }
+            }
+            if prc == ABI_OK && advance != 0 { stmts[0].stmt.rb_pos = next_pos }
+            std.hot.box_restore(move token, move stmts)
+            return prc
+        }
+        if advance != 0 { stmts[0].stmt.rb_pos = next_pos }
+        if stmts[0].stmt.rb_len != 0 {
+            stmts[0].stmt.rb_gate = 1
+        }
+        std.hot.box_restore(move token, move stmts)
+        return ABI_OK
+    }
+    let w = ncol.to_u64()
+    let rc = if w == 0 || !(stmts[0].stmt.state is .Pull) ||
+        stmts[0].stmt.column_count() != ncol {
+        if advance != 0 { stmts[0].stmt.rb_pos = next_pos }
+        ABI_OK
+    } else {
+        let max_by_buf = std.num.min(tags.len, vals.len) / w
+        let eff_max = std.num.min(max_rows.to_u64(), max_by_buf).to_u32()
+        if eff_max == 0 {
+            if advance != 0 { stmts[0].stmt.rb_pos = next_pos }
+            ABI_OK
+        } else if w == 2 && stmts[0].stmt.rb_len != 0 && stmts[0].stmt.rb_kind is .Int2 && next_pos < stmts[0].stmt.rb_len {
+            let want = stmts[0].stmt.rb_gate
+            let gate_ok = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(stmts[0].stmt.gate, |word: std.sync.Atomic<u64>| -> bool {
+                std.sync.Atomic.load(word, .Acquire) == want
+            })
+            if gate_ok && (stmts[0].stmt.rb_len.to_u64() << 1) <= stmts[0].stmt.rb_vals.len() {
+                if advance != 0 { stmts[0].stmt.rb_pos = next_pos }
+                let avail = stmts[0].stmt.rb_len - next_pos
+                let take = if avail < eff_max { avail } else { eff_max }
+                copy_range_buf2(stmts[0].stmt, next_pos, 0u32, take, mut tags, mut vals)
+                out_rows = take
+                out_bytes = 0
+                out_status = if next_pos + take == stmts[0].stmt.rb_len &&
+                    stmts[0].stmt.rb_len.to_u64() < RANGE_BUF_CAP {
+                    DRAIN_RANGE_ROWS_STEP_NEXT
+                } else {
+                    DRAIN_RANGE_ROWS
+                }
+                if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
+                ABI_OK
+            } else {
+                drain_child_with_db(mut stmts[0], w, eff_max, next_pos, mut tags, mut vals, mut bytes,
+                                    mut out_rows, mut out_bytes, mut out_status)
+            }
+        } else {
+            drain_child_with_db(mut stmts[0], w, eff_max, next_pos, mut tags, mut vals, mut bytes,
+                                mut out_rows, mut out_bytes, mut out_status)
+        }
+    }
+    std.hot.box_restore(move token, move stmts)
+    rc
+}
+
+@export("bsqlite_drain_rows")
+pub fn c_bs_drain_rows(stmt: u64, ncol: u32, max_rows: u32, advance: u32,
+                       mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                       mut out_rows: u32, mut out_bytes: u32, mut out_status: i32) -> i32 {
+    drain_child(stmt, ncol, max_rows, advance, mut tags, mut vals, mut bytes,
+                mut out_rows, mut out_bytes, mut out_status)
+}
+
+const BAS_FLAG_RESET_FIRST: u32 = 1u32
+const BAS_FLAG_STEP: u32 = 2u32
+const BAS_FLAG_EAGER_DONE: u32 = 4u32
+const BAS_VALID_FLAGS: u32 = 3u32
+const BAS_BATCH_VALID_FLAGS: u32 = 7u32
+
+const BAS_OUT_APPLIED_MASK: u32 = 0x0fff_ffffu32
+const BAS_OUT_RESET_DONE: u32 = 0x1000_0000u32
+const BAS_OUT_CLEAN_DONE: u32 = 0x2000_0000u32
+
+const BAS_HDR_MASK: u64 = 0xffff_ffff_ffff_0000u64
+const BAS_HDR_I64: u64 = 0x0000_0008_0001_0000u64
+const BAS_HDR_F64: u64 = 0x0000_0008_0002_0000u64
+
+@overflow(wrap)
+fn bas_validate_binds_slow(binds: [u8]) -> bool {
+    let n = binds.len
+    let p = 0u64
+    let count = 0u32
+    while p <= n && n - p >= 8u64 {
+        let hdr = std.bytes.load_u64_le(binds, p)
+        if ((hdr >> 24) & 0xffu64) != 0u64 { return false }
+        let kind = ((hdr >> 16) & 0xffu64).to_u32()
+        let rlen = hdr >> 32
+        p += 8u64
+        if kind == ABI_NULL {
+            if rlen != 0u64 { return false }
+        } else if kind == ABI_INTEGER || kind == ABI_FLOAT {
+            if rlen != 8u64 || n - p < 8u64 { return false }
+            p += 8u64
+        } else if kind == ABI_TEXT || kind == ABI_BLOB {
+            if rlen > n - p { return false }
+            p += rlen
+        } else {
+            return false
+        }
+        if count >= BAS_OUT_APPLIED_MASK { return false }
+        count += 1u32
+    }
+    p == n
+}
+
+@overflow(wrap)
+fn bas_apply_binds_slow(mut child: AbiPrepared, binds: [u8], mut applied: u32) -> i32 {
+    let n = binds.len
+    if n == 0u64 { return ABI_OK }
+    let tag = family_tag(child.stmt)
+    let owner_ok = tag == child.stmt.owner
+    let nparam = child.stmt.parameter_count()
+    let nvals = child.stmt.values.len()
+    let p = 0u64
+    let done = 0u32
+    while p <= n && n - p >= 8u64 {
+        let hdr = std.bytes.load_u64_le(binds, p)
+        let idx = (hdr & 0xffffu64).to_u32()
+        let kind = ((hdr >> 16) & 0xffu64).to_u32()
+        let rlen = hdr >> 32
+        p += 8u64
+        if kind == ABI_INTEGER && owner_ok && child.stmt.state is .Ready &&
+            idx != 0u32 && idx.to_u64() <= nvals && n - p >= 8u64 {
+            let v = std.bytes.load_u64_le(binds, p).to_i64()
+            let slot = idx - 1u32
+            if child.stmt.values[slot] is .Text | .Blob {
+                write_binding_int64_slow(mut child.stmt, slot, v)
+            } else {
+                child.stmt.values[slot] = .Int(v)
+            }
+            p += 8u64
+            done += 1u32
+            continue
+        }
+        if idx == 0u32 || idx > nparam {
+            applied = done
+            return set_range_diag(mut child.last, mut child.meta)
+        }
+        if !owner_ok {
+            applied = done
+            return set_simple_err(mut child.last, mut child.meta, statement_dead_err(tag))
+        }
+        let binding: Binding = if kind == ABI_INTEGER {
+            if n - p < 8u64 { applied = done; return ABI_MISUSE }
+            let v = std.bytes.load_u64_le(binds, p).to_i64()
+            p += 8u64
+            .Int(v)
+        } else if kind == ABI_FLOAT {
+            if n - p < 8u64 { applied = done; return ABI_MISUSE }
+            let bits = std.bytes.load_u64_le(binds, p)
+            p += 8u64
+            .Real(std.f64.from_bits(bits))
+        } else if kind == ABI_NULL {
+            .Null
+        } else if kind == ABI_TEXT {
+            if rlen > n - p { applied = done; return ABI_MISUSE }
+            let s = binds[p..(p + rlen)]
+            p += rlen
+            if child.stmt.state is .Ready && idx != 0u32 && idx.to_u64() <= nvals && rlen <= MAX_BUFFERED_RECORD {
+                let slot = idx - 1u32
+                let bytes = child.stmt.retained - binding_bytes(child.stmt.values[slot])
+                if (try charge(mut bytes, rlen)) is .Ok {
+                    write_binding_bytes_slot(mut child.stmt.values[slot], s, true)
+                    child.stmt.retained = bytes
+                    done += 1u32
+                    continue
+                }
+            }
+            .Text(s)
+        } else {
+            if rlen > n - p { applied = done; return ABI_MISUSE }
+            let s = binds[p..(p + rlen)]
+            p += rlen
+            .Blob(s)
+        }
+        if (try set_binding(mut child.stmt, idx, binding)) is .Err(e) {
+            applied = done
+            return set_simple_err(mut child.last, mut child.meta, e)
+        }
+        done += 1u32
+    }
+    if !(child.last is .Good) { clear_child_diag_cold(mut child) }
+    applied = done
+    ABI_OK
+}
+
+@cold
+fn bas_write_i64_slow_cold(mut st: Statement, slot: u32, v: i64) {
+    write_binding_int64_slow(mut st, slot, v)
+}
+
+@cold
+fn bas_reset_only_cold(mut child: AbiPrepared) -> i32 needs { std.sys.Fs } {
+    reset_child_with_db(mut child)
+}
+
+@cold
+fn bas_finish_gate_range_cold(mut c: AbiConnection, mut child: AbiPrepared) {
+    let next_gate = db_gate_write(mut c, 0, true)
+    child.stmt.rb_gate = if (next_gate & GATE_STEP_MASK) == 0 { next_gate } else { 1 }
+}
+
+@cold
+fn bas_finish_gate_slow_write_cold(mut c: AbiConnection) {
+    let _ = db_gate_write(mut c, GATE_STEP_SLOW, true)
+}
+
+@inline
+priv fn bas_step_clean_flag(st: Statement, status: i32, final_gate: u64) -> u32 {
+    if (final_gate & GATE_RESET_MASK) == 0u64 && status == ABI_DONE && st.state is .Done {
+        BAS_OUT_CLEAN_DONE
+    } else {
+        0u32
+    }
+}
+
+@inline
+priv fn bas_finish_gate(mut c: AbiConnection, mut child: AbiPrepared, saved_gate: u64,
+                        mode: StepGateMode, force_bump: bool) {
+    if mode is .RangeRow && child.stmt.rb_len != 0 {
+        bas_finish_gate_range_cold(mut c, mut child)
+    } else if mode is .FastSlow | .RangeRow {
+        if !force_bump && (saved_gate & GATE_STEP_MASK) == GATE_STEP_SLOW {
+            db_gate_set(c, saved_gate)
+        } else {
+            bas_finish_gate_slow_write_cold(mut c)
+        }
+    } else {
+        db_gate_sync(mut c, force_bump || mode is .CheckBump)
+    }
+}
+
+@inline
+priv fn bas_step_with_db(mut child: AbiPrepared, mut clean_flag: u32) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let dt = match std.hot.try_box_ticket(child.parent, DB_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (owner, dbs) = std.hot.box_open(move dt)
+    let saved_gate = dbs[0].gate_val
+    db_gate_set(dbs[0], saved_gate | GATE_BUSY)
+    let (status, mode) = step_child_body(mut dbs[0], mut child)
+    bas_finish_gate(mut dbs[0], mut child, saved_gate, mode, false)
+    clean_flag = bas_step_clean_flag(child.stmt, status, dbs[0].gate_val)
+    std.hot.box_restore(move owner, move dbs)
+    status
+}
+
+@cold
+priv fn bas_reset_bind_step_with_db(mut child: AbiPrepared, binds: [u8],
+                                    mut out_flags: u32, mut applied: u32) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let dt = match std.hot.try_box_ticket(child.parent, DB_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (owner, dbs) = std.hot.box_open(move dt)
+    let saved_gate = dbs[0].gate_val
+    db_gate_set(dbs[0], saved_gate | GATE_BUSY)
+    let inline_row = reset_row_inline(mut dbs[0], mut child)
+    let rrc = if inline_row { ABI_OK } else { reset_child_slow(mut dbs[0], mut child) }
+    if rrc != ABI_OK {
+        db_gate_sync(mut dbs[0], true)
+        std.hot.box_restore(move owner, move dbs)
+        return rrc
+    }
+    out_flags |= BAS_OUT_RESET_DONE
+    if !(child.last is .Good) { clear_child_diag_cold(mut child) }
+    if !(dbs[0].last is .Good) { clear_db_diag_cold(mut dbs[0]) }
+    if binds.len != 0u64 {
+        let brc = bas_apply_binds_slow(mut child, binds, mut applied)
+        if brc != ABI_OK {
+            if inline_row && (saved_gate & GATE_STEP_MASK) == GATE_STEP_SLOW {
+                db_gate_set(dbs[0], saved_gate)
+            } else {
+                db_gate_sync(mut dbs[0], true)
+            }
+            std.hot.box_restore(move owner, move dbs)
+            return brc
+        }
+    }
+    let (status, mode) = step_child_body(mut dbs[0], mut child)
+    bas_finish_gate(mut dbs[0], mut child, saved_gate, mode, !inline_row)
+    out_flags |= bas_step_clean_flag(child.stmt, status, dbs[0].gate_val)
+    std.hot.box_restore(move owner, move dbs)
+    status
+}
+
+fn bind_and_step_child(handle: u64, flags: u32, binds: [u8], mut out_applied: u32) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    out_applied = 0u32
+    if flags > BAS_VALID_FLAGS { return ABI_MISUSE }
+    let single_i64 = false
+    let single_idx = 0u32
+    let single_text = false
+    let fast_i64_cnt = 0u32
+    let blen = binds.len()
+    if blen != 0u64 {
+        if blen == 16u64 {
+            let hdr = std.bytes.load_u64_le(binds, 0)
+            let tag_len = hdr & BAS_HDR_MASK
+            if tag_len == BAS_HDR_I64 {
+                single_i64 = true
+                single_idx = (hdr & 0xffffu64).to_u32()
+            } else if ((hdr >> 16) & 0xffffu64) == ABI_TEXT.to_u64() && (hdr >> 32) == 8u64 {
+                single_text = true
+                single_idx = (hdr & 0xffffu64).to_u32()
+            } else if tag_len != BAS_HDR_F64 && !bas_validate_binds_slow(binds) {
+                return ABI_MISUSE
+            }
+        } else if blen >= 8u64 && ((std.bytes.load_u64_le(binds, 0) >> 16) & 0xffffu64) == ABI_TEXT.to_u64() &&
+            (std.bytes.load_u64_le(binds, 0) >> 32) == blen - 8u64 {
+            single_text = true
+            single_idx = (std.bytes.load_u64_le(binds, 0) & 0xffffu64).to_u32()
+        } else if (blen == 32u64 || blen == 48u64 || blen == 64u64) &&
+            (std.bytes.load_u64_le(binds, 0) & BAS_HDR_MASK) == BAS_HDR_I64 &&
+            (std.bytes.load_u64_le(binds, 16) & BAS_HDR_MASK) == BAS_HDR_I64 &&
+            (blen < 48u64 || (std.bytes.load_u64_le(binds, 32) & BAS_HDR_MASK) == BAS_HDR_I64) &&
+            (blen < 64u64 || (std.bytes.load_u64_le(binds, 48) & BAS_HDR_MASK) == BAS_HDR_I64) {
+            fast_i64_cnt = (blen >> 4).to_u32()
+        } else if !bas_validate_binds_slow(binds) {
+            return ABI_MISUSE
+        }
+    }
+    let ct = match std.hot.try_box_ticket(handle, CHILD_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ct)
+    let want_reset = (flags & BAS_FLAG_RESET_FIRST) != 0u32
+    let want_step = (flags & BAS_FLAG_STEP) != 0u32
+    let out_flags = 0u32
+    let applied = 0u32
+    if want_reset {
+        let is_done = stmts[0].stmt.state is .Done
+        let can_fast = (is_done || (stmts[0].stmt.state is .Ready && stmts[0].stmt.cells.len() == 0)) &&
+            std.sync.Shared.with<std.sync.Atomic<u64>, bool>(stmts[0].stmt.gate, |word: std.sync.Atomic<u64>| -> bool {
+                (std.sync.Atomic.load(word, .Acquire) & GATE_RESET_MASK) == 0u64
+            })
+        if can_fast {
+            if is_done { stmts[0].stmt.eager_done = false; stmts[0].stmt.state = .Ready }
+            if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
+            out_flags |= BAS_OUT_RESET_DONE
+        } else if want_step {
+            let rc = bas_reset_bind_step_with_db(mut stmts[0], binds, mut out_flags, mut applied)
+            out_applied = out_flags | applied
+            std.hot.box_restore(move token, move stmts)
+            return rc
+        } else {
+            let rrc = bas_reset_only_cold(mut stmts[0])
+            if rrc != ABI_OK {
+                std.hot.box_restore(move token, move stmts)
+                return rrc
+            }
+            out_flags |= BAS_OUT_RESET_DONE
+        }
+    }
+    if binds.len != 0u64 {
+        let brc = if single_i64 && family_tag(stmts[0].stmt) == stmts[0].stmt.owner &&
+            stmts[0].stmt.state is .Ready && single_idx != 0u32 &&
+            single_idx.to_u64() <= stmts[0].stmt.values.len() {
+            let v = std.bytes.load_u64_le(binds, 8).to_i64()
+            let slot = single_idx - 1u32
+            if stmts[0].stmt.values[slot] is .Text | .Blob {
+                bas_write_i64_slow_cold(mut stmts[0].stmt, slot, v)
+            } else {
+                stmts[0].stmt.values[slot] = .Int(v)
+            }
+            if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
+            applied = 1u32
+            ABI_OK
+        } else if single_text && family_tag(stmts[0].stmt) == stmts[0].stmt.owner &&
+            stmts[0].stmt.state is .Ready && single_idx != 0u32 &&
+            single_idx.to_u64() <= stmts[0].stmt.values.len() && blen - 8u64 <= MAX_BUFFERED_RECORD {
+            let slot = single_idx - 1u32
+            let rlen = blen - 8u64
+            let bytes = stmts[0].stmt.retained - binding_bytes(stmts[0].stmt.values[slot])
+            if (try charge(mut bytes, rlen)) is .Ok {
+                write_binding_bytes_slot(mut stmts[0].stmt.values[slot], binds[8..blen], true)
+                stmts[0].stmt.retained = bytes
+                if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
+                applied = 1u32
+                ABI_OK
+            } else {
+                bas_apply_binds_slow(mut stmts[0], binds, mut applied)
+            }
+        } else if fast_i64_cnt != 0u32 && family_tag(stmts[0].stmt) == stmts[0].stmt.owner &&
+            stmts[0].stmt.state is .Ready {
+            let nvals = stmts[0].stmt.values.len()
+            let ok_all = true
+            let done = 0u32
+            for k in 0..fast_i64_cnt.to_u64() {
+                let off = k << 4
+                let idx = (std.bytes.load_u64_le(binds, off) & 0xffffu64).to_u32()
+                if idx == 0u32 || idx.to_u64() > nvals {
+                    ok_all = false
+                    break
+                }
+                let v = std.bytes.load_u64_le(binds, off + 8).to_i64()
+                let slot = idx - 1u32
+                if stmts[0].stmt.values[slot] is .Text | .Blob {
+                    bas_write_i64_slow_cold(mut stmts[0].stmt, slot, v)
+                } else {
+                    stmts[0].stmt.values[slot] = .Int(v)
+                }
+                done += 1u32
+            }
+            if ok_all {
+                if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
+                applied = done
+                ABI_OK
+            } else {
+                let rem = 0u32
+                let rc2 = bas_apply_binds_slow(mut stmts[0], binds[(done.to_u64() << 4)..blen], mut rem)
+                applied = done + rem
+                rc2
+            }
+        } else {
+            bas_apply_binds_slow(mut stmts[0], binds, mut applied)
+        }
+        if brc != ABI_OK {
+            out_applied = out_flags | applied
+            std.hot.box_restore(move token, move stmts)
+            return brc
+        }
+    }
+    let rc = if !want_step {
+        ABI_OK
+    } else if stmts[0].stmt.rb_len != 0 && stmts[0].stmt.rb_kind is .Int2 && try_pop_range_buf(mut stmts[0]) {
+        ABI_ROW
+    } else {
+        let clean = 0u32
+        let src = bas_step_with_db(mut stmts[0], mut clean)
+        out_flags |= clean
+        src
+    }
+    out_applied = out_flags | applied
+    std.hot.box_restore(move token, move stmts)
+    rc
+}
+
+@inline @overflow(wrap)
+fn try_write_owned_val(v: OwnedVal, out_idx: u64, mut tags: [u8], mut vals: [u64],
+                       mut bytes: [u8], byte_cap: u64, mut bp: u64, mut need_bytes: bool) -> bool {
+    if out_idx >= tags.len() || out_idx >= vals.len() || byte_cap > bytes.len() || bp > byte_cap {
+        return false
+    }
+    match v {
+        .Text(b) | .Blob(b) => {
+            tags[out_idx] = if v is .Text { ABI_TEXT.to_u8() } else { ABI_BLOB.to_u8() }
+            let s = b.view_of()
+            let n = s.len()
+            if n == 0u64 {
+                vals[out_idx] = 0u64
+            } else if n >= byte_cap - bp {
+                if byte_cap == 0u64 { need_bytes = true }
+                return false
+            } else {
+                let end = bp + n
+                copy_bytes_exact(mut bytes[bp..end], s)
+                bytes[end] = 0u8
+                vals[out_idx] = (bp << 32u64) | n
+                bp = end + 1u64
+            }
+        }
+        .Int(i) => {
+            tags[out_idx] = ABI_INTEGER.to_u8()
+            vals[out_idx] = i.to_u64()
+        }
+        .Null => {
+            tags[out_idx] = ABI_NULL.to_u8()
+            vals[out_idx] = 0u64
+        }
+        .Real(f) => {
+            tags[out_idx] = ABI_FLOAT.to_u8()
+            vals[out_idx] = f.to_bits()
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+fn drain_stored_cursor_at(mut c: ReadCursor, w: u64, start_row: u64, max_rows: u64,
+                          mut tags: [u8], mut vals: [u64], mut bytes: [u8], byte_cap: u64,
+                          mut bp: u64, mut out_rows: u32, mut out_bytes: u32) -> i32 {
+    let max_u32 = 0xffff_ffffu64
+    let clamp_sr = if start_row > max_u32 { 0xffff_ffffu32 } else { start_row.to_u32() }
+    let clamp_bp = if bp > max_u32 { 0xffff_ffffu32 } else { bp.to_u32() }
+    if w == 0u64 || start_row > max_rows || start_row > max_u32 || byte_cap > bytes.len() || bp > byte_cap || bp > max_u32 {
+        out_rows = clamp_sr
+        out_bytes = clamp_bp
+        return if start_row == 0u64 { DRAIN_FALLBACK_KEEP } else { DRAIN_ROWS }
+    }
+    let cap_by_buf = std.num.min(tags.len(), vals.len()) / w
+    let row_lim = std.num.min(max_rows, std.num.min(cap_by_buf, max_u32))
+    if start_row > row_lim {
+        out_rows = clamp_sr
+        out_bytes = clamp_bp
+        return DRAIN_ROWS
+    }
+    let room = row_lim - start_row
+    let avail = std.num.min(c.rows.len(), c.remaining)
+    let cap = std.num.min(avail, room)
+    let n = 0u64
+    let need_bytes = false
+    while n < cap {
+        let top = c.rows.len() - 1u64
+        if c.rows[top].vals.len() != w { break }
+        let row_dst = (start_row + n) * w
+        if !try_write_owned_row(c.rows[top].vals.view_of(), row_dst,
+                                mut tags, mut vals, mut bytes[0..byte_cap], mut bp) {
+            if byte_cap == 0u64 { need_bytes = true }
+            break
+        }
+        if (try c.rows.pop()) is .Err(_) { break }
+        n += 1u64
+    }
+    c.remaining -= n
+    out_rows = (start_row + n).to_u32()
+    out_bytes = bp.to_u32()
+    if start_row + n == 0u64 {
+        return if need_bytes { DRAIN_NEED_BYTES } else { DRAIN_FALLBACK_KEEP }
+    }
+    if c.rows.len() == 0u64 || c.remaining == 0u64 {
+        return DRAIN_ROWS_STEP_NEXT
+    }
+    DRAIN_ROWS
+}
+
+@inline
+fn drain_stmt_eligible(st: Statement, db: Database) -> bool {
+    let p = db.session.pager
+    leased_owner(st, db) &&
+        st.active_kind == .Reader &&
+        p.fast_paths && !(p.phase is .Opening | .Poisoned) &&
+        !(p.lease.guard is .Watch | .Absent) &&
+        p.live_sql is .None && p.real_now_ns is .None &&
+        db.session.active_readers != 0 &&
+        db.session.draining.len() == 0u64 &&
+        catalog_current(db.session)
+}
+
+@inline @overflow(wrap)
+fn bas_pack_current_row(mut db: Database, mut st: Statement, w: u64, eff_max: u64,
+                        mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                        mut out_rows: u32, mut out_bytes: u32, mut out_status: i32) {
+    out_rows = 0u32
+    out_bytes = 0u32
+    out_status = DRAIN_FALLBACK_KEEP
+    if w == 0u64 || eff_max == 0u64 || st.column_count().to_u64() != w { return }
+    let byte_cap = if bytes.len() > 0xffff_ffffu64 { 0xffff_ffffu64 } else { bytes.len() }
+    let bp = 0u64
+    let need_bytes = false
+    match st.state {
+        .SingleRow => {
+            if w == 1u64 && try_write_owned_val(st.single, 0u64, mut tags, mut vals, mut bytes, byte_cap, mut bp, mut need_bytes) {
+                out_rows = 1u32
+                out_bytes = bp.to_u32()
+                out_status = DRAIN_ROWS_STEP_NEXT
+            } else if need_bytes {
+                out_status = DRAIN_NEED_BYTES
+            }
+        }
+        .BoundRow(slot) => {
+            if w == 1u64 && slot.to_u64() < st.values.len() &&
+                try_write_owned_val(st.values[slot], 0u64, mut tags, mut vals, mut bytes, byte_cap, mut bp, mut need_bytes) {
+                out_rows = 1u32
+                out_bytes = bp.to_u32()
+                out_status = DRAIN_ROWS_STEP_NEXT
+            } else if need_bytes {
+                out_status = DRAIN_NEED_BYTES
+            }
+        }
+        .Pull => {
+            if st.cells.len() != w { return }
+            let ok0 = true
+            let cv = st.cells.view_of()
+            for j in 0..w {
+                if !try_write_owned_val(cv[j], j, mut tags, mut vals, mut bytes, byte_cap, mut bp, mut need_bytes) {
+                    ok0 = false
+                    break
+                }
+            }
+            if !ok0 {
+                if need_bytes { out_status = DRAIN_NEED_BYTES }
+                return
+            }
+            if st.reading.len() == 1u64 && st.reading[0].cursor.resume is .Stored &&
+                eff_max > 1u64 && drain_stmt_eligible(st, db) {
+                out_status = drain_stored_cursor_at(mut st.reading[0].cursor, w, 1u64, eff_max,
+                                                    mut tags, mut vals, mut bytes, byte_cap, mut bp,
+                                                    mut out_rows, mut out_bytes)
+                return
+            }
+            out_rows = 1u32
+            out_bytes = bp.to_u32()
+            out_status = DRAIN_ROWS_STEP_NEXT
+        }
+        _ => ()
+    }
+}
+
+/// Finish an already-exhausted `.Stored` or `.Point` reader inside
+/// `bsqlite_bind_and_step_batch` so the C shim can retire the trailing
+/// `SQLITE_DONE` without a second FFI crossing, clearing `st.reading` and
+/// `st.cells` so `.Done` stays clean while `read_ended` recognizes the empty
+/// re-entered `.Reader` if `reenter_reader_child` restores `.Pull`.
+@inline
+fn try_eager_done_reader(mut db: Database, mut st: Statement, saved_gate: u64,
+                         packed_direct: bool, out_status: i32) -> bool {
+    if (saved_gate & GATE_RESET_MASK) != 0u64 || out_status != DRAIN_ROWS_STEP_NEXT { return false }
+    let p = db.session.pager
+    let private = p.lease.scope is .PrivateVolume
+    if !private && !(in_transaction(p) && !p.tx_write_lock && (p.lease.guard is .Live || pinned_rollback_read(p))) {
+        return false
+    }
+    if packed_direct || (st.plan.body is .Point && st.state is .Pull && st.rb_len == 0u32) {
+        if finish_single_resident(mut db, mut st) {
+            st.eager_done = true
+            return true
+        }
+        return false
+    }
+    if !p.fast_paths || p.phase is .Poisoned { return false }
+    if db.active_readers != 1u32 || db.active_writer != 0u64 || db.active_serial != st.serial || st.active_kind != .Reader {
+        return false
+    }
+    if st.plan.writes || st.plan.body is .Command | .Select || !(st.state is .Pull) || st.rb_len != 0u32 {
+        return false
+    }
+    if st.frame.len() != 0u64 || db.session.frame_owner == st.serial { return false }
+    if st.reading.len() != 1u64 || !(st.reading[0].cursor.resume is .Stored) { return false }
+    if st.reading[0].cursor.rows.len() != 0u64 && st.reading[0].cursor.remaining != 0u64 { return false }
+    st.reading.clear()
+    if st.cells.len() != 0u64 { st.cells.clear() }
+    if st.clock is .Some { st.clock = .None }
+    leave_activity(mut db, mut st)
+    if !in_transaction(db.session.pager) { db.session.pager.tx_snap = .None }
+    st.eager_done = true
+    st.state = .Done
+    true
+}
+
+/// Restore a reader retired by `DRAIN_ROWS_CLEAN_DONE` back to `.Pull` before
+/// another API observes the connection or statement while rows remain buffered.
+fn reenter_reader_child(handle: u64) -> i32 {
+    let ticket = match std.hot.try_box_ticket(handle, CHILD_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    let dt = match std.hot.try_box_ticket(stmts[0].parent, DB_KEY) {
+        .Busy => { std.hot.box_restore(move token, move stmts); return ABI_BUSY }
+        .Invalid => { std.hot.box_restore(move token, move stmts); return ABI_MISUSE }
+        .Claimed(t) => move t,
+    }
+    let (owner, dbs) = std.hot.box_open(move dt)
+    let rc = if leased_owner(stmts[0].stmt, dbs[0].db) &&
+        stmts[0].stmt.eager_done &&
+        stmts[0].stmt.state is .Done && !stmts[0].stmt.plan.writes &&
+        !(stmts[0].stmt.plan.body is .Command | .Select) && stmts[0].stmt.clock is .None &&
+        stmts[0].stmt.active_kind == .None && dbs[0].db.active_writer == 0u64 &&
+        dbs[0].db.session.frame_owner != stmts[0].stmt.serial &&
+        !(dbs[0].db.session.pager.phase is .Poisoned) {
+        enter_activity(mut dbs[0].db, mut stmts[0].stmt, .Reader)
+        stmts[0].stmt.eager_done = !(stmts[0].stmt.plan.body is .Point)
+        stmts[0].stmt.state = .Pull
+        db_gate_sync(mut dbs[0], true)
+        ABI_OK
+    } else {
+        ABI_MISUSE
+    }
+    std.hot.box_restore(move owner, move dbs)
+    std.hot.box_restore(move token, move stmts)
+    rc
+}
+
+@export("bsqlite_reenter_reader")
+pub fn c_bs_reenter_reader(stmt: u64) -> i32 {
+    reenter_reader_child(stmt)
+}
+
+@inline
+fn bas_step_batch_with_db(mut child: AbiPrepared, w: u64, eff_max: u64, eager_done: bool,
+                          mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                          mut clean_flag: u32, mut out_rows: u32,
+                          mut out_bytes: u32, mut out_status: i32) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let dt = match std.hot.try_box_ticket(child.parent, DB_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (owner, dbs) = std.hot.box_open(move dt)
+    let saved_gate = dbs[0].gate_val
+    db_gate_set(dbs[0], saved_gate | GATE_BUSY)
+    let packed_direct = false
+    let need_bytes_direct = false
+    let p0 = dbs[0].db.session.pager
+    let (status, mode): (i32, StepGateMode) = if w > 0u64 && w <= 8u64 && eff_max >= 1u64 &&
+        p0.fast_paths && leased_owner(child.stmt, dbs[0].db) &&
+        child.stmt.state is .Ready && child.stmt.plan.body is .Point &&
+        (p0.lease.scope is .PrivateVolume ||
+            (in_transaction(p0) && !p0.tx_write_lock && (p0.lease.guard is .Live || pinned_rollback_read(p0))) ||
+            exclusive_wal(p0)) {
+        let over_cap = !(p0.lease.scope is .PrivateVolume) && page_count(p0) > p0.pool.ceiling.to_u64()
+        if over_cap && child.stmt.res_skip != 0u8 {
+            child.stmt.res_skip -= 1u8
+            step_child_body(mut dbs[0], mut child)
+        } else {
+            let db_bytes = 0u32
+            match try_step_resident_point_pack(mut dbs[0].db, mut child.stmt, w, mut tags, mut vals, mut bytes,
+                                               mut db_bytes, mut need_bytes_direct) {
+                .Row => {
+                    if over_cap { child.stmt.res_miss = 0u8 }
+                    clear_pager_err(mut dbs[0].db.session.pager)
+                    if !(child.last is .Good) { clear_child_diag_cold(mut child) }
+                    if !(dbs[0].last is .Good) { clear_db_diag_cold(mut dbs[0]) }
+                    out_rows = 1u32
+                    out_bytes = db_bytes
+                    out_status = DRAIN_ROWS_STEP_NEXT
+                    packed_direct = true
+                    (ABI_ROW, .FastSlow)
+                }
+                .Done => {
+                    if over_cap { child.stmt.res_miss = 0u8 }
+                    clear_pager_err(mut dbs[0].db.session.pager)
+                    if !(child.last is .Good) { clear_child_diag_cold(mut child) }
+                    if !(dbs[0].last is .Good) { clear_db_diag_cold(mut dbs[0]) }
+                    (ABI_DONE, .FastSlow)
+                }
+                .NeedFs => {
+                    if !need_bytes_direct && over_cap {
+                        let m = if child.stmt.res_miss < 8u8 { child.stmt.res_miss + 1u8 } else { 8u8 }
+                        child.stmt.res_miss = m
+                        if m >= 8u8 { child.stmt.res_skip = 127u8 }
+                        else if m >= 4u8 { child.stmt.res_skip = 15u8 }
+                    }
+                    step_child_body(mut dbs[0], mut child)
+                }
+            }
+        }
+    } else {
+        step_child_body(mut dbs[0], mut child)
+    }
+    if status == ABI_ROW && !packed_direct && w > 0u64 && eff_max >= 1u64 {
+        bas_pack_current_row(mut dbs[0].db, mut child.stmt, w, eff_max, mut tags, mut vals, mut bytes,
+                             mut out_rows, mut out_bytes, mut out_status)
+        if out_rows == 0u32 && need_bytes_direct { out_status = DRAIN_NEED_BYTES }
+    }
+    bas_finish_gate(mut dbs[0], mut child, saved_gate, mode, false)
+    if eager_done && status == ABI_ROW && out_rows > 0u32 &&
+        try_eager_done_reader(mut dbs[0].db, mut child.stmt, dbs[0].gate_val, packed_direct, out_status) {
+        if dbs[0].db.session.active_readers == 0 && (dbs[0].gate_val & GATE_STEP_SLOW) == 0u64 {
+            let _ = db_gate_write(mut dbs[0], (dbs[0].gate_val & GATE_STEP_MASK) | GATE_STEP_SLOW, false)
+        }
+        out_status = DRAIN_ROWS_CLEAN_DONE
+    }
+    clean_flag = bas_step_clean_flag(child.stmt, status, dbs[0].gate_val)
+    std.hot.box_restore(move owner, move dbs)
+    status
+}
+
+@inline
+fn bind_and_step_batch_child(handle: u64, flags: u32, binds: [u8], shape: u32,
+                             mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                             mut out_applied: u32, mut out_batch: u64) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    out_applied = 0u32
+    out_batch = (DRAIN_INELIGIBLE.to_u64() & 0xffu64) << 16u64
+    let out_rows = 0u32
+    let out_bytes = 0u32
+    let out_status = DRAIN_INELIGIBLE
+    if flags > BAS_BATCH_VALID_FLAGS { return ABI_MISUSE }
+    let eager_done = (flags & BAS_FLAG_EAGER_DONE) != 0u32
+    let w = (shape & 0xffffu32).to_u64()
+    let max_rows = shape >> 16u32
+    let eff_max = if w > 0u64 && max_rows > 0u32 {
+        let cap_by_buf = std.num.min(tags.len(), vals.len()) / w
+        std.num.min(max_rows.to_u64(), cap_by_buf)
+    } else { 0u64 }
+    let want_step = (flags & BAS_FLAG_STEP) != 0u32
+    if !want_step || eff_max == 0u64 {
+        return bind_and_step_child(handle, flags & BAS_VALID_FLAGS, binds, mut out_applied)
+    }
+    let single_i64 = false
+    let single_idx = 0u32
+    let single_text = false
+    let fast_i64_cnt = 0u32
+    let blen = binds.len()
+    if blen != 0u64 {
+        if blen == 16u64 {
+            let hdr = std.bytes.load_u64_le(binds, 0u64)
+            let tag_len = hdr & BAS_HDR_MASK
+            if tag_len == BAS_HDR_I64 {
+                single_i64 = true
+                single_idx = (hdr & 0xffffu64).to_u32()
+            } else if ((hdr >> 16u64) & 0xffffu64) == ABI_TEXT.to_u64() && (hdr >> 32u64) == 8u64 {
+                single_text = true
+                single_idx = (hdr & 0xffffu64).to_u32()
+            } else if tag_len != BAS_HDR_F64 && !bas_validate_binds_slow(binds) {
+                return ABI_MISUSE
+            }
+        } else if blen >= 8u64 && ((std.bytes.load_u64_le(binds, 0u64) >> 16u64) & 0xffffu64) == ABI_TEXT.to_u64() &&
+            (std.bytes.load_u64_le(binds, 0u64) >> 32u64) == blen - 8u64 {
+            single_text = true
+            single_idx = (std.bytes.load_u64_le(binds, 0u64) & 0xffffu64).to_u32()
+        } else if (blen == 32u64 || blen == 48u64 || blen == 64u64) &&
+            (std.bytes.load_u64_le(binds, 0u64) & BAS_HDR_MASK) == BAS_HDR_I64 &&
+            (std.bytes.load_u64_le(binds, 16u64) & BAS_HDR_MASK) == BAS_HDR_I64 &&
+            (blen < 48u64 || (std.bytes.load_u64_le(binds, 32u64) & BAS_HDR_MASK) == BAS_HDR_I64) &&
+            (blen < 64u64 || (std.bytes.load_u64_le(binds, 48u64) & BAS_HDR_MASK) == BAS_HDR_I64) {
+            fast_i64_cnt = (blen >> 4u64).to_u32()
+        } else if !bas_validate_binds_slow(binds) {
+            return ABI_MISUSE
+        }
+    }
+    let ct = match std.hot.try_box_ticket(handle, CHILD_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ct)
+    let want_reset = (flags & BAS_FLAG_RESET_FIRST) != 0u32
+    let out_flags = 0u32
+    let applied = 0u32
+    if want_reset {
+        let is_done = stmts[0].stmt.state is .Done
+        let can_fast = (is_done || (stmts[0].stmt.state is .Ready && stmts[0].stmt.cells.len() == 0u64)) &&
+            std.sync.Shared.with<std.sync.Atomic<u64>, bool>(stmts[0].stmt.gate, |word: std.sync.Atomic<u64>| -> bool {
+                (std.sync.Atomic.load(word, .Acquire) & GATE_RESET_MASK) == 0u64
+            })
+        if can_fast {
+            if is_done { stmts[0].stmt.eager_done = false; stmts[0].stmt.state = .Ready }
+            if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
+            out_flags |= BAS_OUT_RESET_DONE
+        } else {
+            let rc = bas_reset_bind_step_with_db(mut stmts[0], binds, mut out_flags, mut applied)
+            out_applied = out_flags | applied
+            std.hot.box_restore(move token, move stmts)
+            return rc
+        }
+    }
+    if blen != 0u64 {
+        let brc = if single_i64 && family_tag(stmts[0].stmt) == stmts[0].stmt.owner &&
+            stmts[0].stmt.state is .Ready && single_idx != 0u32 &&
+            single_idx.to_u64() <= stmts[0].stmt.values.len() {
+            let v = std.bytes.load_u64_le(binds, 8u64).to_i64()
+            let slot = single_idx - 1u32
+            if stmts[0].stmt.values[slot] is .Text | .Blob {
+                bas_write_i64_slow_cold(mut stmts[0].stmt, slot, v)
+            } else {
+                stmts[0].stmt.values[slot] = .Int(v)
+            }
+            if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
+            applied = 1u32
+            ABI_OK
+        } else if single_text && family_tag(stmts[0].stmt) == stmts[0].stmt.owner &&
+            stmts[0].stmt.state is .Ready && single_idx != 0u32 &&
+            single_idx.to_u64() <= stmts[0].stmt.values.len() && blen - 8u64 <= MAX_BUFFERED_RECORD {
+            let slot = single_idx - 1u32
+            let rlen = blen - 8u64
+            let rbytes = stmts[0].stmt.retained - binding_bytes(stmts[0].stmt.values[slot])
+            if (try charge(mut rbytes, rlen)) is .Ok {
+                write_binding_bytes_slot(mut stmts[0].stmt.values[slot], binds[8u64..blen], true)
+                stmts[0].stmt.retained = rbytes
+                if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
+                applied = 1u32
+                ABI_OK
+            } else {
+                bas_apply_binds_slow(mut stmts[0], binds, mut applied)
+            }
+        } else if fast_i64_cnt != 0u32 && family_tag(stmts[0].stmt) == stmts[0].stmt.owner &&
+            stmts[0].stmt.state is .Ready {
+            let nvals = stmts[0].stmt.values.len()
+            let ok_all = true
+            let done = 0u32
+            for k in 0..fast_i64_cnt.to_u64() {
+                let off = k << 4u64
+                let idx = (std.bytes.load_u64_le(binds, off) & 0xffffu64).to_u32()
+                if idx == 0u32 || idx.to_u64() > nvals { ok_all = false; break }
+                let v = std.bytes.load_u64_le(binds, off + 8u64).to_i64()
+                let slot = idx - 1u32
+                if stmts[0].stmt.values[slot] is .Text | .Blob {
+                    bas_write_i64_slow_cold(mut stmts[0].stmt, slot, v)
+                } else {
+                    stmts[0].stmt.values[slot] = .Int(v)
+                }
+                done += 1u32
+            }
+            if ok_all {
+                if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
+                applied = done
+                ABI_OK
+            } else {
+                let rem = 0u32
+                let rc2 = bas_apply_binds_slow(mut stmts[0], binds[(done.to_u64() << 4u64)..blen], mut rem)
+                applied = done + rem
+                rc2
+            }
+        } else {
+            bas_apply_binds_slow(mut stmts[0], binds, mut applied)
+        }
+        if brc != ABI_OK {
+            out_applied = out_flags | applied
+            std.hot.box_restore(move token, move stmts)
+            return brc
+        }
+    }
+    let clean = 0u32
+    let rc = bas_step_batch_with_db(mut stmts[0], w, eff_max, eager_done, mut tags, mut vals, mut bytes,
+                                    mut clean, mut out_rows, mut out_bytes, mut out_status)
+    out_flags |= clean
+    out_applied = out_flags | applied
+    out_batch = (out_bytes.to_u64() << 32u64) | ((out_status.to_u64() & 0xffu64) << 16u64) | (out_rows.to_u64() & 0xffffu64)
+    std.hot.box_restore(move token, move stmts)
+    rc
+}
+
+@export("bsqlite_bind_and_step_batch")
+pub fn c_bs_bind_and_step_batch(stmt: u64, flags: u32, binds: [u8], shape: u32,
+                                mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                                mut out_applied: u32, mut out_batch: u64) -> i32 {
+    if std.os.target() is .Wasm {
+        provide { std.sys.MemFs, std.sys.SystemClock } {
+            bind_and_step_batch_child(stmt, flags, binds, shape, mut tags, mut vals, mut bytes,
+                                      mut out_applied, mut out_batch)
+        }
+    } else {
+        provide { std.sys.SystemFs, std.sys.SystemClock } {
+            bind_and_step_batch_child(stmt, flags, binds, shape, mut tags, mut vals, mut bytes,
+                                      mut out_applied, mut out_batch)
+        }
+    }
+}
+
+@export("bsqlite_bind_and_step")
+pub fn c_bs_bind_and_step(stmt: u64, flags: u32, binds: [u8], mut out_applied: u32) -> i32 {
+    if std.os.target() is .Wasm {
+        provide { std.sys.MemFs, std.sys.SystemClock } { bind_and_step_child(stmt, flags, binds, mut out_applied) }
+    } else {
+        provide { std.sys.SystemFs, std.sys.SystemClock } { bind_and_step_child(stmt, flags, binds, mut out_applied) }
+    }
+}
+
+@export("bsqlite_format_real")
+pub fn c_bs_format_real(bits: u64, mut out: [u8], mut needed: u64) -> i32 {
+    let buf = std.bytes.Bytes.new()
+    fmt_real(std.f64.from_bits(bits), mut buf)
+    needed = abi_copy(buf.view_of(), mut out)
+    ABI_OK
+}
+
+@export("bsqlite_parse_real")
+pub fn c_bs_parse_real(bytes: [u8], mut out: f64) -> i32 {
+    out = abi_double_prefix(bytes)
+    ABI_OK
+}
+
+@export("bsqlite_reset")
+pub fn c_bs_reset(stmt: u64) -> i32 {
+    if std.os.target() is .Wasm { provide { std.sys.MemFs } { call_child(stmt, .Reset) } }
+    else { provide { std.sys.SystemFs } { call_child(stmt, .Reset) } }
+}
+
+@export("bsqlite_finalize")
+pub fn c_bs_finalize(stmt: u64) -> i32 {
+    if std.os.target() is .Wasm { provide { std.sys.MemFs } { call_child(stmt, .Finish) } }
+    else { provide { std.sys.SystemFs } { call_child(stmt, .Finish) } }
+}
+
+@export("bsqlite_errmsg")
+pub fn c_bs_errmsg(handle: u64, mut out: [u8], mut needed: u64) -> i32 {
+    if std.os.target() is .Wasm { provide { std.sys.MemFs } { read_diagnostic(handle, mut out, mut needed) } }
+    else { provide { std.sys.SystemFs } { read_diagnostic(handle, mut out, mut needed) } }
+}
+
+@export("bsqlite_bind_parameter_count")
+pub fn c_bs_bind_parameter_count(stmt: u64, mut count: u32) -> i32 {
+    abi_count(stmt, true, mut count)
+}
+
+@export("bsqlite_bind_null")
+pub fn c_bs_bind_null(stmt: u64, index: u32) -> i32 {
+    abi_bind(stmt, index, .Null)
+}
+
+@export("bsqlite_bind_int64")
+pub fn c_bs_bind_int64(stmt: u64, index: u32, value: i64) -> i32 {
+    abi_bind_int64(stmt, index, value)
+}
+
+@export("bsqlite_bind_double")
+pub fn c_bs_bind_double(stmt: u64, index: u32, value: f64) -> i32 {
+    abi_bind(stmt, index, .Real(value))
+}
+
+@export("bsqlite_bind_text")
+pub fn c_bs_bind_text(stmt: u64, index: u32, value: [u8]) -> i32 {
+    abi_bind(stmt, index, .Text(value))
+}
+
+@export("bsqlite_bind_blob")
+pub fn c_bs_bind_blob(stmt: u64, index: u32, value: [u8]) -> i32 {
+    abi_bind(stmt, index, .Blob(value))
+}
+
+@export("bsqlite_clear_bindings")
+pub fn c_bs_clear_bindings(stmt: u64) -> i32 {
+    let ticket = match std.hot.try_box_ticket(stmt, CHILD_KEY) {
+        .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    let rc = if (try stmts[0].stmt.clear_bindings()) is .Err(e) {
+        set_simple_err(mut stmts[0].last, mut stmts[0].meta, e)
+    } else {
+        if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
+        ABI_OK
+    }
+    std.hot.box_restore(move token, move stmts)
+    rc
+}
+
+@export("bsqlite_column_count")
+pub fn c_bs_column_count(stmt: u64, mut count: u32) -> i32 {
+    abi_count(stmt, false, mut count)
+}
+
+@cold
+fn read_column_i64_slow(v: OwnedVal) -> u64 {
+    abi_integer_slow(v).to_u64()
+}
+
+@cold
+fn read_column_f64_slow(v: OwnedVal) -> u64 {
+    abi_real(v).to_bits()
+}
+
+@inline
+fn read_column_cell(st: Statement, column: u32) -> Option<view OwnedVal> {
+    match st.state {
+        .Pull if column.to_u64() < st.cells.len() => .Some(st.cells[column]),
+        .SingleRow if column == 0 => .Some(st.single),
+        .BoundRow(slot) if column == 0 => .Some(st.values[slot]),
+        _ => .None,
+    }
+}
+
+@export("bsqlite_column_type")
+pub fn c_bs_column_type(stmt: u64, column: u32, mut kind: u32) -> i32 {
+    let ticket = match std.hot.try_box_ticket(stmt, CHILD_KEY) {
+        .Busy => { kind = 0; return ABI_BUSY }
+        .Invalid => { kind = 0; return ABI_MISUSE }
+        .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    let tag = family_tag(stmts[0].stmt)
+    let rc = if tag == stmts[0].stmt.owner {
+        match read_column_cell(stmts[0].stmt, column) {
+            .Some(v) => {
+                kind = abi_kind(v)
+                if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
+                ABI_OK
+            }
+            .None => { kind = 0; read_column_err_cold(mut stmts[0], column, tag) }
+        }
+    } else {
+        kind = 0
+        read_column_err_cold(mut stmts[0], column, tag)
+    }
+    std.hot.box_restore(move token, move stmts)
+    rc
+}
+
+@export("bsqlite_column_int64")
+pub fn c_bs_column_int64(stmt: u64, column: u32, mut value: i64) -> i32 {
+    let ticket = match std.hot.try_box_ticket(stmt, CHILD_KEY) {
+        .Busy => { value = 0; return ABI_BUSY }
+        .Invalid => { value = 0; return ABI_MISUSE }
+        .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    let tag = family_tag(stmts[0].stmt)
+    let rc = if tag == stmts[0].stmt.owner {
+        match read_column_cell(stmts[0].stmt, column) {
+            .Some(v) => {
+                value = match v {
+                    .Int(i) => i,
+                    .Null => 0,
+                    _ => read_column_i64_slow(v).to_i64(),
+                }
+                if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
+                ABI_OK
+            }
+            .None => { value = 0; read_column_err_cold(mut stmts[0], column, tag) }
+        }
+    } else {
+        value = 0
+        read_column_err_cold(mut stmts[0], column, tag)
+    }
+    std.hot.box_restore(move token, move stmts)
+    rc
+}
+
+@export("bsqlite_column_double")
+pub fn c_bs_column_double(stmt: u64, column: u32, mut value: f64) -> i32 {
+    let ticket = match std.hot.try_box_ticket(stmt, CHILD_KEY) {
+        .Busy => { value = 0.0; return ABI_BUSY }
+        .Invalid => { value = 0.0; return ABI_MISUSE }
+        .Claimed(t) => move t,
+    }
+    let (token, stmts) = std.hot.box_open(move ticket)
+    let tag = family_tag(stmts[0].stmt)
+    let rc = if tag == stmts[0].stmt.owner {
+        match read_column_cell(stmts[0].stmt, column) {
+            .Some(v) => {
+                value = match v {
+                    .Real(f) => f,
+                    .Int(i) => i.to_f64(),
+                    .Null => 0.0,
+                    _ => std.f64.from_bits(read_column_f64_slow(v)),
+                }
+                if !(stmts[0].last is .Good) { clear_child_diag_cold(mut stmts[0]) }
+                ABI_OK
+            }
+            .None => { value = 0.0; read_column_err_cold(mut stmts[0], column, tag) }
+        }
+    } else {
+        value = 0.0
+        read_column_err_cold(mut stmts[0], column, tag)
+    }
+    std.hot.box_restore(move token, move stmts)
+    rc
+}
+
+@export("bsqlite_column_text")
+pub fn c_bs_column_text(stmt: u64, column: u32, mut out: [u8], mut needed: u64) -> i32 {
+    abi_column_bytes(stmt, column, false, mut out, mut needed)
+}
+
+@export("bsqlite_column_blob")
+pub fn c_bs_column_blob(stmt: u64, column: u32, mut out: [u8], mut needed: u64) -> i32 {
+    abi_column_bytes(stmt, column, false, mut out, mut needed)
+}
+
+@export("bsqlite_column_name")
+pub fn c_bs_column_name(stmt: u64, column: u32, mut out: [u8], mut needed: u64) -> i32 {
+    abi_column_bytes(stmt, column, true, mut out, mut needed)
+}
+
+@derive(Copy)
+priv enum IdleDbOp { Changes, TotalChanges, BusyTimeout(i64), LastInsertRowid }
+
+@inline
+priv fn with_idle_db(db: u64, op: IdleDbOp, mut out: i64) -> i32 {
+    out = 0
+    let c = match claim_db(db) { .Err(rc) => return rc, .Ok(held) => move held }
+    defer put_db(move c)
+    if c.data[0].db.active_serial != 0 { return ABI_BUSY }
+    if c.data[0].db.session.pager.phase is .Poisoned {
+        return set_simple_err(mut c.data[0].last, mut c.data[0].meta, .Io)
+    }
+    match op {
+        .Changes => { out = Database.changes(c.data[0].db) }
+        .TotalChanges => { out = Database.total_changes(c.data[0].db) }
+        .BusyTimeout(ms) => Database.set_busy_timeout_ms(mut c.data[0].db, ms),
+        .LastInsertRowid => { out = Database.last_insert_rowid(c.data[0].db) }
+    }
+    if !(c.data[0].last is .Good) { clear_diag(mut c.data[0].last, mut c.data[0].meta) }
+    ABI_OK
+}
+
+@export("bsqlite_changes")
+pub fn c_bs_changes(db: u64, mut changes: i64) -> i32 {
+    with_idle_db(db, .Changes, mut changes)
+}
+
+@export("bsqlite_total_changes")
+pub fn c_bs_total_changes(db: u64, mut total: i64) -> i32 {
+    with_idle_db(db, .TotalChanges, mut total)
+}
+
+@export("bsqlite_busy_timeout")
+pub fn c_bs_busy_timeout(db: u64, timeout_ms: i64) -> i32 {
+    let ignored = 0i64
+    with_idle_db(db, .BusyTimeout(timeout_ms), mut ignored)
+}
+
+@export("bsqlite_last_insert_rowid")
+pub fn c_bs_last_insert_rowid(db: u64, mut rowid: i64) -> i32 {
+    with_idle_db(db, .LastInsertRowid, mut rowid)
+}

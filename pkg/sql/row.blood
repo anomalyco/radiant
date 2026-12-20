@@ -1,0 +1,176 @@
+/// Pure `Row` decoding trait, field attribute schema, and column-index resolution.
+namespace sql;
+
+/// Field attribute keys accepted by `@sql.Row(...)`.
+/// Set `column` to map a struct field to a differently named SQL column.
+pub struct RowAttrs {
+    column: str = "",
+}
+
+/// Pure row decoder derived via `@derive(sql.Row)`.
+/// `columns` returns the requested SQL column names in `from_indexed` map order;
+/// `from_indexed` decodes one `Record` using the pre-resolved column-index table.
+@deriver(sql.derive_row, attrs: sql.RowAttrs, uses: [sql.decode_at])
+pub trait Row {
+    fn columns() -> Vec<str>
+    fn from_indexed(r: Record, map: [u32]) -> Self from {} fails { SqlError }
+}
+
+/// Decode the cell selected by `map[slot]` from `r` into `T`.
+/// Fails with `SqlError.Decode` if `slot` or the mapped column index is out of range,
+/// or if the cell value cannot decode into `T`.
+@inline
+pub fn decode_at<T: FromVal>(r: Record, map: [u32], slot: u64) -> T from {} fails { SqlError } {
+    if slot >= map.len { fail SqlError.Decode }
+    let col: u64 = map[slot].to_u64()
+    if col >= r.vals.len() { fail SqlError.Decode }
+    FromVal.from_val(r.vals[col])?
+}
+
+@inline @overflow(wrap)
+priv fn row_col_hash(s: str) -> u64 {
+    let bs: [u8] = s
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..bs.len { h = (h ^ bs[i].to_u64()) * 1099511628211u64 }
+    h ^ (h >> 33u64)
+}
+
+@overflow(wrap)
+priv fn resolve_columns_indexed(requested: [str], available: [str]) -> Vec<u32> fails { SqlError } {
+    let an: u64 = available.len
+    let cap: u64 = 64u64
+    while an * 10u64 >= cap * 7u64 { cap = cap << 1u64 }
+    let mask: u64 = cap - 1u64
+    let tbl: buf<u32> = std.buf.filled<u32>(cap, 0u32)
+    // 0=empty, 1=unique index in tbl, 2=duplicate in available or already claimed by requested.
+    let state: buf<u8> = std.buf.filled<u8>(cap, 0u8)
+    for col_idx in 0u64..an {
+        let name: str = available[col_idx]
+        let slot: u64 = row_col_hash(name) & mask
+        loop {
+            let st: u8 = state.get(slot)
+            if st == 0u8 {
+                state.set(slot, 1u8)
+                tbl.set(slot, col_idx.to_u32())
+                break
+            }
+            if available[tbl.get(slot).to_u64()] == name {
+                state.set(slot, 2u8)
+                break
+            }
+            slot = (slot + 1u64) & mask
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(requested.len)
+    for req_idx in 0u64..requested.len {
+        let want: str = requested[req_idx]
+        let slot: u64 = row_col_hash(want) & mask
+        loop {
+            let st: u8 = state.get(slot)
+            if st == 0u8 { fail SqlError.Decode }
+            let idx: u32 = tbl.get(slot)
+            if available[idx.to_u64()] == want {
+                if st != 1u8 { fail SqlError.Decode }
+                state.set(slot, 2u8)
+                out.push(idx)
+                break
+            }
+            slot = (slot + 1u64) & mask
+        }
+    }
+    out
+}
+
+/// Resolve each requested column name against `available` once per query.
+/// Fails with `SqlError.Decode` if `requested` contains duplicates, a requested column is missing,
+/// a requested column appears more than once in `available` (duplicate unrequested columns are
+/// ignored), or the matched index sits past `u32` range.
+pub fn resolve_columns(requested: [str], available: [str]) -> Vec<u32> fails { SqlError } {
+    if requested.len > 0u64 && (requested.len > 16u64 || available.len > 16u64) && available.len <= 4294967296u64 && available.len > 0u64 {
+        return resolve_columns_indexed(requested, available)?
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(requested.len())
+    for req_idx in 0u64..requested.len {
+        let want: str = requested[req_idx]
+        for prev_idx in 0u64..req_idx {
+            if requested[prev_idx] == want { fail SqlError.Decode }
+        }
+        let found: Option<u32> = Option<u32>.None
+        for col_idx in 0u64..available.len {
+            if available[col_idx] == want {
+                if found is Option.Some { .. } { fail SqlError.Decode }
+                if col_idx > 4294967295u64 { fail SqlError.Decode }
+                found = Option<u32>.Some { value: col_idx.to_u32() }
+            }
+        }
+        let Option.Some(mapped) = found else { fail SqlError.Decode }
+        out.push(mapped)
+    }
+    out
+}
+
+priv fn decode_rows_all<T: Row>(rows: Rows) -> Vec<T> fails { SqlError } {
+    let n: u64 = rows.items.len()
+    let out: Vec<T> = Vec.with_capacity<T>(n)
+    if n == 0u64 { return out }
+    let cols: Vec<str> = T.columns()
+    let map: Vec<u32> = resolve_columns(cols.view_of(), rows.columns.view_of())?
+    let map_view: [u32] = map.view_of()
+    for i in 0u64..n {
+        out.push(T.from_indexed(rows.items[i], map_view)?)
+    }
+    out
+}
+
+priv fn decode_rows_one<T: Row>(rows: Rows) -> T fails { SqlError } {
+    let n: u64 = rows.items.len()
+    if n == 0u64 { fail SqlError.NotFound }
+    if n > 1u64 { fail SqlError.Decode }
+    let cols: Vec<str> = T.columns()
+    let map: Vec<u32> = resolve_columns(cols.view_of(), rows.columns.view_of())?
+    T.from_indexed(rows.items[0u64], map.view_of())?
+}
+
+priv fn decode_rows_opt<T: Row>(rows: Rows) -> Option<T> fails { SqlError } {
+    let n: u64 = rows.items.len()
+    if n == 0u64 { return Option<T>.None }
+    if n > 1u64 { fail SqlError.Decode }
+    let cols: Vec<str> = T.columns()
+    let map: Vec<u32> = resolve_columns(cols.view_of(), rows.columns.view_of())?
+    Option<T>.Some { value: T.from_indexed(rows.items[0u64], map.view_of())? }
+}
+
+priv fn check_scalar_width(rows: Rows) fails { SqlError } {
+    if rows.items[0u64].vals.len() != 1u64 { fail SqlError.Decode }
+    if rows.columns.len() > 1u64 { fail SqlError.Decode }
+}
+
+priv fn decode_scalar_i64(rows: Rows) -> i64 fails { SqlError } {
+    let n: u64 = rows.items.len()
+    if n == 0u64 { fail SqlError.NotFound }
+    if n > 1u64 { fail SqlError.Decode }
+    check_scalar_width(rows)?
+    let Option.Some(v) = rows.items[0u64].vals[0u64].as_i64() else { fail SqlError.Decode }
+    v
+}
+
+priv fn decode_scalar_opt_i64(rows: Rows) -> Option<i64> fails { SqlError } {
+    let n: u64 = rows.items.len()
+    if n == 0u64 { return Option<i64>.None }
+    if n > 1u64 { fail SqlError.Decode }
+    check_scalar_width(rows)?
+    match rows.items[0u64].vals[0u64] {
+        Val.Null => Option<i64>.None,
+        Val.Int(v) => Option<i64>.Some { value: v },
+        _ => fail SqlError.Decode,
+    }
+}
+
+priv fn decode_scalar_str(rows: Rows) -> str fails { SqlError } {
+    let n: u64 = rows.items.len()
+    if n == 0u64 { fail SqlError.NotFound }
+    if n > 1u64 { fail SqlError.Decode }
+    check_scalar_width(rows)?
+    let Option.Some(s) = rows.items[0u64].vals[0u64].as_str() else { fail SqlError.Decode }
+    s
+}

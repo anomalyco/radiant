@@ -1,0 +1,3134 @@
+namespace bsqlite;
+
+// One script against one database: the writer lease, transaction controls,
+// schema changes, the compiled-program cache and the statement scratch that
+// every DML statement shares. Readers and writers run the same programs.
+
+// ---- program shapes -----------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Conflict { Abort, Ignore, Replace }
+
+/// SQL can prescribe the extent of an undo as well as a row decision.
+/// No clause is distinct from explicit ABORT: the former lets a trigger
+/// supply its own policy. Only the statement owner can unwind a mark.
+@derive(Copy, Eq)
+enum ConflictPolicy { Abort, Fail, Rollback, Ignore, Replace }
+
+fn conflict_policy(mut p: Parser) -> Option<ConflictPolicy> fails { BsError } {
+    if !p.consume("OR") { return .None }
+    if p.consume("IGNORE") { return .Some(.Ignore) }
+    if p.consume("FAIL") { return .Some(.Fail) }
+    if p.consume("ROLLBACK") { return .Some(.Rollback) }
+    if p.consume("REPLACE") { return .Some(.Replace) }
+    p.expect("ABORT")?
+    .Some(.Abort)
+}
+
+fn row_policy(mode: Option<ConflictPolicy>) -> Conflict {
+    if mode == .Some(.Replace) { return .Replace }
+    if mode == .Some(.Ignore) { return .Ignore }
+    .Abort
+}
+
+fn statement_policy(mode: Option<ConflictPolicy>) -> bool {
+    mode == .Some(.Fail) || mode == .Some(.Rollback)
+}
+
+@derive(Copy, Eq)
+pub enum Target { Column(ColumnId), Rowid }
+@derive(Copy, Eq)
+pub enum HoleKind { Int, Real, Text, Blob, Null, Parameter }
+/// One rebindable value: a parameter slot or a literal of the SQL skeleton.
+@derive(Copy)
+pub struct Hole { param: ParamId, expr: ExprId, kind: HoleKind }
+@derive(Copy)
+pub enum IndexSet { All, Selected([TreeId]) }
+/// UPDATE or DELETE: query.cols are the SET expressions in target order,
+/// query.filter the WHERE clause, both bound to the table. indexes is the
+/// compiled set of secondaries an UPDATE can touch (empty for DELETE).
+pub struct Mutation {
+    target: ChangeTarget, policy: Option<ConflictPolicy>, targets: Vec<Target>,
+    query: Query, returning: Option<Query>, indexes: Vec<TreeId>, mentioned: Vec<str> = [],
+    deferred: bool = false,
+    validated: bool = false,
+    correlated: Vec<bool> = [],
+}
+pub enum InsertSource { Defaults, Values, Select(Query) }
+pub struct InsertProgram {
+    target: ChangeTarget, policy: Option<ConflictPolicy>, targets: Vec<Target>,
+    input: InsertSource, returning: Option<Query>,
+    tuples: ValueList = ValueList { fields: [], expressions: [] },
+    upsert: Option<UpsertPlan> = .None,
+    suffix_bytes: u64 = 0,
+}
+pub enum ProgramBody {
+    Select(Query), Update(Mutation), Delete(Mutation), Insert(InsertProgram),
+}
+pub struct Program {
+    epoch: Epoch, key: std.bytes.Bytes, holes: Vec<Hole>,
+    parameter_count: u32, body: ProgramBody,
+}
+pub struct Programs { entries: Vec<Option<Program>>, hand: u32, retained: u64, probe: std.bytes.Bytes = std.bytes.Bytes.new() }
+pub struct ExecScratch {
+    values: Vec<OwnedVal>, cursor: Option<Cursor>, decode: Decode,
+    row: std.bytes.Bytes, result: std.bytes.Bytes,
+}
+/// A closed script aborts its whole pending transaction on error. An open
+/// connection needs an undo level below the caller's savepoints instead.
+@derive(Copy)
+enum ErrorBoundary { Script, Statement }
+
+pub struct Session {
+    rules: RuleState = RuleState {},
+    semantics: Epoch = Epoch { raw: 1 }, expire: Epoch = Epoch { raw: 1 }, reading: Vec<PendingRead> = [],
+    /// The hot reusable execution frame for bound plans, shared across
+    /// sequential single-statement executions without reallocation. While
+    /// `frame_owner != 0`, concurrent sibling statements use their own frame.
+    frame: Vec<ReadCursor> = [],
+    frame_owner: u64 = 0,
+    active_readers: u32 = 0,
+    active_writer: u64 = 0,
+    draining: Vec<ResultDrain> = [],
+    boundary: ErrorBoundary = .Statement, layout: Epoch = Epoch { raw: 1 },
+    /// Connection-local `PRAGMA trusted_schema` flag (SQLite default `true`).
+    /// All built-in bsqlite functions are INNOCUOUS and UDFs/virtual tables/TVFs
+    /// are unsupported; if any non-INNOCUOUS or DIRECTONLY item is added later,
+    /// enforce this flag on schema objects and invalidate cached plans on flip.
+    trusted_schema: bool = true,
+    pager: Pager, catalog: Option<Catalog>, settings: Settings, programs: Programs,
+    facts: Evidence, tree: TreeWork, exec: ExecScratch, work: StatementWork,
+    insert: InsertScratch,
+}
+@derive(Copy, Eq)
+pub enum BeginMode { Deferred, Immediate, Exclusive }
+pub enum Control {
+    Begin(BeginMode), Commit, Rollback, Save(str), Release(str), RollbackTo(str),
+    Pragma(PragmaOp), Schema(str), Vacuum, Reindex(Option<str>),
+}
+@derive(Copy, Eq)
+pub enum SearchProof { Primary, Complete(TreeId), Bounded(TreeId, u64) }
+pub enum RowChange { Insert(WriteRow), Update(WriteRow, WriteRow), Delete(WriteRow) }
+pub struct StatementWork {
+    targets: Spool, changes: Sorter, conflicts: Vec<SavedKey>, affected: u64,
+    key_buf: Encoded, val_buf: Encoded, view_rows: u64 = 0,
+    nested_total: u64 = 0, last_rowid: i64 = 0, has_insert: bool = false,
+    record_last: bool = true,
+}
+@derive(Copy, Eq)
+pub enum Decision { Apply, Skip }
+
+/// Eight reusable programs share one budget of keys, syntax and labels.
+const SS_SLOTS: u64 = 8
+const SS_BUDGET: u64 = 262_144
+/// Only short statements are keyed; longer text compiles afresh.
+const SS_KEY_TEXT: u64 = 4096
+const SS_KEY_TOKENS: u64 = 128
+/// Outsized one-off statement storage is dropped at reset.
+const SS_KEEP_BYTES: u64 = 1_048_576
+
+const SS_SELECT: u8 = 'S'
+const SS_POINT: u8 = 'P'
+const SS_CHANGE: u8 = 'C'
+const SS_OPERAND: u8 = 'O'
+const SS_INSERT: u8 = 'I'
+
+pub fn statement_work() -> StatementWork {
+    StatementWork {
+        targets: spool_new(), changes: sort_new(.SecondaryChanges), conflicts: [], affected: 0,
+        key_buf: encoded_new(), val_buf: encoded_new(),
+        nested_total: 0, last_rowid: 0, has_insert: false, record_last: true,
+    }
+}
+
+pub fn exec_scratch() -> ExecScratch {
+    ExecScratch {
+        values: [], cursor: .None, decode: decode_new(),
+        row: std.bytes.Bytes.new(), result: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn programs_new() -> Programs { Programs { entries: [], hand: 0, retained: 0 } }
+
+/// Clear every statement-local length, head, count and range and rewind the
+/// spool top. Capacity and the unlinked spool file stay with the workspace.
+pub fn reset_work(mut w: Workspace, mut work: StatementWork) {
+    reset_work_to(mut w, mut work, 0)
+}
+
+fn reset_work_to(mut w: Workspace, mut work: StatementWork, floor: u64) {
+    if work.targets.memory.cap() > SS_KEEP_BYTES { work.targets.memory = std.bytes.Bytes.new() }
+    work.targets.memory.clear()
+    work.targets.span = .None
+    work.targets.pos = 0
+    if work.changes.data.cap() > SS_KEEP_BYTES { work.changes.data = std.bytes.Bytes.new() }
+    work.changes.data.clear()
+    work.changes.items.clear()
+    work.changes.input = bk_stream()
+    work.changes.output = bk_stream()
+    work.changes.heads.clear()
+    work.changes.position = 0
+    work.conflicts.clear()
+    work.affected = 0
+    work.view_rows = 0
+    work.nested_total = 0
+    work.last_rowid = 0
+    work.has_insert = false
+    work.record_last = true
+    ss_clear_encoded(mut work.key_buf)
+    ss_clear_encoded(mut work.val_buf)
+    rewind_spool(mut w, floor)
+}
+
+fn ss_clear_encoded(mut e: Encoded) {
+    if e.bytes.cap() > SS_KEEP_BYTES { e.bytes = std.bytes.Bytes.new() }
+    e.bytes.clear()
+    e.offsets.clear()
+    e.ops.clear()
+}
+
+// ---- statement text -----------------------------------------------------------
+
+fn end_statement(p: Parser) fails { BsError } {
+    if p.peek().kind != TK_END { fail BsError.Sql { at: p.peek().off } }
+}
+
+fn main_name(mut p: Parser) -> str fails { BsError } {
+    let name: str = p.ident()?
+    if !p.punct('.') { return name }
+    if !name_eq(name, "main") { fail BsError.Unsupported }
+    p.pos += 1
+    p.ident()?
+}
+
+fn is_read(b: [u8], t: Token) -> bool {
+    tok_is(b, t, "SELECT") || tok_is(b, t, "WITH") || tok_is(b, t, "VALUES")
+}
+
+fn is_dml(b: [u8], t: Token) -> bool {
+    tok_is(b, t, "INSERT") || tok_is(b, t, "REPLACE") || tok_is(b, t, "UPDATE") || tok_is(b, t, "DELETE")
+}
+
+/// Preserve statement-relative coordinates in cached compilers. The scanner
+/// never tokenizes a whole streamed VALUES list just to split its tail.
+@derive(Copy)
+struct SqlExtent { end: u64, returning: Option<u64>, main_verb: Token, conflict: Option<u64> }
+@derive(Copy)
+struct InsertTail { values_end: u64, returning: u64 }
+
+fn insert_tail(extent: SqlExtent, base: u64) -> InsertTail {
+    let ret = extent.returning ?? extent.end
+    InsertTail { values_end: (extent.conflict ?? ret) - base, returning: ret - base }
+}
+
+fn sql_extent(sql: [u8], start: u64) -> SqlExtent fails { BsError } {
+    let skip = TokenSink { keep: false, toks: [] }
+    scan_extent(sql, lex_at(sql, start), mut skip)?
+}
+
+/// Lex once from `main` to the statement's `;` or EOF, handing each token
+/// of the statement to `out`.
+fn scan_extent(sql: [u8], main: Token, mut out: TokenSink) -> SqlExtent fails { BsError } {
+    if tok_is(sql, main, "CREATE") {
+        let next = lex_at(sql, tok_after(main))
+        if tok_is(sql, next, "TRIGGER") {
+            out.push(main)
+            let end = trigger_end(sql, next, mut out)?
+            return SqlExtent { end, returning: .None, main_verb: main, conflict: .None }
+        }
+    }
+    let t = main
+    let ret: Option<u64> = .None
+    let conflict: Option<u64> = .None
+    let depth = 0u64
+    loop {
+        if t.kind == TK_BAD { fail BsError.Sql { at: t.off } }
+        if t.kind == TK_END || tok_punct(sql, t, ';') {
+            return SqlExtent { end: t.off, returning: ret, main_verb: main, conflict }
+        }
+        out.push(t)
+        if tok_punct(sql, t, '(') { depth += 1 }
+        if tok_punct(sql, t, ')') && depth > 0 { depth -= 1 }
+        if depth == 0 && t.kind == TK_IDENT && ret is .None {
+            if tok_is(sql, t, "RETURNING") { ret = .Some(t.off) }
+            else if conflict is .None && tok_is(sql, t, "ON") {
+                let word = lex_at(sql, tok_after(t))
+                if tok_is(sql, word, "CONFLICT") {
+                    let next = lex_at(sql, tok_after(word))
+                    if tok_punct(sql, next, '(') || tok_is(sql, next, "DO") { conflict = .Some(t.off) }
+                }
+            }
+        }
+        t = lex_at(sql, tok_after(t))
+    }
+}
+
+fn next_sql(b: [u8], start: u64) -> (u64, u64) fails { BsError } {
+    let extent = sql_extent(b, start)?
+    (extent.end, extent.returning ?? extent.end)
+}
+
+fn target_column(t: Table, name: str) -> Target fails { BsError } {
+    if t.col_index(name) is .Some(i) {
+        if t.rowid_alias == .Some(i.to_u32()) { return .Rowid }
+        return .Column(ColumnId { raw: i.to_u32() })
+    }
+    if !t.without_rowid && (name_eq(name, "rowid") || name_eq(name, "_rowid_") || name_eq(name, "oid")) {
+        return .Rowid
+    }
+    fail BsError.NotFound
+}
+
+/// The executor's view of a stored table; the root is irrelevant to binding.
+fn writable_ref(t: Table) -> TableRef {
+    TableRef { cols: t.cols.view_of(), without_rowid: t.without_rowid, rowid_alias: t.rowid_alias, root: 2 }
+}
+
+/// Bind a statement-local expression arena against one table.
+fn bind_write(mut q: Query, t: Table) fails { BsError } {
+    if q.agg_args.len() != 0 || q.subqueries.len() != 0 { fail BsError.Unsupported }
+    q.sources.push(Source { name: t.name.clone(), alias: .None, sql: "", join: .First, on: .None, using_cols: [] })
+    bind_query(mut q, writable_ref(t))?
+}
+
+/// Bind a mutation query after its subqueries have been resolved to literals.
+fn bind_write_resolved(mut q: Query, t: Table) fails { BsError } {
+    if q.agg_args.len() != 0 { fail BsError.Unsupported }
+    q.sources.push(Source { name: t.name.clone(), alias: .None, sql: "", join: .First, on: .None, using_cols: [] })
+    bind_query(mut q, writable_ref(t))?
+}
+
+fn returning_query(mut p: Parser, t: Table) -> Option<Query> fails { BsError } {
+    if !p.consume("RETURNING") {
+        end_statement(p)?
+        return .None
+    }
+    let q: Query = empty_query()
+    parse_projection(mut p, mut q)?
+    bind_write(mut q, t)?
+    end_statement(p)?
+    .Some(q)
+}
+
+// ---- compile ------------------------------------------------------------------
+
+/// The single-occurrence integer parameter of a one-table rowid point query.
+fn ss_point_hole(sql: str, params: [OwnedVal], q: Query) -> Option<ExprId> {
+    if params.len != 1 || !(params[0] is .Int) || sql.len > SS_KEY_TEXT || !point_filter(q) { return .None }
+    q.parameter
+}
+
+/// The checked shape of an UPDATE/DELETE whose last token is the integer
+/// operand of its bound filter comparison: that literal becomes a hole.
+fn ss_operand(p: Parser, q: Query) -> Option<u64> {
+    let n = p.toks.len()
+    if p.pos != n || n < 3 || n > SS_KEY_TOKENS || p.b.len > SS_KEY_TEXT { return .None }
+    // Binding can copy defaults or a rowid alias longer than the SQL.
+    if q.defaults.len() > SS_KEY_TOKENS || q.lits.len() > SS_KEY_TEXT { return .None }
+    let .Some(e) = q.filter else { return .None }
+    let .CmpCol(cmp) = q.exprs[e.raw].kind else { return .None }
+    if !(cmp.lit is .Int) || p.toks[n - 1].kind != TK_NUM { return .None }
+    let at = if tok_punct(p.b, p.toks[n - 2], '-') { n - 2 } else { n - 1 }
+    if punct_op(p.b, p.toks[at - 1]) != cmp.op { return .None }
+    .Some(tok_after(p.toks[at - 1]))
+}
+
+fn ss_key(kind: u8, text: [u8]) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.with_capacity(text.len + 1)
+    key.push_byte(kind)
+    key.push_bytes(text)
+    key
+}
+
+fn ss_table(cat: Catalog, name: str) -> u64 fails { BsError } {
+    let .Some(ti) = cat.schema.table_index(name) else { fail BsError.NotFound }
+    if ti >= cat.tables.len() { fail BsError.Corrupt }
+    ti
+}
+
+/// Slot skipping: every secondary whose physical slots (including its
+/// locator suffix) or partial predicate read a target column, a generated
+/// column, the rowid or a changed PK term.
+fn dependent_indexes(cat: Catalog, ti: u64, targets: [Target]) -> Vec<TreeId> fails { BsError } {
+    let out: Vec<TreeId> = []
+    let t = cat.schema.tables[ti]
+    let rules = cat.tables[ti]
+    let changed = Vec.filled(t.cols.len(), false)
+    let rowid_changed = false
+    for target in targets {
+        match target {
+            .Column(x) => if x.raw.to_u64() < changed.len() { changed[x.raw] = true },
+            .Rowid => {
+                rowid_changed = true
+                if t.rowid_alias is .Some(a) { changed[a.to_u64()] = true }
+            }
+        }
+    }
+    // UPDATE recomputes every generated column via compute_generated_row, so
+    // any generated column's value or storage class may change even when none
+    // of its referenced inputs are targeted.
+    for g in t.generated {
+        if g.col.to_u64() < changed.len() { changed[g.col.to_u64()] = true }
+    }
+    for tree in rules.secondaries {
+        if tree.raw.to_u64() >= cat.trees.len() { fail BsError.Corrupt }
+        let spec = cat.trees[tree.raw]
+        let hit = false
+        for slot in spec.slots {
+            match slot {
+                .Rowid => if rowid_changed { hit = true },
+                .NullAlias => if rowid_changed { hit = true },
+                .Column(c) => if changed[c.raw.to_u64()] { hit = true },
+            }
+        }
+        if !hit && spec.partial is .Some(pq) {
+            for c in 0..t.cols.len() {
+                if changed[c] && query_reads_col(pq, c.to_u32()) { hit = true; break }
+            }
+        }
+        // A WITHOUT ROWID locator is the primary key: moving it moves every entry.
+        if !hit && t.without_rowid {
+            for target in targets {
+                if target is .Column(x) && x.raw.to_u64() < t.cols.len() && t.cols[x.raw].pk { hit = true }
+            }
+        }
+        if hit { out.push(tree) }
+    }
+    out
+}
+
+fn assignments(mut p: Parser, table: Table, mut q: Query, mut targets: Vec<Target>, mut mentioned: Vec<str>) fails { BsError } {
+    p.expect("SET")?
+    loop {
+        let column: str = p.ident()?
+        let target = target_column(table, column)?
+        if target is .Column(c) && table.cols[c.raw].generated { fail BsError.Sql { at: 0 } }
+        mentioned.push(move column)
+        p.expect_punct('=')?
+        let expr = parse_expr(mut p, mut q, 0)?
+        // Only the rightmost assignment to a target is evaluated,
+        // including different spellings of the same rowid alias.
+        let slot = targets.len()
+        for j in 0..targets.len() { if targets[j] == target { slot = j; break } }
+        if slot == targets.len() {
+            targets.push(target)
+            q.cols.push(ProjCol { expr, alias: .None, is_star: false })
+        } else { q.cols[slot].expr = expr }
+        if !p.punct(',') { break }
+        p.pos += 1
+    }
+}
+
+fn compile_change(sql: [u8], cat: Catalog, update: bool, slots: Option<SlotSource>, views: [ViewSource]) -> Program fails { BsError } {
+    let p = Parser { b: sql, toks: tokenize(sql)?, params: [], pos: 0, slots }
+    if update { p.expect("UPDATE")? } else {
+        p.expect("DELETE")?
+        p.expect("FROM")?
+    }
+    let policy: Option<ConflictPolicy> = if update { conflict_policy(mut p)? } else { .None }
+    let name: str = main_name(mut p)?
+    let dest = resolve_target(cat, name)?
+    let table = target_meta(cat, views, dest)?
+    let q: Query = empty_query()
+    let targets: Vec<Target> = []
+    let mentioned: Vec<str> = []
+    if update {
+        assignments(mut p, table, mut q, mut targets, mut mentioned)?
+    }
+    q.projected = q.exprs.len()
+    if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
+    let deferred: bool = q.subqueries.len() != 0 && dest is .Table(_)
+    if !deferred { bind_write(mut q, table)? }
+    let operand: Option<u64> = if !deferred && slots is .None && dest is .Table { ss_operand(p, q) } else { .None }
+    let returning = returning_query(mut p, table)?
+    let indexes = if update && dest is .Table(ti) { dependent_indexes(cat, ti.raw.to_u64(), targets.view_of())? } else { [] }
+    let holes: Vec<Hole> = []
+    let b: [u8] = sql
+    let key = match operand {
+        .Some(end) => {
+            let .Some(e) = q.filter else { fail BsError.Corrupt }
+            holes.push(Hole { param: ParamId { raw: 0 }, expr: e, kind: .Int })
+            ss_key(SS_OPERAND, b[0..end])
+        }
+        .None => if slots is .None { ss_key(SS_CHANGE, b) } else { std.bytes.Bytes.new() }
+    }
+    let change = Mutation {
+        target: dest, policy, targets, query: q, returning, indexes, mentioned, deferred,
+    }
+    let body: ProgramBody = if update { .Update(change) } else { .Delete(change) }
+    Program { epoch: cat.epoch, key, holes, parameter_count: 0, body }
+}
+
+/// The first token of an INSERT's row source (VALUES, DEFAULT, SELECT or
+/// WITH), found after the INTO target and its column list: a column may be
+/// named with, values or select.
+fn ss_source(b: [u8]) -> Token {
+    let t: Token = lex_at(b, 0)
+    while t.kind != TK_END && !tok_is(b, t, "INTO") { t = lex_at(b, tok_after(t)) }
+    if t.kind == TK_END { return t }
+    t = lex_at(b, tok_after(t))
+    if !is_ident_token(t) { return t }
+    t = lex_at(b, tok_after(t))
+    if tok_punct(b, t, '.') {
+        t = lex_at(b, tok_after(t))
+        if !is_ident_token(t) { return t }
+        t = lex_at(b, tok_after(t))
+    }
+    if tok_is(b, t, "AS") {
+        t = lex_at(b, tok_after(t))
+        if !is_ident_token(t) { return t }
+        t = lex_at(b, tok_after(t))
+    }
+    if tok_punct(b, t, '(') {
+        let depth: u64 = 1
+        t = lex_at(b, tok_after(t))
+        while t.kind != TK_END && t.kind != TK_BAD {
+            if tok_punct(b, t, '(') { depth += 1 }
+            if tok_punct(b, t, ')') {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            t = lex_at(b, tok_after(t))
+        }
+        if t.kind == TK_END || t.kind == TK_BAD { return t }
+        t = lex_at(b, tok_after(t))
+    }
+    t
+}
+
+/// ASCII case-insensitive prefix test on raw bytes.
+fn ss_prefix_ci(b: [u8], word: str) -> bool {
+    let w: [u8] = word
+    if b.len < w.len { return false }
+    for i in 0..w.len {
+        let c = b[i]
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lower != w[i] { return false }
+    }
+    true
+}
+
+/// The VALUES skeleton is the header through VALUES plus the conflict/RETURNING
+/// tail: run_dml reads every tuple from the current SQL, never the cache.
+fn ss_write_insert_key(b: [u8], mut key: std.bytes.Bytes) -> bool {
+    if b.len > SS_KEY_TEXT { return false }
+    let source = ss_source(b)
+    if source.kind == TK_END { return false }
+    let .Some(extent) = (try sql_extent(b, 0)).ok() else { return false }
+    let ret = insert_tail(extent, 0).values_end
+    if extent.end != b.len || ret < tok_after(source) { return false }
+    key.clear()
+    key.push_byte(SS_INSERT)
+    if !tok_is(b, source, "VALUES") {
+        key.push_bytes(b)
+        return true
+    }
+    key.push_bytes(b[0..tok_after(source)])
+    key.push_byte(0)
+    key.push_bytes(b[ret..b.len])
+    true
+}
+
+fn ss_insert_key(b: [u8]) -> Option<std.bytes.Bytes> {
+    let key = std.bytes.Bytes.new()
+    if !ss_write_insert_key(b, mut key) { return .None }
+    .Some(key)
+}
+
+fn compile_insert(b: [u8], cat: Catalog, scanned: Option<InsertTail>, slots: Option<SlotSource>, views: [ViewSource]) -> Program fails { BsError } {
+    let source = ss_source(b)
+    let split = if scanned is .Some(at) { at } else {
+        let extent = sql_extent(b, 0)?
+        if extent.end != b.len { fail BsError.Sql { at: extent.end } }
+        insert_tail(extent, 0)
+    }
+    let stop = split.values_end
+    let ret = split.returning
+    if source.kind == TK_END { fail BsError.Sql { at: source.off } }
+    if stop < tok_after(source) || stop > ret || ret > b.len { fail BsError.Sql { at: ret } }
+    let head: [u8] = b[0..source.off]
+    let p = Parser { b: head, toks: tokenize(head)?, params: [], pos: 0 }
+    let policy: Option<ConflictPolicy> = if p.consume("REPLACE") { .Some(.Replace) } else {
+        p.expect("INSERT")?
+        conflict_policy(mut p)?
+    }
+    p.expect("INTO")?
+    let name: str = main_name(mut p)?
+    let dest = resolve_target(cat, name)?
+    let table = target_meta(cat, views, dest)?
+    let alias = if p.consume("AS") { p.ident()? } else { name.clone() }
+    let targets: Vec<Target> = []
+    let defaults = tok_is(b, source, "DEFAULT")
+    if p.punct('(') {
+        if defaults { fail BsError.Sql { at: p.peek().off } }
+        let names: Vec<str> = ident_list(mut p)?
+        for column in names {
+            let target = target_column(table, column)?
+            if target is .Column(c) && table.cols[c.raw].generated { fail BsError.Sql { at: 0 } }
+            for seen in targets { if seen == target { fail BsError.Unsupported } }
+            targets.push(target)
+        }
+    } else if !defaults {
+        for i in 0..table.cols.len() {
+            if table.cols[i].generated { continue }
+            let target: Target = if table.rowid_alias == .Some(i.to_u32()) { .Rowid } else { .Column(ColumnId { raw: i.to_u32() }) }
+            targets.push(target)
+        }
+    }
+    end_statement(p)?
+    let upsert: Option<UpsertPlan> = if stop < ret {
+        let .Table(id) = dest else { fail BsError.Sql { at: stop } }
+        if defaults { fail BsError.Sql { at: stop } }
+        let plan = tail_slots(slots, stop, ret)
+        .Some(plan_upsert(cat, id, alias, b[stop..ret], plan)?)
+    } else { .None }
+    let tuples = ValueList { fields: [], expressions: [] }
+    let input: InsertSource = if defaults {
+        let next = lex_at(b, tok_after(source))
+        if !tok_is(b, next, "VALUES") || tok_after(next) > ret || lex_at(b, tok_after(next)).off != ret {
+            fail BsError.Sql { at: next.off }
+        }
+        .Defaults
+    } else if tok_is(b, source, "VALUES") {
+        if slots is .Some(src) {
+            tuples = plan_values(b[0..stop], tok_after(source), targets.len(), src.uses, true)?
+        }
+        .Values
+    } else {
+        let select = b[source.off..stop]
+        if upsert is .Some && ambiguous_join(select) { fail BsError.Sql { at: stop } }
+        .Select(parse_read(select, [], slot_source(slots, source.off))?)
+    }
+    let tail: [u8] = b[ret..b.len]
+    let rp = Parser { b: tail, toks: tokenize(tail)?, params: [], pos: 0, slots: slot_source(slots, ret) }
+    let returning = returning_query(mut rp, table)?
+    let key = if slots is .Some || b.len > SS_KEY_TEXT { std.bytes.Bytes.new() } else { ss_insert_key(b) ?? ss_key(SS_INSERT, b) }
+    let body: ProgramBody = .Insert(InsertProgram {
+        target: dest, policy, targets, input, returning, tuples, upsert, suffix_bytes: b.len - stop,
+    })
+    Program { epoch: cat.epoch, key, holes: [], parameter_count: 0, body }
+}
+
+/// Compile one statement against one catalog epoch. A SELECT keeps its
+/// unbound syntax: each execution binds a private copy, so a fresh compile
+/// and a cache hit run the same interpreter. DML is bound here once.
+pub fn compile(sql: str, cat: Catalog, params: [OwnedVal]) -> Program fails { BsError } {
+    compile_session(sql, cat, params, [])?
+}
+
+fn compile_session(sql: str, cat: Catalog, params: [OwnedVal], views: [ViewSource]) -> Program fails { BsError } {
+    let b: [u8] = sql
+    let t = lex_at(b, 0)
+    if is_read(b, t) {
+        let q = statement(sql, params)?
+        let holes: Vec<Hole> = []
+        let kind = SS_SELECT
+        if ss_point_hole(sql, params, q) is .Some(e) {
+            holes.push(Hole { param: ParamId { raw: 0 }, expr: e, kind: .Parameter })
+            kind = SS_POINT
+        }
+        return Program {
+            epoch: cat.epoch, key: ss_key(kind, b), holes,
+            parameter_count: params.len.to_u32(), body: .Select(q),
+        }
+    }
+    if params.len != 0 { fail BsError.Usage }
+    if tok_is(b, t, "INSERT") || tok_is(b, t, "REPLACE") { return compile_insert(sql, cat, .None, .None, views)? }
+    if tok_is(b, t, "UPDATE") { return compile_change(sql, cat, true, .None, views)? }
+    if tok_is(b, t, "DELETE") { return compile_change(sql, cat, false, .None, views)? }
+    fail BsError.Sql { at: t.off }
+}
+
+// ---- the program cache --------------------------------------------------------
+
+/// Retained bytes charged to a cached program: key, syntax, literals, labels.
+fn ss_query_bytes(q: Query) -> u64 {
+    let n = q.exprs.len() * 64 + q.lits.len() + q.cols.len() * 48
+    for c in q.cols { n += c.label.len }
+    n
+}
+
+fn ss_program_bytes(prog: Program) -> u64 {
+    let n = 256 + prog.key.len() + prog.holes.len() * 16
+    match prog.body {
+        .Select(q) => n += ss_query_bytes(q)
+        .Update(m) | .Delete(m) => {
+            n += ss_query_bytes(m.query) + m.targets.len() * 8 + m.indexes.len() * 4
+            for name in m.mentioned { n += name.len + 32 }
+            if m.returning is .Some(r) { n += ss_query_bytes(r) }
+        }
+        .Insert(i) => {
+            n += i.targets.len() * 8
+            if i.upsert is .Some(plan) { n += upsert_bytes(plan) }
+            if i.input is .Select(q) { n += ss_query_bytes(q) }
+            if i.returning is .Some(r) { n += ss_query_bytes(r) }
+        }
+    }
+    n
+}
+
+/// A statement can be valid and uncacheable: long text, an unbound
+/// parameter outside the point shape, or a key over the budget.
+fn ss_cacheable(prog: Program) -> bool {
+    if prog.key.len() == 0 || prog.key.len() > SS_KEY_TEXT + 1 { return false }
+    if prog.parameter_count != 0 && prog.holes.len() == 0 { return false }
+    ss_program_bytes(prog) <= SS_BUDGET / 4
+}
+
+/// The candidate keys of the current SQL in each form a program can carry.
+fn ss_probe(sql: str, params: [OwnedVal], kind: u8, mut key: std.bytes.Bytes) -> bool fails { BsError } {
+    let b: [u8] = sql
+    key.clear()
+    if b.len > SS_KEY_TEXT { return false }
+    if kind == SS_SELECT || kind == SS_CHANGE {
+        if kind == SS_SELECT && params.len != 0 { return false }
+        key.push_byte(kind)
+        key.push_bytes(b)
+        return true
+    }
+    if kind == SS_POINT {
+        if params.len != 1 || !(params[0] is .Int) { return false }
+        key.push_byte(kind)
+        key.push_bytes(b)
+        return true
+    }
+    if kind == SS_INSERT { return ss_write_insert_key(b, mut key) }
+    // An operand skeleton: [-]NUMBER closes the statement after an operator.
+    let toks = tokenize(sql)?
+    let n = toks.len()
+    if n < 3 || n > SS_KEY_TOKENS || toks[n - 1].kind != TK_NUM { return false }
+    let at = if tok_punct(b, toks[n - 2], '-') { n - 2 } else { n - 1 }
+    if at == 0 || punct_op(b, toks[at - 1]) == 0 { return false }
+    // Only an integer operand can rebind an integer hole: 5.0, 5.5 and 1e20
+    // miss here and compile afresh.
+    if (try ss_last_integer(b, toks.view_of())) is .Err { return false }
+    key.push_byte(SS_OPERAND)
+    key.push_bytes(b[0..tok_after(toks[at - 1])])
+    true
+}
+
+fn ss_match_kind(cache: Programs, sql: str, epoch: Epoch, params: [OwnedVal], kind: u8, mut key: std.bytes.Bytes) -> Option<ProgramId> fails { BsError } {
+    if kind == 0 || !ss_probe(sql, params, kind, mut key)? { return .None }
+    let want = key.view_of()
+    for i in 0..cache.entries.len() {
+        if cache.entries[i] is .Some(prog) {
+            if prog.epoch == epoch && prog.parameter_count.to_u64() == params.len &&
+                prog.key.view_of().eq(want) {
+                return .Some(ProgramId { raw: i.to_u32() })
+            }
+        }
+    }
+    .None
+}
+
+fn cache_match_with(cache: Programs, sql: str, epoch: Epoch, params: [OwnedVal], mut key: std.bytes.Bytes) -> Option<ProgramId> fails { BsError } {
+    if cache.entries.len() == 0 || sql.len > SS_KEY_TEXT { return .None }
+    let b: [u8] = sql
+    let t = lex_at(b, 0)
+    let first: u8 = 0
+    let second: u8 = 0
+    if is_read(b, t) { first = SS_SELECT; second = SS_POINT }
+    else if tok_is(b, t, "INSERT") || tok_is(b, t, "REPLACE") { first = SS_INSERT }
+    else if tok_is(b, t, "UPDATE") || tok_is(b, t, "DELETE") { first = SS_CHANGE; second = SS_OPERAND }
+    if ss_match_kind(cache, sql, epoch, params, first, mut key)? is .Some(id) { return .Some(id) }
+    ss_match_kind(cache, sql, epoch, params, second, mut key)?
+}
+
+fn cache_find(mut cache: Programs, sql: str, epoch: Epoch, params: [OwnedVal]) -> Option<ProgramId> fails { BsError } {
+    if cache.entries.len() == 0 || sql.len > SS_KEY_TEXT { return .None }
+    let key = std.mem.replace(mut cache.probe, std.bytes.Bytes.new())
+    let found = try cache_match_with(cache, sql, epoch, params, mut key)
+    let _ = std.mem.replace(mut cache.probe, move key)
+    match found { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// Exact token/text equality of a stored key, the epoch and the parameter
+/// shape. A hash or prefix alone never selects a program.
+pub fn cache_match(cache: Programs, sql: str, epoch: Epoch, params: [OwnedVal]) -> Option<ProgramId> fails { BsError } {
+    let key = std.bytes.Bytes.new()
+    cache_match_with(cache, sql, epoch, params, mut key)?
+}
+
+/// Keep a program. A clock hand evicts in slot order until eight entries
+/// and the shared budget both hold; stale epochs are dropped first.
+fn cache_put(mut cache: Programs, epoch: Epoch, move prog: Program) {
+    for i in 0..cache.entries.len() {
+        let stale = match cache.entries[i] {
+            .Some(old) => old.epoch != epoch
+            .None => false
+        }
+        if stale {
+            if cache.entries[i] is .Some(old) { cache.retained -= std.num.min(cache.retained, ss_program_bytes(old)) }
+            cache.entries[i] = .None
+        }
+    }
+    let size = ss_program_bytes(prog)
+    let rounds = 0u64
+    while cache.retained + size > SS_BUDGET && rounds < SS_SLOTS {
+        ss_evict(mut cache)
+        rounds += 1
+    }
+    for i in 0..cache.entries.len() {
+        if cache.entries[i] is .None {
+            cache.entries[i] = .Some(move prog)
+            cache.retained += size
+            return
+        }
+    }
+    if cache.entries.len() < SS_SLOTS {
+        cache.entries.push(.Some(move prog))
+        cache.retained += size
+        return
+    }
+    ss_evict(mut cache)
+    let at = if cache.hand == 0 { SS_SLOTS - 1 } else { cache.hand.to_u64() - 1 }
+    cache.entries[at] = .Some(move prog)
+    cache.retained += size
+}
+
+fn ss_evict(mut cache: Programs) {
+    if cache.entries.len() == 0 { return }
+    let at = cache.hand.to_u64() % cache.entries.len()
+    if cache.entries[at] is .Some(old) { cache.retained -= std.num.min(cache.retained, ss_program_bytes(old)) }
+    cache.entries[at] = .None
+    cache.hand = ((at + 1) % SS_SLOTS).to_u32()
+}
+
+/// Forget every program, e.g. after a schema change was rolled back.
+fn cache_clear(mut cache: Programs) {
+    cache.entries.clear()
+    cache.hand = 0
+    cache.retained = 0
+    cache.probe.clear()
+}
+
+/// The last [-]NUMBER of the current text, the operand hole's value.
+fn ss_operand_value(sql: str) -> i64 fails { BsError } {
+    let toks = tokenize(sql)?
+    ss_last_integer(sql, toks.view_of())?
+}
+
+fn ss_last_integer(b: [u8], toks: [Token]) -> i64 fails { BsError } {
+    let n = toks.len
+    if n < 2 || toks[n - 1].kind != TK_NUM { fail BsError.Usage }
+    let negative = tok_punct(b, toks[n - 2], '-')
+    // -9223372036854775808 is an integer although its magnitude is not.
+    if negative && neg_int_min(b, toks[n - 1]) is .Some(min) { return min }
+    let .Some(v) = literal_number(b, toks[n - 1]) else { fail BsError.Usage }
+    let .Int(x) = v else { fail BsError.Usage }
+    if !negative { return x }
+    if x == std.i64.MIN { fail BsError.Usage }
+    0 - x
+}
+
+/// Fill one execution's slot vector. The program itself never holds a
+/// value of this call: parameters for a SELECT, the operand for DML.
+pub fn bind_slots(prog: Program, sql: str, params: [OwnedVal], mut e: ExecScratch) fails { BsError } {
+    if params.len != prog.parameter_count.to_u64() { fail BsError.Usage }
+    e.values.clear()
+    if prog.body is .Select {
+        for v in params { e.values.push(v.clone()) }
+        for h in prog.holes {
+            if !(h.kind is .Parameter) || h.param.raw.to_u64() >= params.len { fail BsError.Corrupt }
+            if !(params[h.param.raw] is .Int) { fail BsError.Usage }
+        }
+        return
+    }
+    for h in prog.holes {
+        match h.kind {
+            .Int => e.values.push(.Int(ss_operand_value(sql)?))
+            _ => fail BsError.Corrupt
+        }
+    }
+}
+
+/// A private copy of q with every hole replaced by this execution's value.
+pub fn bound_query(q: Query, holes: [Hole], values: [OwnedVal]) -> Query fails { BsError } {
+    let out = q.clone()
+    for h in holes {
+        let i = h.param.raw.to_u64()
+        if i >= values.len || h.expr.raw.to_u64() >= out.exprs.len() { fail BsError.Corrupt }
+        let .Int(x) = values[i] else { fail BsError.Usage }
+        match out.exprs[h.expr.raw].kind {
+            .CmpCol(c) => {
+                let next = c
+                next.lit = .Int(x)
+                out.exprs[h.expr.raw].kind = .CmpCol(next)
+            }
+            .Lit(_) => out.exprs[h.expr.raw].kind = .Lit(.Int(x))
+            _ => fail BsError.Corrupt
+        }
+    }
+    out
+}
+
+/// Run a SELECT program: bind a private copy of its syntax, never the
+/// cached arena, through the one read interpreter.
+pub fn read_program(mut p: Pager, cat: Catalog, prog: Program, mut e: ExecScratch, run: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { BsError } {
+    let .Select(src) = prog.body else { fail BsError.Usage }
+    if prog.epoch != cat.epoch { fail BsError.Corrupt }
+    let q = bound_query(src, prog.holes.view_of(), e.values.view_of())?
+    let env = Scope { tables: [], retained: 0, statements: 0, params: e.values.view_of() }
+    run_query(mut p, mut q, cat.schema, mut env, run, mut rel, mut out)?
+}
+
+// ---- sessions -----------------------------------------------------------------
+
+fn session_of(move p: Pager, move cat: Catalog, move facts: Evidence) -> Session {
+    let cfg = settings(journal_mode(header(p)))
+    Session {
+        pager: p, catalog: .Some(cat), settings: cfg, programs: programs_new(),
+        facts, tree: tree_work(), exec: exec_scratch(), work: statement_work(),
+        insert: insert_scratch(),
+    }
+}
+
+/// A read session: the wider read schema, no claim walk and no scratch.
+fn read_session(move p: Pager) -> Session needs { std.sys.Fs } fails { BsError } {
+    let cat = try { read_catalog(mut p, .Current)? } catch { e => { Pager.close(move p); fail e } }
+    // Between statements a WAL reader holds only its shared DMS/main lock;
+    // a rollback reader releases its shared main lock when idle.
+    enable_rollback_dynamic(mut p)
+    release_tx_locks(mut p)
+    session_of(move p, move cat, empty_evidence())
+}
+
+/// A writer proves the snapshot before its first statement. An existing WAL
+/// database shares the main lock only on targets with a shared WAL index;
+/// on those targets a rollback database opens under a shared main lock and
+/// acquires/upgrades locks per statement or transaction (unless EXCLUSIVE).
+/// Other writers hold the exclusive main lock until close.
+fn write_session(path: str, scratch: str) -> Session needs { std.sys.Fs } fails { BsError } {
+    let is_wal: bool = main_is_wal(path)
+    if shared_wal_supported() && is_wal {
+        return writer_session(acquire(path, .SharedWriter, scratch)?)?
+    }
+    writer_session(acquire_in(path, .Exclusive, scratch, !is_wal && rollback_dynamic_supported())?)?
+}
+
+/// Prove an acquired writer's snapshot and load its writer catalog.
+fn writer_session(move p: Pager) -> Session needs { std.sys.Fs } fails { BsError } {
+    let facts = empty_evidence()
+    let cat = try {
+        if page_count(p) != 0 && !is_virtual(p) { let _ = admit_writer(mut p, mut facts)? }
+        ss_writer_catalog(mut p)?
+    } catch { e => { Pager.close(move p); fail e } }
+    enable_rollback_dynamic(mut p)
+    release_tx_locks(mut p)
+    session_of(move p, move cat, move facts)
+}
+
+/// The writer projection of the current schema pages, rules included.
+fn ss_writer_catalog(mut p: Pager) -> Catalog needs { std.sys.Fs } fails { BsError } {
+    let rows: Vec<Vec<OwnedVal>> = []
+    let ids: Vec<i64> = []
+    if page_count(p) != 0 { collect_physical(mut p, 1, true, mut ids, mut rows)? }
+    p.observed.catalogs += 1
+    physical_catalog(p, rows.view_of(), ids.view_of())?
+}
+
+@inline
+fn catalog_current(s: Session) -> bool {
+    match s.catalog { .Some(c) => c.epoch == s.pager.schema_epoch, .None => false }
+}
+
+/// The catalog matches the live schema epoch, reloading it if a change,
+/// publication or rollback has moved the epoch since it was read.
+fn fresh_catalog(mut s: Session) needs { std.sys.Fs } fails { BsError } {
+    if catalog_current(s) { return }
+    let cat = if writer_access(s.pager.lease.access) { ss_writer_catalog(mut s.pager)? } else { read_catalog(mut s.pager, .Current)? }
+    s.catalog = .Some(cat)
+}
+
+fn refresh_session_state(mut s: Session, access: Access, changed: bool) needs { std.sys.Fs } fails { BsError } {
+    let is_writer = writer_access(access)
+    let need_admit = s.pager.proof is .Needed &&
+        (access is .SharedWriter || (is_writer && !is_virtual(s.pager) && page_count(s.pager) != 0))
+    if !changed && !need_admit { return }
+    if is_writer && (access is .SharedWriter || s.pager.proof is .Needed) {
+        s.facts = empty_evidence()
+    }
+    let _ = tick(mut s.layout)?
+    let _ = tick(mut s.semantics)?
+    s.rules.cache = TriggerCache {}
+    cache_clear(mut s.programs)
+    if is_writer {
+        if access is .SharedWriter || s.pager.proof is .Needed {
+            let facts = empty_evidence()
+            if page_count(s.pager) != 0 && !is_virtual(s.pager) {
+                let _ = admit_writer(mut s.pager, mut facts)?
+            }
+            s.facts = move facts
+        }
+        s.catalog = .Some(ss_writer_catalog(mut s.pager)?)
+    } else {
+        s.facts = empty_evidence()
+        s.catalog = .Some(read_catalog(mut s.pager, .Current)?)
+    }
+}
+
+/// Reload an idle reader or shared writer after another connection publishes.
+/// Acquires a statement read mark; the statement boundary releases it.
+fn ensure_fresh_session(mut s: Session) needs { std.sys.Fs } fails { BsError } {
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    ensure_fresh_session_in(mut s, none.view_linear())?
+}
+
+/// `ensure_fresh_session`, sampling the index through `maps` when it is a live
+/// view of it. A read under the live pin looks up no names (see check_lease);
+/// a held write lock already proved them when it was taken.
+@inline
+fn session_has_active(s: Session) -> bool {
+    s.active_readers != 0 || s.active_writer != 0
+}
+
+@inline
+fn has_matching_read_pin(p: Pager) -> bool {
+    p.read_lock_held && p.lease.guard is .Live(pin) &&
+        p.wal_token is .Some(tok) && pin.published == tok
+}
+
+/// Ensure a live WAL read-mark is held on the session's current snapshot before
+/// releasing `tx_write_lock` (or returning under `session_has_active`). Fails
+/// closed by poisoning the pager and dropping all locks if pinning fails or
+/// lands on a different published token.
+fn pin_before_release_write(mut s: Session) -> bool needs { std.sys.Fs } {
+    let access = s.pager.lease.access
+    if !(access is .Reader || access is .SharedWriter) { return true }
+    if !(s.pager.lease.guard is .Live) { return true }
+    if has_matching_read_pin(s.pager) { return true }
+    let ok = match s.pager.wal_token {
+        .Some(tok) => match (try repin_live_until(mut s.pager, guard_deadline(s.pager))) {
+            .Ok => s.pager.lease.guard is .Live(pin) && pin.published == tok,
+            .Err(_) => false,
+        },
+        .None => false,
+    }
+    if !ok {
+        s.pager.phase = .Poisoned
+        release_tx_locks(mut s.pager)
+    }
+    ok
+}
+
+/// Release transaction locks while keeping the WAL read-mark pinned whenever
+/// at least one concurrent statement remains active on an unpoisoned session.
+fn release_session_locks(mut s: Session) needs { std.sys.Fs } {
+    if s.pager.phase is .Poisoned || !session_has_active(s) {
+        release_tx_locks(mut s.pager)
+        return
+    }
+    s.pager.tx_snap = .None
+    if s.active_readers != 0 && !pin_before_release_write(mut s) { return }
+    release_wal_write_lock(mut s.pager)
+    if s.active_readers != 0 && s.active_writer == 0 && !in_transaction(s.pager) &&
+        is_rollback_dynamic(s.pager) && s.pager.main_lock is .Exclusive && !s.pager.lock_exclusive_mode {
+        downgrade_rollback_to_shared(mut s.pager)
+    }
+}
+
+/// Run `abort(mut s.pager)` without dropping a pinned WAL read-mark that active
+/// sibling readers still rely on. When `read_lock_held` is currently false
+/// (for example under `BEGIN IMMEDIATE` or an autocommit `RETURNING` writer),
+/// pin before `abort` releases `tx_write_lock` so no unpinned window opens.
+fn abort_pager_keep_read(mut s: Session) needs { std.sys.Fs } fails { BsError } {
+    if s.active_readers != 0 && !(s.pager.phase is .Poisoned) {
+        if !pin_before_release_write(mut s) { fail BsError.Io }
+    }
+    let keep_main = s.active_readers != 0 && is_rollback_dynamic(s.pager) &&
+        !(s.pager.main_lock is .None) && !(s.pager.phase is .Poisoned)
+    let saved_main = s.pager.main_lock
+    let saved_read = s.pager.read_lock_held
+    let keep_read = !keep_main && s.active_readers != 0 && s.pager.read_lock_held && !(s.pager.phase is .Poisoned)
+    if keep_main {
+        s.pager.main_lock = .None
+        s.pager.read_lock_held = false
+    } else if keep_read {
+        s.pager.read_lock_held = false
+    }
+    defer {
+        if keep_main {
+            s.pager.main_lock = saved_main
+            s.pager.read_lock_held = saved_read
+            if s.pager.phase is .Poisoned {
+                release_tx_locks(mut s.pager)
+            } else if saved_main is .Exclusive && s.active_writer == 0 &&
+                !s.pager.lock_exclusive_mode && !in_transaction(s.pager) {
+                downgrade_rollback_to_shared(mut s.pager)
+            }
+        } else if keep_read {
+            s.pager.read_lock_held = true
+            if s.pager.phase is .Poisoned { release_read_lock(mut s.pager) }
+        }
+    }
+    abort(mut s.pager)?
+}
+
+fn is_read_only_pragma(op: PragmaOp) -> bool {
+    op is .JournalMode | .Synchronous | .WalAutocheckpoint | .PageSize |
+        .PageCount | .FreelistCount | .SchemaVersion | .UserVersion |
+        .ApplicationId | .Encoding | .ForeignKeys | .DeferForeignKeys |
+        .RecursiveTriggers | .ForeignKeyCheck | .ForeignKeyCheckTable |
+        .ForeignKeyList | .CacheSize | .TableInfo | .TableXInfo |
+        .IndexList | .IndexInfo | .IndexXInfo | .DatabaseList |
+        .BusyTimeout | .IntegrityCheck | .LockingMode | .Fullfsync |
+        .TempStore | .MmapSize | .Threads | .TrustedSchema | .BsqliteFastPaths
+}
+
+@derive(Copy)
+enum ActiveAccess { Idle, Readers { in_tx: bool }, Writer }
+
+@inline
+fn active_access(s: Session) -> ActiveAccess {
+    if s.active_writer != 0 { return .Writer }
+    if s.active_readers != 0 { return .Readers { in_tx: in_transaction(s.pager) } }
+    .Idle
+}
+
+fn control_allowed_while_active(op: Control, access: ActiveAccess) -> bool {
+    match access {
+        .Idle => true,
+        .Writer => false,
+        .Readers { in_tx } => match op {
+            .Commit => in_tx,
+            .Pragma(req) => is_read_only_pragma(req),
+            _ => false,
+        },
+    }
+}
+
+fn ensure_rollback_write(mut s: Session) needs { std.sys.Fs } fails { BsError } {
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    ensure_rollback_write_in(mut s, none.view_linear())?
+}
+
+fn ensure_rollback_write_in(mut s: Session, maps: [ShmMap]) needs { std.sys.Fs } fails { BsError } {
+    if !is_rollback_dynamic(s.pager) || s.pager.files.main is .None { return }
+    let changed = refresh_rollback_pager(mut s.pager, true)?
+    errdefer {
+        if !in_transaction(s.pager) { release_session_locks(mut s) }
+    }
+    refresh_session_state(mut s, s.pager.lease.access, changed)?
+    if s.pager.lease.access is .SharedWriter {
+        acquire_wal_write_lock(mut s.pager)?
+        let wal_changed = refresh_writer_locked_in(mut s.pager, maps)?
+        refresh_session_state(mut s, .SharedWriter, wal_changed)?
+    }
+}
+
+fn sync_main_lock_after_create(mut p: Pager, had_main: bool) {
+    if !had_main && p.files.main is .Some && p.lease.guard is .Private {
+        p.main_lock = .Exclusive
+    }
+}
+
+fn ensure_fresh_session_in(mut s: Session, maps: [ShmMap]) needs { std.sys.Fs } fails { BsError } {
+    if in_transaction(s.pager) { return }
+    if is_rollback_dynamic(s.pager) && s.pager.files.main is .Some {
+        if !(s.pager.main_lock is .None) { return }
+        if s.active_readers != 0 {
+            s.pager.phase = .Poisoned
+            fail BsError.Io
+        }
+        let changed = refresh_rollback_pager(mut s.pager, false)?
+        errdefer release_session_locks(mut s)
+        refresh_session_state(mut s, s.pager.lease.access, changed)?
+        return
+    }
+    let access = s.pager.lease.access
+    if !(access is .Reader || access is .SharedWriter) { return }
+    if !(s.pager.lease.guard is .Live) { return }
+    if session_has_active(s) {
+        if access is .SharedWriter && s.pager.tx_write_lock {
+            let .Some(cur) = sample_published_mapped(mut s.pager, maps)? else { fail BsError.Busy }
+            let .Some(tok) = s.pager.wal_token else {
+                s.pager.err_ext = EXT_BUSY_SNAPSHOT
+                fail BsError.Busy
+            }
+            if tok != cur {
+                s.pager.err_ext = EXT_BUSY_SNAPSHOT
+                fail BsError.Busy
+            }
+            if s.pager.proof is .Needed { fail BsError.Busy }
+            return
+        }
+        if has_matching_read_pin(s.pager) { return }
+        if s.active_readers != 0 {
+            if !pin_before_release_write(mut s) { fail BsError.Io }
+            return
+        }
+        // Only a parked non-transactional writer (such as PRAGMA wal_checkpoint)
+        // is active and it already released read_lock_held after materializing
+        // its row; fall through to refresh and pin a fresh WAL read-mark.
+    }
+    if access is .SharedWriter && s.pager.tx_write_lock {
+        let changed = refresh_writer_locked_in(mut s.pager, maps)?
+        refresh_session_state(mut s, access, changed)?
+        return
+    }
+    let changed = refresh_pager_in(mut s.pager, maps)?
+    refresh_session_state(mut s, access, changed)?
+}
+
+fn begin_session(mut s: Session, kind: Transaction) fails { BsError } {
+    begin(mut s.pager, kind)?
+    if s.rules.foreign_keys { debt_mark(mut s.rules.log, LevelId { raw: 0 }) }
+}
+
+fn mark_session(mut s: Session, move name: LevelName) -> LevelId fails { BsError } {
+    let level = push_mark(mut s.pager, move name)?
+    if s.rules.foreign_keys { debt_mark(mut s.rules.log, level) }
+    level
+}
+
+fn advance_layout(mut s: Session) fails { BsError } {
+    let _ = tick(mut s.layout)?
+    s.rules.cache = TriggerCache {}
+}
+
+/// Advance both `semantics` and `expire` atomically; layout-only refreshes in
+/// `refresh_session_state` tick `semantics` without ticking `expire`.
+fn tick_semantics(mut s: Session) fails { BsError } {
+    if s.semantics.raw == std.u64.MAX || s.expire.raw == std.u64.MAX { fail BsError.ResourceLimit }
+    let _ = tick(mut s.semantics)?
+    let _ = tick(mut s.expire)?
+}
+
+fn finish_rules(mut state: RuleState) {
+    state.defer_all = false
+    if state.foreign_keys { state.log = ConstraintLog {} }
+}
+
+fn check_session(mut s: Session, when: CheckTime) needs { std.sys.Fs } fails { BsError } {
+    if !s.rules.foreign_keys || s.rules.log.live.len() == 0 || (when == .Statement && s.rules.defer_all) { return }
+    fresh_catalog(mut s)?
+    let .Some(cat) = s.catalog else { fail BsError.Corrupt }
+    check_debt(mut s.pager, cat, s.rules.log, when)?
+}
+
+@derive(Copy)
+struct RestampMark { epoch: Epoch, cookie: u32, current: bool }
+
+@inline
+fn schema_cookie_of(p: Pager) -> u32 {
+    if p.edits.live is .Some(lv) { return lv.header.schema_cookie }
+    p.snap.head.header.schema_cookie
+}
+
+@inline
+fn mark_restamp(s: Session) -> RestampMark {
+    let epoch = s.pager.schema_epoch
+    let current = match s.catalog {
+        .Some(c) => c.epoch.raw == epoch.raw,
+        .None => false,
+    }
+    RestampMark { epoch, cookie: schema_cookie_of(s.pager), current }
+}
+
+fn finish_restamp(mut s: Session, mark: RestampMark) {
+    if mark.current && s.pager.schema_epoch.raw != mark.epoch.raw && schema_cookie_of(s.pager) == mark.cookie {
+        ss_restamp(mut s, mark.epoch, s.pager.schema_epoch)
+    }
+}
+
+/// Discard an open transaction and its working evidence.
+fn abort_session(mut s: Session) needs { std.sys.Fs } fails { BsError } {
+    s.facts.current = .Same
+    if in_transaction(s.pager) {
+        s.insert.mark = .None
+        let mark = mark_restamp(s)
+        advance_layout(mut s)?
+        abort_pager_keep_read(mut s)?
+        finish_rules(mut s.rules)
+        finish_restamp(mut s, mark)
+    } else {
+        release_session_locks(mut s)
+    }
+}
+
+/// A write transaction's names may have moved since its lock proved them,
+/// and a writer that holds no write lock (an exclusive lease) proves them
+/// here too, even mid-script: refusing before the seal leaves the
+/// transaction open for ROLLBACK instead of poisoning in publish.
+fn verify_commit_names(s: Session) needs { std.sys.Fs } fails { BsError } {
+    if s.pager.tx_write_lock { verify_writer_names(s.pager)? }
+    else if writer_access(s.pager.lease.access) { check_lease(s.pager)? }
+}
+
+/// Seal once and publish only if the seal holds a change. Only proved
+/// working counts are adopted.
+fn commit_session(mut s: Session) needs { std.sys.Fs } fails { BsError } {
+    commit_session_after(mut s, .Unproved)?
+}
+
+/// Same as `commit_session` for callers that have just run `verify_commit_names`.
+fn commit_proved_session(mut s: Session) needs { std.sys.Fs } fails { BsError } {
+    commit_session_after(mut s, .Proved)?
+}
+
+fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.Fs } fails { BsError } {
+    let had_main = s.pager.files.main is .Some
+    defer {
+        sync_main_lock_after_create(mut s.pager, had_main)
+        release_session_locks(mut s)
+    }
+    if !writer_access(s.pager.lease.access) {
+        abort_pager_keep_read(mut s)?
+        finish_rules(mut s.rules)
+        return
+    }
+    let mark = mark_restamp(s)
+    let before_mutation = s.pager.mutation
+    let before_lease = s.pager.lease.id
+    let before_snap = s.pager.snap.id
+    let before_main = s.pager.snap.main_epoch
+    let before_head = s.pager.snap.head
+    let before_wal = s.pager.wal_token
+    let before_successors = s.pager.observed.successors
+    // This includes an automatic checkpoint failing after the successor
+    // was installed but before the SQL evidence was adopted.
+    errdefer {
+        s.pager.phase = .Poisoned
+        release_tx_locks(mut s.pager)
+    }
+    let committed_ok = false
+    match seal(mut s.pager)? {
+        .Some(batch) => {
+            let same_from = batch.from == before_head
+            let expected_to = batch.to
+            let cfg = s.settings
+            // Defer auto-checkpoint while a sibling reader is active so its WAL read-mark stays pinned.
+            if s.active_readers != 0 { cfg.threshold = 0 }
+            try { publish_after(mut s.pager, move batch, cfg, proof)? } catch { e => {
+                if !in_transaction(s.pager) {
+                    // publish() installed the committed snapshot before a
+                    // post-commit checkpoint failed. Drop the pre-commit facts
+                    // so their stale counts cannot resurrect, and reload the
+                    // catalog from the published pages.
+                    s.facts.coverage.clear()
+                    s.facts.committed = []
+                    s.facts.current = .Same
+                    s.catalog = .None
+                }
+                fail e
+            } }
+            let closed = match s.pager.proof {
+                .Closed(lease, snap) => lease == before_lease && snap == s.pager.snap.id,
+                _ => false,
+            }
+            let base_ok = match s.pager.snap.base {
+                .Main => s.pager.snap.main_epoch != before_main && s.pager.wal_token == before_wal,
+                .Wal => !(s.pager.lease.access is .SharedWriter) || (s.pager.wal_token is .Some && s.pager.wal_token != before_wal),
+                _ => false,
+            }
+            committed_ok = same_from && closed && base_ok &&
+                s.pager.phase is .Snapshot &&
+                s.pager.lease.id == before_lease &&
+                s.pager.snap.id != before_snap &&
+                s.pager.snap.head == expected_to &&
+                s.pager.observed.successors == before_successors + 1
+        }
+        .None => {
+            committed_ok = s.pager.phase is .Snapshot &&
+                s.pager.lease.id == before_lease &&
+                s.pager.snap.id == before_snap &&
+                s.pager.snap.main_epoch == before_main &&
+                s.pager.snap.head == before_head &&
+                s.pager.wal_token == before_wal &&
+                s.pager.observed.successors == before_successors
+        }
+    }
+    finish_rules(mut s.rules)
+    // Committed counts follow the published state: adopt proved working
+    // counts, drop everything when the working evidence was unproved
+    // (ROLLBACK TO, DDL, an unaccounted change). Same keeps them.
+    let held = move s.facts.current
+    s.facts.current = .Same
+    match move held {
+        .Active(classes) => s.facts.committed = move classes,
+        .Unavailable => s.facts.committed = [],
+        .Same => (),
+    }
+    // Publication ticks the epoch even when no schema changed. The live
+    // catalog is the committed one then: keep it and its programs.
+    let same_cookie = mark.current && schema_cookie_of(s.pager) == mark.cookie
+    if same_cookie && s.pager.schema_epoch.raw != mark.epoch.raw {
+        ss_restamp(mut s, mark.epoch, s.pager.schema_epoch)
+    }
+    if committed_ok && same_cookie {
+        if s.pager.schema_epoch.raw != mark.epoch.raw || s.pager.mutation.raw != before_mutation.raw {
+            rekey_coverage(mut s.facts, mark.epoch, before_mutation, s.pager.schema_epoch, s.pager.mutation)
+        }
+        // seal/publish_after only emit sealed pages and never rewrite the B-tree
+        // layout without ticking mutation; keep the mark valid for the next commit's snapshot.
+        if s.pager.snap.id.raw != before_snap.raw && s.pager.edits.levels.len() == 0 && s.insert.mark is .Some(m) {
+            if m.epoch.raw == mark.epoch.raw && m.snapshot.raw == before_snap.raw &&
+                m.levels == 1 && m.edge.initial == m.edge.count &&
+                m.edge.revision.raw == before_mutation.raw {
+                let next_edge = RightEdge {
+                    page: m.edge.page,
+                    initial: m.edge.count,
+                    count: m.edge.count,
+                    last: m.edge.last,
+                    revision: s.pager.mutation,
+                    ticket: .None,
+                }
+                s.insert.mark = .Some(EdgeMark {
+                    table: m.table,
+                    epoch: s.pager.schema_epoch,
+                    snapshot: s.pager.snap.id,
+                    levels: 1,
+                    edge: next_edge,
+                })
+            }
+        }
+    }
+}
+
+fn ss_restamp(mut s: Session, from: Epoch, to: Epoch) {
+    let held = move s.catalog
+    s.catalog = .None
+    match move held {
+        .Some(c) => {
+            c.epoch = to
+            s.catalog = .Some(move c)
+        }
+        .None => (),
+    }
+    for i in 0..s.programs.entries.len() {
+        if s.programs.entries[i] is .None { continue }
+        let slot = std.mem.replace(mut s.programs.entries[i], .None)
+        if slot is .Some(prog) {
+            if prog.epoch.raw == from.raw {
+                prog.epoch = to
+                s.programs.entries[i] = .Some(move prog)
+            } else {
+                s.programs.retained -= std.num.min(s.programs.retained, ss_program_bytes(prog))
+            }
+        }
+    }
+}
+
+pub fn close_session(move s: Session) needs { std.sys.Fs } {
+    let Session { pager, .. } = move s
+    if in_transaction(pager) && !(pager.phase is .Poisoned) { let _ = try abort(mut pager) }
+    Pager.close(move pager)
+}
+
+// ---- controls -----------------------------------------------------------------
+
+fn transaction_suffix(mut p: Parser) fails { BsError } {
+    if p.consume("TRANSACTION") && !p.word("TO") && is_ident_token(p.peek()) { let _ = p.ident()? }
+}
+
+@inline
+fn ctl_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+@inline
+fn ctl_ident_cont(c: u8) -> bool {
+    ctl_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+/// Scan the next bare ASCII identifier separated by SQL whitespace. Returns
+/// `.Some((b.len, b.len))` at trailing EOF, or `.None` for anything that needs
+/// the full lexer (quotes, comments, punctuation, non-ASCII, or syntax errors).
+@inline
+fn ctl_scan_word(b: [u8], at: u64) -> Option<(u64, u64)> {
+    let i = at
+    while i < b.len && is_space(b[i]) { i += 1 }
+    if i >= b.len { return .Some((b.len, b.len)) }
+    if !ctl_ident_start(b[i]) { return .None }
+    let end = i + 1
+    while end < b.len && ctl_ident_cont(b[end]) { end += 1 }
+    if end < b.len && !is_space(b[end]) { return .None }
+    .Some((i, end))
+}
+
+@inline
+fn ctl_at_end(b: [u8], at: u64) -> bool {
+    let i = at
+    while i < b.len && is_space(b[i]) { i += 1 }
+    i == b.len
+}
+
+@inline
+fn ctl_word_eq(b: [u8], start: u64, end: u64, upper_word: str) -> bool {
+    let n = end - start
+    if n != upper_word.len { return false }
+    for i in 0..n {
+        if upper(b[start + i]) != upper_word.byte(i) { return false }
+    }
+    true
+}
+
+@inline
+fn ctl_word_str(b: [u8], start: u64, end: u64) -> str {
+    std.text.from_utf8_slice(b[start..end]) ?? ""
+}
+
+fn parse_control_fast(b: [u8]) -> Option<Control> {
+    if b.len > 256 { return .None }
+    let .Some((s0, e0)) = ctl_scan_word(b, 0) else { return .None }
+    if s0 == e0 { return .None }
+    match upper(b[s0]) {
+        'S' => {
+            if !ctl_word_eq(b, s0, e0, "SAVEPOINT") { return .None }
+            let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
+            if s1 == e1 || !ctl_at_end(b, e1) { return .None }
+            .Some(.Save(ctl_word_str(b, s1, e1)))
+        }
+        'R' => {
+            if ctl_word_eq(b, s0, e0, "RELEASE") {
+                let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
+                if s1 == e1 { return .None }
+                if ctl_word_eq(b, s1, e1, "SAVEPOINT") {
+                    let .Some((s2, e2)) = ctl_scan_word(b, e1) else { return .None }
+                    if s2 == e2 || !ctl_at_end(b, e2) { return .None }
+                    return .Some(.Release(ctl_word_str(b, s2, e2)))
+                }
+                if !ctl_at_end(b, e1) { return .None }
+                return .Some(.Release(ctl_word_str(b, s1, e1)))
+            }
+            if !ctl_word_eq(b, s0, e0, "ROLLBACK") { return .None }
+            let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
+            if s1 == e1 { return .Some(.Rollback) }
+            let (ts, te) = if ctl_word_eq(b, s1, e1, "TRANSACTION") {
+                let .Some((s2, e2)) = ctl_scan_word(b, e1) else { return .None }
+                if s2 == e2 { return .Some(.Rollback) }
+                (s2, e2)
+            } else { (s1, e1) }
+            if !ctl_word_eq(b, ts, te, "TO") { return .None }
+            let .Some((ns, ne)) = ctl_scan_word(b, te) else { return .None }
+            if ns == ne { return .None }
+            if ctl_word_eq(b, ns, ne, "SAVEPOINT") {
+                let .Some((s3, e3)) = ctl_scan_word(b, ne) else { return .None }
+                if s3 == e3 || !ctl_at_end(b, e3) { return .None }
+                return .Some(.RollbackTo(ctl_word_str(b, s3, e3)))
+            }
+            if !ctl_at_end(b, ne) { return .None }
+            .Some(.RollbackTo(ctl_word_str(b, ns, ne)))
+        }
+        'B' => {
+            if !ctl_word_eq(b, s0, e0, "BEGIN") { return .None }
+            let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
+            if s1 == e1 { return .Some(.Begin(.Deferred)) }
+            let mode: Option<BeginMode> = if ctl_word_eq(b, s1, e1, "DEFERRED") { .Some(.Deferred) }
+                else if ctl_word_eq(b, s1, e1, "IMMEDIATE") { .Some(.Immediate) }
+                else if ctl_word_eq(b, s1, e1, "EXCLUSIVE") { .Some(.Exclusive) }
+                else { .None }
+            match mode {
+                .Some(m) => {
+                    let .Some((s2, e2)) = ctl_scan_word(b, e1) else { return .None }
+                    if s2 == e2 || (ctl_word_eq(b, s2, e2, "TRANSACTION") && ctl_at_end(b, e2)) { return .Some(.Begin(m)) }
+                    .None
+                }
+                .None => {
+                    if ctl_word_eq(b, s1, e1, "TRANSACTION") && ctl_at_end(b, e1) { return .Some(.Begin(.Deferred)) }
+                    .None
+                }
+            }
+        }
+        'C' | 'E' => {
+            if !ctl_word_eq(b, s0, e0, "COMMIT") && !ctl_word_eq(b, s0, e0, "END") { return .None }
+            let .Some((s1, e1)) = ctl_scan_word(b, e0) else { return .None }
+            if s1 == e1 || (ctl_word_eq(b, s1, e1, "TRANSACTION") && ctl_at_end(b, e1)) { return .Some(.Commit) }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+fn parse_control(sql: [u8]) -> Control fails { BsError } {
+    if parse_control_fast(sql) is .Some(op) { return op }
+    let p = Parser { b: sql, toks: tokenize(sql)?, params: [], pos: 0 }
+    let first: Token = p.peek()
+    if p.consume("BEGIN") {
+        let mode: BeginMode = if p.word("DEFERRED") { p.pos += 1; .Deferred }
+            else if p.word("IMMEDIATE") { p.pos += 1; .Immediate }
+            else if p.word("EXCLUSIVE") { p.pos += 1; .Exclusive }
+            else { .Deferred }
+        transaction_suffix(mut p)?
+        end_statement(p)?
+        return .Begin(mode)
+    }
+    if p.consume("COMMIT") || p.consume("END") {
+        transaction_suffix(mut p)?
+        end_statement(p)?
+        return .Commit
+    }
+    if p.consume("SAVEPOINT") {
+        let name: str = p.ident()?
+        end_statement(p)?
+        return .Save(name)
+    }
+    if p.consume("RELEASE") {
+        let _ = p.consume("SAVEPOINT")
+        let name: str = p.ident()?
+        end_statement(p)?
+        return .Release(name)
+    }
+    if p.consume("ROLLBACK") {
+        transaction_suffix(mut p)?
+        if !p.consume("TO") {
+            end_statement(p)?
+            return .Rollback
+        }
+        let _ = p.consume("SAVEPOINT")
+        let name: str = p.ident()?
+        end_statement(p)?
+        return .RollbackTo(name)
+    }
+    if p.consume("REINDEX") {
+        let name: Option<str> = .None
+        if p.peek().kind != TK_END {
+            name = .Some(main_name(mut p)?)
+        }
+        end_statement(p)?
+        return .Reindex(name)
+    }
+    if p.word("PRAGMA") { return .Pragma(parse_pragma(sql)?) }
+    if p.consume("VACUUM") {
+        let has_main = p.consume("MAIN")
+        if p.word("INTO") || (!has_main && is_ident_token(p.peek())) { fail BsError.Unsupported }
+        end_statement(p)?
+        return .Vacuum
+    }
+    if p.word("ALTER") || p.word("ATTACH") || p.word("DETACH") || p.word("EXPLAIN") ||
+        p.word("ANALYZE") { fail BsError.Unsupported }
+    fail BsError.Sql { at: first.off }
+}
+
+fn require_writer(mut s: Session) fails { BsError } {
+    if !writer_access(s.pager.lease.access) {
+        s.pager.err_primary = ABI_READONLY
+        fail BsError.Transaction
+    }
+}
+
+fn begin_auto_session(mut s: Session, use_schema: bool) needs { std.sys.Fs } fails { BsError } {
+    if s.pager.lease.access is .SharedWriter {
+        acquire_wal_write_lock(mut s.pager)?
+        let started = try {
+            ensure_fresh_session(mut s)?
+            if use_schema {
+                fresh_catalog(mut s)?
+                s.rules.schema_used = true
+            }
+            begin_session(mut s, .Auto)?
+            true
+        }
+        if started is .Err(e) { release_session_locks(mut s); fail e }
+    } else {
+        let rb = is_rollback_dynamic(s.pager) && s.pager.files.main is .Some
+        if rb { ensure_rollback_write(mut s)? }
+        let started = try {
+            if use_schema {
+                fresh_catalog(mut s)?
+                s.rules.schema_used = true
+            }
+            begin_session(mut s, .Auto)?
+            true
+        }
+        if started is .Err(e) {
+            if rb { release_session_locks(mut s) }
+            fail e
+        }
+    }
+}
+
+fn begin_explicit_session(mut s: Session, mode: BeginMode) needs { std.sys.Fs } fails { BsError } {
+    s.pager.tx_eager = mode is .Immediate || mode is .Exclusive
+    let access = s.pager.lease.access
+    let eager = mode is .Immediate || mode is .Exclusive
+    if access is .SharedWriter && eager {
+        acquire_wal_write_lock(mut s.pager)?
+        let started = try {
+            ensure_fresh_session(mut s)?
+            fresh_catalog(mut s)?
+            begin_session(mut s, .Explicit)?
+            true
+        }
+        if started is .Err(e) { release_session_locks(mut s); fail e }
+        s.pager.tx_snap = .None
+    } else if eager && writer_access(access) && is_rollback_dynamic(s.pager) && s.pager.files.main is .Some {
+        let started = try {
+            ensure_rollback_write(mut s)?
+            fresh_catalog(mut s)?
+            begin_session(mut s, .Explicit)?
+            true
+        }
+        if started is .Err(e) { release_session_locks(mut s); fail e }
+        s.pager.tx_snap = .None
+    } else {
+        begin_deferred(mut s, .Explicit)?
+    }
+}
+
+/// Whether this statement's refresh holds the shared writer's read mark: the
+/// boundary hands it back, so a held mark was taken by the current statement.
+fn statement_pinned(p: Pager) -> bool {
+    p.read_lock_held && !p.tx_write_lock && p.lease.guard is .Live
+}
+
+fn begin_savepoint_session(mut s: Session) needs { std.sys.Fs } fails { BsError } {
+    s.pager.tx_eager = false
+    begin_deferred(mut s, .OuterSavepoint)?
+}
+
+/// Begin a transaction that takes no write lock up front. A shared or reader
+/// lease, or a dynamic rollback file, refreshes first and arms the deferred read
+/// snapshot; on failure a begun transaction aborts, else the refresh's locks go.
+fn begin_deferred(mut s: Session, kind: Transaction) needs { std.sys.Fs } fails { BsError } {
+    let access = s.pager.lease.access
+    if access is .SharedWriter || access is .Reader || (is_rollback_dynamic(s.pager) && s.pager.files.main is .Some) {
+        // The statement's own refresh already pinned a fresh read mark for a shared writer.
+        if !(access is .SharedWriter && statement_pinned(s.pager)) { ensure_fresh_session(mut s)? }
+        let started = try {
+            begin_session(mut s, kind)?
+            arm_deferred_snapshot(mut s.pager)?
+            true
+        }
+        if started is .Err(e) {
+            if in_transaction(s.pager) { abort_session(mut s)? }
+            else { release_session_locks(mut s) }
+            fail e
+        }
+    } else {
+        begin_session(mut s, kind)?
+    }
+}
+
+/// Execute one control statement. Every mark, release and rollback is the
+/// pager's level stack; only the outermost COMMIT, END or RELEASE seals.
+pub fn control(mut s: Session, move op: Control, header: bool, mut out: Output) needs { std.sys.Fs } fails { BsError } {
+    watch_lease(s.pager)?
+    match op {
+        .Begin(mode) => {
+            if mode is .Immediate || mode is .Exclusive { require_writer(mut s)? }
+            if in_transaction(s.pager) { fail BsError.Transaction }
+            begin_explicit_session(mut s, mode)?
+        }
+        .Commit => {
+            if !in_transaction(s.pager) { fail BsError.Transaction }
+            verify_commit_names(s)?
+            check_session(mut s, .Transaction)?
+            commit_proved_session(mut s)?
+        }
+        .Rollback => {
+            if !in_transaction(s.pager) { fail BsError.Transaction }
+            abort_session(mut s)?
+        }
+        .Save(name) => {
+            if !in_transaction(s.pager) { begin_savepoint_session(mut s)? }
+            let _ = mark_session(mut s, .Named(move name))?
+        }
+        .Release(name) => {
+            let level = mark_named(s.pager, name)?
+            // A failed outer RELEASE must leave *all* named markers live.
+            if s.pager.edits.tx is .OuterSavepoint && level.raw == 1 {
+                verify_commit_names(s)?
+                check_session(mut s, .Transaction)?
+            }
+            let before = s.pager.mutation
+            let action = release_to(mut s.pager, level)?
+            mu_advance(mut s.facts, s.pager.schema_epoch, before, s.pager.mutation)
+            if action is .Commit { commit_proved_session(mut s)? }
+            else if s.rules.foreign_keys { debt_release(mut s.rules.log, level)? }
+        }
+        .RollbackTo(name) => {
+            let level = mark_named(s.pager, name)?
+            let before_epoch = s.pager.schema_epoch
+            let schema_changed = s.pager.edits.levels[level.raw].schema != before_epoch
+            if schema_changed { advance_layout(mut s)? }
+            rollback_to(mut s.pager, level)?
+            if !schema_changed && s.pager.schema_epoch != before_epoch { advance_layout(mut s)? }
+            if s.rules.foreign_keys { debt_rewind(mut s.rules.log, level)? }
+            // Marks never copy counts: unwound evidence is unproved.
+            s.facts.current = .Unavailable
+        }
+        .Pragma(request) => pragma_control(mut s, request, header, mut out)?
+        .Schema(sql) => change_schema(mut s, sql)?
+        .Vacuum => {
+            require_writer(mut s)?
+            if in_transaction(s.pager) { fail BsError.Transaction }
+            let shared = s.pager.lease.access is .SharedWriter
+            let had_main = s.pager.files.main is .Some
+            let rb = !shared && is_rollback_dynamic(s.pager) && had_main
+            if shared { acquire_wal_write_lock(mut s.pager)? }
+            else if rb { ensure_rollback_write(mut s)? }
+            defer {
+                sync_main_lock_after_create(mut s.pager, had_main)
+                if (shared || rb || s.pager.lease.access is .SharedWriter) &&
+                    (s.pager.phase is .Poisoned || !in_transaction(s.pager)) {
+                    release_tx_locks(mut s.pager)
+                }
+            }
+            ensure_fresh_session(mut s)?
+            fresh_catalog(mut s)?
+            let .Some(cat) = s.catalog else { fail BsError.Corrupt }
+            advance_layout(mut s)?
+            tick_semantics(mut s)?
+            compact_main(mut s.pager, cat, s.settings.sync, mut s.work, mut s.tree)?
+            s.catalog = .None
+            fresh_catalog(mut s)?
+            s.facts = empty_evidence()
+        }
+        .Reindex(name) => reindex_control(mut s, name)?
+    }
+}
+
+fn index_uses_coll(ix: DbIndex, coll: Collation) -> bool {
+    for key in ix.layout.keys {
+        if key.coll == coll { return true }
+    }
+    false
+}
+
+fn reindex_targets(cat: Catalog, name: Option<str>) -> Vec<(u64, TreeId)> fails { BsError } {
+    let targets: Vec<(u64, TreeId)> = []
+    let coll: Collation = match name {
+        .Some(n) => collation(n),
+        .None => .Unknown,
+    }
+    if !(coll is .Unknown) {
+        for j in 0..cat.schema.indexes.len() {
+            let ix = cat.schema.indexes[j]
+            if !index_uses_coll(ix, coll) { continue }
+            let .Some(oi) = cat.schema.table_index(ix.table) else { fail BsError.Corrupt }
+            targets.push((oi, ss_index_tree(cat, j)?))
+        }
+        return targets
+    }
+    for j in 0..cat.schema.indexes.len() {
+        let ix = cat.schema.indexes[j]
+        let .Some(oi) = cat.schema.table_index(ix.table) else { fail BsError.Corrupt }
+        let wanted = if name is .Some(n) {
+            name_eq(ix.name, n) || name_eq(ix.table, n)
+        } else { true }
+        if wanted { targets.push((oi, ss_index_tree(cat, j)?)) }
+    }
+    if name is .Some(n) {
+        let known = targets.len() != 0 || cat.schema.table_index(n) is .Some
+        if !known { fail BsError.NotFound }
+    }
+    targets
+}
+
+fn reindex_control(mut s: Session, name: Option<str>) needs { std.sys.Fs } fails { BsError } {
+    require_writer(mut s)?
+    let shared_auto = s.pager.lease.access is .SharedWriter && !in_transaction(s.pager)
+    let rb_auto = !shared_auto && !in_transaction(s.pager) && is_rollback_dynamic(s.pager) && s.pager.files.main is .Some
+    if shared_auto {
+        acquire_wal_write_lock(mut s.pager)?
+        ensure_fresh_session(mut s)?
+    } else if rb_auto {
+        ensure_rollback_write(mut s)?
+    }
+    defer {
+        if (shared_auto || rb_auto) && (s.pager.phase is .Poisoned || !in_transaction(s.pager)) {
+            release_tx_locks(mut s.pager)
+        }
+    }
+    fresh_catalog(mut s)?
+    let targets: Vec<(u64, TreeId)> = match s.catalog {
+        .Some(cat) => reindex_targets(cat, name)?,
+        .None => fail BsError.Corrupt,
+    }
+    if targets.len() == 0 { return }
+    let boundary = begin_statement(mut s)?
+    let floor = s.pager.work.spool_top
+    let changed = try {
+        let .Some(cat) = s.catalog else { fail BsError.Corrupt }
+        ss_format_schema(mut s.pager)?
+        for target in targets {
+            let spec = cat.trees[target.1.raw]
+            clear_index_cells(mut s.pager, spec, mut s.work, mut s.tree)?
+            ss_build_index(mut s.pager, cat, target.0, target.1, mut s.work, mut s.tree)?
+        }
+        ss_bump_cookie(mut s.pager)?
+        s.catalog = .Some(ss_writer_catalog(mut s.pager)?)
+        s.facts.current = .Unavailable
+    }
+    reset_work_to(mut s.pager.work, mut s.work, floor)
+    if changed is .Err(e) { let _ = failed_change(mut s, boundary)?; fail e }
+    accept_statement(mut s, boundary)?
+}
+
+fn clear_index_cells(mut p: Pager, spec: TreeSpec, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { BsError } {
+    loop {
+        let c = open_cursor(p, spec, .Current, .Asc)
+        let .Some(pos) = first(mut p, spec, mut c)? else { break }
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, .Current, data, mut work.key_buf.bytes)?
+        let terms = spec.order.len().to_u32()
+        change_cell(mut p, spec, .Remove(.Record(work.key_buf.bytes.view_of(), terms)), mut tmp)?
+    }
+}
+
+fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Output) needs { std.sys.Fs } fails { BsError } {
+    if op is .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList | .PageCount | .FreelistCount |
+        .Synchronous | .SetSynchronous | .JournalMode | .SetJournalMode { s.rules.schema_used = true }
+    // A private volume has no journal or log to switch: like SQLite's
+    // in-memory database, it reports and keeps memory mode.
+    if (op is .JournalMode | .SetJournalMode) && s.pager.lease.scope is .PrivateVolume {
+        return pragma_output(op, [.Text(std.bytes.of_str("memory"))], labels, mut out)?
+    }
+    match op {
+        .ForeignKeys | .DeferForeignKeys => {
+            let on = if op is .ForeignKeys { s.rules.foreign_keys } else { s.rules.defer_all }
+            pragma_output(op, [.Int(if on { 1 } else { 0 })], labels, mut out)?
+        }
+        .RecursiveTriggers => pragma_output(op, [.Int(if s.rules.recursive { 1 } else { 0 })], labels, mut out)?,
+        .SetRecursiveTriggers(on) => {
+            if on != s.rules.recursive {
+                tick_semantics(mut s)?
+                cache_clear(mut s.programs)
+                s.rules.recursive = on
+            }
+        }
+        .SetForeignKeys(on) => {
+            if !in_transaction(s.pager) && on != s.rules.foreign_keys {
+                tick_semantics(mut s)?
+                cache_clear(mut s.programs)
+                s.rules.foreign_keys = on
+            }
+        }
+        .SetDeferForeignKeys(on) => {
+            if !on { clear_debt(mut s.rules.log)? }
+            s.rules.defer_all = on
+        }
+        .TrustedSchema => pragma_output(op, [.Int(if s.trusted_schema { 1 } else { 0 })], labels, mut out)?,
+        .SetTrustedSchema(on) => {
+            tick_semantics(mut s)?
+            s.trusted_schema = on
+        }
+        .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList => {
+            foreign_report(mut s, op, labels, mut out)?
+        }
+        .CacheSize | .SetCacheSize(_) => cache_pragma(mut s.pager, op, labels, mut out)?,
+        .BusyTimeout => pragma_output(op, [.Int(s.pager.busy_timeout_ms)], labels, mut out)?,
+        .SetBusyTimeout(ms) => {
+            s.pager.busy_timeout_ms = clamp_busy_timeout(ms)
+            pragma_output(op, [.Int(s.pager.busy_timeout_ms)], labels, mut out)?
+        }
+        .BsqliteFastPaths => pragma_output(op, [.Int(if s.pager.fast_paths { 1 } else { 0 })], labels, mut out)?,
+        .SetBsqliteFastPaths(on) => {
+            if on != s.pager.fast_paths {
+                tick_semantics(mut s)?
+                cache_clear(mut s.programs)
+                s.pager.fast_paths = on
+            }
+            pragma_output(op, [.Int(if s.pager.fast_paths { 1 } else { 0 })], labels, mut out)?
+        }
+        .TableInfo(_) | .TableXInfo(_) | .IndexList(_) | .IndexInfo(_) | .IndexXInfo(_) |
+            .DatabaseList | .IntegrityCheck => introspection_report(mut s, op, labels, mut out)?,
+        .SetUserVersion(_) | .SetApplicationId(_) => {
+            require_writer(mut s)?
+            let boundary = open_write_boundary(mut s)?
+            try {
+                let h = header(s.pager)
+                if op is .SetUserVersion(v) { h.user_version = v }
+                if op is .SetApplicationId(id) { h.application_id = id }
+                edit_header(mut s.pager, h)?
+            } catch { e => {
+                let _ = try cancel_statement(mut s, boundary)
+                fail e
+            } }
+            accept_statement(mut s, boundary)?
+        }
+        .SetPageSize(size) => {
+            if size == page_size(s.pager) { return }
+            // Only the virtual page of an empty database can change size here.
+            if !is_virtual(s.pager) || in_transaction(s.pager) { fail BsError.Unsupported }
+            virtual_geometry(mut s.pager, size, header(s.pager).reserved)?
+            let setting = s.pager.cache_size ?? (0 - (data_budget(s.pager.lease.access) / 1024).to_i64())
+            resize_pool(mut s.pager, cache_frames(setting, size))?
+        }
+        .SetJournalMode(target) => {
+            if in_transaction(s.pager) { fail BsError.Transaction }
+            if journal_mode(header(s.pager)) != target {
+                require_writer(mut s)?
+                let deadline = guard_deadline(s.pager)
+                if is_rollback_dynamic(s.pager) && s.pager.files.main is .Some {
+                    ensure_rollback_write(mut s)?
+                }
+                if s.pager.lease.access is .SharedWriter && target is .Rollback {
+                    acquire_wal_write_lock_until(mut s.pager, deadline)?
+                    let prepped = try {
+                        ensure_fresh_session(mut s)?
+                        fresh_catalog(mut s)?
+                        true
+                    }
+                    if prepped is .Err(e) { release_tx_locks(mut s.pager); fail e }
+                }
+                let had_main = s.pager.files.main is .Some
+                let had_shm = s.pager.files.shm is .Some
+                let pageless = ss_pages(s.pager) == 0
+                let switched = try { change_mode_until(mut s.pager, target, mut s.settings, deadline)?; true }
+                if s.pager.lease.guard is .Live | .IdleLocked {
+                    s.pager.main_lock = .None
+                } else if s.pager.lease.guard is .Private && s.pager.files.main is .Some &&
+                    (!had_main || (switched is .Ok && !(target is .Wal))) {
+                    s.pager.main_lock = .Exclusive
+                }
+                if switched is .Err(e) {
+                    if s.pager.lease.access is .SharedWriter { release_wal_write_lock(mut s.pager) }
+                    let stranded_wal = target is .Wal && s.pager.snap.base is .Wal &&
+                        s.pager.lease.access is .Exclusive && s.pager.files.main is .Some &&
+                        (s.pager.lease.guard is .Private | .Watch ||
+                            (!s.settings.exclusive && s.pager.lease.guard is .IdleLocked))
+                    if s.pager.phase is .Poisoned || stranded_wal {
+                        s.pager.phase = .Poisoned
+                        s.pager.lock_exclusive_mode = false
+                        release_exclusive_guard(mut s.pager)
+                        if !had_shm && s.pager.files.shm is .Some {
+                            close_slot(mut s.pager.files.shm)
+                            s.pager.files.made_shm = false
+                            s.pager.files.shm_rw = false
+                        }
+                    } else if !(target is .Wal) && s.pager.lease.access is .Exclusive &&
+                        s.pager.lease.guard is .Private | .Watch && s.pager.files.main is .Some {
+                        s.pager.main_lock = .Exclusive
+                    }
+                    fail e
+                }
+                // An implicit flush level follows the mode; an explicit one stays.
+                // A populated database takes Apple's WAL level at its next page access.
+                if s.settings.sync is .Default | .WalPending | .AppleWal {
+                    let next = settings(target).sync
+                    s.settings.sync = if next is .AppleWal && !pageless { .WalPending } else { next }
+                }
+                // A refused exclusive lease leaves the shared mode, and says so.
+                let engaged = try engage_exclusive(mut s)
+                if engaged is .Err(e) { s.settings.exclusive = false; fail e }
+            }
+            local_pragma(.JournalMode, header(s.pager), ss_pages(s.pager), mut s.settings, labels, mut out)?
+        }
+        .WalCheckpoint(kind) => {
+            if in_transaction(s.pager) { fail BsError.Transaction }
+            let log: i64 = -1
+            let installed: i64 = -1
+            if s.pager.snap.base is .Wal {
+                require_writer(mut s)?
+                let done = checkpoint(mut s.pager, kind)?
+                log = done.log
+                installed = done.installed
+            }
+            pragma_output(op, [.Int(0), .Int(log), .Int(installed)], labels, mut out)?
+        }
+        .SetSynchronous(_) => {
+            if in_transaction(s.pager) { fail BsError.Transaction }
+            local_pragma(op, header(s.pager), ss_pages(s.pager), mut s.settings, labels, mut out)?
+        }
+        .SetLockingMode(exclusive) => {
+            if in_transaction(s.pager) { fail BsError.Transaction }
+            let was = s.settings.exclusive
+            s.settings.exclusive = exclusive
+            if exclusive {
+                // A refused lease leaves the mode as it was.
+                let engaged = try engage_exclusive(mut s)
+                if engaged is .Err(e) { s.settings.exclusive = was; fail e }
+            } else if was {
+                let released = try release_exclusive(mut s)
+                if released is .Err(e) {
+                    if s.pager.lease.access is .Exclusive && s.pager.lease.guard is .IdleLocked {
+                        s.settings.exclusive = was
+                    }
+                    fail e
+                }
+            }
+            local_pragma(.LockingMode, header(s.pager), ss_pages(s.pager), mut s.settings, labels, mut out)?
+        }
+        _ => local_pragma(op, header(s.pager), ss_pages(s.pager), mut s.settings, labels, mut out)?
+    }
+}
+
+/// PRAGMA locking_mode=EXCLUSIVE on a shared WAL writer: take the exclusive
+/// lease now (SQLite takes it at the next access) after refreshing under the
+/// write lock, so later statements read and write with no per-statement index
+/// locks and no other connection reads or writes. Other connections only record
+/// the mode. A refused lease fails Busy and stays shared.
+fn engage_exclusive(mut s: Session) needs { std.sys.Fs } fails { BsError } {
+    if !s.settings.exclusive || in_transaction(s.pager) { return }
+    if is_rollback_dynamic(s.pager) && writer_access(s.pager.lease.access) {
+        if s.pager.files.main is .Some {
+            let up = try { ensure_rollback_write(mut s)?; true }
+            if up is .Err(e) {
+                s.pager.lock_exclusive_mode = false
+                release_session_locks(mut s)
+                fail e
+            }
+            if s.pager.lease.access is .SharedWriter {
+                // Transitioned to WAL while engaging exclusive: upgrade WAL too.
+                let wup = try { upgrade_shared_writer(mut s.pager)?; true }
+                if wup is .Err(e) {
+                    s.pager.lock_exclusive_mode = false
+                    release_tx_locks(mut s.pager)
+                    fail e
+                }
+                s.pager.lock_exclusive_mode = true
+                return
+            }
+        }
+        s.pager.lock_exclusive_mode = true
+        return
+    }
+    if !(s.pager.lease.access is .SharedWriter) { return }
+    let deadline = guard_deadline(s.pager)
+    let owned = !s.pager.tx_write_lock
+    acquire_wal_write_lock_until(mut s.pager, deadline)?
+    let up = try {
+        ensure_fresh_session(mut s)?
+        upgrade_shared_writer(mut s.pager)?
+        true
+    }
+    if up is .Err(e) {
+        if owned { release_tx_locks(mut s.pager) }
+        fail e
+    }
+    s.pager.lock_exclusive_mode = true
+}
+
+/// PRAGMA locking_mode=NORMAL after EXCLUSIVE: release a retained rollback
+/// lock, or hand the shared WAL lease back (rebuilding the index).
+fn release_exclusive(mut s: Session) needs { std.sys.Fs } fails { BsError } {
+    if is_rollback_dynamic(s.pager) {
+        s.pager.lock_exclusive_mode = false
+        release_rollback_main_lock(mut s.pager, false)
+        return
+    }
+    if !(s.pager.lease.access is .Exclusive) || !(s.pager.lease.guard is .IdleLocked) {
+        s.pager.lock_exclusive_mode = false
+        return
+    }
+    if !(s.pager.snap.base is .Wal) || journal_mode(header(s.pager)) != .Wal {
+        s.pager.lock_exclusive_mode = false
+        return
+    }
+    // A moved name refuses here, before the handback can poison.
+    check_lease_names(s.pager)?
+    let down = try { downgrade_wal_writer(mut s.pager)?; true }
+    if down is .Err(e) {
+        s.pager.phase = .Poisoned
+        s.pager.lock_exclusive_mode = false
+        release_exclusive_guard(mut s.pager)
+        fail e
+    }
+    s.pager.lock_exclusive_mode = false
+    // The rebuilt index may hold frames this snapshot never saw: reload now.
+    ensure_fresh_session(mut s)?
+}
+
+/// The live header projection: an empty (virtual) database has no pages.
+fn ss_pages(p: Pager) -> u64 { if is_virtual(p) { 0 } else { page_count(p) } }
+
+// ---- schema changes -----------------------------------------------------------
+
+/// A fresh empty root of the given node type, granted from the freelist or
+/// the extent. Its incoming edge is the catalog row written next.
+fn ss_new_root(mut p: Pager, tree: TreeId, ty: u8) -> PageId needs { std.sys.Fs } fails { BsError } {
+    let u = usable(p)
+    let leaf = std.bytes.Bytes.zeroed(8)
+    leaf.set(0, ty)
+    if u != 65536 { leaf.put_u16_le(5, u.to_u16().swap_bytes()) }
+    let grant = allocate_page(mut p, .Root(tree))?
+    let id = detached_page(grant)
+    let wrote = try {
+        let permit = permit_new(p, grant)?
+        let w = writable(mut p, move permit)?
+        patch_page(mut p, move w, .Replace(0, leaf.view_of()))?
+    }
+    match wrote {
+        .Ok(_) => attach_page(mut p, move grant, PageId { raw: 1 }, 0)?
+        .Err(e) => {
+            abort_detached(mut p, move grant)
+            fail e
+        }
+    }
+    id
+}
+
+fn ss_text(s: str) -> OwnedVal {
+    let v: Vec<u8> = []
+    v.push_bytes(s)
+    .Text(v)
+}
+
+/// Append one sqlite_schema row after the current largest rowid.
+fn ss_schema_row(mut p: Pager, cat: Catalog, kind: str, name: str, table: str, root: PageId, sql: str, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { BsError } {
+    let spec = cat.trees[0]
+    let c = open_cursor(p, spec, .Current, .Desc)
+    let last: i64 = match first(mut p, spec, mut c)? {
+        .Some(pos) => place_rowid(mut p, spec, c, pos)?
+        .None => 0
+    }
+    if last == std.i64.MAX { fail BsError.ResourceLimit }
+    let text: OwnedVal = if sql.len == 0 { .Null } else { ss_text(sql) }
+    let vals: Vec<OwnedVal> = [ss_text(kind), ss_text(name), ss_text(table), .Int(root.raw.to_i64()), text]
+    put_record(vals.view_of(), last + 1, [], mut work.val_buf.bytes)?
+    change_cell(mut p, spec, .Add(.Rowid(last + 1), work.val_buf.bytes.view_of()), mut tmp)?
+}
+
+/// Remove every sqlite_schema row naming one of names (by name, field 1).
+fn ss_drop_rows(mut p: Pager, cat: Catalog, names: [str], mut tmp: TreeWork) needs { std.sys.Fs } fails { BsError } {
+    // Never unlink a trigger by the spelling of its own name: it may
+    // legitimately collide with any table, index or view. The admitted
+    // physical rowids include holes and do not change when trees split.
+    if names.len == 0 { fail BsError.Corrupt }
+    let spec = cat.trees[0]
+    let ids: Vec<i64> = []
+    let .Some(objects) = cat.objects else { fail BsError.Corrupt }
+    let target: Option<ObjectRef> = if cat.schema.table_index(names[0]) is .Some(t) {
+        .Some(table_object(cat, TableId { raw: t.to_u32() })?)
+    } else { .None }
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let d = decode_new()
+    let at = first(mut p, spec, mut c)?
+    let i = 0u64
+    let named = 0u64
+    while at is .Some(pos) {
+        let id = place_rowid(mut p, spec, c, pos)?
+        if i >= objects.order.len() || objects.order[i].id.rowid != id { fail BsError.Corrupt }
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, .Current, data, mut d.bytes)?
+        rec_fill(d.bytes.view_of(), 2, mut d.left)?
+        let v = rec_val(d.bytes.view_of(), d.left, 1)?
+        if !is_text(v) { fail BsError.Corrupt }
+        let buf = Buf { row: d.bytes.view_of(), lits: b"", agg: b"" }
+        let raw = val_bytes(v, buf)
+        let name = std.text.from_utf8_slice(raw) ?? ""
+        match objects.order[i].slot {
+            .Table | .Index => {
+                for n in names {
+                    if name_eq(name, n) { ids.push(id); named += 1; break }
+                }
+            }
+            .Trigger(j) => {
+                let rule = objects.triggers[j]
+                if !name_eq(name, rule.name) { fail BsError.Corrupt }
+                if target == .Some(rule.target) { ids.push(id) }
+            }
+            .View => (),
+        }
+        i += 1
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+    if named != names.len || i != objects.order.len() { fail BsError.Corrupt }
+    for id in ids { change_cell(mut p, spec, .Remove(.Rowid(id)), mut tmp)? }
+}
+
+/// Detach one tree: remove its cells through the one editor (which frees
+/// every non-root node and overflow chain), then return the root page.
+fn ss_drop_tree(mut p: Pager, spec: TreeSpec, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { BsError } {
+    if spec.kind is .Rowids {
+        loop {
+            let c = open_cursor(p, spec, .Current, .Asc)
+            let .Some(pos) = first(mut p, spec, mut c)? else { break }
+            let id = place_rowid(mut p, spec, c, pos)?
+            change_cell(mut p, spec, .Remove(.Rowid(id)), mut tmp)?
+        }
+    } else {
+        clear_index_cells(mut p, spec, mut work, mut tmp)?
+    }
+    if spec.root.raw < 2 { fail BsError.Corrupt }
+    free_page(mut p, sp_detach(spec.root, .Root(spec.id)))?
+}
+
+/// Every column value of one stored primary record, indexed by column.
+fn ss_row_values(spec: TreeSpec, t: Table, defaults: [OwnedVal], payload: [u8], rowid: i64, mut rec: Rec, mut out: Vec<OwnedVal>) fails { BsError } {
+    out.clear()
+    for i in 0..t.cols.len() { out.push(defaults[i].clone()) }
+    rec_fill(payload, spec.slots.len(), mut rec)?
+    let buf = Buf { row: payload, lits: b"", agg: b"" }
+    for i in 0..spec.slots.len() {
+        match spec.slots[i] {
+            .Column(c) => {
+                if c.raw.to_u64() >= out.len() { fail BsError.Corrupt }
+                if i < rec.types.len() { out[c.raw] = owned_of(rec_val(payload, rec, i)?, buf) }
+            }
+            .NullAlias => {
+                if t.rowid_alias is .Some(a) { out[a] = .Int(rowid) }
+            }
+            .Rowid => fail BsError.Corrupt
+        }
+    }
+}
+
+/// The declared literal default of every column, as stored values.
+fn ss_defaults(t: Table) -> Vec<OwnedVal> fails { BsError } {
+    ss_defaults_at(t, clock_wall_ns())?
+}
+
+fn ss_defaults_at(t: Table, now_ns: i64) -> Vec<OwnedVal> fails { BsError } {
+    let q: Query = empty_query()
+    bind_defaults_at(mut q, writable_ref(t), now_ns)?
+    let out: Vec<OwnedVal> = []
+    let buf: Buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
+    for i in 0..t.cols.len() { out.push(owned_of(col_default(q, i.to_u32()), buf)) }
+    out
+}
+
+/// CREATE INDEX: stream every primary row's projected key through the
+/// sorter (spilling to the workspace spool), check order and uniqueness,
+/// then build the new root bottom-up. A single integer key sorts in memory.
+fn ss_build_index(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { BsError } {
+    if p.fast_paths && bk_int_keys(mut p, cat, ti, tree)? is .Some(keys) {
+        build_sorted_int_keys(mut p, cat.trees[tree.raw], keys)?
+        return
+    }
+    let t = cat.schema.tables[ti]
+    let primary = cat.trees[cat.tables[ti].primary.raw]
+    let spec = cat.trees[tree.raw]
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let row = WriteRow { id: 0, vals: [] }
+    let rows = sort_new(.BuildKeys)
+    let c = open_cursor(p, primary, .Current, .Asc)
+    let d = decode_new()
+    let seq: u64 = 0
+    let gbuf = std.bytes.Bytes.new()
+    let pbuf = std.bytes.Bytes.new()
+    let at = first(mut p, primary, mut c)?
+    while at is .Some(pos) {
+        let rowid = if primary.kind is .Rowids { place_rowid(mut p, primary, c, pos)? } else { 0 }
+        let data = payload_at(mut p, primary, c, pos)?
+        load_payload(mut p, .Current, data, mut d.bytes)?
+        row.id = rowid
+        ss_row_values(primary, t, defaults.view_of(), d.bytes.view_of(), rowid, mut d.left, mut row.vals)?
+        compute_virtual_row(t, mut row, mut gbuf, live_sql(p))?
+        if partial_match(spec, t, row, mut pbuf)? {
+            put_record(row.vals.view_of(), rowid, spec.slots.view_of(), mut work.key_buf.bytes)?
+            sort_add(mut p.work, mut rows, cat, tree, .Add, seq, work.key_buf.bytes.view_of())?
+            seq += 1
+        }
+        at = advance(mut p, primary, mut c, mut d)?
+    }
+    sort_seal(mut p.work, mut rows, cat)?
+    build_sorted(mut p, spec, mut rows, mut tmp)?
+}
+
+/// An empty stock database can carry schema format 0 and no text encoding
+/// (an empty VACUUM writes them). Like stock's first CREATE TABLE
+/// (build.c sqlite3StartTable), set format 4 and UTF-8 in the same transaction.
+fn ss_format_schema(mut p: Pager) fails { BsError } {
+    let h = header(p)
+    if h.schema_format != 0 { return }
+    h.schema_format = 4
+    h.text_encoding = SQLITE_TEXT_UTF8
+    edit_header(mut p, h)?
+}
+
+fn ss_bump_cookie(mut p: Pager) fails { BsError } {
+    let h = header(p)
+    h.schema_cookie = h.schema_cookie.wrapping_add(1)
+    edit_header(mut p, h)?
+}
+
+fn ss_index_of(cat: Catalog, name: str) -> Option<u64> {
+    for i in 0..cat.schema.indexes.len() {
+        if name_eq(cat.schema.indexes[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+fn ss_index_tree(cat: Catalog, ii: u64) -> TreeId fails { BsError } {
+    for spec in cat.trees {
+        if spec.kind is .Secondary(ix) && ix.raw.to_u64() == ii { return spec.id }
+    }
+    fail BsError.Corrupt
+}
+
+/// A CREATE's name: a reserved sqlite_ name fails first; an existing object
+/// of the same kind is an IF NOT EXISTS no-op (Ok, the caller returns
+/// false); any other existing name fails.
+fn ss_create_target(name: str, same_kind: Option<u64>, other_kind: Option<u64>, optional: bool) fails { BsError } {
+    // Reserved before existence, as stock: compare raw bytes, since a UTF-8
+    // name need not have a character boundary at byte 7.
+    if ss_prefix_ci(std.bytes.of_str(name), "sqlite_") { fail BsError.Unsupported }
+    if same_kind is .Some {
+        if optional { return }
+        fail BsError.Constraint
+    }
+    if other_kind is .Some { fail BsError.Constraint }
+}
+
+/// Every CHECK must compile and bind against its table as a plain scalar
+/// expression. The newline ends a trailing -- comment before the paren.
+fn ss_check_exprs(t: Table, checks: [str], mut retained: u64) -> Vec<Query> fails { BsError } {
+    let bound: Vec<Query> = []
+    for text in checks {
+        let q = read_syntax("SELECT ($text
+)", [], .None, .SchemaExpr)?
+        if q.cols.len() != 1 || q.sources.len() != 0 || q.filter is .Some || q.order.len() != 0 ||
+            q.parameter is .Some { fail BsError.Sql { at: 0 } }
+        bind_stored_expr(mut q, t)?
+        charge(mut retained, 1024 + ss_query_bytes(q) + 128 * q.exprs.len())?
+        bound.push(move q)
+    }
+    bound
+}
+
+/// DDL is fully decoded at prepare. A drop refers to resolved tree IDs
+/// and names, never a later lookup by unqualified text before a write.
+enum SchemaEdit {
+    NoChange,
+    CreateTable(WriteDef),
+    CreateIndex(DbIndex),
+    Delta(SchemaDelta),
+    Drop(Vec<str>, Vec<TreeId>),
+}
+
+fn schema_edit(cat: Catalog, layout: Epoch, sql: str) -> SchemaEdit fails { BsError } {
+    let p = Parser { b: sql, toks: tokenize(sql)?, params: [], pos: 0 }
+    if p.word("ALTER") {
+        if cat.objects is .Some(o) && o.triggers.len() != 0 { fail BsError.Unsupported }
+        let lines = catalog_lines(cat)?
+        let delta = plan_alter(cat, lines.view_of(), sql)?
+        delta.stamp = layout
+        return .Delta(move delta)
+    }
+    let create: bool = p.consume("CREATE")
+    if !create { p.expect("DROP")? }
+    if p.word("VIEW") || p.word("TRIGGER") {
+        let lines = catalog_lines(cat)?
+        let delta = if p.word("TRIGGER") { plan_trigger(cat, lines.view_of(), sql)? }
+            else { plan_view(cat, lines.view_of(), sql)? }
+        delta.stamp = layout
+        if delta.edits.len() == 0 { return .NoChange }
+        return .Delta(move delta)
+    }
+    if p.word("VIRTUAL") || p.word("TEMP") || p.word("TEMPORARY") {
+        fail BsError.Unsupported
+    }
+    let unique: bool = create && p.consume("UNIQUE")
+    let table: bool = !unique && p.consume("TABLE")
+    if !table { p.expect("INDEX")? }
+    let optional: bool = p.consume("IF")
+    if optional {
+        if create { p.expect("NOT")? }
+        p.expect("EXISTS")?
+    }
+    let name: str = ddl_name(sql)?
+    let _ = main_name(mut p)?
+    let ti = cat.schema.table_index(name)
+    let ii = ss_index_of(cat, name)
+    let vi = cat.schema.view_index(name)
+    if create {
+        // The whole statement is checked before an IF NOT EXISTS no-op or a
+        // schema row: stock SQLite must be able to reparse what we store.
+        if table {
+            let def = write_table(sql)?
+            let retained = 0u64
+            let _ = ss_check_exprs(def.table, def.checks.view_of(), mut retained)?
+            if vi is .Some && !optional { fail BsError.Sql { at: 0 } }
+            let named = if ti is .Some { ti } else { vi }
+            ss_create_target(name, named, ii, optional)?
+            if named is .Some { return .NoChange }
+            .CreateTable(move def)
+        } else {
+            p.expect("ON")?
+            let owner: str = p.ident()?
+            let .Some(oi) = cat.schema.table_index(owner) else { fail BsError.NotFound }
+            let ix = write_index(sql, cat.schema.tables[oi])?
+            if vi is .Some { fail BsError.Sql { at: 0 } }
+            ss_create_target(name, ii, ti, optional)?
+            if ii is .Some { return .NoChange }
+            .CreateIndex(move ix)
+        }
+    } else {
+        end_statement(p)?
+        if table && vi is .Some { fail BsError.Sql { at: 0 } }
+        if table && ti is .Some && name_eq(name, "sqlite_sequence") { fail BsError.Unsupported }
+        if (table && ti is .None) || (!table && ii is .None) {
+            if optional { return .NoChange }
+            fail BsError.NotFound
+        }
+        let names: Vec<str> = []
+        let trees: Vec<TreeId> = []
+        if table {
+            let .Some(i) = ti else { fail BsError.NotFound }
+            let t = cat.schema.tables[i]
+            names.push(t.name.clone())
+            for j in 0..cat.schema.indexes.len() {
+                if name_eq(cat.schema.indexes[j].table, t.name) {
+                    names.push(cat.schema.indexes[j].name.clone())
+                    trees.push(ss_index_tree(cat, j)?)
+                }
+            }
+            trees.push(cat.tables[i].primary)
+        } else {
+            let .Some(j) = ii else { fail BsError.NotFound }
+            // A constraint's automatic index lives and dies with its table.
+            if cat.schema.indexes[j].sql.len == 0 { fail BsError.Unsupported }
+            names.push(cat.schema.indexes[j].name.clone())
+            trees.push(ss_index_tree(cat, j)?)
+        }
+        .Drop(move names, move trees)
+    }
+}
+
+fn apply_schema_edit(mut s: Session, edit: SchemaEdit) -> bool needs { std.sys.Fs } fails { BsError } {
+    let .Some(cat) = s.catalog else { fail BsError.Corrupt }
+    match edit {
+        .NoChange => return false,
+        .Delta(_) => fail BsError.Corrupt,
+        .CreateTable(def) => {
+            ss_format_schema(mut s.pager)?
+            let base: u64 = cat.trees.len()
+            let make_seq: bool = def.table.autoincrement is .Some && seq_table(cat) is .None
+            let next: TreeId = if make_seq {
+                let seq_id = TreeId { raw: base.to_u32() }
+                let seq_root = ss_new_root(mut s.pager, seq_id, PAGE_LEAF_TABLE)?
+                ss_schema_row(mut s.pager, cat, "table", "sqlite_sequence", "sqlite_sequence", seq_root, "CREATE TABLE sqlite_sequence(name,seq)", mut s.work, mut s.tree)?
+                TreeId { raw: (base + 1).to_u32() }
+            } else { TreeId { raw: base.to_u32() } }
+            let ty = if def.table.without_rowid { PAGE_LEAF_INDEX } else { PAGE_LEAF_TABLE }
+            let root = ss_new_root(mut s.pager, next, ty)?
+            ss_schema_row(mut s.pager, cat, "table", def.table.name, def.table.name, root, def.table.sql, mut s.work, mut s.tree)?
+            for k in 0..def.autos.len() {
+                let id = TreeId { raw: next.raw + 1 + k.to_u32() }
+                let ix_root = ss_new_root(mut s.pager, id, PAGE_LEAF_INDEX)?
+                ss_schema_row(mut s.pager, cat, "index", def.autos[k].name, def.table.name, ix_root, "", mut s.work, mut s.tree)?
+            }
+        }
+        .CreateIndex(ix) => {
+            let next = TreeId { raw: cat.trees.len().to_u32() }
+            let root = ss_new_root(mut s.pager, next, PAGE_LEAF_INDEX)?
+            ss_schema_row(mut s.pager, cat, "index", ix.name, ix.table, root, ix.sql, mut s.work, mut s.tree)?
+            // Reload so the new tree has its compiled spec, then fill it.
+            ss_bump_cookie(mut s.pager)?
+            s.catalog = .Some(ss_writer_catalog(mut s.pager)?)
+            let .Some(now) = s.catalog else { fail BsError.Corrupt }
+            let .Some(new_ii) = ss_index_of(now, ix.name) else { fail BsError.Corrupt }
+            let .Some(owner_i) = now.schema.table_index(ix.table) else { fail BsError.Corrupt }
+            let tree = ss_index_tree(now, new_ii)?
+            ss_build_index(mut s.pager, now, owner_i, tree, mut s.work, mut s.tree)?
+            return true
+        }
+        .Drop(names, trees) => {
+            if names.len() > 0 {
+                let seq_ti = cat.schema.table_index(names[0])
+                if seq_ti is .Some(ti) {
+                    let t = cat.schema.tables[ti]
+                    if t.autoincrement is .Some { seq_delete(mut s.pager, cat, t.name)? }
+                }
+            }
+            ss_drop_rows(mut s.pager, cat, names.view_of(), mut s.tree)?
+            for tree in trees { ss_drop_tree(mut s.pager, cat.trees[tree.raw], mut s.work, mut s.tree)? }
+        }
+    }
+    ss_bump_cookie(mut s.pager)?
+    true
+}
+
+@derive(Copy)
+enum WriteBoundary { Automatic, Nested(LevelId), Script }
+
+/// Taking the write lock proves a shared writer's names; a transaction that
+/// already holds it proves them again only at COMMIT.
+fn open_write_boundary_mode(mut s: Session, use_schema: bool) -> WriteBoundary needs { std.sys.Fs } fails { BsError } {
+    require_writer(mut s)?
+    if !in_transaction(s.pager) {
+        begin_auto_session(mut s, use_schema)?
+        return .Automatic
+    }
+    if s.pager.lease.access is .SharedWriter {
+        let keep_read = s.active_readers != 0 && s.pager.read_lock_held && !(s.pager.phase is .Poisoned)
+        if keep_read { s.pager.read_lock_held = false }
+        defer {
+            if keep_read {
+                s.pager.read_lock_held = true
+                if s.pager.phase is .Poisoned { release_read_lock(mut s.pager) }
+            }
+        }
+        ensure_deferred_write_lock(mut s.pager)?
+    } else if is_rollback_dynamic(s.pager) && !(s.pager.main_lock is .Exclusive) && s.pager.files.main is .Some {
+        upgrade_rollback_write_lock(mut s.pager)?
+    }
+    if use_schema {
+        fresh_catalog(mut s)?
+        s.rules.schema_used = true
+    }
+    if s.boundary is .Script { return .Script }
+    .Nested(mark_session(mut s, .Statement)?)
+}
+
+fn open_write_boundary(mut s: Session) -> WriteBoundary needs { std.sys.Fs } fails { BsError } {
+    open_write_boundary_mode(mut s, false)?
+}
+
+fn begin_statement(mut s: Session) -> WriteBoundary needs { std.sys.Fs } fails { BsError } {
+    open_write_boundary_mode(mut s, true)?
+}
+
+/// Never try to recover an uncertain editor or publisher. A local rollback
+/// retains its mark, so the *empty* level must also be released.
+fn cancel_statement(mut s: Session, boundary: WriteBoundary) needs { std.sys.Fs } fails { BsError } {
+    if !(s.pager.phase is .Editing) { return }
+    match boundary {
+        .Automatic => abort_session(mut s)?,
+        .Nested(level) => {
+            let mark = mark_restamp(s)
+            rollback_to(mut s.pager, level)?
+            if s.rules.foreign_keys { debt_rewind(mut s.rules.log, level)? }
+            s.facts.current = .Unavailable
+            let _ = release_to(mut s.pager, level)?
+            if s.rules.foreign_keys { debt_release(mut s.rules.log, level)? }
+            finish_restamp(mut s, mark)
+        }
+        .Script => (),
+    }
+}
+
+/// FAIL retains the completed prefix, but can never override an immediate
+/// foreign-key error. ROLLBACK reaches the root even inside a savepoint.
+fn failed_change(mut s: Session, boundary: WriteBoundary) -> bool needs { std.sys.Fs } fails { BsError } {
+    let flow = move s.rules.flow
+    s.rules.flow = .Continue
+    if !(s.pager.phase is .Editing) { return false }
+    if flow is .Raise(action) {
+        if action is .Rollback { abort_session(mut s)?; return false }
+        if action is .Fail {
+            let checked = try {
+                if s.rules.foreign_keys {
+                    let .Some(cat) = s.catalog else { fail BsError.Corrupt }
+                    reconcile_debt(mut s.pager, cat, s.facts, mut s.rules)?
+                    check_session(mut s, .Statement)?
+                }
+            }
+            if checked is .Err(e) { cancel_statement(mut s, boundary)?; fail e }
+            accept_statement(mut s, boundary)?
+            return true
+        }
+    }
+    cancel_statement(mut s, boundary)?
+    false
+}
+
+fn seed_attempt(mut p: Pager) {
+    p.attempt = DmlAttempt {
+        changes: 0,
+        total_changes: p.sql.total_changes,
+        aborted_total: p.sql.total_changes,
+        last_insert_rowid: p.sql.last_insert_rowid,
+    }
+}
+
+fn publish_attempt(mut s: Session) {
+    let a = s.pager.attempt
+    s.pager.sql.changes = a.changes
+    s.pager.sql.total_changes = a.total_changes
+    s.pager.sql.last_insert_rowid = a.last_insert_rowid
+}
+
+/// On an aborted DML statement, SQLite resets `changes()` to 0 while keeping
+/// `total_changes()` from completed nested trigger/FK sub-statements and
+/// `last_insert_rowid()` from any outer rowid insert already applied.
+fn publish_aborted(mut p: Pager, a: DmlAttempt) {
+    p.sql.changes = 0
+    p.sql.total_changes = a.aborted_total
+    p.sql.last_insert_rowid = a.last_insert_rowid
+}
+
+fn publish_aborted_attempt(mut s: Session) {
+    publish_aborted(mut s.pager, s.pager.attempt)
+}
+
+fn finish_failed_attempt(mut s: Session, boundary: WriteBoundary) -> bool needs { std.sys.Fs } fails { BsError } {
+    let settled = try failed_change(mut s, boundary)
+    match settled {
+        .Ok(accepted) => {
+            if accepted { publish_attempt(mut s) } else { publish_aborted_attempt(mut s) }
+            accepted
+        }
+        .Err(fe) => {
+            if fe is .Constraint { publish_aborted_attempt(mut s) } else { s.pager.sql.changes = 0 }
+            fail fe
+        }
+    }
+}
+
+fn accept_statement(mut s: Session, boundary: WriteBoundary) needs { std.sys.Fs } fails { BsError } {
+    match boundary {
+        .Automatic => {
+            // RETURNING can have delivered rows already. A deferred failure or
+            // a replaced name rolls back this automatic transaction, never a
+            // caller's, before the seal publishes to the held files.
+            let checked = try {
+                verify_commit_names(s)?
+                check_session(mut s, .Transaction)?
+            }
+            if checked is .Err(e) { cancel_statement(mut s, boundary)?; fail e }
+            commit_proved_session(mut s)?
+        }
+        .Nested(level) => {
+            let before = s.pager.mutation
+            if release_to(mut s.pager, level)? is .Commit { fail BsError.Corrupt }
+            if s.rules.foreign_keys { debt_release(mut s.rules.log, level)? }
+            // Folding changes ownership but not the logical contents.
+            mu_advance(mut s.facts, s.pager.schema_epoch, before, s.pager.mutation)
+        }
+        .Script => (),
+    }
+}
+
+/// A real change invalidates idle bindings even if rolled back later.
+/// An IF [NOT] EXISTS no-op changes neither the cookie nor the layout.
+pub fn change_schema(mut s: Session, sql: str) needs { std.sys.Fs } fails { BsError } {
+    require_writer(mut s)?
+    let shared_auto = s.pager.lease.access is .SharedWriter && !in_transaction(s.pager)
+    let rb_auto = !shared_auto && !in_transaction(s.pager) && is_rollback_dynamic(s.pager) && s.pager.files.main is .Some
+    if shared_auto {
+        // Refresh the catalog and layout under the write lock before planning
+        // the edit so a DDL that won the lock race is never overwritten.
+        acquire_wal_write_lock(mut s.pager)?
+        ensure_fresh_session(mut s)?
+    } else if rb_auto {
+        ensure_rollback_write(mut s)?
+    }
+    defer {
+        if (shared_auto || rb_auto) && (s.pager.phase is .Poisoned || !in_transaction(s.pager)) {
+            release_tx_locks(mut s.pager)
+        }
+    }
+    fresh_catalog(mut s)?
+    prepare_names(mut s, sql)?
+    let .Some(cat) = s.catalog else { fail BsError.Corrupt }
+    let edit = try { schema_edit(cat, s.layout, sql)? } catch {
+        e => { if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }; fail e }
+    }
+    run_schema_edit(mut s, edit)?
+}
+
+fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } fails { BsError } {
+    if s.pager.real_clock { stamp_sql_clock(mut s.pager) }
+    if edit is .Delta(delta) { execute_delta(mut s, delta.clone())?; return }
+    let keep = edit is .CreateTable(_) || edit is .CreateIndex(_)
+    let boundary = begin_statement(mut s)?
+    let floor = s.pager.work.spool_top
+    let changed = try {
+        // IF NOT EXISTS no-ops arrive as SchemaEdit.NoChange (keep == false), and CreateIndex
+        // reloads s.catalog mid-edit to build the new tree, so snapshot before apply_schema_edit.
+        let before: Option<Catalog> = if keep { s.catalog.clone() } else { .None }
+        drop_effects(mut s, edit)?
+        if apply_schema_edit(mut s, edit)? {
+            advance_layout(mut s)?
+            let next = ss_writer_catalog(mut s.pager)?
+            if keep {
+                match move before {
+                    .Some(old) => s.facts.current = preserve_classes(mut s.pager, old, next, s.facts)?,
+                    .None => s.facts.current = .Unavailable,
+                }
+            } else { s.facts.current = .Unavailable }
+            s.catalog = .Some(move next)
+            check_session(mut s, .Statement)?
+        }
+    }
+    reset_work_to(mut s.pager.work, mut s.work, floor)
+    if changed is .Err(e) { let _ = failed_change(mut s, boundary)?; fail e }
+    accept_statement(mut s, boundary)?
+}
+
+// ---- statements ---------------------------------------------------------------
+
+fn ss_none() -> Outcome { Outcome { rows: 0, peak_rows: 0, plan: .NoTable } }
+
+fn ss_state(p: Pager) -> Outcome {
+    Outcome {
+        rows: 0, peak_rows: 0, plan: .NoTable,
+        changes: p.sql.changes, total_changes: p.sql.total_changes, last_insert_rowid: p.sql.last_insert_rowid,
+    }
+}
+
+/// Look up or compile, bind, then run through the read interpreter. A
+/// fresh cacheable program is kept only after it ran.
+fn read_statement(mut s: Session, sql: str, header: bool, mut out: Output) -> Outcome needs { std.sys.Fs } fails { BsError } {
+    fresh_catalog(mut s)?
+    let .Some(cat) = s.catalog else { fail BsError.Corrupt }
+    let run = Run { destination: .Tsv, header }
+    let rel: Relation = relation()
+    if cache_find(mut s.programs, sql, cat.epoch, [])? is .Some(id) {
+        if s.programs.entries[id.raw] is .Some(prog) {
+            bind_slots(prog, sql, [], mut s.exec)?
+            return read_program(mut s.pager, cat, prog, mut s.exec, run, mut rel, mut out)?
+        }
+    }
+    let prog = compile(sql, cat, [])?
+    bind_slots(prog, sql, [], mut s.exec)?
+    let done = read_program(mut s.pager, cat, prog, mut s.exec, run, mut rel, mut out)?
+    if ss_cacheable(prog) { cache_put(mut s.programs, cat.epoch, move prog) }
+    done
+}
+
+/// INSERT/UPDATE/DELETE: an implicit transaction around one statement
+/// unless a transaction is open. The work area is reset on every exit.
+fn is_raise_fail(rules: RuleState) -> bool {
+    if rules.flow is .Raise(action) { return action is .Fail }
+    false
+}
+
+fn dml_statement(mut s: Session, sql: str, header: bool, mut out: Output, tail: Option<InsertTail>) -> Outcome needs { std.sys.Fs } fails { BsError } {
+    let boundary = begin_statement(mut s)?
+    seed_attempt(mut s.pager)
+    let stage = Output { destination: out.destination, buf: std.bytes.Bytes.new(), scratch: out.scratch.clone() }
+    defer stage.release()
+    let result = try {
+        let done = cached_change(mut s, sql, header, mut stage, tail)?
+        check_session(mut s, .Statement)?
+        // The statement's boundary is still open here: a caller buffer that cannot
+        // take the staged bytes, or a spill that cannot open, aborts instead of
+        // committing rows whose output could never be delivered.
+        reserve_append(mut out, stage)?
+        done
+    }
+    match result {
+        .Ok(done) => {
+            let accepted = try accept_statement(mut s, boundary)
+            if accepted is .Err(e) {
+                if e is .Constraint { publish_aborted_attempt(mut s) } else { s.pager.sql.changes = 0 }
+                fail e
+            }
+            s.pager.sql.changes = done.changes
+            s.pager.sql.total_changes = done.total_changes
+            s.pager.sql.last_insert_rowid = done.last_insert_rowid
+            append_from(mut out, mut stage)?
+            done
+        }
+        .Err(e) => {
+            if is_raise_fail(s.rules) {
+                let ok = try reserve_append(mut out, stage)
+                if ok is .Err(re) {
+                    s.rules.flow = .Continue
+                    cancel_statement(mut s, boundary)?
+                    publish_aborted_attempt(mut s)
+                    fail re
+                }
+            }
+            if finish_failed_attempt(mut s, boundary)? { append_from(mut out, mut stage)? }
+            fail e
+        }
+    }
+}
+
+fn cached_change(mut s: Session, sql: str, header: bool, mut out: Output, tail: Option<InsertTail>) -> Outcome needs { std.sys.Fs } fails { BsError } {
+    let .Some(cat) = s.catalog else { fail BsError.Corrupt }
+    prepare_target(mut s.pager, cat, sql, mut s.rules.cache)?
+    let views = s.rules.cache.views.view_of()
+    let hit = cache_find(mut s.programs, sql, cat.epoch, [])?
+    let fresh: Option<Program> = if hit is .Some { .None }
+        else if tail is .Some { .Some(compile_insert(sql, cat, tail, .None, views)?) }
+        else { .Some(compile_session(sql, cat, [], views)?) }
+    let ran: Result<Outcome, BsError> = match hit {
+        .Some(id) => {
+            if s.programs.entries[id.raw] is .Some(prog) {
+                try {
+                    match try_bound_update_scan(mut s, cat, prog, [])? {
+                        .Some(done) => done,
+                        .None => {
+                            bind_slots(prog, sql, [], mut s.exec)?
+                            run_sql_dml(mut s.pager, cat, prog, sql, mut s.exec, mut s.facts, mut s.rules, mut s.work, mut s.tree, header, mut out)?
+                        }
+                    }
+                }
+            } else { .Err(BsError.Corrupt) }
+        }
+        .None => {
+            if fresh is .Some(prog) {
+                try {
+                    match try_bound_update_scan(mut s, cat, prog, [])? {
+                        .Some(done) => done,
+                        .None => {
+                            bind_slots(prog, sql, [], mut s.exec)?
+                            run_sql_dml(mut s.pager, cat, prog, sql, mut s.exec, mut s.facts, mut s.rules, mut s.work, mut s.tree, header, mut out)?
+                        }
+                    }
+                }
+            } else { .Err(BsError.Corrupt) }
+        }
+    }
+    let done = match ran {
+        .Ok(o) => o
+        .Err(e) => fail e
+    }
+    match fresh {
+        .Some(prog) => { if ss_cacheable(prog) { cache_put(mut s.programs, cat.epoch, move prog) } }
+        .None => ()
+    }
+    done
+}
+
+/// Run one statement of a script in order. Reads see the live head.
+pub fn execute_one(mut s: Session, sql: str, header: bool, mut out: Output) -> Outcome needs { std.sys.Fs } fails { BsError } {
+    ss_execute(mut s, sql, header, mut out, .None)?
+}
+
+/// A script already found the top-level RETURNING boundary. Pass it to
+/// the INSERT compiler so it need not lex the entire VALUES list again.
+fn ss_execute(mut s: Session, sql: str, header: bool, mut out: Output, scanned: Option<InsertTail>) -> Outcome needs { std.sys.Fs } fails { BsError } {
+    watch_lease(s.pager)?
+    let b: [u8] = sql
+    let t = lex_at(b, 0)
+    if t.kind == TK_END { return ss_state(s.pager) }
+    let access = active_access(s)
+    if !(access is .Idle) {
+        if is_dml(b, t) {
+            if access is .Writer { s.pager.err_primary = ABI_BUSY; fail BsError.Busy }
+        } else if !is_read(b, t) {
+            if tok_is(b, t, "CREATE") || tok_is(b, t, "DROP") || tok_is(b, t, "ALTER") {
+                s.pager.err_primary = ABI_BUSY
+                fail BsError.Busy
+            }
+            let probe = parse_control(sql)?
+            if !control_allowed_while_active(probe, access) {
+                s.pager.err_primary = ABI_BUSY
+                fail BsError.Busy
+            }
+        }
+    }
+    let active = !(access is .Idle)
+    let saved_clock = save_sql_clock(s.pager)
+    defer {
+        if active { restore_sql_clock(mut s.pager, saved_clock) }
+        if s.pager.phase is .Poisoned || !in_transaction(s.pager) {
+            release_session_locks(mut s)
+        }
+    }
+    if !in_transaction(s.pager) && writer_access(s.pager.lease.access) &&
+        is_rollback_dynamic(s.pager) && s.pager.files.main is .Some &&
+        ss_needs_exclusive_start(sql, b, t) {
+        ensure_rollback_write(mut s)?
+    } else {
+        ensure_fresh_session(mut s)?
+    }
+    stamp_sql_clock(mut s.pager)
+    if is_read(b, t) {
+        let done = read_statement(mut s, sql, header, mut out)?
+        finish_read_rules(mut s, done)
+        if !(done.plan is .NoTable) { ss_page_access(mut s) }
+        return done
+    }
+    if is_dml(b, t) {
+        ss_page_access(mut s)
+        let tail: Option<InsertTail> = if tok_is(b, t, "INSERT") || tok_is(b, t, "REPLACE") { scanned } else { .None }
+        return dml_statement(mut s, sql, header, mut out, tail)?
+    }
+    if tok_is(b, t, "CREATE") || tok_is(b, t, "DROP") || tok_is(b, t, "ALTER") {
+        ss_page_access(mut s)
+        change_schema(mut s, sql)?
+        return ss_state(s.pager)
+    }
+    let op = parse_control(sql)?
+    if op is .Schema { fail BsError.Corrupt }
+    if ss_reads_pages(op, b, t) { ss_page_access(mut s); end_read_rules(mut s) }
+    control(mut s, move op, header, mut out)?
+    ss_state(s.pager)
+}
+
+/// Take the rollback exclusive lock straight from idle for statements that are
+/// known to write, avoiding a shared-to-exclusive upgrade deadlock under
+/// concurrent autocommit writers with busy_timeout.
+fn control_needs_exclusive_start(op: Control) -> bool {
+    match op {
+        .Vacuum | .Reindex(_) => true,
+        .Begin(mode) => mode is .Immediate || mode is .Exclusive,
+        .Pragma(req) => req is .SetJournalMode(_) | .SetLockingMode(true) |
+            .SetUserVersion(_) | .SetApplicationId(_),
+        _ => false,
+    }
+}
+
+fn ss_needs_exclusive_start(sql: str, b: [u8], t: Token) -> bool {
+    if is_dml(b, t) || tok_is(b, t, "CREATE") || tok_is(b, t, "DROP") || tok_is(b, t, "ALTER") {
+        return true
+    }
+    if tok_is(b, t, "VACUUM") || tok_is(b, t, "REINDEX") ||
+        tok_is(b, t, "BEGIN") || tok_is(b, t, "PRAGMA") {
+        return match (try parse_control(sql)).ok() {
+            .Some(op) => control_needs_exclusive_start(op),
+            .None => false,
+        }
+    }
+    false
+}
+
+/// Stock rereads page 1 for these controls. Connection settings and the
+/// other transaction controls read no page.
+fn ss_reads_pages(op: Control, b: [u8], t: Token) -> bool {
+    match op {
+        .Pragma(request) => request is .PageCount | .FreelistCount | .SchemaVersion | .UserVersion |
+            .SetUserVersion | .ApplicationId | .SetApplicationId | .WalCheckpoint |
+            .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList |
+            .TableInfo(_) | .TableXInfo(_) | .IndexList(_) | .IndexInfo(_) | .IndexXInfo(_) |
+            .IntegrityCheck,
+        .Begin(mode) => mode is .Immediate || mode is .Exclusive,
+        .Vacuum => true,
+        .Reindex(_) => true,
+        _ => false,
+    }
+}
+
+/// The first SELECT consults the schema even when it has no FROM;
+/// subsequent table-free expressions need no implicit page transaction.
+fn finish_read_rules(mut s: Session, result: Outcome) {
+    if !s.rules.schema_used || !(result.plan is .NoTable) { end_read_rules(mut s) }
+    s.rules.schema_used = true
+}
+
+/// A read outside a transaction closes its implicit transaction too.
+fn end_read_rules(mut s: Session) {
+    if !in_transaction(s.pager) { s.rules.defer_all = false }
+}
+
+/// A pending WAL level becomes Apple's WAL default at the first page access.
+fn ss_page_access(mut s: Session) {
+    if s.settings.sync is .WalPending { s.settings.sync = .AppleWal }
+}
+
+// ---- scripts ------------------------------------------------------------------
+
+/// Lexing lookahead only: the session is read-only iff every statement
+/// before the first unparseable one is a read, a deferred/savepoint read
+/// transaction control, or a connection-local PRAGMA. A later invalid
+/// statement fails in order, never here.
+@derive(Copy, Eq)
+enum ScriptAccess { Empty, Read, Write }
+
+fn is_tx_control_start(b: [u8], t: Token) -> bool {
+    tok_is(b, t, "BEGIN") || tok_is(b, t, "COMMIT") || tok_is(b, t, "END") ||
+        tok_is(b, t, "ROLLBACK") || tok_is(b, t, "SAVEPOINT") || tok_is(b, t, "RELEASE")
+}
+
+fn script_access(sql: str) -> ScriptAccess {
+    let b: [u8] = sql
+    let seen = false
+    let at: u64 = 0
+    while at < b.len {
+        let t = lex_at(b, at)
+        if t.kind == TK_END { break }
+        if tok_punct(b, t, ';') { at = tok_after(t); continue }
+        seen = true
+        let .Some((end, _)) = (try next_sql(b, t.off)).ok() else { return .Read }
+        if !is_read(b, t) {
+            if tok_is(b, t, "PRAGMA") {
+                let .Some(op) = (try parse_pragma(sql[t.off..end])).ok() else { return .Read }
+                if op.writes() && !(op is .SetJournalMode) { return .Write }
+            } else if is_tx_control_start(b, t) {
+                let .Some(op) = (try parse_control(sql[t.off..end])).ok() else { return .Read }
+                if op is .Begin(mode) && (mode is .Immediate || mode is .Exclusive) { return .Write }
+            } else {
+                return .Write
+            }
+        }
+        at = end + 1
+    }
+    if seen { .Read } else { .Empty }
+}
+
+/// A real journal mode change needs the writer lease; an idempotent
+/// request stays a read.
+fn ss_mode_change(sql: str, mode: MainMode) -> bool {
+    let b: [u8] = sql
+    let at: u64 = 0
+    while at < b.len {
+        let t = lex_at(b, at)
+        if t.kind == TK_END { break }
+        if tok_punct(b, t, ';') { at = tok_after(t); continue }
+        let .Some((end, _)) = (try next_sql(b, t.off)).ok() else { return false }
+        if tok_is(b, t, "PRAGMA") {
+            if (try parse_pragma(sql[t.off..end])).ok() is .Some(.SetJournalMode(target)) && target != mode { return true }
+        }
+        at = end + 1
+    }
+    false
+}
+
+fn open_session(path: str, sql: str, scratch: str, access: ScriptAccess) -> Session needs { std.sys.Fs } fails { BsError } {
+    if path == ":memory:" { return writer_session(acquire_memory([], .Exclusive)?)? }
+    if access is .Write { return write_session(path, scratch)? }
+    let p = acquire(path, .Reader, "")?
+    if ss_mode_change(sql, journal_mode(header(p))) {
+        Pager.close(move p)
+        return write_session(path, scratch)?
+    }
+    read_session(move p)?
+}
+
+/// An earlier scratch failure takes precedence over a later SQL error of
+/// the same statement. Never retry an unsuccessful I/O operation.
+fn staged_outcome(result: Result<Outcome, BsError>, mut out: Output) -> Outcome needs { std.sys.Fs } fails { BsError } {
+    if result is .Err(e) && (e is .Io | .BrokenPipe) { fail e }
+    out.flush_ready()?
+    match result {
+        .Ok(done) => done,
+        .Err(e) => fail e,
+    }
+}
+
+fn run_statements(mut s: Session, sql: str, header: bool, mut out: Output) -> Outcome needs { std.sys.Fs } fails { BsError } {
+    let b: [u8] = sql
+    let res = ss_none()
+    let at: u64 = 0
+    while at < b.len {
+        let start = lex_at(b, at)
+        if start.kind == TK_END { break }
+        if tok_punct(b, start, ';') { at = tok_after(start); continue }
+        let extent = sql_extent(b, start.off)?
+        let end = extent.end
+        clear_pager_err(mut s.pager)
+        let result = try ss_execute(mut s, sql[start.off..end], header, mut out, .Some(insert_tail(extent, start.off)))
+        res = staged_outcome(result, mut out)?
+        at = end + 1
+    }
+    clear_pager_err(mut s.pager)
+    res
+}
+
+/// Run a script with a bounded in-memory result. Each autocommit publishes
+/// separately. An error discards the entire result and any uncommitted work.
+pub fn execute_script(path: str, sql: str, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { BsError } {
+    execute_script_in(path, sql, header, fd, "")?
+}
+
+/// Validate a script and open the session it needs: `.None` when it holds no statement,
+/// so an empty script never opens, creates or locks the database.
+fn open_script(path: str, sql: str, scratch: str) -> Option<Session> needs { std.sys.Fs } fails { BsError } {
+    if until_nul(sql).len() != sql.len() { fail BsError.Usage }
+    let access = script_access(sql)
+    if access is .Empty { return .None }
+    let s = open_session(path, sql, scratch, access)?
+    s.boundary = .Script
+    .Some(move s)
+}
+
+/// With a scratch directory, spill large results into an unlinked file.
+/// The descriptor belongs to the caller, even when publication fails.
+pub fn execute_script_in(path: str, sql: str, header: bool, fd: i32, scratch: str) -> Outcome needs { std.sys.Fs } fails { BsError } {
+    if fd < 0 { fail BsError.Usage }
+    let .Some(s) = open_script(path, sql, scratch)? else { return ss_none() }
+    defer close_session(move s)
+    let out = Output.staged(scratch)
+    defer out.release()
+    let res = run_statements(mut s, sql, header, mut out)?
+    abort_session(mut s)?
+    check_lease(s.pager)?
+    out.publish(fd)?
+    res
+}
+
+/// `execute_script_in` publishing to `std.sys.Stdio` instead of a descriptor. A result
+/// under FLUSH_AT never touches `scratch`: it goes from memory straight to stdout. A
+/// reader that hung up fails `BrokenPipe`.
+pub fn execute_script_stdio(path: str, sql: str, header: bool, scratch: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { BsError } {
+    let .Some(s) = open_script(path, sql, scratch)? else { return ss_none() }
+    defer close_session(move s)
+    let out = Output.staged(scratch)
+    defer out.release()
+    let res = run_statements(mut s, sql, header, mut out)?
+    abort_session(mut s)?
+    check_lease(s.pager)?
+    out.publish_stdio()?
+    res
+}

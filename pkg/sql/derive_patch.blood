@@ -1,0 +1,167 @@
+/// Compile-time `@derive(sql.Patch)` implementation using `std.meta.DerivePlan.Emit`.
+namespace sql;
+
+priv fn reject_nested_sql_field_patch(
+    s: std.meta.Schema,
+    field_name: str,
+    ty: std.meta.Ty,
+) fails { std.meta.Refused } {
+    if ty.id >= s.types.len() { return }
+    match s.types[ty.id] {
+        std.meta.TyNode.Named { def, args } => {
+            let path = def_canonical_path(s, def)
+            if path == "sql.FieldPatch" {
+                fail refuse(field_name, "sql.FieldPatch is not supported inside sql.Patch")
+            }
+            if path == "std.Option" {
+                if single_type_arg(s, def, args) is Option.Some { value: inner } {
+                    reject_nested_sql_field_patch(s, field_name, inner)?
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn unwrap_field_patch_ty(
+    s: std.meta.Schema,
+    field_name: str,
+    ty: std.meta.Ty,
+) -> (std.meta.Ty, bool) fails { std.meta.Refused } {
+    if ty.id >= s.types.len() {
+        fail refuse(field_name, "unknown field type in sql.Patch")
+    }
+    match s.types[ty.id] {
+        std.meta.TyNode.Named { def, args } => {
+            let path = def_canonical_path(s, def)
+            let is_sql = path == "sql.FieldPatch"
+            if path != "std.FieldPatch" && !is_sql {
+                fail refuse(field_name, "sql.Patch fields must have type std.FieldPatch<T> or sql.FieldPatch<T>")
+            }
+            let Option.Some { value: inner } = single_type_arg(s, def, args) else {
+                fail refuse(field_name, "sql.Patch fields must have type std.FieldPatch<T> or sql.FieldPatch<T>")
+            }
+            reject_nested_sql_field_patch(s, field_name, inner)?
+            check_sql_val_ty(s, field_name, inner, false, "sql.Patch")?
+            (inner, is_sql)
+        },
+        _ => fail refuse(field_name, "sql.Patch fields must have type std.FieldPatch<T> or sql.FieldPatch<T>"),
+    }
+}
+
+priv fn is_option_ty(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    if ty.id >= s.types.len() { return false }
+    match s.types[ty.id] {
+        std.meta.TyNode.Named { def, .. } => def_canonical_path(s, def) == "std.Option",
+        _ => false,
+    }
+}
+
+priv fn patch_field_attrs(f: std.meta.Field) -> (str, bool) fails { std.meta.Refused } {
+    for i: u64 in 0u64..f.attrs.len() {
+        let Option.Some { value: a } = f.attrs.get_view(i) else { continue }
+        if a.key != "column" && a.key != "not_null" {
+            fail refuse(f.name, "unknown @sql.Patch attribute key `".concat(a.key).concat("`"))
+        }
+    }
+    let (col, not_null) = try {
+        let has_col = std.meta.has_attr(f.attrs, "column")?
+        let c: str = if !has_col {
+            f.name.clone()
+        } else {
+            let v = std.meta.attr_str(f.attrs, "column", "")?
+            if v.len() == 0u64 {
+                fail refuse(f.name, "@sql.Patch(column: ...) must not be empty")
+            }
+            v
+        }
+        let nn: bool = std.meta.attr_bool(f.attrs, "not_null")?
+        (c, nn)
+    } catch {
+        std.meta.Refused { field, reason } => {
+            let owner = if field == "" { f.name.clone() } else { field }
+            fail std.meta.Refused { field: owner, reason }
+        }
+    }
+    if !is_valid_ident(col) {
+        fail refuse(f.name, "invalid sql.Patch column identifier `".concat(col).concat("`"))
+    }
+    (col, not_null)
+}
+
+priv fn build_patch_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        std.meta.DefShape.Struct { linear: true, .. } => {
+            fail refuse("", "sql.Patch cannot be derived for a linear struct")
+        },
+        _ => fail refuse("", "sql.Patch can only be derived for a non-linear struct"),
+    }
+    if std.meta.is_positional(fields.view_of()) {
+        fail refuse("", "sql.Patch requires a struct with named fields")
+    }
+    let apply_fn = std.meta.declared_use(s, "sql.apply_patch_field")?
+    let apply_not_null_fn = std.meta.declared_use(s, "sql.apply_patch_field_not_null")?
+    let apply_sql_fn = std.meta.declared_use(s, "sql.apply_sql_patch_field")?
+    let apply_sql_not_null_fn = std.meta.declared_use(s, "sql.apply_sql_patch_field_not_null")?
+    let b = std.meta.builder(s)
+    let patch_param = std.meta.param(mut b, 0u32)
+    let up_param = std.meta.param(mut b, 1u32)
+    let seen_cols: Vec<str> = Vec.new<str>()
+    let stmts: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(fields.len())
+    for i: u64 in 0u64..fields.len() {
+        let f = fields[i].clone()
+        if f.refined is Option.Some { .. } {
+            fail refuse(f.name, "refined fields are not supported by sql.Patch")
+        }
+        let (inner_ty, is_sql) = unwrap_field_patch_ty(s, f.name, f.ty)?
+        let (col_name, not_null) = patch_field_attrs(f)?
+        if not_null && is_option_ty(s, inner_ty) {
+            let kind_name = if is_sql { "sql.FieldPatch" } else { "std.FieldPatch" }
+            fail refuse(f.name, "@sql.Patch(not_null: true) is not supported on ".concat(kind_name).concat("<Option<T>> fields"))
+        }
+        for prev_idx: u64 in 0u64..seen_cols.len() {
+            if seen_cols[prev_idx] == col_name {
+                fail refuse(f.name, "duplicate sql.Patch column name `".concat(col_name).concat("`"))
+            }
+        }
+        seen_cols.push(col_name.clone())
+        let col_lit = std.meta.str_lit(mut b, col_name)
+        let field_val = std.meta.field_expr(mut b, patch_param, f.name)
+        let callee = if is_sql {
+            if not_null { apply_sql_not_null_fn } else { apply_sql_fn }
+        } else if not_null {
+            apply_not_null_fn
+        } else {
+            apply_fn
+        }
+        let call = std.meta.push_expr(
+            mut b,
+            std.meta.ExprNode.Call {
+                callee: callee,
+                type_args: [inner_ty],
+                has_member: false,
+                member: "",
+                args: [
+                    std.meta.inout_arg(up_param),
+                    std.meta.read_arg(col_lit),
+                    std.meta.read_arg(field_val),
+                ],
+            },
+        )
+        stmts.push(std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call }))
+    }
+    let body = std.meta.block_stmts(mut b, stmts)
+    std.meta.emit_one(b, "apply", std.meta.OverflowMode.Default, body)
+}
+
+/// Deriver entry point referenced by `@deriver(sql.derive_patch, ...)` on `sql.Patch`.
+@budget(max_steps: 500000)
+pub fn derive_patch(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_patch_impl(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

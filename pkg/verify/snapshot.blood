@@ -1,0 +1,146 @@
+/// `snapshot`: golden text for diagnostics, IR, JSON and CLI output.
+///
+/// A snapshot is the text a test expects, compared line by line with the text it got after one
+/// normalization — each run of `\r` before a `\n` is dropped, so a golden checked out with
+/// Windows line endings still matches. A mismatch is a `Diff`: the first line that differs and
+/// `pkg/diff`'s unified diff, `@@` hunks with three lines of context.
+///
+/// The core (`normalize`, `check`, `assert_inline`) is pure, so a `needs {}` test stays pure
+/// and its verdict stays cacheable. `check_file` and `assert_file` are one thin layer over
+/// `std.sys.Fs` for goldens kept on disk: they write a golden only when asked — `update: true`,
+/// or `BLOOD_UPDATE_SNAPSHOTS=1` for `assert_file` — and never during a plain `blood test`.
+namespace verify.snapshot
+
+/// The unchanged lines a hunk shows around each change, as `diff -u` does.
+priv const CONTEXT: u64 = 3u64;
+
+/// Where the expected and actual text part ways: the first line (1-based) that differs, each
+/// side's line count, and the unified diff a reader sees (`--- expected` / `+++ actual`).
+pub struct Diff {
+    line: u64,
+    expected_lines: u64,
+    actual_lines: u64,
+    text: str,
+}
+
+/// What a golden file decided: it matches, it differs and was left alone, there is none and none
+/// was written, or `update` wrote the actual text to it.
+pub enum Golden {
+    Matches,
+    Differs { diff: Diff },
+    Missing,
+    Written,
+}
+
+/// `text` with every run of `\r` that ends a line dropped (`"a\r\r\nb\r\n"` is `"a\nb\n"`), in one
+/// pass, so `normalize(normalize(t)) == normalize(t)`. A `\r` inside a line or at the very end
+/// with no `\n` after it is text, and stays.
+pub fn normalize(text: str) -> str {
+    let n: u64 = text.len
+    if std.text.find_byte_in(text, 0u64, n, 13u8) == n {
+        return text.clone()
+    }
+    let out: str = ""
+    let from: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == '\r' {
+            let j: u64 = i
+            while j < n && text.byte(j) == '\r' { j = j + 1u64 }
+            if j < n && text.byte(j) == '\n' {
+                out.push(text[from..i]);
+                from = j
+            }
+            i = j
+        } else {
+            i = i + 1u64
+        }
+    }
+    out.push(text[from..n])
+    out
+}
+
+/// `None` when `expected` and `actual` are the same text after `normalize`, else where and how
+/// they differ: lines are `\n`-terminated, exactly as `pkg/diff` counts and prints them.
+pub fn check(expected: str, actual: str) -> Option<Diff> {
+    differ(normalize(expected), normalize(actual))
+}
+
+/// Where two already normalized texts differ, or `None` when they are equal.
+priv fn differ(a: str, b: str) -> Option<Diff> {
+    if a == b {
+        return .None
+    }
+    let edits: Vec<diff.Edit> = diff.diff_lines(a, b)
+    let line: u64 = 1u64
+    for i in 0..edits.len() {
+        if !(edits[i].op is diff.EditOp.Equal) {
+            line = edits[i].a_start + 1u64
+            break ()
+        }
+    }
+    let text: str = try { diff.format_unified(a, b, "expected", "actual", CONTEXT).to_str()? } catch {
+        std.Malformed { .. } => "(the diff of two strings is not UTF-8)",
+    };
+    .Some(Diff { line, expected_lines: diff.line_count(a), actual_lines: diff.line_count(b), text })
+}
+
+/// The sentence a differing snapshot is reported with: its name, the first line that differs,
+/// both line counts, then the unified diff.
+pub fn report(name: str, d: Diff) -> str {
+    "snapshot ${name} differs at line ${d.line} (expected ${d.expected_lines} lines, got ${d.actual_lines}):\n${d.text}"
+}
+
+/// Checks an inline snapshot the way a test wants: on a mismatch it asserts a string comparison
+/// the runner prints, so the first differing line and the unified diff land in the test report.
+/// Pure: needs only the test's `Asserts`.
+pub fn assert_inline(name: str, expected: str, actual: str) needs { std.test.Asserts } {
+    if check(expected, actual) is .Some(d) {
+        assert report(name, d) == "snapshot ${name} matches"
+    }
+}
+
+/// Checks `actual` against the golden file at `path`. With `update` false the file is only read,
+/// never written; with `update` true a missing or differing golden is rewritten with the
+/// normalized actual text (creating its directory), and one that already matches is left alone.
+pub fn check_file(path: str, actual: str, update: bool) -> Golden needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: str = normalize(actual)
+    if std.sys.Fs.exists(path)? {
+        match differ(normalize(std.sys.Fs.read_text(path)?), text) {
+            .None => return Golden.Matches,
+            .Some(d) => if !update { return Golden.Differs { diff: d } },
+        }
+    } else if !update {
+        return Golden.Missing
+    }
+    write_golden(path, text)?
+    Golden.Written
+}
+
+/// Whether this run may rewrite golden files: `BLOOD_UPDATE_SNAPSHOTS=1`, and nothing else.
+pub fn updating() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("BLOOD_UPDATE_SNAPSHOTS") is std.Option.Some { value: "1" }
+}
+
+/// Checks a file snapshot the way a test wants: a missing or differing golden fails with the
+/// diff and how to accept it, and is rewritten only under `BLOOD_UPDATE_SNAPSHOTS=1`.
+pub fn assert_file(path: str, actual: str) needs { std.sys.Fs, std.sys.Env, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    match check_file(path, actual, updating())? {
+        Golden.Matches => (),
+        Golden.Written => (),
+        Golden.Missing => {
+            assert "snapshot ${path} has no golden file (BLOOD_UPDATE_SNAPSHOTS=1 writes it)" == "snapshot ${path} matches"
+        },
+        Golden.Differs { diff: d } => {
+            assert "${report(path, d)}(BLOOD_UPDATE_SNAPSHOTS=1 accepts the actual text)" == "snapshot ${path} matches"
+        },
+    }
+}
+
+/// Writes `text` to `path`, creating its directory first.
+priv fn write_golden(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(dir) && dir.len > 0u64 {
+        std.sys.Fs.make_dir_all(dir.to_owned())?
+    }
+    std.sys.write_text(path, text)?
+}
