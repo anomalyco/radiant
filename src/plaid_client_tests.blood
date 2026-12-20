@@ -1,0 +1,358 @@
+/// Tests for the typed Plaid HTTP client, live layer, stub layer, and error helpers.
+namespace radiant.blood
+
+test "plaid config resolves sandbox and production base urls" {
+    let sandbox: PlaidConfig = PlaidConfig.sandbox("client-a", "secret-a")
+    assert PlaidConfig.base_url(sandbox) == "https://sandbox.plaid.com"
+    assert sandbox.client_id == "client-a" && sandbox.secret == "secret-a"
+
+    let production: PlaidConfig = PlaidConfig.production("client-b", "secret-b")
+    assert PlaidConfig.base_url(production) == "https://production.plaid.com"
+
+    let development: PlaidConfig = PlaidConfig.new("development", "client-c", "secret-c")
+    assert PlaidConfig.base_url(development) == "https://development.plaid.com"
+}
+
+test "plaid error helpers classify pagination mutation, reauth, and retryable errors" {
+    let pagination: PlaidError = PlaidError {
+        error_type: "TRANSACTIONS_ERROR"
+        error_code: "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION"
+        error_message: "mutation during pagination"
+        http_status: 400u16
+    }
+    assert pagination.is_pagination_mutation()
+    assert !pagination.is_reauth()
+    assert pagination.is_retryable()
+
+    let login: PlaidError = PlaidError {
+        error_type: "ITEM_ERROR"
+        error_code: "ITEM_LOGIN_REQUIRED"
+        error_message: "login required"
+        http_status: 400u16
+    }
+    assert login.is_reauth()
+    assert !login.is_pagination_mutation()
+    assert !login.is_retryable()
+
+    let pending_exp: PlaidError = PlaidError {
+        error_type: "ITEM_ERROR"
+        error_code: "PENDING_EXPIRATION"
+        error_message: "expiring"
+        http_status: 400u16
+    }
+    assert pending_exp.is_reauth()
+
+    let rate: PlaidError = PlaidError {
+        error_type: "RATE_LIMIT_EXCEEDED"
+        error_code: "TRANSACTIONS_LIMIT"
+        error_message: "slow down"
+        http_status: 429u16
+    }
+    assert rate.is_retryable()
+
+    let server: PlaidError = PlaidError {
+        error_type: "API_ERROR"
+        error_code: "INTERNAL_SERVER_ERROR"
+        error_message: "boom"
+        http_status: 500u16
+    }
+    assert server.is_retryable()
+
+    let network: PlaidError = PlaidError {
+        error_type: "REQUEST"
+        error_code: "NETWORK_ERROR"
+        error_message: "socket closed"
+        http_status: 0u16
+    }
+    assert network.is_retryable()
+}
+
+test "decode_sync_response preserves exact raw json for added and modified transactions" {
+    let raw_tx1: str = r#"{"transaction_id":"tx-1","account_id":"acc-1","amount":12.5,"iso_currency_code":"USD","date":"2026-01-02","authorized_date":null,"name":"Coffee","merchant_name":"Cafe","pending":false,"pending_transaction_id":null,"payment_channel":"online","personal_finance_category":{"primary":"FOOD_AND_DRINK","detailed":"FOOD_AND_DRINK_COFFEE","confidence_level":"HIGH"},"counterparties":[{"name":"Cafe","type":"merchant"}],"location":{"city":"NY"}}"#
+    let raw_tx2: str = r#"{"transaction_id":"tx-2","account_id":"acc-1","amount":-5.0,"date":"2026-01-03","name":"Refund","pending":true,"pending_transaction_id":null}"#
+    let raw_tx3: str = r#"{"transaction_id":"tx-3","account_id":"acc-1","amount":40,"iso_currency_code":"USD","date":"2026-01-01","name":"Modified","merchant_name":null,"pending":false,"pending_transaction_id":null,"payment_channel":"in store"}"#
+    let raw_account: str = r#"{"account_id":"acc-1","name":"Checking","official_name":"Primary Checking","mask":"0000","type":"depository","subtype":"checking","balances":{"current":100.25,"available":90.0,"limit":null,"iso_currency_code":"USD"}}"#
+    let doc: str = "{\"added\":[${raw_tx1},${raw_tx2}],\"modified\":[${raw_tx3}],\"removed\":[{\"transaction_id\":\"tx-gone\"}],\"next_cursor\":\"cur-2\",\"has_more\":true,\"accounts\":[${raw_account}]}"
+
+    let resp: PlaidSyncResponse = decode_sync_response(doc)?
+    assert resp.added.len() == 2u64
+    assert resp.modified.len() == 1u64
+    assert resp.removed.len() == 1u64
+    assert resp.next_cursor == "cur-2"
+    assert resp.has_more
+
+    assert resp.added[0].transaction_id == "tx-1"
+    assert resp.added[0].amount == 12.5
+    assert resp.added[0].pending == false
+    assert resp.added[0].merchant_name == Option.Some("Cafe")
+    assert resp.added[0].raw_json == raw_tx1
+    let .Some(pfc) = resp.added[0].personal_finance_category.clone() else { assert false; return }
+    assert pfc.primary == "FOOD_AND_DRINK"
+    assert resp.added[0].counterparties.len() == 1u64
+    assert resp.added[0].counterparties[0].name == "Cafe"
+
+    assert resp.added[1].transaction_id == "tx-2"
+    assert resp.added[1].amount == -5.0
+    assert resp.added[1].pending
+    assert resp.added[1].iso_currency_code is Option.None
+    assert resp.added[1].counterparties.len() == 0u64
+    assert resp.added[1].raw_json == raw_tx2
+
+    assert resp.modified[0].transaction_id == "tx-3"
+    assert resp.modified[0].raw_json == raw_tx3
+    assert resp.removed[0].transaction_id == "tx-gone"
+
+    assert resp.accounts.len() == 1u64
+    assert resp.accounts[0].account_id == "acc-1"
+    assert resp.accounts[0].account_type == "depository"
+    assert resp.accounts[0].balances.current == Option.Some(100.25)
+    assert resp.accounts[0].balances.limit is Option.None
+}
+
+test "decode_sync_response defaults missing accounts and pagination cursor fields" {
+    let doc: str = r#"{"added":[],"modified":[],"removed":[],"next_cursor":"","has_more":false}"#
+    let resp: PlaidSyncResponse = decode_sync_response(doc)?
+    assert resp.added.len() == 0u64 && resp.modified.len() == 0u64 && resp.removed.len() == 0u64
+    assert resp.accounts.len() == 0u64
+    assert resp.next_cursor == "" && !resp.has_more
+}
+
+test "link token request builders produce new and update payloads" {
+    let fresh: PlaidLinkTokenRequest = PlaidLinkTokenRequest.new("ws-1")
+    assert fresh.user.client_user_id == "ws-1"
+    assert fresh.access_token == ""
+    assert fresh.products == ["transactions"]
+    let .Some(tx_opts) = fresh.transactions.clone() else { assert false; return }
+    assert tx_opts.days_requested == 730
+    assert fresh.webhook == ""
+
+    let updated: PlaidLinkTokenRequest = PlaidLinkTokenRequest.for_update("ws-1", "access-1")
+    assert updated.access_token == "access-1"
+    assert updated.products.len() == 0u64
+    assert updated.transactions is Option.None
+
+    let hooked: PlaidLinkTokenRequest = fresh.with_webhook("https://example.com/webhook")
+    assert hooked.webhook == "https://example.com/webhook"
+    assert hooked.access_token == ""
+}
+
+test "live plaid client calls every endpoint and decodes responses over http.Client" {
+    let raw_tx: str = r#"{"transaction_id":"tx-1","account_id":"acc-1","amount":10.0,"date":"2026-01-02","name":"Coffee","pending":false}"#
+    let sync_body: str = "{\"added\":[${raw_tx}],\"modified\":[],\"removed\":[],\"next_cursor\":\"cur-1\",\"has_more\":false}"
+    let assets_body: str = r#"{"accounts":[{"account_id":"acc-1","name":"Checking","official_name":null,"mask":"0000","type":"depository","subtype":"checking","balances":{"current":10.0,"available":10.0,"limit":null,"iso_currency_code":"USD"}}],"item":{"item_id":"item-1","institution_id":"ins_1","consent_expiration_time":null,"error":null}}"#
+    let jwk_body: str = r#"{"key":{"kty":"EC","crv":"P-256","x":"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA","y":"eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXg","alg":"ES256","kid":"kid-1","expired_at":null}}"#
+
+    provide { http.ClientStub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/link/token/create", 200u16, r#"{"link_token":"link-1","expiration":"2027-01-01T00:00:00Z","request_id":"req-1"}"#)
+        http.ClientStubCtrl.on_post("/item/public_token/exchange", 200u16, r#"{"access_token":"access-1","item_id":"item-1","request_id":"req-2"}"#)
+        http.ClientStubCtrl.on_post("/accounts/get", 200u16, assets_body)
+        http.ClientStubCtrl.on_post("/institutions/get_by_id", 200u16, r#"{"institution":{"institution_id":"ins_1","name":"First Bank"},"request_id":"req-4"}"#)
+        http.ClientStubCtrl.on_post("/transactions/sync", 200u16, sync_body)
+        http.ClientStubCtrl.on_post("/transactions/refresh", 200u16, r#"{"request_id":"req-6"}"#)
+        http.ClientStubCtrl.on_post("/item/remove", 200u16, r#"{"request_id":"req-7"}"#)
+        http.ClientStubCtrl.on_post("/webhook_verification_key/get", 200u16, jwk_body)
+
+        provide { PlaidClientLive(PlaidConfig.sandbox("client-1", "secret-1")) } {
+            let link: PlaidLinkTokenResponse = PlaidClient.link_token_create(PlaidLinkTokenRequest.new("ws-1"))?
+            assert link.link_token == "link-1" && link.expiration == "2027-01-01T00:00:00Z"
+
+            let exchange: PlaidExchangeResponse = PlaidClient.item_public_token_exchange("public-1")?
+            assert exchange.access_token == "access-1" && exchange.item_id == "item-1"
+
+            let accounts: PlaidAccountsResponse = PlaidClient.accounts_get("access-1")?
+            assert accounts.accounts.len() == 1u64
+            assert accounts.accounts[0].account_id == "acc-1"
+            assert accounts.item.item_id == "item-1"
+            assert accounts.item.institution_id == Option.Some("ins_1")
+            assert accounts.item.consent_expiration_time is Option.None
+
+            let institution: PlaidInstitutionResponse = PlaidClient.institutions_get_by_id("ins_1")?
+            assert institution.institution_id == "ins_1" && institution.name == "First Bank"
+
+            let sync: PlaidSyncResponse = PlaidClient.transactions_sync("access-1", "cur-0", 500)?
+            assert sync.added.len() == 1u64
+            assert sync.added[0].transaction_id == "tx-1"
+            assert sync.added[0].raw_json == raw_tx
+            assert sync.next_cursor == "cur-1" && !sync.has_more
+
+            PlaidClient.transactions_refresh("access-1")?
+            PlaidClient.item_remove("access-1")?
+
+            let jwk: PlaidJwk = PlaidClient.webhook_verification_key_get("kid-1")?
+            assert jwk.kty == "EC" && jwk.crv == "P-256"
+            assert jwk.kid == Option.Some("kid-1")
+            assert jwk.expired_at is Option.None
+
+            assert http.ClientStubCtrl.request_count() == 8u64
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "live plaid client maps plaid api errors and network errors" {
+    provide { http.ClientStub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/item/public_token/exchange", 400u16, r#"{"error_type":"ITEM_ERROR","error_code":"ITEM_LOGIN_REQUIRED","error_message":"the login details of this item have changed","display_message":null}"#)
+        http.ClientStubCtrl.on_post("/accounts/get", 429u16, r#"{"error_type":"RATE_LIMIT_EXCEEDED","error_code":"TRANSACTIONS_LIMIT","error_message":"slow down"}"#)
+
+        provide { PlaidClientLive(PlaidConfig.production("client-1", "secret-1")) } {
+            let exchange_err: Option<PlaidError> = try {
+                let _ = PlaidClient.item_public_token_exchange("public-1")?
+                Option.None
+            } catch {
+                err => Option.Some(err)
+            }
+            let .Some(e1) = exchange_err else { assert false; return }
+            assert e1.error_type == "ITEM_ERROR"
+            assert e1.error_code == "ITEM_LOGIN_REQUIRED"
+            assert e1.error_message == "the login details of this item have changed"
+            assert e1.http_status == 400u16
+            assert e1.is_reauth()
+            assert !e1.is_retryable()
+
+            let accounts_err: Option<PlaidError> = try {
+                let _ = PlaidClient.accounts_get("access-1")?
+                Option.None
+            } catch {
+                err => Option.Some(err)
+            }
+            let .Some(e2) = accounts_err else { assert false; return }
+            assert e2.error_code == "TRANSACTIONS_LIMIT"
+            assert e2.http_status == 429u16
+            assert e2.is_retryable()
+
+            // Unmatched route: transport error from http.Client becomes NETWORK_ERROR.
+            let network_err: Option<PlaidError> = try {
+                let _ = PlaidClient.item_remove("access-1")?
+                Option.None
+            } catch {
+                err => Option.Some(err)
+            }
+            let .Some(e3) = network_err else { assert false; return }
+            assert e3.error_code == "NETWORK_ERROR"
+            assert e3.error_type == "REQUEST"
+            assert e3.http_status == 0u16
+            assert e3.is_retryable()
+        }
+    }
+}
+
+test "plaid client stub serves configured responses and records calls" {
+    provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+        PlaidClientStubCtrl.set_link_token(PlaidLinkTokenResponse { link_token: "stub-link", expiration: "2027-01-01T00:00:00Z" })
+        PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse { access_token: "stub-access", item_id: "stub-item" })
+        PlaidClientStubCtrl.set_accounts(PlaidAccountsResponse {
+            accounts: []
+            item: PlaidItemSummary {
+                item_id: "stub-item"
+                institution_id: Option.Some("ins_1")
+                consent_expiration_time: Option.Some("2027-01-01T00:00:00Z")
+                error: Option.None
+            }
+        })
+        PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse { institution_id: "ins_1", name: "Stub Bank" })
+        PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse {
+            added: []
+            modified: []
+            removed: []
+            next_cursor: "stub-cur"
+            has_more: false
+            accounts: []
+        })
+        PlaidClientStubCtrl.set_webhook_key(PlaidJwk {
+            kty: "EC"
+            crv: "P-256"
+            x: "eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA"
+            y: "eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXg"
+            alg: Option.Some("ES256")
+            kid: Option.Some("kid-1")
+            expired_at: Option.None
+        })
+
+        let req: PlaidLinkTokenRequest = PlaidLinkTokenRequest.new("ws-1").with_webhook("https://example.com/hook")
+        let link: PlaidLinkTokenResponse = PlaidClient.link_token_create(req)?
+        assert link.link_token == "stub-link"
+        let exchange: PlaidExchangeResponse = PlaidClient.item_public_token_exchange("public-1")?
+        assert exchange.access_token == "stub-access" && exchange.item_id == "stub-item"
+        let accounts: PlaidAccountsResponse = PlaidClient.accounts_get("access-1")?
+        assert accounts.item.institution_id == Option.Some("ins_1")
+        let inst: PlaidInstitutionResponse = PlaidClient.institutions_get_by_id("ins_1")?
+        assert inst.name == "Stub Bank"
+        let sync: PlaidSyncResponse = PlaidClient.transactions_sync("access-1", "", 250)?
+        assert sync.next_cursor == "stub-cur"
+        PlaidClient.transactions_refresh("access-1")?
+        PlaidClient.item_remove("access-1")?
+        let jwk: PlaidJwk = PlaidClient.webhook_verification_key_get("kid-1")?
+        assert jwk.kid == Option.Some("kid-1")
+
+        let link_reqs: Vec<PlaidLinkTokenRequest> = PlaidClientStubCtrl.link_token_requests()
+        assert link_reqs.len() == 1u64
+        assert link_reqs[0].user.client_user_id == "ws-1"
+        assert link_reqs[0].webhook == "https://example.com/hook"
+        assert PlaidClientStubCtrl.exchange_public_tokens() == ["public-1"]
+        assert PlaidClientStubCtrl.accounts_get_tokens() == ["access-1"]
+        assert PlaidClientStubCtrl.institution_ids() == ["ins_1"]
+        let calls: Vec<PlaidSyncCall> = PlaidClientStubCtrl.sync_calls()
+        assert calls.len() == 1u64
+        assert calls[0].access_token == "access-1" && calls[0].cursor == "" && calls[0].count == 250u64
+        assert PlaidClientStubCtrl.refresh_tokens() == ["access-1"]
+        assert PlaidClientStubCtrl.remove_tokens() == ["access-1"]
+        assert PlaidClientStubCtrl.webhook_key_ids() == ["kid-1"]
+    }
+}
+
+test "plaid client stub returns pages in order and configured errors" {
+    provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+        PlaidClientStubCtrl.set_transactions_sync_pages([
+            PlaidSyncResponse { added: [], modified: [], removed: [], next_cursor: "cur-1", has_more: true, accounts: [] },
+            PlaidSyncResponse { added: [], modified: [], removed: [], next_cursor: "cur-2", has_more: false, accounts: [] },
+        ])
+        let p1: PlaidSyncResponse = PlaidClient.transactions_sync("access-1", "", 500)?
+        assert p1.next_cursor == "cur-1" && p1.has_more
+        let p2: PlaidSyncResponse = PlaidClient.transactions_sync("access-1", "cur-1", 500)?
+        assert p2.next_cursor == "cur-2" && !p2.has_more
+        let exhausted: Option<PlaidError> = try {
+            let _ = PlaidClient.transactions_sync("access-1", "cur-2", 500)?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        }
+        let .Some(ex) = exhausted else { assert false; return }
+        assert ex.error_code == "NOT_CONFIGURED"
+
+        let reauth: PlaidError = PlaidError {
+            error_type: "ITEM_ERROR"
+            error_code: "ITEM_LOGIN_REQUIRED"
+            error_message: "login required"
+            http_status: 400u16
+        }
+        PlaidClientStubCtrl.set_transactions_refresh_error(reauth)
+        let refresh_err: Option<PlaidError> = try {
+            PlaidClient.transactions_refresh("access-1")?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        }
+        let .Some(re) = refresh_err else { assert false; return }
+        assert re.is_reauth()
+
+        PlaidClientStubCtrl.clear_transactions_refresh_error()
+        PlaidClient.transactions_refresh("access-1")?
+    }
+}
+
+test "plaid client stub config initial responses work without ctrl calls" {
+    let jwk: PlaidJwk = PlaidJwk {
+        kty: "EC"
+        crv: "P-256"
+        x: "eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eA"
+        y: "eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXg"
+        alg: Option.Some("ES256")
+        kid: Option.Some("kid-cfg")
+        expired_at: Option.None
+    }
+    let cfg: PlaidStubConfig = PlaidStubConfig { jwk_response: Option.Some(jwk) }
+    provide { PlaidClientStub(move cfg) } {
+        let got: PlaidJwk = PlaidClient.webhook_verification_key_get("kid-cfg")?
+        assert got.kid == Option.Some("kid-cfg")
+    }
+}

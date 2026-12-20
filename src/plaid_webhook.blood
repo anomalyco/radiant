@@ -1,0 +1,227 @@
+/// ES256 Plaid webhook JWT verification (Plaid-Verification header + raw request body).
+namespace radiant.blood
+
+@derive(std.Json)
+priv struct PlaidWebhookJwtHeader {
+    alg: Option<str> = Option.None,
+    kid: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct PlaidWebhookJwtPayload {
+    iat: Option<i64> = Option.None,
+    request_body_sha256: Option<str> = Option.None,
+}
+
+priv fn plaid_webhook_b64url(segment: str) -> Option<Vec<u8>> {
+    try {
+        Option.Some(std.enc.base64_decode_vec(std.bytes.of_str(segment), .UrlNoPad)?)
+    } catch {
+        err => {
+            let _ = err
+            Option.None
+        }
+    }
+}
+
+priv fn plaid_webhook_b64url_text(segment: str) -> Option<str> {
+    match plaid_webhook_b64url(segment) {
+        .Some(bytes) => Option.Some(std.bytes.to_str(bytes) ?? ""),
+        .None => Option.None,
+    }
+}
+
+priv fn plaid_webhook_decode_header(text: str) -> Option<PlaidWebhookJwtHeader> {
+    try {
+        Option.Some(std.json.decode<PlaidWebhookJwtHeader>(text)?)
+    } catch {
+        err => {
+            let _ = err
+            Option.None
+        }
+    }
+}
+
+priv fn plaid_webhook_decode_payload(text: str) -> Option<PlaidWebhookJwtPayload> {
+    try {
+        Option.Some(std.json.decode<PlaidWebhookJwtPayload>(text)?)
+    } catch {
+        err => {
+            let _ = err
+            Option.None
+        }
+    }
+}
+
+priv fn plaid_webhook_der_int(value: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    while at < value.len() - 1u64 && value[at] == 0u8 {
+        at += 1u64
+    }
+    let trimmed: [u8] = value[at..]
+    let needs_sign_byte: bool = (trimmed[0] & 0x80u8) != 0u8
+    let body_len: u64 = trimmed.len() + if needs_sign_byte { 1u64 } else { 0u64 }
+    let out: Vec<u8> = []
+    out.push(0x02u8)
+    out.push(body_len.to_u8())
+    if needs_sign_byte {
+        out.push(0u8)
+    }
+    out.push_bytes(trimmed)
+    out
+}
+
+priv fn plaid_webhook_now_secs() -> i64 needs { std.sys.Clock } {
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    if wall_ns != 0 {
+        return wall_ns / 1_000_000_000
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    if now_ns >= 1_000_000_000_000u64 {
+        (now_ns / 1_000_000_000u64).to_i64()
+    } else {
+        now_ns.to_i64()
+    }
+}
+
+priv fn plaid_webhook_raw_sig_to_der(raw: Vec<u8>) -> Vec<u8> {
+    let bytes: [u8] = raw.view_of()
+    let r_der: Vec<u8> = plaid_webhook_der_int(bytes[0..32])
+    let s_der: Vec<u8> = plaid_webhook_der_int(bytes[32..64])
+    let out: Vec<u8> = []
+    out.push(0x30u8)
+    out.push((r_der.len() + s_der.len()).to_u8())
+    out.push_bytes(r_der.view_of())
+    out.push_bytes(s_der.view_of())
+    out
+}
+
+/// Verify a Plaid webhook JWT against `raw_body` and the current wall clock.
+///
+/// Checks ES256 alg/kid, JWK expiry, P-256 ECDSA signature over `header.payload`, `iat` within
+/// 300 seconds, and constant-time equality with `sha256_hex(raw_body)`.
+pub fn verify_plaid_webhook(
+    jwt_header: str,
+    raw_body: str,
+) -> () needs { PlaidClient, std.sys.Clock } fails { AppError } {
+    let parts: Vec<str> = std.text.split(jwt_header, ".")
+    if parts.len() != 3u64 || parts[0].len() == 0u64 || parts[1].len() == 0u64 || parts[2].len() == 0u64 {
+        fail AppError.Unauthorized
+    }
+
+    let header_text: str = match plaid_webhook_b64url_text(parts[0]) {
+        .Some(value) => value,
+        .None => fail AppError.Unauthorized,
+    }
+    let header: PlaidWebhookJwtHeader = match plaid_webhook_decode_header(header_text) {
+        .Some(value) => value,
+        .None => fail AppError.Unauthorized,
+    }
+    let alg: str = match header.alg {
+        .Some(value) => value,
+        .None => fail AppError.Unauthorized,
+    }
+    if alg != "ES256" {
+        fail AppError.Unauthorized
+    }
+    let kid: str = match header.kid {
+        .Some(value) => value,
+        .None => fail AppError.Unauthorized,
+    }
+    if kid.len() == 0u64 {
+        fail AppError.Unauthorized
+    }
+
+    let jwk: PlaidJwk = try {
+        PlaidClient.webhook_verification_key_get(kid.clone())?
+    } catch {
+        err => {
+            let _ = err
+            fail AppError.Unauthorized
+        }
+    }
+
+    let now_secs: i64 = plaid_webhook_now_secs()
+    match jwk.expired_at {
+        .Some(expired_at) => {
+            if expired_at <= now_secs {
+                fail AppError.Unauthorized
+            }
+        }
+        .None => (),
+    }
+
+    if jwk.kty != "EC" || jwk.crv != "P-256" {
+        fail AppError.Unauthorized
+    }
+    let x_bytes: Vec<u8> = match plaid_webhook_b64url(jwk.x) {
+        .Some(value) => value,
+        .None => fail AppError.Unauthorized,
+    }
+    let y_bytes: Vec<u8> = match plaid_webhook_b64url(jwk.y) {
+        .Some(value) => value,
+        .None => fail AppError.Unauthorized,
+    }
+    if x_bytes.len() != 32u64 || y_bytes.len() != 32u64 {
+        fail AppError.Unauthorized
+    }
+    let point: [u8; 65] = [0; 65]
+    point[0] = 0x04u8
+    for i in 0..32u64 {
+        point[1u64 + i] = x_bytes[i]
+        point[33u64 + i] = y_bytes[i]
+    }
+
+    let raw_sig: Vec<u8> = match plaid_webhook_b64url(parts[2]) {
+        .Some(value) => value,
+        .None => fail AppError.Unauthorized,
+    }
+    if raw_sig.len() != 64u64 {
+        fail AppError.Unauthorized
+    }
+    let der_sig: Vec<u8> = plaid_webhook_raw_sig_to_der(raw_sig)
+
+    let signing_input: str = "${parts[0]}.${parts[1]}"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(signing_input))
+    let signature_valid: bool = try {
+        tls.ecdsa_verify(tls.Curve.P256, point, digest, der_sig)?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        }
+    }
+    if !signature_valid {
+        fail AppError.Unauthorized
+    }
+
+    let payload_text: str = match plaid_webhook_b64url_text(parts[1]) {
+        .Some(value) => value,
+        .None => fail AppError.Unauthorized,
+    }
+    let payload: PlaidWebhookJwtPayload = match plaid_webhook_decode_payload(payload_text) {
+        .Some(value) => value,
+        .None => fail AppError.Unauthorized,
+    }
+    let issued_at: i64 = match payload.iat {
+        .Some(value) => value,
+        .None => fail AppError.Unauthorized,
+    }
+    if issued_at > now_secs + 300 || issued_at < now_secs - 300 {
+        fail AppError.Unauthorized
+    }
+
+    let claimed_hash: str = match payload.request_body_sha256 {
+        .Some(value) => value,
+        .None => fail AppError.Unauthorized,
+    }
+    let computed_hash: str = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(raw_body)))
+    let claimed_lower: str = std.text.lower(claimed_hash)
+    let claimed_bytes: Vec<u8> = std.bytes.of_str(claimed_lower)
+    let computed_bytes: Vec<u8> = std.bytes.of_str(computed_hash)
+    if !std.crypto.ct_eq(claimed_bytes.view_of(), computed_bytes.view_of()) {
+        fail AppError.Unauthorized
+    }
+    ()
+}
