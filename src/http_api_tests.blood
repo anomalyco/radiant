@@ -161,6 +161,24 @@ test "workspace creation by session cookie and read-only API token auth" {
                             api_request(http.Method.Get, "/api/v1/workspaces", api_auth(api_tok.clone()), ""),
                         )
                         assert listed.status == 200u16
+                        let second_ws: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces", api_cookie(session.clone()), r#"{"name":"Other Finance","currency":"USD"}"#),
+                        )
+                        assert second_ws.status == 201u16
+                        let restricted: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces", api_auth(api_tok.clone()), ""),
+                        )
+                        assert restricted.status == 200u16
+                        let restricted_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(restricted.body)?
+                        assert restricted_val.len() == 1u64
+                        assert restricted_val[0u64].get("id")?.as_str() == Option.Some(ws_id.clone())
+                        let create_denied: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces", api_auth(api_tok.clone()), r#"{"name":"Nope","currency":"USD"}"#),
+                        )
+                        assert create_denied.status == 403u16
                         let members: http.Response = dispatch(
                             cfg,
                             api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/members", api_auth(api_tok.clone()), ""),
@@ -274,6 +292,7 @@ test "connection handoff, start, finish, reads, manual sync, update and disconne
                         let accounts_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(accounts.body)?
                         assert accounts_val.len() == 1u64
                         assert accounts_val[0u64].get("name")?.as_str() == Option.Some("Checking")
+                        assert accounts_val[0u64].get("institution_name")?.as_str() == Option.Some("Dev Bank")
                         let acc_id: str = accounts_val[0u64].get("id")?.as_str() ?? ""
 
                         let txs: http.Response = dispatch(
@@ -521,4 +540,177 @@ test "ServerConfig rejects invalid ENCRYPTION_KEY and key version at startup" {
         }
     } catch { e => AppError.code(e) }
     assert bad_version == "config_error"
+}
+
+test "connection sync preserves AppError HTTP status on REST and MCP" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Status WS", "status-ws", Currency.parse("USD")?)?
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "mcp", .Admin, Option<str>.None)?
+
+                        let missing_rest: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/missing/sync", cookie.clone(), r#"{"refresh":false}"#),
+                        )
+                        assert missing_rest.status == 404u16
+
+                        let missing_mcp: http.Response = dispatch(
+                            cfg,
+                            api_request(
+                                http.Method.Post, "/mcp", api_auth(tok.token),
+                                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"connection_sync","arguments":{"connection_id":"missing"}}}"#,
+                            ),
+                        )
+                        assert missing_mcp.status == 200u16
+                        let mcp_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(missing_mcp.body))
+                        let mcp_text: str = mcp_root.field("result")?.field("content")?.index(0u64)?.field("text")?.as_str()?
+                        assert mcp_text.contains("not found: connection")
+
+                        let conn_id: str = v2_save_new_connection(
+                            ws.id.raw, owner.id.raw, .Plaid, "item-err", "ins_err", "Err Bank",
+                            ProviderSecret.Plaid { access_token: "access-err".clone() }, "{}", cfg.crypto,
+                        )?
+                        PlaidClientStubCtrl.set_accounts_error(PlaidError {
+                            error_type: "API_ERROR".clone()
+                            error_code: "INTERNAL_SERVER_ERROR".clone()
+                            error_message: "provider boom".clone()
+                            http_status: 500u16
+                        })
+                        let upstream_rest: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/${conn_id}/sync", cookie, r#"{"refresh":false}"#),
+                        )
+                        assert upstream_rest.status == 502u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "update connect finish reuses connection and direct connection_id reauthorizes" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Update WS", "update-ws", Currency.parse("USD")?)?
+                        let accounts_body: PlaidAccountsResponse = api_accounts_body([api_account("acc-upd", "Checking", "1111", "depository", 10.0)], "item-upd")
+                        PlaidClientStubCtrl.set_accounts(accounts_body.clone())
+                        PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse { institution_id: "ins_upd", name: "Upd Bank" })
+                        PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse { added: [], modified: [], removed: [], next_cursor: "cur-upd-1", has_more: false })
+                        PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse { access_token: "access-upd-1".clone(), item_id: "item-upd".clone() })
+                        let finished: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/finish", cookie.clone(), r#"{"provider":"plaid","public_token":"public-upd-1"}"#),
+                        )
+                        assert finished.status == 200u16
+                        let f_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(finished.body))
+                        let conn_id: str = f_root.opt_str("connection_id")? ?? ""
+                        assert conn_id.starts_with("conn_")
+
+                        let handoff: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/handoff", cookie.clone(), "{\"provider\":\"plaid\",\"mode\":\"update\",\"connection_id\":\"${conn_id}\"}"),
+                        )
+                        assert handoff.status == 200u16
+                        let h_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(handoff.body))
+                        let update_token: str = h_root.opt_str("token")? ?? ""
+                        assert update_token.starts_with("rdc2_")
+                        PlaidClientStubCtrl.clear_calls()
+                        PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse { access_token: "access-upd-2".clone(), item_id: "item-upd".clone() })
+                        PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse { added: [], modified: [], removed: [], next_cursor: "cur-upd-2", has_more: false })
+                        let updated: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/finish", cookie.clone(), "{\"provider\":\"plaid\",\"connect_token\":\"${update_token}\",\"public_token\":\"public-upd-2\"}"),
+                        )
+                        assert updated.status == 200u16
+                        let u_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(updated.body))
+                        assert u_root.opt_str("connection_id")? == Option.Some(conn_id.clone())
+                        let updated_conns: Vec<V2Connection> = v2_list_connections(ws.id.raw)?
+                        assert updated_conns.len() == 1u64
+                        assert updated_conns[0u64].id == conn_id
+                        match updated_conns[0u64].status.clone() {
+                            ConnectionStatus.Healthy { .. } => ()
+                            _ => assert false
+                        }
+                        assert PlaidClientStubCtrl.accounts_get_tokens().contains("access-upd-2")
+
+                        PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse { access_token: "access-upd-3".clone(), item_id: "item-upd".clone() })
+                        let reauthed: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/finish", cookie, "{\"provider\":\"plaid\",\"connection_id\":\"${conn_id}\",\"public_token\":\"public-upd-3\"}"),
+                        )
+                        assert reauthed.status == 200u16
+                        let r_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(reauthed.body))
+                        assert r_root.opt_str("connection_id")? == Option.Some(conn_id.clone())
+                        let reauth_conns: Vec<V2Connection> = v2_list_connections(ws.id.raw)?
+                        assert reauth_conns.len() == 1u64
+                        assert PlaidClientStubCtrl.accounts_get_tokens().contains("access-upd-3")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "disconnect revokes provider before marking database disconnected" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Disc WS", "disc-ws", Currency.parse("USD")?)?
+                        let conn_id: str = v2_save_new_connection(
+                            ws.id.raw, owner.id.raw, .Plaid, "item-disc", "ins_disc", "Disc Bank",
+                            ProviderSecret.Plaid { access_token: "access-disc".clone() }, "{}", cfg.crypto,
+                        )?
+                        PlaidClientStubCtrl.set_item_remove_error(PlaidError {
+                            error_type: "API_ERROR".clone()
+                            error_code: "INTERNAL_SERVER_ERROR".clone()
+                            error_message: "remove failed".clone()
+                            http_status: 500u16
+                        })
+                        let failed: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "/api/v1/workspaces/${ws.id.raw}/connections/${conn_id}", cookie.clone(), ""),
+                        )
+                        assert failed.status == 502u16
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE workspace_id = ? AND id = ? AND disconnected_at IS NULL", [sql.text(ws.id.raw.clone()), sql.text(conn_id.clone())])? == 1i64
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM provider_credential WHERE workspace_id = ? AND provider = 'plaid' AND external_item_id = 'item-disc' AND revoked_at IS NULL", [sql.text(ws.id.raw.clone())])? == 1i64
+                        let still_listed: Vec<V2Connection> = v2_list_connections(ws.id.raw.clone())?
+                        assert still_listed.len() == 1u64
+
+                        PlaidClientStubCtrl.clear_item_remove_error()
+                        let ok: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "/api/v1/workspaces/${ws.id.raw}/connections/${conn_id}", cookie, ""),
+                        )
+                        assert ok.status == 200u16
+                        assert PlaidClientStubCtrl.remove_tokens().contains("access-disc")
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE workspace_id = ? AND id = ? AND disconnected_at IS NOT NULL", [sql.text(ws.id.raw.clone()), sql.text(conn_id)])? == 1i64
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM provider_credential WHERE workspace_id = ? AND provider = 'plaid' AND external_item_id = 'item-disc' AND revoked_at IS NOT NULL", [sql.text(ws.id.raw)])? == 1i64
+                    }
+                }
+            }
+        }
+    }
 }

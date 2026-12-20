@@ -81,7 +81,7 @@ pub struct V2SyncRunSummary {
     pub cursor: SyncCursor,
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct V2ConnectHandoff {
     pub token: str,
     pub url: str,
@@ -138,6 +138,24 @@ priv struct SyncExternalTxRow {
 @derive(sql.Row)
 priv struct SyncRawItemCursorRow {
     sync_cursor_json: Option<str>,
+    institution_name: str,
+}
+
+@derive(sql.Row)
+priv struct SyncSaveCredRow {
+    revoked_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct SyncSaveItemRow {
+    id: str,
+    disconnected_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct SyncUpdateConnRow {
+    provider: str,
+    external_item_id: str,
 }
 
 @derive(sql.Row)
@@ -190,12 +208,15 @@ priv enum SyncLeaseTxOutcome {
     Internal { message: str }
 }
 
-priv enum SyncDisconnectOutcome {
-    Secret { secret: ProviderSecret }
-    NotFound { resource: str }
-    Crypto { message: str }
-    Internal { message: str }
+priv enum SyncSaveOutcome {
+    Saved { conn_id: str }
+    Conflict
 }
+
+priv enum SyncMarkDisconnectedOutcome {
+    Marked
+    NotFound { resource: str }
+  }
 
 priv fn sync_map_sql(err: sql.SqlError) -> AppError {
     match err {
@@ -278,12 +299,14 @@ priv fn sync_push_opt_i64(mut s: str, v: Option<i64>) {
     }
 }
 
-priv fn sync_account_id(external_account_id: str) -> str {
-    "acc_${sha256_hex("v2:account:${external_account_id}")}"
+priv fn sync_account_id(provider: ProviderKind, external_account_id: str) -> str {
+    let p: str = provider.as_str()
+    "acc_${sha256_hex("v2:account:${p}:${external_account_id}")}"
 }
 
-priv fn sync_tx_id(external_tx_id: str) -> str {
-    "tx_${sha256_hex("v2:tx:${external_tx_id}")}"
+priv fn sync_tx_id(provider: ProviderKind, external_tx_id: str) -> str {
+    let p: str = provider.as_str()
+    "tx_${sha256_hex("v2:tx:${p}:${external_tx_id}")}"
 }
 
 priv fn sync_snapshot_id(
@@ -347,6 +370,7 @@ priv fn sync_new_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } 
 // ---------------------------------------------------------------------------
 
 pub fn plan_sync(
+    provider: ProviderKind,
     existing_accounts: Vec<ExistingAccount>,
     existing_pending: Vec<PendingRef>,
     batch: SyncBatch,
@@ -361,7 +385,7 @@ pub fn plan_sync(
         let is_new: bool = found_idx is Option.None
         let account_id: str = match found_idx.clone() {
             Option.Some(j) => work[j].id.clone(),
-            Option.None => sync_account_id(acc.external_account_id.clone()),
+            Option.None => sync_account_id(provider, acc.external_account_id.clone()),
         }
         let emit_snapshot: bool = match found_idx.clone() {
             Option.Some(j) => {
@@ -427,11 +451,12 @@ pub fn plan_sync(
         let account_opt: Option<str> = sync_find_existing_account_id(work, tx_item.external_account_id.clone())
         match account_opt {
             Option.Some(account_id) => {
-                let tx_id: str = sync_tx_id(tx_item.external_tx_id.clone())
+                let tx_id: str = sync_tx_id(provider, tx_item.external_tx_id.clone())
                 match tx_item.status.clone() {
                     TxStatus.Posted { replaces_pending_ext_id } => match replaces_pending_ext_id {
                         Option.Some(pending_ext_id) => {
                             if pending_ext_id.len() > 0u64 {
+                                let mut matched_existing: bool = false
                                 for k in 0u64..existing_pending.len() {
                                     if existing_pending[k].external_tx_id == pending_ext_id {
                                         let by_tx_id: str = tx_id.clone()
@@ -440,7 +465,27 @@ pub fn plan_sync(
                                             by_tx_id: by_tx_id.clone()
                                             status: TxStatus.Superseded { by_tx_id: by_tx_id.clone() }
                                         })
+                                        matched_existing = true
                                         break
+                                    }
+                                }
+                                if !matched_existing {
+                                    for k in 0u64..batch.upserted.len() {
+                                        if batch.upserted[k].external_tx_id == pending_ext_id {
+                                            match batch.upserted[k].status.clone() {
+                                                TxStatus.Pending => {
+                                                    let pending_id: str = sync_tx_id(provider, pending_ext_id.clone())
+                                                    let by_tx_id: str = tx_id.clone()
+                                                    superseded.push(PlannedSuperseded {
+                                                        pending_tx_id: pending_id
+                                                        by_tx_id: by_tx_id.clone()
+                                                        status: TxStatus.Superseded { by_tx_id: by_tx_id.clone() }
+                                                    })
+                                                    break
+                                                }
+                                                _ => ()
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -646,30 +691,101 @@ pub fn v2_save_new_connection(
     let secret_json: str = std.json.encode<ProviderSecret>(secret)
     let encrypted: str = keys.encrypt_secret(secret_json, aad)?
     let status_json: str = std.json.encode<ConnectionStatus>(ConnectionStatus.Healthy { last_synced_at: Option.None })
-    try {
-        let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
-            let _ = tx.exec(
-                "INSERT INTO provider_credential (workspace_id, provider, external_item_id, secret_enc, key_version, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [
-                    sql.text(ws_id.clone()), sql.text(provider_str.clone()), sql.text(ext_item_id.clone()),
-                    sql.text(encrypted.clone()), sql.text(active_version.clone()), sql.text(user_id.clone()),
-                    sql.text(now.clone()),
-                ],
+    let outcome: SyncSaveOutcome = try {
+        sql.tx_write(|mut tx: sql.Tx| -> SyncSaveOutcome {
+            let item_opt: Option<SyncSaveItemRow> = tx.query_opt<SyncSaveItemRow>(
+                "SELECT id, disconnected_at FROM raw_item WHERE workspace_id = ? AND provider = ? AND external_item_id = ? LIMIT 1",
+                [sql.text(ws_id.clone()), sql.text(provider_str.clone()), sql.text(ext_item_id.clone())],
             )?
-            let _ = tx.exec(
-                "INSERT INTO raw_item (workspace_id, id, provider, external_item_id, institution_id, institution_name, status_json, sync_cursor_json, sync_dirty, sync_leased_until, last_synced_at, raw_json, created_at, updated_at, disconnected_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, ?, ?, ?, NULL)",
-                [
-                    sql.text(ws_id.clone()), sql.text(conn_id.clone()), sql.text(provider_str.clone()),
-                    sql.text(ext_item_id.clone()), sql.text(inst_id.clone()), sql.text(inst_name.clone()),
-                    sql.text(status_json.clone()), sql.text(raw_json.clone()),
-                    sql.text(now.clone()), sql.text(now.clone()),
-                ],
-            )?
+            match item_opt {
+                Option.Some(item) => {
+                    if item.disconnected_at is Option.None {
+                        return SyncSaveOutcome.Conflict
+                    }
+                    let cred_opt: Option<SyncSaveCredRow> = tx.query_opt<SyncSaveCredRow>(
+                        "SELECT revoked_at FROM provider_credential WHERE workspace_id = ? AND provider = ? AND external_item_id = ? LIMIT 1",
+                        [sql.text(ws_id.clone()), sql.text(provider_str.clone()), sql.text(ext_item_id.clone())],
+                    )?
+                    match cred_opt {
+                        Option.Some(_) => {
+                            let _ = tx.exec(
+                                "UPDATE provider_credential SET secret_enc = ?, key_version = ?, revoked_at = NULL WHERE workspace_id = ? AND provider = ? AND external_item_id = ?",
+                                [
+                                    sql.text(encrypted.clone()), sql.text(active_version.clone()),
+                                    sql.text(ws_id.clone()), sql.text(provider_str.clone()), sql.text(ext_item_id.clone()),
+                                ],
+                            )?
+                        }
+                        Option.None => {
+                            let _ = tx.exec(
+                                "INSERT INTO provider_credential (workspace_id, provider, external_item_id, secret_enc, key_version, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                [
+                                    sql.text(ws_id.clone()), sql.text(provider_str.clone()), sql.text(ext_item_id.clone()),
+                                    sql.text(encrypted.clone()), sql.text(active_version.clone()), sql.text(user_id.clone()),
+                                    sql.text(now.clone()),
+                                ],
+                            )?
+                        }
+                    }
+                    let _ = tx.exec(
+                        "UPDATE raw_item SET institution_id = ?, institution_name = ?, status_json = ?, raw_json = ?, disconnected_at = NULL, sync_dirty = 0, sync_leased_until = NULL, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                        [
+                            sql.text(inst_id.clone()), sql.text(inst_name.clone()), sql.text(status_json.clone()),
+                            sql.text(raw_json.clone()), sql.text(now.clone()),
+                            sql.text(ws_id.clone()), sql.text(item.id.clone()),
+                        ],
+                    )?
+                    SyncSaveOutcome.Saved { conn_id: item.id.clone() }
+                }
+                Option.None => {
+                    let cred_opt: Option<SyncSaveCredRow> = tx.query_opt<SyncSaveCredRow>(
+                        "SELECT revoked_at FROM provider_credential WHERE workspace_id = ? AND provider = ? AND external_item_id = ? LIMIT 1",
+                        [sql.text(ws_id.clone()), sql.text(provider_str.clone()), sql.text(ext_item_id.clone())],
+                    )?
+                    match cred_opt {
+                        Option.Some(cred) => {
+                            if cred.revoked_at is Option.None {
+                                return SyncSaveOutcome.Conflict
+                            }
+                            let _ = tx.exec(
+                                "UPDATE provider_credential SET secret_enc = ?, key_version = ?, revoked_at = NULL WHERE workspace_id = ? AND provider = ? AND external_item_id = ?",
+                                [
+                                    sql.text(encrypted.clone()), sql.text(active_version.clone()),
+                                    sql.text(ws_id.clone()), sql.text(provider_str.clone()), sql.text(ext_item_id.clone()),
+                                ],
+                            )?
+                        }
+                        Option.None => {
+                            let _ = tx.exec(
+                                "INSERT INTO provider_credential (workspace_id, provider, external_item_id, secret_enc, key_version, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                [
+                                    sql.text(ws_id.clone()), sql.text(provider_str.clone()), sql.text(ext_item_id.clone()),
+                                    sql.text(encrypted.clone()), sql.text(active_version.clone()), sql.text(user_id.clone()),
+                                    sql.text(now.clone()),
+                                ],
+                            )?
+                        }
+                    }
+                    let _ = tx.exec(
+                        "INSERT INTO raw_item (workspace_id, id, provider, external_item_id, institution_id, institution_name, status_json, sync_cursor_json, sync_dirty, sync_leased_until, last_synced_at, raw_json, created_at, updated_at, disconnected_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, ?, ?, ?, NULL)",
+                        [
+                            sql.text(ws_id.clone()), sql.text(conn_id.clone()), sql.text(provider_str.clone()),
+                            sql.text(ext_item_id.clone()), sql.text(inst_id.clone()), sql.text(inst_name.clone()),
+                            sql.text(status_json.clone()), sql.text(raw_json.clone()),
+                            sql.text(now.clone()), sql.text(now.clone()),
+                        ],
+                    )?
+                    SyncSaveOutcome.Saved { conn_id: conn_id.clone() }
+                }
+            }
         })?
     } catch {
         e => fail sync_map_sql(e)
     }
-    conn_id
+    match outcome {
+        SyncSaveOutcome.Saved { conn_id } => conn_id,
+        SyncSaveOutcome.Conflict => fail .Conflict { message: "Connection already exists" },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -772,10 +888,10 @@ pub fn acquire_sync_lease(
                 _e => return SyncLeaseTxOutcome.Internal { message: "Stored sync cursor does not match provider" }
             }
             let changed: i64 = tx.exec(
-                "UPDATE raw_item SET sync_leased_until = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                "UPDATE raw_item SET sync_leased_until = ?, sync_dirty = 0, updated_at = ? WHERE workspace_id = ? AND id = ? AND disconnected_at IS NULL AND (sync_leased_until IS NULL OR julianday(sync_leased_until) <= julianday(?))",
                 [
                     sql.text(leased_until.clone()), sql.text(now.clone()),
-                    sql.text(ws_id.clone()), sql.text(conn_id.clone()),
+                    sql.text(ws_id.clone()), sql.text(conn_id.clone()), sql.text(now.clone()),
                 ],
             )?
             if changed == 0i64 {
@@ -869,7 +985,26 @@ pub fn commit_sync(
                     external_tx_id: r.external_tx_id.clone()
                 })
             }
-            let plan: SyncPlan = plan_sync(existing_accounts, existing_pending, batch.clone(), now.clone())
+            let item_cursor_opt: Option<SyncRawItemCursorRow> = tx.query_opt<SyncRawItemCursorRow>(
+                "SELECT sync_cursor_json, institution_name FROM raw_item WHERE workspace_id = ? AND id = ? LIMIT 1",
+                [sql.text(ws_id.clone()), sql.text(conn_id.clone())],
+            )?
+            let cursor_before: Option<str> = Option.None
+            let item_institution_name: str = ""
+            match item_cursor_opt {
+                Option.Some(r) => {
+                    cursor_before = r.sync_cursor_json.clone()
+                    item_institution_name = r.institution_name.clone()
+                }
+                Option.None => ()
+            }
+            let mut resolved_batch: SyncBatch = batch.clone()
+            for i in 0u64..resolved_batch.accounts.len() {
+                if resolved_batch.accounts[i].institution_name.len() == 0u64 && item_institution_name.len() > 0u64 {
+                    resolved_batch.accounts[i].institution_name = item_institution_name.clone()
+                }
+            }
+            let plan: SyncPlan = plan_sync(provider, existing_accounts, existing_pending, resolved_batch.clone(), now.clone())
 
             let tx_id_rows: Vec<SyncExternalTxRow> = tx.query_as<SyncExternalTxRow>(
                 "SELECT external_tx_id FROM raw_transaction WHERE workspace_id = ? AND provider = ?",
@@ -879,15 +1014,6 @@ pub fn commit_sync(
             for r in tx_id_rows {
                 existing_tx_ids.push(r.external_tx_id.clone())
             }
-            let item_cursor_opt: Option<SyncRawItemCursorRow> = tx.query_opt<SyncRawItemCursorRow>(
-                "SELECT sync_cursor_json FROM raw_item WHERE workspace_id = ? AND id = ? LIMIT 1",
-                [sql.text(ws_id.clone()), sql.text(conn_id.clone())],
-            )?
-            let cursor_before: Option<str> = match item_cursor_opt {
-                Option.Some(r) => r.sync_cursor_json.clone(),
-                Option.None => Option.None,
-            }
-
             for i in 0u64..plan.accounts.len() {
                 let pa: PlannedAccount = plan.accounts[i].clone()
                 let acc: NormAccount = pa.account.clone()
@@ -998,7 +1124,7 @@ pub fn commit_sync(
             let item_status_json: str = std.json.encode<ConnectionStatus>(item_status)
             let cursor_after_json: str = std.json.encode<SyncCursor>(batch.next_cursor.clone())
             let _ = tx.exec(
-                "UPDATE raw_item SET status_json = ?, sync_cursor_json = ?, sync_dirty = 0, sync_leased_until = NULL, last_synced_at = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                "UPDATE raw_item SET status_json = ?, sync_cursor_json = ?, sync_leased_until = NULL, last_synced_at = ?, updated_at = ? WHERE workspace_id = ? AND id = ? AND disconnected_at IS NULL",
                 [
                     sql.text(item_status_json), sql.text(cursor_after_json.clone()),
                     sql.text(now.clone()), sql.text(now.clone()),
@@ -1072,7 +1198,7 @@ pub fn fail_sync(
     try {
         let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
             let _ = tx.exec(
-                "UPDATE raw_item SET status_json = ?, sync_dirty = 0, sync_leased_until = NULL, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                "UPDATE raw_item SET status_json = ?, sync_leased_until = NULL, updated_at = ? WHERE workspace_id = ? AND id = ? AND disconnected_at IS NULL",
                 [
                     sql.text(status_json.clone()), sql.text(now.clone()),
                     sql.text(ws_id.clone()), sql.text(conn_id.clone()),
@@ -1199,50 +1325,21 @@ pub fn list_healthy_connections_for_cron() -> Vec<DirtyConnection> needs { sql.D
     sync_dirty_rows(rows)?
 }
 
-pub fn v2_disconnect_connection(
+/// Mark a connection disconnected and revoke its credential in SQLite.
+pub fn v2_mark_disconnected(
     ws_id: str,
     conn_id: str,
-    keys: CryptoKeys,
-) -> ProviderSecret needs { sql.Db, std.sys.Clock } fails { AppError } {
+) -> () needs { sql.Db, std.sys.Clock } fails { AppError } {
     let now: str = sync_now()
-    let outcome: SyncDisconnectOutcome = try {
-        sql.tx_write(|mut tx: sql.Tx| -> SyncDisconnectOutcome {
+    let outcome: SyncMarkDisconnectedOutcome = try {
+        sql.tx_write(|mut tx: sql.Tx| -> SyncMarkDisconnectedOutcome {
             let item_opt: Option<SyncDisconnectItemRow> = tx.query_opt<SyncDisconnectItemRow>(
                 "SELECT provider, external_item_id FROM raw_item WHERE workspace_id = ? AND id = ? LIMIT 1",
                 [sql.text(ws_id.clone()), sql.text(conn_id.clone())],
             )?
             let item: SyncDisconnectItemRow = match item_opt {
                 Option.Some(value) => value,
-                Option.None => return SyncDisconnectOutcome.NotFound { resource: "connection" },
-            }
-            let provider: ProviderKind = try {
-                ProviderKind.parse(item.provider.clone())?
-            } catch {
-                _e => return SyncDisconnectOutcome.Internal { message: "Invalid provider in raw_item" }
-            }
-            let cred_opt: Option<SyncCredentialRowV2> = tx.query_opt<SyncCredentialRowV2>(
-                "SELECT secret_enc, key_version FROM provider_credential WHERE workspace_id = ? AND provider = ? AND external_item_id = ? AND revoked_at IS NULL LIMIT 1",
-                [
-                    sql.text(ws_id.clone()), sql.text(item.provider.clone()),
-                    sql.text(item.external_item_id.clone()),
-                ],
-            )?
-            let cred: SyncCredentialRowV2 = match cred_opt {
-                Option.Some(value) => value,
-                Option.None => return SyncDisconnectOutcome.NotFound { resource: "provider_credential" },
-            }
-            let plaintext: str = try {
-                sync_decrypt_credential(
-                    ws_id.clone(), provider, item.external_item_id.clone(),
-                    cred.secret_enc.clone(), cred.key_version.clone(), keys,
-                )?
-            } catch {
-                e => return SyncDisconnectOutcome.Crypto { message: AppError.message(e) }
-            }
-            let secret: ProviderSecret = try {
-                std.json.decode<ProviderSecret>(plaintext)?
-            } catch {
-                _e => return SyncDisconnectOutcome.Internal { message: "Invalid provider secret JSON" }
+                Option.None => return SyncMarkDisconnectedOutcome.NotFound { resource: "connection" },
             }
             let status_json: str = std.json.encode<ConnectionStatus>(ConnectionStatus.Disconnected { at: now.clone() })
             let _ = tx.exec(
@@ -1259,17 +1356,27 @@ pub fn v2_disconnect_connection(
                     sql.text(ws_id.clone()), sql.text(conn_id.clone()),
                 ],
             )?
-            SyncDisconnectOutcome.Secret { secret: secret }
+            SyncMarkDisconnectedOutcome.Marked
         })?
     } catch {
         e => fail sync_map_sql(e)
     }
     match outcome {
-        SyncDisconnectOutcome.Secret { secret } => secret,
-        SyncDisconnectOutcome.NotFound { resource } => fail AppError.NotFound { resource: resource },
-        SyncDisconnectOutcome.Crypto { message } => fail AppError.Crypto { message: message },
-        SyncDisconnectOutcome.Internal { message } => fail AppError.Internal { message: message },
+        SyncMarkDisconnectedOutcome.Marked => (),
+        SyncMarkDisconnectedOutcome.NotFound { resource } => fail AppError.NotFound { resource: resource },
     }
+}
+
+/// Load a connection secret and mark it disconnected. Callers that talk to a
+/// provider should load the secret, disconnect upstream, then call v2_mark_disconnected.
+pub fn v2_disconnect_connection(
+    ws_id: str,
+    conn_id: str,
+    keys: CryptoKeys,
+) -> ProviderSecret needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let secret: ProviderSecret = v2_load_connection_secret(ws_id.clone(), conn_id.clone(), keys)?
+    v2_mark_disconnected(ws_id, conn_id)?
+    secret
 }
 
 // ---------------------------------------------------------------------------
@@ -1321,6 +1428,62 @@ pub fn v2_load_connection_secret(
         _e => fail .Internal { message: "Invalid provider secret JSON" }
     }
     secret
+}
+
+/// Store fresh credentials for an existing connection (update/re-auth flow).
+pub fn v2_update_connection_credentials(
+    ws_id: str,
+    conn_id: str,
+    institution_id: str,
+    institution_name: str,
+    secret: ProviderSecret,
+    raw_json: str,
+    keys: CryptoKeys,
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let row_opt: Option<SyncUpdateConnRow> = try {
+        sql.query_opt<SyncUpdateConnRow>(
+            "SELECT provider, external_item_id FROM raw_item WHERE workspace_id = ? AND id = ? AND disconnected_at IS NULL LIMIT 1",
+            [sql.text(ws_id.clone()), sql.text(conn_id.clone())],
+        )?
+    } catch {
+        e => fail sync_map_sql(e)
+    }
+    let row: SyncUpdateConnRow = match row_opt {
+        Option.Some(value) => value,
+        Option.None => fail .NotFound { resource: "connection" },
+    }
+    let provider: ProviderKind = try {
+        ProviderKind.parse(row.provider.clone())?
+    } catch {
+        _e => fail .Internal { message: "Invalid provider in raw_item" }
+    }
+    let now: str = sync_now()
+    let active_version: str = keys.active_version()
+    let aad: str = sync_credential_aad(active_version.clone(), ws_id.clone(), provider, row.external_item_id.clone())
+    let secret_json: str = std.json.encode<ProviderSecret>(secret)
+    let encrypted: str = keys.encrypt_secret(secret_json, aad)?
+    let status_json: str = std.json.encode<ConnectionStatus>(ConnectionStatus.Healthy { last_synced_at: Option.None })
+    try {
+        let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(
+                "UPDATE provider_credential SET secret_enc = ?, key_version = ?, revoked_at = NULL WHERE workspace_id = ? AND provider = ? AND external_item_id = ?",
+                [
+                    sql.text(encrypted.clone()), sql.text(active_version.clone()),
+                    sql.text(ws_id.clone()), sql.text(row.provider.clone()), sql.text(row.external_item_id.clone()),
+                ],
+            )?
+            let _ = tx.exec(
+                "UPDATE raw_item SET institution_id = ?, institution_name = ?, status_json = ?, sync_dirty = 1, raw_json = ?, updated_at = ? WHERE workspace_id = ? AND id = ? AND disconnected_at IS NULL",
+                [
+                    sql.text(institution_id), sql.text(institution_name), sql.text(status_json),
+                    sql.text(raw_json), sql.text(now.clone()),
+                    sql.text(ws_id.clone()), sql.text(conn_id.clone()),
+                ],
+            )?
+        })?
+    } catch {
+        e => fail sync_map_sql(e)
+    }
 }
 
 priv fn sync_provider_error_to_app(err: ProviderError) -> AppError {
@@ -1381,11 +1544,24 @@ pub fn drain_dirty_connections(
             true
         } catch {
             AuthError.Conflict { .. } => false,
-            _ => ?,
+            _ => false,
         }
         if synced {
             drained += 1u64
         }
     }
     drained
+}
+
+/// Best-effort background drainer entry point: never propagates errors to callers.
+pub fn drain_dirty_connections_background(
+    limit: u64,
+    lease_ms: u64,
+    keys: CryptoKeys,
+) -> u64 needs { sql.Db, PlaidClient, std.sys.Clock, std.sys.Random } {
+    try {
+        drain_dirty_connections(limit, lease_ms, keys)?
+    } catch {
+        _ => 0u64
+    }
 }

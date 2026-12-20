@@ -338,6 +338,7 @@ priv struct StartReq {
 @derive(std.Json)
 priv struct FinishReq {
     provider: Option<str> = Option.None,
+    connection_id: Option<str> = Option.None,
     public_token: Option<str> = Option.None,
     connect_token: Option<str> = Option.None,
     user_guid: Option<str> = Option.None,
@@ -367,9 +368,15 @@ priv struct PlaidWebhookPayload {
 
 // ── Auth extraction and workspace RBAC ──────────────────────────────────────
 
+@derive(Copy, Eq, Show)
+pub enum AuthKind {
+    Session
+    ApiToken
+}
+
 @derive(Eq, Show)
 pub struct AuthContext {
-    pub kind: str,
+    pub kind: AuthKind,
     pub user_id: Id<UserTag>,
     pub workspace_id: Option<Id<WorkspaceTag>>,
     pub token_role: Option<WorkspaceRole>,
@@ -419,7 +426,7 @@ pub fn authenticate_bearer_header(
     match principal_opt {
         Option.None => fail .Unauthorized,
         Option.Some(p) => AuthContext {
-            kind: "api_token".clone(),
+            kind: .ApiToken,
             user_id: p.user_id.clone(),
             workspace_id: Option.Some(p.workspace_id.clone()),
             token_role: Option.Some(p.role),
@@ -443,7 +450,7 @@ pub fn authenticate_headers(
             match principal_opt {
                 Option.None => fail .Unauthorized,
                 Option.Some(p) => AuthContext {
-                    kind: "api_token".clone(),
+                    kind: .ApiToken,
                     user_id: p.user_id.clone(),
                     workspace_id: Option.Some(p.workspace_id.clone()),
                     token_role: Option.Some(p.role),
@@ -465,7 +472,7 @@ pub fn authenticate_headers(
                             match session_opt {
                                 Option.None => fail .Unauthorized,
                                 Option.Some(s) => AuthContext {
-                                    kind: "session".clone(),
+                                    kind: .Session,
                                     user_id: s.user_id.clone(),
                                     workspace_id: Option<Id<WorkspaceTag>>.None,
                                     token_role: Option<WorkspaceRole>.None,
@@ -497,7 +504,7 @@ pub fn authorize_workspace(
     ws_id: str,
     min_role: WorkspaceRole,
 ) -> WorkspaceRole needs { sql.Db } fails { AppError } {
-    if auth.kind == "api_token" {
+    if auth.kind is .ApiToken {
         match auth.workspace_id.clone() {
             Option.Some(token_ws) => {
                 if token_ws.raw != ws_id {
@@ -529,6 +536,28 @@ pub fn authorize_workspace(
 }
 
 // ── v2 auth wrapper helpers ─────────────────────────────────────────────────
+
+pub fn http_list_workspaces_for_auth(
+    auth: AuthContext,
+) -> Vec<V2WorkspaceListing> needs { sql.Db } fails { AppError } {
+    let all: Vec<V2WorkspaceListing> = http_list_workspaces(auth.user_id.clone())?
+    match auth.kind {
+        .Session => all,
+        .ApiToken => {
+            let token_ws: Id<WorkspaceTag> = match auth.workspace_id {
+                Option.Some(v) => v,
+                Option.None => fail .Forbidden,
+            }
+            let out: Vec<V2WorkspaceListing> = []
+            for w in all {
+                if w.id.raw == token_ws.raw {
+                    out.push(w.clone())
+                }
+            }
+            out
+        }
+    }
+}
 
 pub fn http_list_workspaces(
     user_id: Id<UserTag>,
@@ -641,7 +670,7 @@ pub fn http_run_sync(
         AuthError.NotFound => fail .NotFound { resource: "connection" },
         AuthError.Forbidden => fail .Forbidden,
         AuthError.Unauthorized => fail .Unauthorized,
-        _ => fail .Internal { message: "Sync failed" },
+        err => fail err,
     }
 }
 
@@ -1154,7 +1183,7 @@ priv fn handle_route_fallible(
     }
     if index == R_WORKSPACES_GET {
         let auth: AuthContext = authenticate_headers(headers)?
-        let workspaces: Vec<V2WorkspaceListing> = http_list_workspaces(auth.user_id)?
+        let workspaces: Vec<V2WorkspaceListing> = http_list_workspaces_for_auth(auth)?
         let views: Vec<WorkspaceListingView> = []
         for w in workspaces {
             views.push(listing_view(w))
@@ -1163,6 +1192,9 @@ priv fn handle_route_fallible(
     }
     if index == R_WORKSPACES_CREATE {
         let auth: AuthContext = authenticate_headers(headers)?
+        if auth.kind is .ApiToken {
+            fail .Forbidden
+        }
         let req: CreateWorkspaceReq = decode_json_body(body)?
         let name: str = require_field(req.name.clone(), "name")?
         let slug: str = match req.slug {
@@ -1261,6 +1293,10 @@ priv fn handle_route_fallible(
         let _ = authorize_workspace(auth.clone(), ws.clone(), .Member)?
         let req: FinishReq = decode_json_body(body)?
         let mut_provider: ProviderKind = parse_provider_opt(req.provider.clone(), "plaid")?
+        let update_conn_id: Option<str> = match req.connection_id.clone() {
+            Option.Some(v) => if v.len() > 0u64 { Option.Some(v) } else { Option.None },
+            Option.None => Option.None,
+        }
         match req.connect_token.clone() {
             Option.Some(raw_token) => {
                 if raw_token.len() > 0u64 {
@@ -1269,6 +1305,12 @@ priv fn handle_route_fallible(
                         fail .Forbidden
                     }
                     mut_provider = info.provider
+                    if info.mode is ConnectMode.Update {
+                        match info.connection_id.clone() {
+                            Option.Some(cid) => update_conn_id = Option.Some(cid),
+                            Option.None => fail .Validation { message: "update token is missing connection_id" },
+                        }
+                    }
                 }
             }
             Option.None => (),
@@ -1299,10 +1341,19 @@ priv fn handle_route_fallible(
         let institution_name: str = connected.institution_name.clone()
         let secret: ProviderSecret = connected.secret.clone()
         let raw_json: str = connected.raw_json.clone()
-        let conn_id: str = v2_save_new_connection(
-            ws.clone(), auth.user_id.raw.clone(), provider, ext_item_id,
-            institution_id.clone(), institution_name.clone(), secret, raw_json, config.crypto.clone(),
-        )?
+        let conn_id: str = match update_conn_id {
+            Option.Some(existing_id) => {
+                v2_update_connection_credentials(
+                    ws.clone(), existing_id.clone(), institution_id.clone(), institution_name.clone(),
+                    secret, raw_json, config.crypto.clone(),
+                )?
+                existing_id
+            }
+            Option.None => v2_save_new_connection(
+                ws.clone(), auth.user_id.raw.clone(), provider, ext_item_id,
+                institution_id.clone(), institution_name.clone(), secret, raw_json, config.crypto.clone(),
+            )?,
+        }
         let summary: V2SyncRunSummary = http_run_sync(
             ws.clone(), conn_id.clone(), .Initial, false, 60000u64, config.crypto.clone(),
         )?
@@ -1341,12 +1392,13 @@ priv fn handle_route_fallible(
     if index == R_CONNECTION_DELETE {
         let auth: AuthContext = authenticate_headers(headers)?
         let _ = authorize_workspace(auth, ws.clone(), .Admin)?
-        let secret: ProviderSecret = v2_disconnect_connection(ws.clone(), id.clone(), config.crypto.clone())?
+        let secret: ProviderSecret = v2_load_connection_secret(ws.clone(), id.clone(), config.crypto.clone())?
         try {
             provider_disconnect(secret)?
         } catch {
             err => fail http_provider_error(err),
         }
+        v2_mark_disconnected(ws.clone(), id.clone())?
         return http.Response.json(200u16, OkView { ok: true })
     }
     if index == R_SYNC_RUNS {
