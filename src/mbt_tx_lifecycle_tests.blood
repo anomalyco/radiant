@@ -1,0 +1,1046 @@
+/// Model-Based Test suite for radiant-blood Model 2:
+/// transaction state machine (Pending -> Posted), same-batch superseding, removals,
+/// change-only balance snapshots, and relink dedup, driving the REAL sync/queries code
+/// on sql_sqlite.MemoryDb through verify.Model + verify.Sut + verify.simulate.
+namespace radiant.blood
+
+// ---------------------------------------------------------------------------
+// Model: 2 logical purchases (pending + posted slots each), one account
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash, Show, Copy)
+pub enum TxLife {
+    Absent
+    Pending
+    Posted
+    Superseded
+    Removed
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct TxTrack {
+    pending: TxLife
+    posted: TxLife
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct TxState {
+    tx1: TxTrack
+    tx2: TxTrack
+    balance_level: u8
+    account_present: bool
+    account_rows: u8
+    account_relinked: bool
+    snapshot_count: u8
+    snapshots_expected: u8
+    removed_visible: bool
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum TxAct {
+    SyncPending1
+    SyncPosted1ReplacingPending1
+    SyncSameBatchPendingAndPosted2
+    SyncRemoveTx1
+    SyncUnchangedBalance
+    SyncChangedBalance
+    SyncRelinkAccountNewExtId
+    ReplaySameBatchIdempotent
+}
+
+@derive(Eq, Show, Copy)
+pub enum TxFault {
+    None
+    EmitSnapshotsUnconditionally
+    KeepPendingOnPosted
+    KeepSameBatchPending
+    DuplicateAccountRows
+    RemovedStaysVisible
+}
+
+@derive(Copy)
+pub struct TxModel {
+    fault: TxFault
+}
+
+impl verify.Named<TxAct> for TxModel {
+    fn action_name(_m: Self, a: TxAct) -> str {
+        match a {
+            TxAct.SyncPending1 => "SyncPending1",
+            TxAct.SyncPosted1ReplacingPending1 => "SyncPosted1ReplacingPending1",
+            TxAct.SyncSameBatchPendingAndPosted2 => "SyncSameBatchPendingAndPosted2",
+            TxAct.SyncRemoveTx1 => "SyncRemoveTx1",
+            TxAct.SyncUnchangedBalance => "SyncUnchangedBalance",
+            TxAct.SyncChangedBalance => "SyncChangedBalance",
+            TxAct.SyncRelinkAccountNewExtId => "SyncRelinkAccountNewExtId",
+            TxAct.ReplaySameBatchIdempotent => "ReplaySameBatchIdempotent",
+        }
+    }
+}
+
+priv fn tx_initial_state() -> TxState {
+    TxState {
+        tx1: TxTrack { pending: TxLife.Absent, posted: TxLife.Absent }
+        tx2: TxTrack { pending: TxLife.Absent, posted: TxLife.Absent }
+        balance_level: 0u8
+        account_present: false
+        account_rows: 0u8
+        account_relinked: false
+        snapshot_count: 0u8
+        snapshots_expected: 0u8
+        removed_visible: false
+    }
+}
+
+priv fn tx_emit_account_snapshot(m: TxModel, s: TxState, new_level: u8, mut next: TxState) {
+    let delta: u8 = if !s.account_present {
+        1u8
+    } else if new_level != s.balance_level {
+        1u8
+    } else {
+        0u8
+    }
+    let expected: u8 = s.snapshots_expected + delta
+    next.snapshots_expected = expected
+    if m.fault is TxFault.EmitSnapshotsUnconditionally {
+        next.snapshot_count = s.snapshot_count + 1u8
+    } else {
+        next.snapshot_count = expected
+    }
+    next.account_present = true
+    next.account_rows = 1u8
+    next.balance_level = new_level
+}
+
+impl verify.Model<TxState, TxAct> for TxModel {
+    fn init(_m: Self, mut out: Vec<TxState>) {
+        out.push(tx_initial_state())
+    }
+
+    fn actions(_m: Self, s: TxState, mut out: Vec<TxAct>) {
+        if s.tx1.posted != TxLife.Posted && s.tx1.pending != TxLife.Pending {
+            out.push(TxAct.SyncPending1)
+        }
+        if s.tx1.posted != TxLife.Posted {
+            out.push(TxAct.SyncPosted1ReplacingPending1)
+        }
+        if s.tx2.posted != TxLife.Posted {
+            out.push(TxAct.SyncSameBatchPendingAndPosted2)
+        }
+        let tx1_removable: bool = (s.tx1.pending != TxLife.Absent && s.tx1.pending != TxLife.Removed)
+            || (s.tx1.posted != TxLife.Absent && s.tx1.posted != TxLife.Removed)
+        if tx1_removable {
+            out.push(TxAct.SyncRemoveTx1)
+        }
+        out.push(TxAct.SyncUnchangedBalance)
+        if s.balance_level < 2u8 {
+            out.push(TxAct.SyncChangedBalance)
+        }
+        if s.account_present && !s.account_relinked {
+            out.push(TxAct.SyncRelinkAccountNewExtId)
+        }
+        if s.account_present && s.tx1.pending == TxLife.Pending && s.tx1.posted != TxLife.Posted {
+            out.push(TxAct.ReplaySameBatchIdempotent)
+        }
+    }
+
+    fn step(m: Self, s: TxState, a: TxAct) -> Option<TxState> {
+        let legal: bool = match a {
+            TxAct.SyncPending1 => s.tx1.posted != TxLife.Posted && s.tx1.pending != TxLife.Pending,
+            TxAct.SyncPosted1ReplacingPending1 => s.tx1.posted != TxLife.Posted,
+            TxAct.SyncSameBatchPendingAndPosted2 => s.tx2.posted != TxLife.Posted,
+            TxAct.SyncRemoveTx1 => (s.tx1.pending != TxLife.Absent && s.tx1.pending != TxLife.Removed)
+                || (s.tx1.posted != TxLife.Absent && s.tx1.posted != TxLife.Removed),
+            TxAct.SyncUnchangedBalance => true,
+            TxAct.SyncChangedBalance => s.balance_level < 2u8,
+            TxAct.SyncRelinkAccountNewExtId => s.account_present && !s.account_relinked,
+            TxAct.ReplaySameBatchIdempotent => s.account_present && s.tx1.pending == TxLife.Pending && s.tx1.posted != TxLife.Posted,
+        }
+        if !legal { return Option.None }
+        let new_level: u8 = if a is TxAct.SyncChangedBalance { s.balance_level + 1u8 } else { s.balance_level }
+        let mut next: TxState = s
+        tx_emit_account_snapshot(m, s, new_level, mut next)
+        match a {
+            TxAct.SyncPending1 => {
+                next.tx1.pending = TxLife.Pending
+            },
+            TxAct.SyncPosted1ReplacingPending1 => {
+                if s.tx1.pending == TxLife.Pending && !(m.fault is TxFault.KeepPendingOnPosted) {
+                    next.tx1.pending = TxLife.Superseded
+                }
+                next.tx1.posted = TxLife.Posted
+            },
+            TxAct.SyncSameBatchPendingAndPosted2 => {
+                if !(m.fault is TxFault.KeepSameBatchPending) {
+                    next.tx2.pending = TxLife.Superseded
+                } else {
+                    next.tx2.pending = TxLife.Pending
+                }
+                next.tx2.posted = TxLife.Posted
+            },
+            TxAct.SyncRemoveTx1 => {
+                if s.tx1.pending != TxLife.Absent { next.tx1.pending = TxLife.Removed }
+                if s.tx1.posted != TxLife.Absent { next.tx1.posted = TxLife.Removed }
+                if m.fault is TxFault.RemovedStaysVisible {
+                    next.removed_visible = true
+                }
+            },
+            TxAct.SyncUnchangedBalance => (),
+            TxAct.SyncChangedBalance => (),
+            TxAct.SyncRelinkAccountNewExtId => {
+                next.account_relinked = true
+                if m.fault is TxFault.DuplicateAccountRows {
+                    next.account_rows = 2u8
+                } else {
+                    next.account_rows = 1u8
+                }
+            },
+            TxAct.ReplaySameBatchIdempotent => {
+                if m.fault is TxFault.EmitSnapshotsUnconditionally {
+                    next.snapshot_count = s.snapshot_count + 1u8
+                }
+            },
+        }
+        Option.Some { value: next }
+    }
+
+    fn check(_m: Self, s: TxState, mut broken: Vec<verify.FailureId>) {
+        if s.tx1.pending == TxLife.Pending && s.tx1.posted == TxLife.Posted {
+            broken.push(verify.FailureId.invariant("tx1", verify.FailureKind.Custom("pending-and-posted-active")))
+        }
+        if s.tx2.pending == TxLife.Pending && s.tx2.posted == TxLife.Posted {
+            broken.push(verify.FailureId.invariant("tx2", verify.FailureKind.Custom("pending-and-posted-active")))
+        }
+        let any_removed: bool = s.tx1.pending == TxLife.Removed || s.tx1.posted == TxLife.Removed
+            || s.tx2.pending == TxLife.Removed || s.tx2.posted == TxLife.Removed
+        if s.removed_visible && any_removed {
+            broken.push(verify.FailureId.invariant("tx_removed", verify.FailureKind.Custom("removed-visible")))
+        }
+        if s.snapshot_count != s.snapshots_expected {
+            broken.push(verify.FailureId.invariant("snapshot", verify.FailureKind.Custom("unexpected-snapshot-delta")))
+        }
+        if s.account_rows > 1u8 {
+            broken.push(verify.FailureId.invariant("account", verify.FailureKind.Custom("duplicate-account")))
+        }
+        if s.account_relinked && s.account_rows != 1u8 {
+            broken.push(verify.FailureId.invariant("account", verify.FailureKind.Custom("relink-not-deduped")))
+        }
+        if s.balance_level > 2u8 {
+            broken.push(verify.FailureId.invariant("balance", verify.FailureKind.Custom("level-out-of-range")))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Temporal spec: pending purchase eventually resolves (weak fairness of Post1)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash, Show, Copy)
+pub enum TxPred {
+    Pending1Active
+    Pending1Resolved
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum TxLaw {
+    Post1
+}
+
+impl verify.Temporal<TxState, TxAct, TxPred, TxLaw> for TxModel {
+    fn holds(_m: Self, p: TxPred, s: TxState) -> bool {
+        match p {
+            TxPred.Pending1Active => s.tx1.pending == TxLife.Pending,
+            TxPred.Pending1Resolved => s.tx1.pending != TxLife.Pending,
+        }
+    }
+    fn law(_m: Self, a: TxAct) -> Option<TxLaw> {
+        if a is TxAct.SyncPosted1ReplacingPending1 { Option.Some(TxLaw.Post1) } else { Option<TxLaw>.None }
+    }
+    fn law_bit(_m: Self, _law: TxLaw) -> u8 { 0u8 }
+    fn properties(_m: Self, mut props: Vec<verify.Property<TxPred>>, mut fair: Vec<verify.Fairness<TxLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: TxPred.Pending1Active, response: TxPred.Pending1Resolved })
+        fair.push(verify.Fairness.Weak { law: TxLaw.Post1 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real-code state snapshot / restore over fresh sql_sqlite.MemoryDb scopes
+// ---------------------------------------------------------------------------
+
+priv const MBTX_WS: str = "ws_mbt_tx"
+priv const MBTX_CONN_EXT: str = "ext_item_mbt"
+priv const MBTX_ACC_BASE: str = "ext_acc_base"
+priv const MBTX_ACC_RELINKED: str = "ext_acc_relinked"
+
+@derive(sql.Row)
+priv struct MbtItemRow {
+    id: str
+    provider: str
+    external_item_id: str
+    institution_id: str
+    institution_name: str
+    status_json: str
+    sync_cursor_json: Option<str>
+    sync_dirty: bool
+    sync_leased_until: Option<str>
+    last_synced_at: Option<str>
+    raw_json: str
+    created_at: str
+    updated_at: str
+    disconnected_at: Option<str>
+}
+
+@derive(sql.Row)
+priv struct MbtCredRow {
+    provider: str
+    external_item_id: str
+    secret_enc: str
+    key_version: str
+    created_by: str
+    created_at: str
+    revoked_at: Option<str>
+}
+
+@derive(sql.Row)
+priv struct MbtAccRow {
+    id: str
+    connection_id: str
+    provider: str
+    external_account_id: str
+    institution_id: str
+    institution_name: str
+    name: str
+    official_name: Option<str>
+    mask: Option<str>
+    account_type: str
+    subtype: Option<str>
+    currency: str
+    current_cents: Option<i64>
+    available_cents: Option<i64>
+    limit_cents: Option<i64>
+    raw_json: str
+    created_at: str
+    updated_at: str
+    removed_at: Option<str>
+}
+
+@derive(sql.Row)
+priv struct MbtSnapRow {
+    id: str
+    account_id: str
+    captured_at: str
+    currency: str
+    current_cents: Option<i64>
+    available_cents: Option<i64>
+    limit_cents: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct MbtTxRow {
+    id: str
+    account_id: str
+    connection_id: str
+    provider: str
+    external_tx_id: str
+    status_json: str
+    amount_cents: i64
+    currency: str
+    date: str
+    authorized_date: Option<str>
+    name: str
+    merchant_name: Option<str>
+    raw_category: Option<str>
+    raw_json: str
+    created_at: str
+    updated_at: str
+}
+
+priv struct MbtDbSnap {
+    items: Vec<MbtItemRow>
+    creds: Vec<MbtCredRow>
+    accounts: Vec<MbtAccRow>
+    snapshots: Vec<MbtSnapRow>
+    transactions: Vec<MbtTxRow>
+}
+
+priv fn mbt_empty_snap() -> MbtDbSnap {
+    MbtDbSnap { items: [], creds: [], accounts: [], snapshots: [], transactions: [] }
+}
+
+priv fn mbt_sql_fail() -> AppError {
+    .Internal { message: "mbt sql failure" }
+}
+
+priv fn mbt_init_schema() needs { sql.Db } fails { AppError } {
+    try {
+        init_schema_v2()?
+    } catch {
+        _e => fail mbt_sql_fail()
+    }
+}
+
+priv fn mbt_exec(q: str, params: [sql.Val]) needs { sql.Db } fails { AppError } {
+    try {
+        let _n: i64 = sql.exec(q, params)?
+    } catch {
+        _e => fail mbt_sql_fail()
+    }
+}
+
+priv fn mbt_clear() needs { sql.Db } fails { AppError } {
+    mbt_init_schema()?
+    mbt_exec("DELETE FROM raw_transaction", [])?
+    mbt_exec("DELETE FROM raw_balance_snapshot", [])?
+    mbt_exec("DELETE FROM raw_account", [])?
+    mbt_exec("DELETE FROM sync_run", [])?
+    mbt_exec("DELETE FROM provider_credential", [])?
+    mbt_exec("DELETE FROM raw_item", [])?
+}
+
+priv fn mbt_q_as<T: sql.Row>(q: str, params: [sql.Val]) -> Vec<T> needs { sql.Db } fails { AppError } {
+    try {
+        sql.query_as<T>(q, params)?
+    } catch {
+        _e => fail mbt_sql_fail()
+    }
+}
+
+priv fn mbt_keys() -> CryptoKeys fails { AppError } {
+    let raw: [u8; 32] = [7u8; 32]
+    let b64: str = std.enc.base64_str(raw, std.enc.Base64.Standard)
+    CryptoKeys.from_b64(b64, "v1", Option<str>.None, Option<str>.None)?
+}
+
+priv fn mbt_currency() -> Currency {
+    Currency { code: "USD".clone() }
+}
+
+priv fn mbt_cents(level: u8) -> i64 {
+    1000i64 + level.to_i64() * 1000i64
+}
+
+priv fn mbt_account(ext_id: str, level: u8) -> NormAccount {
+    let bal: i64 = mbt_cents(level)
+    NormAccount {
+        external_account_id: ext_id.clone()
+        institution_id: "ins_mbt".clone()
+        institution_name: "MBT Bank".clone()
+        name: "Checking".clone()
+        official_name: Option.Some("Checking".clone())
+        mask: Option.Some("1234".clone())
+        account_type: "depository".clone()
+        subtype: Option.Some("checking".clone())
+        currency: mbt_currency()
+        current_cents: Option.Some(bal)
+        available_cents: Option.Some(bal)
+        limit_cents: Option<i64>.None
+        raw_json: "{}".clone()
+    }
+}
+
+priv fn mbt_tx(ext_id: str, ext_acc_id: str, status: TxStatus, cents: i64, date: str, name: str) -> NormTx {
+    NormTx {
+        external_tx_id: ext_id.clone()
+        external_account_id: ext_acc_id.clone()
+        status: status.clone()
+        amount: Money { cents: cents, currency: mbt_currency() }
+        date: IsoDate { raw: date.clone() }
+        authorized_date: Option<IsoDate>.None
+        name: name.clone()
+        merchant_name: Option<str>.None
+        raw_category: Option<str>.None
+        raw_json: "{}".clone()
+    }
+}
+
+priv fn mbt_dump(ws: str) -> MbtDbSnap needs { sql.Db } fails { AppError } {
+    let items: Vec<MbtItemRow> = mbt_q_as<MbtItemRow>(
+        "SELECT id, provider, external_item_id, institution_id, institution_name, status_json, sync_cursor_json, sync_dirty, sync_leased_until, last_synced_at, raw_json, created_at, updated_at, disconnected_at FROM raw_item WHERE workspace_id = ? ORDER BY id ASC",
+        [sql.text(ws.clone())],
+    )?
+    let creds: Vec<MbtCredRow> = mbt_q_as<MbtCredRow>(
+        "SELECT provider, external_item_id, secret_enc, key_version, created_by, created_at, revoked_at FROM provider_credential WHERE workspace_id = ? ORDER BY provider ASC, external_item_id ASC",
+        [sql.text(ws.clone())],
+    )?
+    let accounts: Vec<MbtAccRow> = mbt_q_as<MbtAccRow>(
+        "SELECT id, connection_id, provider, external_account_id, institution_id, institution_name, name, official_name, mask, type AS account_type, subtype, currency, current_cents, available_cents, limit_cents, raw_json, created_at, updated_at, removed_at FROM raw_account WHERE workspace_id = ? ORDER BY id ASC",
+        [sql.text(ws.clone())],
+    )?
+    let snapshots: Vec<MbtSnapRow> = mbt_q_as<MbtSnapRow>(
+        "SELECT id, account_id, captured_at, currency, current_cents, available_cents, limit_cents FROM raw_balance_snapshot WHERE workspace_id = ? ORDER BY id ASC",
+        [sql.text(ws.clone())],
+    )?
+    let transactions: Vec<MbtTxRow> = mbt_q_as<MbtTxRow>(
+        "SELECT id, account_id, connection_id, provider, external_tx_id, status_json, amount_cents, currency, date, authorized_date, name, merchant_name, raw_category, raw_json, created_at, updated_at FROM raw_transaction WHERE workspace_id = ? ORDER BY id ASC",
+        [sql.text(ws.clone())],
+    )?
+    MbtDbSnap { items: items, creds: creds, accounts: accounts, snapshots: snapshots, transactions: transactions }
+}
+
+priv fn mbt_restore(snap: MbtDbSnap, ws: str) needs { sql.Db } fails { AppError } {
+    mbt_clear()?
+    for i in 0u64..snap.items.len() {
+        let r: MbtItemRow = snap.items[i].clone()
+        let dirty: i64 = if r.sync_dirty { 1i64 } else { 0i64 }
+        mbt_exec(
+            "INSERT INTO raw_item (workspace_id, id, provider, external_item_id, institution_id, institution_name, status_json, sync_cursor_json, sync_dirty, sync_leased_until, last_synced_at, raw_json, created_at, updated_at, disconnected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(ws.clone()), sql.text(r.id.clone()), sql.text(r.provider.clone()),
+                sql.text(r.external_item_id.clone()), sql.text(r.institution_id.clone()),
+                sql.text(r.institution_name.clone()), sql.text(r.status_json.clone()),
+                sql.opt_text(r.sync_cursor_json.clone()), sql.int(dirty),
+                sql.opt_text(r.sync_leased_until.clone()), sql.opt_text(r.last_synced_at.clone()),
+                sql.text(r.raw_json.clone()), sql.text(r.created_at.clone()),
+                sql.text(r.updated_at.clone()), sql.opt_text(r.disconnected_at.clone()),
+            ],
+        )?
+    }
+    for i in 0u64..snap.creds.len() {
+        let r: MbtCredRow = snap.creds[i].clone()
+        mbt_exec(
+            "INSERT INTO provider_credential (workspace_id, provider, external_item_id, secret_enc, key_version, created_by, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(ws.clone()), sql.text(r.provider.clone()), sql.text(r.external_item_id.clone()),
+                sql.text(r.secret_enc.clone()), sql.text(r.key_version.clone()),
+                sql.text(r.created_by.clone()), sql.text(r.created_at.clone()),
+                sql.opt_text(r.revoked_at.clone()),
+            ],
+        )?
+    }
+    for i in 0u64..snap.accounts.len() {
+        let r: MbtAccRow = snap.accounts[i].clone()
+        mbt_exec(
+            "INSERT INTO raw_account (workspace_id, id, connection_id, provider, external_account_id, institution_id, institution_name, name, official_name, mask, type, subtype, currency, current_cents, available_cents, limit_cents, raw_json, created_at, updated_at, removed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(ws.clone()), sql.text(r.id.clone()), sql.text(r.connection_id.clone()),
+                sql.text(r.provider.clone()), sql.text(r.external_account_id.clone()),
+                sql.text(r.institution_id.clone()), sql.text(r.institution_name.clone()),
+                sql.text(r.name.clone()), sql.opt_text(r.official_name.clone()),
+                sql.opt_text(r.mask.clone()), sql.text(r.account_type.clone()),
+                sql.opt_text(r.subtype.clone()), sql.text(r.currency.clone()),
+                sql.opt_int(r.current_cents.clone()), sql.opt_int(r.available_cents.clone()),
+                sql.opt_int(r.limit_cents.clone()), sql.text(r.raw_json.clone()),
+                sql.text(r.created_at.clone()), sql.text(r.updated_at.clone()),
+                sql.opt_text(r.removed_at.clone()),
+            ],
+        )?
+    }
+    for i in 0u64..snap.snapshots.len() {
+        let r: MbtSnapRow = snap.snapshots[i].clone()
+        mbt_exec(
+            "INSERT INTO raw_balance_snapshot (workspace_id, id, account_id, captured_at, currency, current_cents, available_cents, limit_cents) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(ws.clone()), sql.text(r.id.clone()), sql.text(r.account_id.clone()),
+                sql.text(r.captured_at.clone()), sql.text(r.currency.clone()),
+                sql.opt_int(r.current_cents.clone()), sql.opt_int(r.available_cents.clone()),
+                sql.opt_int(r.limit_cents.clone()),
+            ],
+        )?
+    }
+    for i in 0u64..snap.transactions.len() {
+        let r: MbtTxRow = snap.transactions[i].clone()
+        mbt_exec(
+            "INSERT INTO raw_transaction (workspace_id, id, account_id, connection_id, provider, external_tx_id, status_json, amount_cents, currency, date, authorized_date, name, merchant_name, raw_category, raw_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(ws.clone()), sql.text(r.id.clone()), sql.text(r.account_id.clone()),
+                sql.text(r.connection_id.clone()), sql.text(r.provider.clone()),
+                sql.text(r.external_tx_id.clone()), sql.text(r.status_json.clone()),
+                sql.int(r.amount_cents), sql.text(r.currency.clone()), sql.text(r.date.clone()),
+                sql.opt_text(r.authorized_date.clone()), sql.text(r.name.clone()),
+                sql.opt_text(r.merchant_name.clone()), sql.opt_text(r.raw_category.clone()),
+                sql.text(r.raw_json.clone()), sql.text(r.created_at.clone()),
+                sql.text(r.updated_at.clone()),
+            ],
+        )?
+    }
+}
+
+priv fn mbt_life(status: TxStatus) -> TxLife {
+    match status {
+        TxStatus.Pending => TxLife.Pending,
+        TxStatus.Posted { .. } => TxLife.Posted,
+        TxStatus.Superseded { .. } => TxLife.Superseded,
+        TxStatus.Removed { .. } => TxLife.Removed,
+    }
+}
+
+priv fn mbt_level_of(cents: Option<i64>) -> u8 {
+    match cents {
+        Option.Some(v) => {
+            if v == 1000i64 { 0u8 }
+            else if v == 2000i64 { 1u8 }
+            else if v == 3000i64 { 2u8 }
+            else { 9u8 }
+        },
+        Option.None => 9u8,
+    }
+}
+
+priv fn mbt_tx_query(filter: V2TxFilter) -> Vec<V2Transaction> needs { sql.Db } fails { AppError } {
+    try {
+        v2_query_transactions(MBTX_WS.clone(), filter)?
+    } catch {
+        _e => fail mbt_sql_fail()
+    }
+}
+
+priv fn mbt_observe_db(expected_snapshots: u8) -> TxState needs { sql.Db } fails { AppError } {
+    let accounts: Vec<V2Account> = try {
+        v2_list_accounts(MBTX_WS.clone())?
+    } catch {
+        _e => fail mbt_sql_fail()
+    }
+    let account_rows: u8 = accounts.len().to_u8()
+    let account_present: bool = accounts.len() > 0u64
+    let account_relinked: bool = account_present && accounts[0u64].external_account_id == MBTX_ACC_RELINKED
+    let balance_level: u8 = if account_present { mbt_level_of(accounts[0u64].current_cents.clone()) } else { 0u8 }
+    let history: Vec<V2BalanceSnapshot> = try {
+        v2_balance_history(MBTX_WS.clone(), "".clone(), 1000u64)?
+    } catch {
+        _e => fail mbt_sql_fail()
+    }
+    let snapshot_count: u8 = history.len().to_u8()
+    let all_txs: Vec<V2Transaction> = mbt_tx_query(V2TxFilter { include_removed: true, include_superseded: true, limit: 1000u64 })?
+    let mut tx1_pending: TxLife = TxLife.Absent
+    let mut tx1_posted: TxLife = TxLife.Absent
+    let mut tx2_pending: TxLife = TxLife.Absent
+    let mut tx2_posted: TxLife = TxLife.Absent
+    for i in 0u64..all_txs.len() {
+        let t: V2Transaction = all_txs[i].clone()
+        let life: TxLife = mbt_life(t.status.clone())
+        if t.external_tx_id == "ext_pend_1" { tx1_pending = life }
+        else if t.external_tx_id == "ext_post_1" { tx1_posted = life }
+        else if t.external_tx_id == "ext_pend_2" { tx2_pending = life }
+        else if t.external_tx_id == "ext_post_2" { tx2_posted = life }
+    }
+    let visible_default: Vec<V2Transaction> = mbt_tx_query(V2TxFilter {})?
+    let visible_sup: Vec<V2Transaction> = mbt_tx_query(V2TxFilter { include_superseded: true })?
+    let visible_pending: Vec<V2Transaction> = mbt_tx_query(V2TxFilter { pending: Option.Some(true), include_superseded: true })?
+    let mut removed_visible: bool = false
+    for i in 0u64..visible_default.len() {
+        if visible_default[i].status is TxStatus.Removed { removed_visible = true }
+    }
+    for i in 0u64..visible_sup.len() {
+        if visible_sup[i].status is TxStatus.Removed { removed_visible = true }
+    }
+    for i in 0u64..visible_pending.len() {
+        if visible_pending[i].status is TxStatus.Removed { removed_visible = true }
+    }
+    TxState {
+        tx1: TxTrack { pending: tx1_pending, posted: tx1_posted }
+        tx2: TxTrack { pending: tx2_pending, posted: tx2_posted }
+        balance_level: balance_level
+        account_present: account_present
+        account_rows: account_rows
+        account_relinked: account_relinked
+        snapshot_count: snapshot_count
+        snapshots_expected: expected_snapshots
+        removed_visible: removed_visible
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sut: drives commit_sync + v2_list_accounts + v2_balance_history +
+//      v2_query_transactions on sql_sqlite.MemoryDb
+// ---------------------------------------------------------------------------
+
+priv struct RealSut {
+    snap: MbtDbSnap
+    conn_id: str
+    balance_level: u8
+    relinked: bool
+    expected_snapshots: u8
+}
+
+priv fn mbt_real_new() -> RealSut {
+    RealSut {
+        snap: mbt_empty_snap()
+        conn_id: "".clone()
+        balance_level: 0u8
+        relinked: false
+        expected_snapshots: 0u8
+    }
+}
+
+priv fn mbt_real_reset(mut sut: RealSut) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    sut.conn_id = "".clone()
+    sut.balance_level = 0u8
+    sut.relinked = false
+    sut.expected_snapshots = 0u8
+    sut.snap = mbt_empty_snap()
+    let ok: bool = try {
+        mbt_clear()?
+        let keys: CryptoKeys = mbt_keys()?
+        let conn: str = v2_save_new_connection(
+            MBTX_WS.clone(), "usr_mbt", .Plaid, MBTX_CONN_EXT.clone(),
+            "ins_mbt", "MBT Bank",
+            ProviderSecret.Plaid { access_token: "tok-mbt".clone() }, "{}", keys,
+        )?
+        sut.conn_id = conn
+        sut.snap = mbt_dump(MBTX_WS.clone())?
+        true
+    } catch {
+        _e => false
+    }
+    if !ok {
+        sut.conn_id = "".clone()
+    }
+}
+
+priv fn mbt_real_apply(mut sut: RealSut, a: TxAct) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    if sut.conn_id == "" { return false }
+    let old_present: bool = sut.snap.accounts.len() > 0u64
+    let old_level: u8 = sut.balance_level
+    let new_level: u8 = if a is TxAct.SyncChangedBalance {
+        if old_level < 2u8 { old_level + 1u8 } else { old_level }
+    } else {
+        old_level
+    }
+    let delta: u8 = if !old_present {
+        1u8
+    } else if new_level != old_level {
+        1u8
+    } else {
+        0u8
+    }
+    let use_relinked: bool = sut.relinked || a is TxAct.SyncRelinkAccountNewExtId
+    let ext_acc_id: str = if use_relinked { MBTX_ACC_RELINKED.clone() } else { MBTX_ACC_BASE.clone() }
+    let ws: str = MBTX_WS.clone()
+    let conn_id: str = sut.conn_id.clone()
+    let new_snap: Option<MbtDbSnap> = try {
+        mbt_restore(sut.snap, ws.clone())?
+        let acc: NormAccount = mbt_account(ext_acc_id.clone(), new_level)
+        let accounts: Vec<NormAccount> = [acc]
+        let pending1: NormTx = mbt_tx(
+            "ext_pend_1".clone(), ext_acc_id.clone(), TxStatus.Pending,
+            500i64, "2026-01-02".clone(), "COFFEE PENDING".clone(),
+        )
+        let posted1: NormTx = mbt_tx(
+            "ext_post_1".clone(), ext_acc_id.clone(),
+            TxStatus.Posted { replaces_pending_ext_id: Option.Some("ext_pend_1".clone()) },
+            500i64, "2026-01-03".clone(), "COFFEE POSTED".clone(),
+        )
+        let pending2: NormTx = mbt_tx(
+            "ext_pend_2".clone(), ext_acc_id.clone(), TxStatus.Pending,
+            700i64, "2026-01-02".clone(), "SNACK PENDING".clone(),
+        )
+        let posted2: NormTx = mbt_tx(
+            "ext_post_2".clone(), ext_acc_id.clone(),
+            TxStatus.Posted { replaces_pending_ext_id: Option.Some("ext_pend_2".clone()) },
+            700i64, "2026-01-03".clone(), "SNACK POSTED".clone(),
+        )
+        let upserted: Vec<NormTx> = match a {
+            TxAct.SyncPending1 => [pending1],
+            TxAct.SyncPosted1ReplacingPending1 => [posted1],
+            TxAct.SyncSameBatchPendingAndPosted2 => [posted2, pending2],
+            TxAct.ReplaySameBatchIdempotent => [pending1],
+            TxAct.SyncRemoveTx1 => [],
+            TxAct.SyncUnchangedBalance => [],
+            TxAct.SyncChangedBalance => [],
+            TxAct.SyncRelinkAccountNewExtId => [],
+        }
+        let removed: Vec<str> = match a {
+            TxAct.SyncRemoveTx1 => ["ext_pend_1".clone(), "ext_post_1".clone()],
+            _ => [],
+        }
+        let batch: SyncBatch = SyncBatch {
+            accounts: accounts
+            upserted: upserted
+            removed: removed
+            next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-mbt".clone()) }
+            status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+        }
+        let keys: CryptoKeys = mbt_keys()?
+        let lease: SyncLease = acquire_sync_lease(
+            ws.clone(), conn_id.clone(), SyncTrigger.Manual, 60000u64, keys,
+        )?
+        let _summary: V2SyncRunSummary = commit_sync(move lease, batch)?
+        Option.Some { value: mbt_dump(ws.clone())? }
+    } catch {
+        _e => Option.None
+    }
+    match new_snap {
+        Option.Some { value: snap } => {
+            sut.snap = snap
+            sut.balance_level = new_level
+            sut.expected_snapshots = sut.expected_snapshots + delta
+            if a is TxAct.SyncRelinkAccountNewExtId {
+                sut.relinked = true
+            }
+            true
+        },
+        Option.None => false,
+    }
+}
+
+priv fn mbt_real_observe(sut: RealSut) -> TxState needs { sql.Db } {
+    let expected: u8 = sut.expected_snapshots
+    let got: Option<TxState> = try {
+        mbt_restore(sut.snap, MBTX_WS.clone())?
+        Option.Some { value: mbt_observe_db(expected)? }
+    } catch {
+        _e => Option.None
+    }
+    match got {
+        Option.Some { value: s } => s,
+        Option.None => TxState {
+            tx1: TxTrack { pending: TxLife.Pending, posted: TxLife.Posted }
+            tx2: TxTrack { pending: TxLife.Absent, posted: TxLife.Absent }
+            balance_level: 9u8
+            account_present: false
+            account_rows: 0u8
+            account_relinked: false
+            snapshot_count: 0u8
+            snapshots_expected: 1u8
+            removed_visible: true
+        },
+    }
+}
+
+@derive(Eq, Hash, Copy)
+priv struct TxEdgeKey {
+    s: TxState
+    a: TxAct
+}
+
+priv struct TxTableBuild {
+    init_state: TxState
+    table: Map<TxEdgeKey, Option<TxState>>
+}
+
+/// Runs every model-reachable (state, action) edge through the REAL commit_sync /
+/// v2_list_accounts / v2_balance_history / v2_query_transactions on a fresh
+/// sql_sqlite.MemoryDb snapshot, recording what the implementation actually observed.
+priv fn mbt_build_table() -> TxTableBuild needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let model: TxModel = TxModel { fault: TxFault.None }
+    let table: Map<TxEdgeKey, Option<TxState>> = Map.new<TxEdgeKey, Option<TxState>>()
+    let mut r0: RealSut = mbt_real_new()
+    mbt_real_reset(mut r0)
+    let init_state: TxState = mbt_real_observe(r0)
+    let roots: Vec<TxState> = []
+    verify.Model.init(model, mut roots)
+    let states: Vec<TxState> = [roots[0u64].clone()]
+    let reals: Vec<RealSut> = [r0]
+    let seen: Map<TxState, bool> = Map.new<TxState, bool>()
+    seen.insert(roots[0u64].clone(), true)
+    let head: u64 = 0u64
+    while head < states.len() {
+        let s: TxState = states[head].clone()
+        let base_real: RealSut = reals[head].clone()
+        let acts: Vec<TxAct> = []
+        verify.Model.actions(model, s.clone(), mut acts)
+        for ai in 0u64..acts.len() {
+            let a: TxAct = acts[ai]
+            let key: TxEdgeKey = TxEdgeKey { s: s.clone(), a: a }
+            let mut rs: RealSut = base_real.clone()
+            let applied: bool = mbt_real_apply(mut rs, a)
+            if !applied {
+                table.insert(key, Option<TxState>.None)
+            } else {
+                let obs: TxState = mbt_real_observe(rs)
+                table.insert(key, Option.Some { value: obs.clone() })
+                match verify.Model.step(model, s.clone(), a) {
+                    Option.Some { value: want } => {
+                        if std.Eq.eq(obs, want) && !seen.contains(want.clone()) {
+                            seen.insert(want.clone(), true)
+                            states.push(want)
+                            reals.push(rs)
+                        }
+                    },
+                    Option.None => (),
+                }
+            }
+        }
+        head = head + 1u64
+    }
+    TxTableBuild { init_state: init_state, table: table }
+}
+
+/// Pure replay Sut fed by real-code observations from mbt_build_table().
+priv struct TxSut {
+    init_state: TxState
+    cur: TxState
+    table: Map<TxEdgeKey, Option<TxState>>
+}
+
+impl verify.Sut<TxState, TxAct, u64> for TxSut {
+    fn reset(mut sut: Self) {
+        sut.cur = sut.init_state.clone()
+    }
+    fn apply(mut sut: Self, a: TxAct) -> u64 fails { verify.Refused } {
+        let key: TxEdgeKey = TxEdgeKey { s: sut.cur.clone(), a: a }
+        match sut.table.get_cloned(key) {
+            Option.Some { value: opt } => match opt {
+                Option.Some { value: nxt } => {
+                    sut.cur = nxt
+                    1u64
+                },
+                Option.None => fail verify.Refused {},
+            },
+            Option.None => fail verify.Refused {},
+        }
+    }
+    fn observe(sut: Self) -> TxState {
+        sut.cur.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Random tape campaign body with ReachTracker (over the real-code table)
+// ---------------------------------------------------------------------------
+
+priv fn mbt_sim_body_pure(
+    mut t: std.Tape,
+    mut rt: verify.ReachTracker,
+    init_state: TxState,
+    table: Map<TxEdgeKey, Option<TxState>>,
+) -> verify.Check {
+    let model: TxModel = TxModel { fault: TxFault.None }
+    let sut: TxSut = TxSut { init_state: init_state.clone(), cur: init_state.clone(), table: table.clone() }
+    verify.Sut.reset(mut sut)
+    let starts: Vec<TxState> = []
+    verify.Model.init(model, mut starts)
+    let cur0: TxState = starts[0u64].clone()
+    let obs0: TxState = verify.Sut.observe(sut)
+    let init_ok: bool = rt.always("reset_matches_model_init", std.Eq.eq(obs0, cur0))
+    if !init_ok {
+        return verify.check_fail("tx_sim", "reset-drift", "reset observation differs from model init")
+    }
+    let len_slot: u64 = t.at
+    let steps: u64 = t.uint_span(0u64, 14u64)
+    let mut cur: TxState = cur0
+    for _i in 0u64..steps {
+        let acts: Vec<TxAct> = []
+        verify.Model.actions(model, cur.clone(), mut acts)
+        if acts.len() == 0u64 { break }
+        let start_slot: u64 = t.at
+        let idx: u64 = t.uint_span(0u64, acts.len() - 1u64)
+        t.mark(len_slot, start_slot)
+        let a: TxAct = acts[idx]
+        let expected: TxState = match verify.Model.step(model, cur.clone(), a) {
+            Option.Some { value: v } => v,
+            Option.None => return verify.check_reject(),
+        }
+        let applied: bool = try {
+            let _o: u64 = verify.Sut.apply(mut sut, a)?
+            true
+        } catch {
+            verify.Refused { .. } => false
+        }
+        if !applied {
+            return verify.check_fail("tx_sim", "refused", "real code refused a legal model action")
+        }
+        let obs: TxState = verify.Sut.observe(sut)
+        let broken: Vec<verify.FailureId> = []
+        verify.Model.check(model, obs.clone(), mut broken)
+        let inv_ok: bool = rt.always("observed_state_invariant_safe", broken.len() == 0u64)
+        if !inv_ok {
+            return verify.check_fail("tx_sim", "invariant", "observed state broke a model safety invariant")
+        }
+        let eq_ok: bool = rt.always("observe_matches_model_step", std.Eq.eq(obs, expected))
+        if !eq_ok {
+            return verify.check_fail("tx_sim", "drift", "observed state differs from model step")
+        }
+        let no_overlap: bool = !(obs.tx1.pending == TxLife.Pending && obs.tx1.posted == TxLife.Posted)
+            && !(obs.tx2.pending == TxLife.Pending && obs.tx2.posted == TxLife.Posted)
+        let _ov: bool = rt.always("no_pending_posted_overlap", no_overlap)
+        let _some: bool = rt.sometimes("tx_posted_reached", obs.tx1.posted == TxLife.Posted || obs.tx2.posted == TxLife.Posted)
+        if obs.tx1.posted == TxLife.Posted || obs.tx2.posted == TxLife.Posted { rt.reachable("posted_active") }
+        if obs.account_relinked { rt.reachable("account_relinked") }
+        if obs.snapshot_count > 0u8 { rt.reachable("snapshot_emitted") }
+        let _wm: bool = rt.maximize("snapshot_watermark", obs.snapshot_count.to_i64())
+        cur = obs
+    }
+    verify.check_pass()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "MBT tx lifecycle: model exploration, liveness, mutation gate, real-code conform_edges and simulate" {
+    let model: TxModel = TxModel { fault: TxFault.None }
+    let found: verify.Found<TxState, TxAct> = verify.explore<TxModel, TxState, TxAct>("tx_lifecycle", model, verify.ExploreCfg.all())
+    if found.verdict is verify.Proof.Proved { states, edges, depth, .. } {
+        assert states == 181u64 && edges == 813u64 && depth == 8u32
+    } else {
+        assert false
+    }
+
+    // Liveness: pending purchase eventually resolves under weak fairness of Post1.
+    let props: Vec<verify.Property<TxPred>> = [verify.Property.LeadsTo { trigger: TxPred.Pending1Active, response: TxPred.Pending1Resolved }]
+    let fair: Vec<verify.Fairness<TxLaw>> = [verify.Fairness.Weak { law: TxLaw.Post1 }]
+    let live: verify.Proof<TxAct> = verify.check_liveness<TxModel, TxState, TxAct, TxPred, TxLaw>(
+        "tx_lifecycle_live", model, found.space.clone(), mut props, mut fair,
+    )
+    assert live is verify.Proof.Proved { .. }
+
+    // Fail-first mutation gate: every planted model fault must be caught.
+    let snap_bug: verify.Found<TxState, TxAct> = verify.explore<TxModel, TxState, TxAct>(
+        "tx_mut_snap", TxModel { fault: TxFault.EmitSnapshotsUnconditionally }, verify.ExploreCfg.all(),
+    )
+    verify.assert_breaks_id(
+        "emit_snapshots_unconditionally", "snapshot",
+        Option.Some(verify.FailureKind.Custom("unexpected-snapshot-delta")), snap_bug.verdict,
+    )
+    let post_bug: verify.Found<TxState, TxAct> = verify.explore<TxModel, TxState, TxAct>(
+        "tx_mut_post", TxModel { fault: TxFault.KeepPendingOnPosted }, verify.ExploreCfg.all(),
+    )
+    verify.assert_breaks_id(
+        "keep_pending_on_posted", "tx1",
+        Option.Some(verify.FailureKind.Custom("pending-and-posted-active")), post_bug.verdict,
+    )
+    let same_batch_bug: verify.Found<TxState, TxAct> = verify.explore<TxModel, TxState, TxAct>(
+        "tx_mut_same_batch", TxModel { fault: TxFault.KeepSameBatchPending }, verify.ExploreCfg.all(),
+    )
+    verify.assert_breaks_id(
+        "keep_same_batch_pending", "tx2",
+        Option.Some(verify.FailureKind.Custom("pending-and-posted-active")), same_batch_bug.verdict,
+    )
+    let dedup_bug: verify.Found<TxState, TxAct> = verify.explore<TxModel, TxState, TxAct>(
+        "tx_mut_dedup", TxModel { fault: TxFault.DuplicateAccountRows }, verify.ExploreCfg.all(),
+    )
+    verify.assert_breaks_id(
+        "duplicate_account_rows", "account",
+        Option.Some(verify.FailureKind.Custom("duplicate-account")), dedup_bug.verdict,
+    )
+    let removed_bug: verify.Found<TxState, TxAct> = verify.explore<TxModel, TxState, TxAct>(
+        "tx_mut_removed", TxModel { fault: TxFault.RemovedStaysVisible }, verify.ExploreCfg.all(),
+    )
+    verify.assert_breaks_id(
+        "removed_stays_visible", "tx_removed",
+        Option.Some(verify.FailureKind.Custom("removed-visible")), removed_bug.verdict,
+    )
+
+    // Real-code conformance and random campaign on sql_sqlite.MemoryDb.
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                let built: TxTableBuild = mbt_build_table()
+                let init_obs: TxState = built.init_state.clone()
+                let table: Map<TxEdgeKey, Option<TxState>> = built.table.clone()
+                let sut: TxSut = TxSut { init_state: init_obs.clone(), cur: init_obs.clone(), table: table.clone() }
+                let conformed: verify.Proof<TxAct> = verify.conform_edges<TxModel, TxSut, TxState, TxAct, u64>(
+                    "tx_lifecycle", model, found.space.clone(), mut sut, verify.SweepMode.FirstFailure,
+                )
+                if conformed is verify.Proof.Proved { states, edges, depth, .. } {
+                    assert states == 181u64 && edges == 813u64 && depth == 8u32
+                } else {
+                    assert false
+                }
+                let opts: verify.SimOptions = verify.SimOptions { seed: 7, trials: 64, shrink_replays: 128 }
+                let sim: verify.Proof<verify.StepFrame> = verify.simulate(
+                    "tx_lifecycle_sim", opts,
+                    |mut t: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+                        mbt_sim_body_pure(mut t, mut rt, init_obs.clone(), table.clone())
+                    },
+                )
+                if sim is verify.Proof.Sampled { trials, .. } {
+                    assert trials == 64u64
+                } else {
+                    assert false
+                }
+            }
+        }
+    }
+}
