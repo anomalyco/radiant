@@ -1,0 +1,184 @@
+/// Provider-neutral 12-table schema v2 tests over an in-memory SQLite database.
+namespace radiant.blood
+
+priv fn v2_object_exists(kind: str, name: str) -> bool needs { sql.Db } fails { sql.SqlError } {
+    let count: i64 = sql.scalar_i64(
+        "SELECT count(*) FROM sqlite_master WHERE type = ? AND name = ?",
+        [sql.text(kind), sql.text(name)],
+    )?
+    count > 0
+}
+
+priv fn v2_count_tables() -> i64 needs { sql.Db } fails { sql.SqlError } {
+    sql.scalar_i64(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        [],
+    )?
+}
+
+priv fn v2_count_indexes() -> i64 needs { sql.Db } fails { sql.SqlError } {
+    sql.scalar_i64(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'",
+        [],
+    )?
+}
+
+priv fn v2_column_exists(table: str, column: str) -> bool needs { sql.Db } fails { sql.SqlError } {
+    let ddl: str = sql.scalar_str(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        [sql.text(table)],
+    )?
+    ddl.contains(column)
+}
+
+priv fn v2_expect_unique(statement: str, params: [sql.Val]) -> bool needs { sql.Db } {
+    let result: Result<i64, sql.SqlError> = try { sql.exec(statement, params)? }
+    match result {
+        .Err(sql.SqlError.Constraint) => true,
+        .Err(sql.SqlError.UniqueViolation) => true,
+        .Ok(_) => false,
+        .Err(_) => false,
+    }
+}
+
+test "init_schema_v2 creates all 12 provider-neutral tables and indexes" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            init_schema_v2()?
+            assert v2_count_tables()? == 12
+
+            for name in [
+                "user", "session", "api_token", "workspace", "workspace_member",
+                "connect_token", "provider_credential", "raw_item", "raw_account",
+                "raw_balance_snapshot", "raw_transaction", "sync_run",
+            ] {
+                assert v2_object_exists("table", name)?
+            }
+
+            for name in [
+                "uq_user_issuer_sub", "idx_user_email", "uq_session_token", "idx_session_user",
+                "uq_api_token_hash", "idx_api_token_ws_user", "uq_workspace_slug",
+                "idx_ws_member_user", "idx_connect_token_ws", "uq_provider_cred_ext",
+                "uq_raw_item_ext", "idx_raw_item_sync", "uq_raw_account_ext",
+                "idx_raw_account_dedup", "idx_balance_snap_ws_acc_at", "idx_balance_snap_ws_at",
+                "uq_raw_tx_ext", "idx_raw_tx_ws_acc_date", "idx_sync_run_ws_conn_at",
+            ] {
+                assert v2_object_exists("index", name)?
+            }
+            assert v2_count_indexes()? == 19
+
+            assert v2_column_exists("provider_credential", "secret_enc")?
+            assert v2_column_exists("raw_item", "sync_dirty")?
+            assert v2_column_exists("raw_item", "sync_leased_until")?
+            assert v2_column_exists("raw_transaction", "external_tx_id")?
+            assert v2_column_exists("sync_run", "trigger")?
+        }
+    }
+}
+
+test "init_schema_v2 is idempotent" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            init_schema_v2()?
+            init_schema_v2()?
+            assert v2_count_tables()? == 12
+            assert v2_count_indexes()? == 19
+            assert v2_object_exists("table", "raw_transaction")?
+            assert v2_object_exists("index", "uq_raw_tx_ext")?
+        }
+    }
+}
+
+test "init_schema_v2 enforces provider_credential unique provider and external_item_id" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            init_schema_v2()?
+
+            let insert: str = "INSERT INTO provider_credential (workspace_id, provider, external_item_id, secret_enc, key_version, created_by) VALUES (?, ?, ?, ?, ?, ?)"
+            let _ = sql.exec(
+                insert,
+                [
+                    sql.text("ws1"), sql.text("plaid"), sql.text("item-1"),
+                    sql.text("ciphertext"), sql.text("v1"), sql.text("u1"),
+                ],
+            )?
+            assert v2_expect_unique(
+                insert,
+                [
+                    sql.text("ws2"), sql.text("plaid"), sql.text("item-1"),
+                    sql.text("ciphertext-2"), sql.text("v1"), sql.text("u1"),
+                ],
+            )
+            let _ = sql.exec(
+                insert,
+                [
+                    sql.text("ws1"), sql.text("mx"), sql.text("item-1"),
+                    sql.text("ciphertext-3"), sql.text("v1"), sql.text("u1"),
+                ],
+            )?
+        }
+    }
+}
+
+test "init_schema_v2 enforces raw mirror external id uniqueness and drops legacy columns" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            init_schema_v2()?
+
+            let insert_item: str = "INSERT INTO raw_item (workspace_id, id, provider, external_item_id, institution_id, institution_name, status_json, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            let _ = sql.exec(
+                insert_item,
+                [
+                    sql.text("ws1"), sql.text("itm1"), sql.text("plaid"), sql.text("ext-item-1"),
+                    sql.text("inst1"), sql.text("Bank"), sql.text("{}"), sql.text("{}"),
+                ],
+            )?
+            assert v2_expect_unique(
+                insert_item,
+                [
+                    sql.text("ws1"), sql.text("itm2"), sql.text("plaid"), sql.text("ext-item-1"),
+                    sql.text("inst1"), sql.text("Bank"), sql.text("{}"), sql.text("{}"),
+                ],
+            )
+
+            let insert_tx: str = "INSERT INTO raw_transaction (workspace_id, id, account_id, connection_id, provider, external_tx_id, status_json, amount_cents, currency, date, name, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            let _ = sql.exec(
+                insert_tx,
+                [
+                    sql.text("ws1"), sql.text("tx1"), sql.text("acct1"), sql.text("conn1"),
+                    sql.text("plaid"), sql.text("ext-tx-1"), sql.text("{}"), sql.int(-1200),
+                    sql.text("USD"), sql.text("2026-01-01"), sql.text("Coffee"), sql.text("{}"),
+                ],
+            )?
+            assert v2_expect_unique(
+                insert_tx,
+                [
+                    sql.text("ws1"), sql.text("tx2"), sql.text("acct1"), sql.text("conn1"),
+                    sql.text("plaid"), sql.text("ext-tx-1"), sql.text("{}"), sql.int(-1200),
+                    sql.text("USD"), sql.text("2026-01-01"), sql.text("Coffee Again"), sql.text("{}"),
+                ],
+            )
+
+            assert !v2_column_exists("api_token", "last_used_at")?
+            assert !v2_column_exists("sync_run", "rules_applied_count")?
+            assert !v2_column_exists("raw_account", "plaid_account_id")?
+            assert !v2_column_exists("raw_transaction", "plaid_transaction_id")?
+        }
+    }
+}
+
+test "init_schema_v2 creates none of the dropped OAuth, device, invite, or overlay tables" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            init_schema_v2()?
+            for name in [
+                "oauth_client", "oauth_flow", "oauth_code", "oauth_grant", "device_code",
+                "workspace_invite", "plaid_credential",
+                "overlay_batch", "tx_overlay", "tx_split", "account_overlay",
+                "manual_transaction", "rule", "rule_application", "effective_transaction",
+            ] {
+                assert !v2_object_exists("table", name)?
+            }
+        }
+    }
+}
