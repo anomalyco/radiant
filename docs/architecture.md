@@ -1,95 +1,124 @@
 # radiant-blood architecture
 
-`radiant-blood` is a Blood 0.0.13 rewrite of Radiant's bank-sync, auth/OAuth, workspaces, and
-lossless raw Plaid mirror. It intentionally drops Radiant's eight-table overlay, rule, and
-materialized-effective layer. The database is SQLite; all application code talks to it through
+`radiant-blood` is a Blood 0.0.13, provider-neutral bank-sync server. It is a lossless raw
+mirror of provider data (Plaid today) with slim sessions, read-only workspace API tokens,
+RBAC, encrypted provider credentials, an atomic lease-based sync engine, typed read queries,
+and thin HTTP/MCP surfaces. The database is SQLite; all application code talks to it through
 `sql.Db`, never to `pkg/bsqlite` directly.
 
-## Database: 18 kept tables
+Deferred work (downstream incremental feeds, additional providers, production SQL adapter,
+and richer OAuth/invites) lives in [docs/deferred.md](deferred.md).
 
-### Auth/OAuth (8)
+## Database: 12 provider-neutral tables
 
-- `user` — external identity keyed by `(issuer, external_sub)`, plus profile and disabled state.
+All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
+and creates exactly these 12 tables and their indexes:
+
+### Identity and access (5)
+
+- `user` — external identity keyed by `(issuer, external_sub)`, with profile and disabled state.
 - `session` — browser sessions keyed by hashed bearer token, with expiry and revocation.
-- `oauth_client` — registered OAuth/MCP clients and their JSON redirect URI list.
-- `oauth_flow` — in-flight browser, MCP OAuth, and device flows (PKCE, state, bindings, expiry).
-- `oauth_code` — one-time authorization codes keyed by `code_hash`.
-- `oauth_grant` — issued access/refresh token hashes, rotation history, and revocation.
-- `device_code` — device authorization codes, user codes, polling state, and approval state.
-- `api_token` — workspace-scoped hashed bearer tokens with role, expiry, and revocation.
-
-### Workspaces (3)
-
-- `workspace` — tenant boundary with unique slug, display name, and base currency.
+- `api_token` — workspace-scoped hashed `rdt1_*` bearer tokens with role, expiry, and revocation.
+  Verification is strictly read-only.
+- `workspace` — tenant boundary with unique slug, display name, base currency, and soft delete.
 - `workspace_member` — `(workspace_id, user_id)` membership and `WorkspaceRole`.
-- `workspace_invite` — email invitations keyed by `(workspace_id, id)` with hashed token.
 
-### Credentials and Handoff (2)
+### Connect and credentials (2)
 
-- `plaid_credential` — encrypted Plaid access tokens keyed by `(workspace_id, item_id)`, with
-  unique `item_id` and `key_version`. Never exposed through query or MCP surfaces.
-- `connect_token` — one-time Plaid Link handoff tokens for `new` or `update` mode.
+- `connect_token` — one-time provider connect handoff tokens (`new` or `update` mode).
+- `provider_credential` — encrypted provider secrets keyed by
+  `(workspace_id, provider, external_item_id)`, with `key_version` and `revoked_at`. Never
+  exposed through query or MCP surfaces.
 
-### Raw Mirror and Sync (5)
+### Raw mirror and sync (5)
 
-- `raw_item` — one row per Plaid item, cursor, health/error status, consent expiry, and raw JSON.
-- `raw_account` — lossless account records, Plaid IDs, balances, and raw JSON.
-- `raw_balance_snapshot` — time-series balance captures per account.
-- `raw_transaction` — lossless Plaid transactions (native sign preserved in
-  `raw_amount_cents`), pending/superseded links, categories, and raw JSON.
-- `sync_run` — audit record for each item sync: trigger, status, counts, cursor range, error.
+- `raw_item` — one row per connection/provider item: institution, status JSON, sync cursor,
+  dirty flag, lease timestamp, cursor/error state, and raw JSON.
+- `raw_account` — normalized account records keyed by `(workspace_id, provider,
+  external_account_id)`, with balances and raw JSON.
+- `raw_balance_snapshot` — change-only time-series balance captures per account.
+- `raw_transaction` — normalized transactions keyed by `(workspace_id, provider,
+  external_tx_id)`. `amount_cents` is normalized `+inflow / -outflow` (the native Plaid sign is
+  preserved in `raw_json`), with typed status JSON (pending/posted/superseded/removed).
+- `sync_run` — audit record for each connection sync: trigger, status, counts, cursor range,
+  error, and timestamps.
 
-Unique and secondary indexes mirror Radiant's names (`uq_user_issuer_sub`, `uq_workspace_slug`,
-`uq_raw_tx_plaid`, and the `idx_*` indexes) so identity, workspace, and Plaid upserts stay
-constraint-checked. `src/schema.blood` owns the idempotent `CREATE TABLE/INDEX IF NOT EXISTS`
-DDL; `schema_tests.blood` asserts the exact table/index set and unique constraints.
+The legacy eight-table overlay/rule/materialized layer and the OAuth/device/invite tables are
+dropped. There are no v1 `schema.blood`, `query.blood`, `plaid_sync.blood`, `auth.blood`,
+`workspaces.blood`, or `workspace.blood` modules; the v2 modules are the only implementation.
 
-## Why the 8 overlay/rule/materialized tables were dropped
+## Typed domain and effect boundaries
 
-Radiant kept eight additional tables for application-side mutation and derived views:
-`overlay_batch`, `tx_overlay`, `tx_split`, `account_overlay`, `manual_transaction`, `rule`,
-`rule_application`, and `effective_transaction`.
-
-`radiant-blood` is a lossless mirror, not a ledger editor. Source rows are immutable facts keyed
-by Plaid workspace and Plaid IDs; there is no overlay/undo command log, no user-defined rule
-engine, no manual-transaction source, and no materialized effective projection that can drift or
-need rebuilding. Removing them removes batch sequencing, rule ordering/application bookkeeping,
-sign/tag provenance, and effective-layer index maintenance from the sync hot path. All eight
-names are explicitly absent from `init_schema()` and tested as such.
-
-## Effect boundaries
+`src/domain.blood` defines phantom-typed IDs (`Id<Tag>` for users, workspaces, connections,
+accounts, transactions, sync runs, and external ids), validated values (`Currency`, `Money`,
+`IsoDate`), provider-neutral enums (`ProviderKind`, `ProviderSecret`, `SyncCursor`,
+`SyncTarget`, `ConnectStart`, `ConnectFinish`, `ConnectionStatus`, `TxStatus`), normalized
+records (`NormAccount`, `NormBalance`, `NormTx`, `SyncBatch`), a linear `SyncLease`, and
+flat `DomainError` / `AuthError` / `ProviderError` types.
 
 Business logic depends only on injected services declared in `needs { ... }`:
 
-- `sql.Db` — the sole database seam. Production roots provide `sql_sqlite.SqliteDb` or
-  `sql_sqlite.SqlitePool`; tests provide `sql_sqlite.MemoryDb` (or `Fresh`) with
-  `std.sys.MemFs`. Logic uses parameterized `sql.*` helpers and `sql.tx`/`sql.tx_write`.
-- `http.Client` — outbound HTTP for Plaid and OAuth discovery/upstream calls. Tests use the
-  package's client stubs; the production root wires the live HTTP/TLS layer.
-- `std.sys.Clock` — timestamps, expiry checks, and UUIDv7 time bits. Never read wall time
-  directly in logic; tests supply a fixed or test clock.
-- `std.sys.Random` — UUIDv7 entropy, opaque tokens, PKCE/state nonces, and noise. Never call
-  host randomness directly in logic; tests supply deterministic randomness.
-- `std.sys.Fs` — only the SQLite layer/root needs filesystem authority for file-backed
-  databases; in-memory tests use `std.sys.MemFs`.
+- `sql.Db` — the sole database seam. Production wires `sql_sqlite.SqlitePool(path, 4)`; tests
+  use `sql_sqlite.MemoryDb` with `std.sys.MemFs`. Parameterized `sql.*` helpers and
+  `sql.tx`/`sql.tx_write` keep sync writes atomic.
+- `http.Client` — outbound HTTP for Plaid. Production wires `PlaidClientLive` over
+  `http.ClientFetch`; tests use `PlaidClientStub`.
+- `std.sys.Clock` — timestamps, expiry checks, and UUIDv7 time bits.
+- `std.sys.Random` — UUIDv7 entropy, opaque tokens, and encryption IVs.
+- `PlaidWebhookCache` — shared in-memory JWK cache (`PlaidWebhookCacheLive`) used by
+  `verify_plaid_webhook_cached`; verification occurs before parsing webhook JSON.
+- `std.sys.Fs` — only the SQLite layer/root needs filesystem authority.
 
-Crypto and encoding helpers (`std.crypto`, `std.hash`, `std.enc`) are pure and have no host
-authority. Binaries and tests wire services with `provide { ... }`; inner modules stay pure.
+Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret envelopes,
+`CryptoKeys` key rotation) are pure apart from `std.sys.Random` for IVs.
 
-## Module map (Chunks 1-5)
+## Modules
 
-- **Chunk 1 (foundation)** — `src/types.blood` (domain enums, `AppError`, prefixed IDs),
-  `src/schema.blood` (18-table SQLite DDL + `init_schema`), `src/main.blood` (minimal
-  entrypoint), `src/schema_tests.blood`, `package.blood`, `workspace.blood`, vendored
-  `pkg/*` workspace members.
-- **Chunk 2 (crypto, auth, workspaces)** — pure crypto/sealing helpers, session and token
-  issuance, OAuth/OIDC flow handling, device codes, and workspace/member/invite operations.
-- **Chunk 3 (Plaid client and webhook)** — typed Plaid HTTP client behind `http.Client`,
-  credential encryption/storage, link token/connect-token handoff, and webhook verification.
-- **Chunk 4 (Plaid sync and queries)** — item/account/transaction/balance upserts against the
-  raw mirror, cursor-driven sync runs, removal/pending reconciliation, and read/query helpers.
-- **Chunk 5 (HTTP and MCP server)** — HTTP router/auth middleware, workspace-scoped APIs, and
-  MCP tool exposure with strict separation from `plaid_credential` access tokens.
+- `src/types.blood` — shared `WorkspaceRole`, `SyncTrigger`, `SyncRunStatus`, `ConnectMode`,
+  `AppError`, and prefixed UUIDv7 `new_id`.
+- `src/domain.blood` — typed provider-neutral domain core and normalized sync records.
+- `src/schema_v2.blood` — 12-table idempotent SQLite DDL (`init_schema_v2`).
+- `src/crypto.blood` — hashing, AES-256-GCM sealing/opening, and versioned `CryptoKeys`.
+- `src/auth_v2.blood` — users, sessions, read-only API token verification, workspaces,
+  members, and RBAC.
+- `src/plaid_client.blood` / `src/provider_plaid.blood` — typed Plaid HTTP client and the
+  provider boundary: typed connect start/finish, normalized sync pull, and disconnect.
+- `src/plaid_webhook.blood` — ES256 Plaid webhook verification and shared JWK cache service.
+- `src/sync.blood` — pure sync planner, connection handoff/save, linear `SyncLease` lifecycle
+  (`acquire_sync_lease`, `commit_sync`, `fail_sync`, `v2_disconnect_connection`), webhook/cron
+  dirty helpers, `run_sync`, and `drain_dirty_connections`.
+- `src/queries.blood` — typed v2 read queries for connections, sync runs, accounts, balances
+  summary/history, transactions, and transaction get.
+- `src/http_api.blood` — v2 HTTP routes, bearer/cookie auth, workspace RBAC, Plaid webhook
+  intake (which only marks dirty/reauth and never syncs inline), and JSON views.
+- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 9 provider-neutral tools:
+  `workspaces_list`, `connections_list`, `connection_create_handoff`, `connection_sync`,
+  `sync_runs_list`, `accounts_list`, `balances_summary`, `transactions_list`,
+  `transaction_get`.
+- `src/main.blood` — native entrypoint wiring `SqlitePool`, `ClientFetch`, `PlaidClientLive`,
+  `PlaidWebhookCacheLive`, schema init, and `http.serve_service`.
+
+## HTTP surface
+
+- `GET /health` — `{"ok":true,"service":"radiant-blood"}`.
+- `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
+  returns `200 {"ok":true}` immediately (no inline sync).
+- `GET/POST /api/v1/workspaces`, `GET /api/v1/workspaces/{ws}/members`,
+  `GET/POST /api/v1/workspaces/{ws}/tokens`, `DELETE /api/v1/workspaces/{ws}/tokens/{id}`.
+- Provider-neutral connections:
+  `POST /api/v1/workspaces/{ws}/connections/handoff`,
+  `POST /api/v1/workspaces/{ws}/connections/start`,
+  `POST /api/v1/workspaces/{ws}/connections/finish`,
+  `GET /api/v1/workspaces/{ws}/connections`,
+  `POST /api/v1/workspaces/{ws}/connections/{id}/sync`,
+  `DELETE /api/v1/workspaces/{ws}/connections/{id}`,
+  `GET /api/v1/workspaces/{ws}/sync-runs`.
+- Raw reads: `GET /api/v1/workspaces/{ws}/accounts`,
+  `GET /api/v1/workspaces/{ws}/balances/summary`,
+  `GET /api/v1/workspaces/{ws}/balances/history`,
+  `GET /api/v1/workspaces/{ws}/transactions`,
+  `GET /api/v1/workspaces/{ws}/transactions/{tx_id}`.
+- `POST /mcp`.
 
 ## Package wiring
 

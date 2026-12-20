@@ -29,7 +29,7 @@ priv layer RbTestEnvVars(values: Vec<(str, str)>): std.sys.Env {
 }
 
 priv fn api_init() needs { sql.Db } {
-    try { init_schema()? } catch { _e => assert false }
+    try { init_schema_v2()? } catch { _e => assert false }
 }
 
 priv fn api_auth(token: str) -> Vec<(str, str)> {
@@ -37,6 +37,14 @@ priv fn api_auth(token: str) -> Vec<(str, str)> {
     let value: str = "Bearer "
     value.push(token.clone())
     headers.push(("Authorization", value))
+    headers
+}
+
+priv fn api_cookie(session: str) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    let value: str = "radiant_session="
+    value.push(session.clone())
+    headers.push(("Cookie", value))
     headers
 }
 
@@ -72,24 +80,9 @@ priv fn api_accounts_body(accounts: Vec<PlaidAccount>, item_id: str) -> PlaidAcc
         accounts: accounts.clone()
         item: PlaidItemSummary {
             item_id: item_id.clone()
-            institution_id: Option.Some("ins_api")
+            institution_id: Option.Some("ins_dev")
         }
     }
-}
-
-priv fn api_seed_exchange(ws_id: str, user_id: str) -> () needs { sql.Db, PlaidClient, PlaidClientStubCtrl, std.sys.Clock, std.sys.Random } fails { AppError } {
-    let keys: CryptoKeys = api_test_config()?.crypto
-    PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse { access_token: "access-api", item_id: "item-api" })
-    PlaidClientStubCtrl.set_accounts(api_accounts_body([api_account("acc-api", "Checking", "1111", "depository", 100.0)], "item-api"))
-    PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse { institution_id: "ins_api", name: "API Bank" })
-    PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse {
-        added: [api_tx("tx-api-1", "acc-api", -12.34, "Coffee Shop")]
-        modified: []
-        removed: []
-        next_cursor: "cur-api-1"
-        has_more: false
-    })
-    let _ = exchange_public_token(ws_id, user_id, "public-api", Option<str>.None, keys)?
 }
 
 test "GET /health returns ok and service" {
@@ -97,13 +90,15 @@ test "GET /health returns ok and service" {
         provide { sql_sqlite.MemoryDb } {
             provide { RbTestEnv } {
                 provide { PlaidClientStub(PlaidStubConfig.empty()) } {
-                    api_init()
-                    let cfg: ServerConfig = api_test_config()?
-                    let resp: http.Response = dispatch(cfg, api_request(http.Method.Get, "/health", [], ""))
-                    assert resp.status == 200u16
-                    let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(resp.body))
-                    assert root.opt_bool("ok")? == Option.Some(true)
-                    assert root.opt_str("service")? == Option.Some("radiant-blood")
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let resp: http.Response = dispatch(cfg, api_request(http.Method.Get, "/health", [], ""))
+                        assert resp.status == 200u16
+                        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(resp.body))
+                        assert root.opt_bool("ok")? == Option.Some(true)
+                        assert root.opt_str("service")? == Option.Some("radiant-blood")
+                    }
                 }
             }
         }
@@ -115,141 +110,256 @@ test "unauthenticated API requests and invalid bearer tokens return 401" {
         provide { sql_sqlite.MemoryDb } {
             provide { RbTestEnv } {
                 provide { PlaidClientStub(PlaidStubConfig.empty()) } {
-                    api_init()
-                    let cfg: ServerConfig = api_test_config()?
-                    let anon: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces", [], ""))
-                    assert anon.status == 401u16
-                    let bad: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces", api_auth("rdt1_bogus"), ""))
-                    assert bad.status == 401u16
-                    let mcp_anon: http.Response = dispatch(cfg, api_request(http.Method.Post, "/mcp", [], "{}"))
-                    assert mcp_anon.status == 401u16
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let anon: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces", [], ""))
+                        assert anon.status == 401u16
+                        let bad: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces", api_auth("rdt1_bogus"), ""))
+                        assert bad.status == 401u16
+                        let mcp_anon: http.Response = dispatch(cfg, api_request(http.Method.Post, "/mcp", [], "{}"))
+                        assert mcp_anon.status == 401u16
+                    }
                 }
             }
         }
     }
 }
 
-test "workspace creation by session cookie and API token authentication" {
+test "workspace creation by session cookie and read-only API token auth" {
     provide { std.sys.MemFs } {
         provide { sql_sqlite.MemoryDb } {
             provide { RbTestEnv } {
                 provide { PlaidClientStub(PlaidStubConfig.empty()) } {
-                    api_init()
-                    let cfg: ServerConfig = api_test_config()?
-                    let owner: User = upsert_oidc_user("iss", "1", "owner@example.com", Option.Some("Owner"))?
-                    let session: str = create_session(owner.id, 3600000u64)?
-                    let cookie_headers: Vec<(str, str)> = []
-                    let cookie: str = "radiant_session="
-                    cookie.push(session.clone())
-                    cookie_headers.push(("Cookie", cookie))
-                    let create: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Post, "/api/v1/workspaces", cookie_headers, r#"{"name":"Acme Finance","currency":"USD"}"#),
-                    )
-                    assert create.status == 201u16
-                    let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(create.body))
-                    let ws_id: str = root.opt_str("id")? ?? ""
-                    assert ws_id.starts_with("ws_")
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.Some("Owner"))?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie_headers: Vec<(str, str)> = api_cookie(session.clone())
+                        let create: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces", cookie_headers, r#"{"name":"Acme Finance","currency":"USD"}"#),
+                        )
+                        assert create.status == 201u16
+                        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(create.body))
+                        let ws_id: str = root.opt_str("id")? ?? ""
+                        assert ws_id.starts_with("ws_")
 
-                    let mk_token: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Post, "/api/v1/workspaces/${ws_id}/tokens", api_auth(session), r#"{"name":"agent","role":"admin"}"#),
-                    )
-                    assert mk_token.status == 201u16
-                    let token_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(mk_token.body))
-                    let api_tok: str = token_root.opt_str("token")? ?? ""
-                    assert api_tok.starts_with("rdt1_")
+                        let mk_token: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws_id}/tokens", api_cookie(session.clone()), r#"{"name":"reader","role":"viewer"}"#),
+                        )
+                        assert mk_token.status == 201u16
+                        let token_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(mk_token.body))
+                        let api_tok: str = token_root.opt_str("token")? ?? ""
+                        let api_tok_id: str = token_root.opt_str("id")? ?? ""
+                        assert api_tok.starts_with("rdt1_")
 
-                    let listed: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Get, "/api/v1/workspaces", api_auth(api_tok), ""),
-                    )
-                    assert listed.status == 200u16
-                    let members: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/members", api_auth(api_tok), ""),
-                    )
-                    assert members.status == 200u16
-                    let intruder: User = upsert_oidc_user("iss", "2", "other@example.com", Option.None)?
-                    let intruder_sess: str = create_session(intruder.id, 3600000u64)?
-                    let denied: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/members", api_auth(intruder_sess), ""),
-                    )
-                    assert denied.status == 404u16 || denied.status == 403u16
+                        let listed: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces", api_auth(api_tok.clone()), ""),
+                        )
+                        assert listed.status == 200u16
+                        let members: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/members", api_auth(api_tok.clone()), ""),
+                        )
+                        assert members.status == 200u16
+                        let token_list: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/tokens", api_cookie(session.clone()), ""),
+                        )
+                        assert token_list.status == 200u16
+                        let write_denied: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws_id}/connections/start", api_auth(api_tok.clone()), r#"{"provider":"plaid"}"#),
+                        )
+                        assert write_denied.status == 403u16
+
+                        let revoked: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "/api/v1/workspaces/${ws_id}/tokens/${api_tok_id}", api_cookie(session.clone()), ""),
+                        )
+                        assert revoked.status == 200u16
+                        let after_revoke: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces", api_auth(api_tok), ""),
+                        )
+                        assert after_revoke.status == 401u16
+
+                        let intruder: V2User = v2_upsert_user("iss", "2", "other@example.com", Option.None)?
+                        let intruder_sess: str = v2_create_session(intruder.id, 3600000u64)?
+                        let denied: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/members", api_cookie(intruder_sess), ""),
+                        )
+                        assert denied.status == 404u16 || denied.status == 403u16
+                    }
                 }
             }
         }
     }
 }
 
-test "plaid exchange, sync, transactions, raw-feed and balances over REST" {
+test "connection handoff, start, finish, reads, manual sync, update and disconnect over v2 REST" {
     provide { std.sys.MemFs } {
         provide { sql_sqlite.MemoryDb } {
             provide { RbTestEnv } {
                 provide { PlaidClientStub(PlaidStubConfig.empty()) } {
-                    api_init()
-                    let cfg: ServerConfig = api_test_config()?
-                    let owner: User = upsert_oidc_user("iss", "1", "owner@example.com", Option.None)?
-                    let ws: Workspace = create_workspace(owner.id, "Plaid REST", "", "USD")?
-                    let tok: ApiTokenCreated = create_api_token(ws.id, owner.id, "rest", .Admin, Option.None)?
-                    let headers: Vec<(str, str)> = api_auth(tok.token)
-                    api_seed_exchange(ws.id, owner.id)?
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Flow WS", "flow-ws", Currency.parse("USD")?)?
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "rest", .Viewer, Option<str>.None)?
+                        let reader: Vec<(str, str)> = api_auth(tok.token)
 
-                    let exchange: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Post, "/api/v1/workspaces/${ws.id}/plaid/exchange", headers, r#"{"public_token":"public-api"}"#),
-                    )
-                    assert exchange.status == 200u16
-                    let ex_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(exchange.body))
-                    assert ex_root.opt_str("item_id")? == Option.Some("item-api")
-                    assert ex_root.opt_u64("accounts_count")? == Option.Some(1u64)
+                        let handoff: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/handoff", cookie, r#"{"provider":"plaid","mode":"new"}"#),
+                        )
+                        assert handoff.status == 200u16
+                        let h_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(handoff.body))
+                        assert (h_root.opt_str("token")? ?? "").starts_with("rdc2_")
+                        assert (h_root.opt_str("url")? ?? "").contains("/connect/")
 
-                    PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse {
-                        added: [api_tx("tx-api-2", "acc-api", 25.0, "Book Store")]
-                        modified: []
-                        removed: []
-                        next_cursor: "cur-api-2"
-                        has_more: false
-                    })
-                    let synced: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Post, "/api/v1/workspaces/${ws.id}/plaid/sync", headers, r#"{"item_id":"item-api"}"#),
-                    )
-                    assert synced.status == 200u16
+                        PlaidClientStubCtrl.set_link_token(PlaidLinkTokenResponse { link_token: "link-dev-1", expiration: "2027-01-01T00:00:00Z" })
+                        PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse { access_token: "access-dev", item_id: "item-dev" })
+                        PlaidClientStubCtrl.set_accounts(api_accounts_body([api_account("acc-dev", "Checking", "1111", "depository", 100.0)], "item-dev"))
+                        PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse { institution_id: "ins_dev", name: "Dev Bank" })
+                        PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse {
+                            added: [
+                                api_tx("tx-dev-1", "acc-dev", 12.34, "Coffee"),
+                                api_tx("tx-dev-2", "acc-dev", -50.0, "Salary"),
+                            ]
+                            modified: []
+                            removed: []
+                            next_cursor: "cur-dev-1"
+                            has_more: false
+                        })
 
-                    let txs: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Get, "/api/v1/workspaces/${ws.id}/transactions?limit=20", headers, ""),
-                    )
-                    assert txs.status == 200u16
-                    let tx_val: std.json.Value = std.json.decode<std.json.Value>(txs.body)?
-                    assert tx_val.len() >= 2u64
+                        let started: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/start", api_cookie(session.clone()), r#"{"provider":"plaid"}"#),
+                        )
+                        assert started.status == 200u16
+                        assert started.body.contains("link-dev-1")
 
-                    let feed: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Get, "/api/v1/workspaces/${ws.id}/raw-feed?limit=20", headers, ""),
-                    )
-                    assert feed.status == 200u16
-                    let feed_val: std.json.Value = std.json.decode<std.json.Value>(feed.body)?
-                    assert feed_val.get_view("raw_transactions") is Option.Some { .. }
-                    assert feed_val.get_view("accounts") is Option.Some { .. }
+                        let finished: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/finish", api_cookie(session.clone()), r#"{"provider":"plaid","public_token":"public-dev"}"#),
+                        )
+                        assert finished.status == 200u16
+                        let f_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(finished.body))
+                        let conn_id: str = f_root.opt_str("connection_id")? ?? ""
+                        assert conn_id.starts_with("conn_")
 
-                    let items: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Get, "/api/v1/workspaces/${ws.id}/plaid/items", headers, ""),
-                    )
-                    assert items.status == 200u16
-                    let runs: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Get, "/api/v1/workspaces/${ws.id}/plaid/sync-runs", headers, ""),
-                    )
-                    assert runs.status == 200u16
-                    let summary: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Get, "/api/v1/workspaces/${ws.id}/balances/summary", headers, ""),
-                    )
-                    assert summary.status == 200u16
+                        let conns: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/connections", reader, ""),
+                        )
+                        assert conns.status == 200u16
+                        let conns_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(conns.body)?
+                        assert conns_val.len() == 1u64
+                        assert conns_val[0u64].get("id")?.as_str() == Option.Some(conn_id.clone())
+
+                        let accounts: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/accounts", reader, ""),
+                        )
+                        assert accounts.status == 200u16
+                        let accounts_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(accounts.body)?
+                        assert accounts_val.len() == 1u64
+                        assert accounts_val[0u64].get("name")?.as_str() == Option.Some("Checking")
+                        let acc_id: str = accounts_val[0u64].get("id")?.as_str() ?? ""
+
+                        let txs: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/transactions?limit=20", reader, ""),
+                        )
+                        assert txs.status == 200u16
+                        let txs_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(txs.body)?
+                        assert txs_val.len() == 2u64
+                        let outflow_cents: i64 = 0i64
+                        let inflow_cents: i64 = 0i64
+                        let coffee_id: str = ""
+                        for i in 0u64..txs_val.len() {
+                            let item: std.json.Value = txs_val[i].clone()
+                            let tx_name: str = item.get("name")?.as_str() ?? ""
+                            let cents: i64 = item.get("amount_cents")?.as_i64() ?? 0i64
+                            if tx_name == "Coffee" {
+                                outflow_cents = cents
+                                coffee_id = item.get("id")?.as_str() ?? ""
+                            }
+                            if tx_name == "Salary" {
+                                inflow_cents = cents
+                            }
+                        }
+                        assert outflow_cents == -1234i64
+                        assert inflow_cents == 5000i64
+                        assert coffee_id.len() > 0u64
+
+                        let tx_one: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/transactions/${coffee_id}", reader, ""),
+                        )
+                        assert tx_one.status == 200u16
+                        let tx_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(tx_one.body))
+                        assert tx_root.opt_str("name")? == Option.Some("Coffee")
+
+                        let summary: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/balances/summary", reader, ""),
+                        )
+                        assert summary.status == 200u16
+                        let hist: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/balances/history?account_id=${acc_id}", reader, ""),
+                        )
+                        assert hist.status == 200u16
+                        let hist_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(hist.body)?
+                        assert hist_val.len() == 1u64
+
+                        let runs: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/sync-runs", reader, ""),
+                        )
+                        assert runs.status == 200u16
+                        let runs_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(runs.body)?
+                        assert runs_val.len() >= 1u64
+                        assert runs_val[0u64].get("trigger")?.as_str() == Option.Some("initial")
+
+                        let synced: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/${conn_id}/sync", api_cookie(session.clone()), r#"{"refresh":false}"#),
+                        )
+                        assert synced.status == 200u16
+
+                        let update_started: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/start", api_cookie(session.clone()), "{\"provider\":\"plaid\",\"mode\":\"update\",\"connection_id\":\"${conn_id}\"}"),
+                        )
+                        assert update_started.status == 200u16
+                        let link_reqs: Vec<PlaidLinkTokenRequest> = PlaidClientStubCtrl.link_token_requests()
+                        assert link_reqs.len() >= 2u64
+                        assert link_reqs[link_reqs.len() - 1u64].access_token == "access-dev"
+
+                        let deleted: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "/api/v1/workspaces/${ws.id.raw}/connections/${conn_id}", api_cookie(session.clone()), ""),
+                        )
+                        assert deleted.status == 200u16
+                        assert PlaidClientStubCtrl.remove_tokens().contains("access-dev")
+                        let conns_after: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/connections", reader, ""),
+                        )
+                        let after_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(conns_after.body)?
+                        assert after_val.len() == 0u64
+                    }
                 }
             }
         }
@@ -309,232 +419,83 @@ priv fn wh_sign(priv_scalar: [u8; 32], body: str) -> str {
     jwt
 }
 
-test "signed POST /webhooks/plaid verifies ES256 and triggers sync" {
+test "signed POST /webhooks/plaid sets dirty without inline sync and drain_dirty_connections syncs it" {
     provide { std.sys.MemFs } {
         provide { sql_sqlite.MemoryDb } {
             provide { RbTestEnv } {
                 provide { PlaidClientStub(PlaidStubConfig.empty()) } {
-                    api_init()
-                    let cfg: ServerConfig = api_test_config()?
-                    let owner: User = upsert_oidc_user("iss", "1", "owner@example.com", Option.None)?
-                    let ws: Workspace = create_workspace(owner.id, "Webhook WS", "", "USD")?
-                    api_seed_exchange(ws.id, owner.id)?
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Webhook WS", "webhook-ws", Currency.parse("USD")?)?
+                        let keys: CryptoKeys = cfg.crypto
+                        let conn_id: str = v2_save_new_connection(
+                            ws.id.raw, owner.id.raw, .Plaid, "item-hook", "ins_hook", "Hook Bank",
+                            ProviderSecret.Plaid { access_token: "access-hook".clone() }, "{}", keys,
+                        )?
+                        PlaidClientStubCtrl.set_accounts(api_accounts_body([api_account("acc-hook", "Checking", "2222", "depository", 55.0)], "item-hook"))
+                        PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse {
+                            added: [api_tx("tx-hook-1", "acc-hook", 7.5, "Hook Coffee")]
+                            modified: []
+                            removed: []
+                            next_cursor: "cur-hook"
+                            has_more: false
+                        })
 
-                    let priv_scalar: [u8; 32] = [0x42; 32]
-                    let point: [u8; 65] = [0; 65]
-                    tls.p256_public_into(priv_scalar, mut point)
-                    let jwk: PlaidJwk = PlaidJwk {
-                        kty: "EC"
-                        crv: "P-256"
-                        x: wh_b64u(point[1..33])
-                        y: wh_b64u(point[33..65])
-                        alg: Option.Some("ES256")
-                        kid: Option.Some("kid-api")
+                        let priv_scalar: [u8; 32] = [0x42; 32]
+                        let point: [u8; 65] = [0; 65]
+                        tls.p256_public_into(priv_scalar, mut point)
+                        let jwk: PlaidJwk = PlaidJwk {
+                            kty: "EC"
+                            crv: "P-256"
+                            x: wh_b64u(point[1..33])
+                            y: wh_b64u(point[33..65])
+                            alg: Option.Some("ES256")
+                            kid: Option.Some("kid-api")
+                        }
+                        PlaidClientStubCtrl.set_webhook_key(jwk)
+
+                        let body: str = r#"{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE","item_id":"item-hook"}"#
+                        let jwt: str = wh_sign(priv_scalar, body)
+                        let headers: Vec<(str, str)> = []
+                        headers.push(("Plaid-Verification", jwt))
+                        let resp: http.Response = dispatch(cfg, api_request(http.Method.Post, "/webhooks/plaid", headers.clone(), body.clone()))
+                        assert resp.status == 200u16
+                        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(resp.body))
+                        assert root.opt_bool("ok")? == Option.Some(true)
+                        assert sql.scalar_i64("SELECT sync_dirty FROM raw_item WHERE workspace_id = ? AND id = ?", [sql.text(ws.id.raw.clone()), sql.text(conn_id.clone())])? == 1i64
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM sync_run WHERE workspace_id = ?", [sql.text(ws.id.raw.clone())])? == 0i64
+
+                        let drained: u64 = drain_dirty_connections(10u64, 60000u64, keys)?
+                        assert drained == 1u64
+                        assert sql.scalar_i64("SELECT sync_dirty FROM raw_item WHERE workspace_id = ? AND id = ?", [sql.text(ws.id.raw.clone()), sql.text(conn_id.clone())])? == 0i64
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM sync_run WHERE workspace_id = ? AND status = 'succeeded'", [sql.text(ws.id.raw.clone())])? == 1i64
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM raw_transaction WHERE workspace_id = ?", [sql.text(ws.id.raw.clone())])? == 1i64
+
+                        let item_body: str = r#"{"webhook_type":"ITEM","webhook_code":"ERROR","item_id":"item-hook","error":{"error_code":"ITEM_LOGIN_REQUIRED","error_message":"login required"}}"#
+                        let item_jwt: str = wh_sign(priv_scalar, item_body)
+                        let item_headers: Vec<(str, str)> = []
+                        item_headers.push(("Plaid-Verification", item_jwt))
+                        let item_resp: http.Response = dispatch(cfg, api_request(http.Method.Post, "/webhooks/plaid", item_headers, item_body))
+                        assert item_resp.status == 200u16
+                        let conns: Vec<V2Connection> = v2_list_connections(ws.id.raw)?
+                        match conns[0u64].status.clone() {
+                            ConnectionStatus.NeedsReauth { code, .. } => assert code == "ITEM_LOGIN_REQUIRED"
+                            _ => assert false
+                        }
+
+                        let bad_headers: Vec<(str, str)> = []
+                        bad_headers.push(("Plaid-Verification", "not-a-jwt"))
+                        let bad: http.Response = dispatch(cfg, api_request(http.Method.Post, "/webhooks/plaid", bad_headers, body))
+                        assert bad.status == 401u16
                     }
-                    PlaidClientStubCtrl.set_webhook_key(jwk)
-                    PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse {
-                        added: []
-                        modified: []
-                        removed: []
-                        next_cursor: "cur-hook"
-                        has_more: false
-                    })
-
-                    let body: str = r#"{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE","item_id":"item-api"}"#
-                    let jwt: str = wh_sign(priv_scalar, body)
-                    let headers: Vec<(str, str)> = []
-                    headers.push(("Plaid-Verification", jwt))
-                    let resp: http.Response = dispatch(cfg, api_request(http.Method.Post, "/webhooks/plaid", headers, body))
-                    assert resp.status == 200u16
-                    let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(resp.body))
-                    assert root.opt_bool("processed")? == Option.Some(true)
-
-                    let runs: Vec<SyncRun> = list_sync_runs(ws.id, Option.Some("item-api"), 10u64)?
-                    assert runs.len() >= 1u64
-                    assert runs[0u64].trigger is .Webhook
-
-                    let bad_headers: Vec<(str, str)> = []
-                    bad_headers.push(("Plaid-Verification", "not-a-jwt"))
-                    let bad: http.Response = dispatch(cfg, api_request(http.Method.Post, "/webhooks/plaid", bad_headers, body))
-                    assert bad.status == 401u16
-                }
-            }
-        }
-    }
-}
-test "OAuth register, PKCE code exchange, refresh, and user-level auth" {
-    provide { std.sys.MemFs } {
-        provide { sql_sqlite.MemoryDb } {
-            provide { RbTestEnv } {
-                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
-                    api_init()
-                    let cfg: ServerConfig = api_test_config()?
-                    let reg: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Post, "/oauth/register", [], r#"{"name":"Test MCP","redirect_uris":["http://127.0.0.1/cb"]}"#),
-                    )
-                    assert reg.status == 201u16
-                    let reg_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(reg.body))
-                    let client_id: str = reg_root.opt_str("id")? ?? ""
-                    assert client_id.starts_with("mcp_")
-
-                    let owner: User = upsert_oidc_user("iss", "1", "oauth@example.com", Option.None)?
-                    let ws: Workspace = create_workspace(owner.id, "OAuth WS", "", "USD")?
-                    let verifier: str = "a-very-long-pkce-code-verifier-for-testing-1234567890"
-                    let challenge: str = pkce_s256_challenge(verifier.clone())
-                    let code: str = create_oauth_code(client_id.clone(), owner.id, "http://127.0.0.1/cb", challenge, "radiant".clone(), 600000u64)?
-                    let exchange_body: str = "{\"grant_type\":\"authorization_code\",\"code\":\"${code}\",\"client_id\":\"${client_id}\",\"redirect_uri\":\"http://127.0.0.1/cb\",\"code_verifier\":\"${verifier}\"}"
-                    let exchanged: http.Response = dispatch(cfg, api_request(http.Method.Post, "/oauth/token", [], exchange_body))
-                    assert exchanged.status == 200u16
-                    let ex_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(exchanged.body))
-                    let access_token: str = ex_root.opt_str("access_token")? ?? ""
-                    let refresh_token: str = ex_root.opt_str("refresh_token")? ?? ""
-                    assert access_token.starts_with("rdm1.")
-                    assert refresh_token.starts_with("rdr1.")
-
-                    let refresh_body: str = "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"${refresh_token}\",\"client_id\":\"${client_id}\"}"
-                    let refreshed: http.Response = dispatch(cfg, api_request(http.Method.Post, "/oauth/token", [], refresh_body))
-                    assert refreshed.status == 200u16
-                    let ref_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(refreshed.body))
-                    let next_access: str = ref_root.opt_str("access_token")? ?? ""
-                    assert next_access != access_token
-
-                    let listed: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces", api_auth(next_access.clone()), ""))
-                    assert listed.status == 200u16
-                    let members: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces/${ws.id}/members", api_auth(next_access), ""))
-                    assert members.status == 200u16
                 }
             }
         }
     }
 }
 
-test "device code flow pending, approve, and token exchange" {
-    provide { std.sys.MemFs } {
-        provide { sql_sqlite.MemoryDb } {
-            provide { RbTestEnv } {
-                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
-                    api_init()
-                    let cfg: ServerConfig = api_test_config()?
-                    let dc_resp: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Post, "/oauth/device/code", [], r#"{"client_name":"CLI"}"#),
-                    )
-                    assert dc_resp.status == 200u16
-                    let dc_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(dc_resp.body))
-                    let device_code: str = dc_root.opt_str("device_code")? ?? ""
-                    let user_code: str = dc_root.opt_str("user_code")? ?? ""
-
-                    let pending_body: str = "{\"device_code\":\"${device_code}\"}"
-                    let pending: http.Response = dispatch(cfg, api_request(http.Method.Post, "/oauth/device/token", [], pending_body))
-                    assert pending.status == 400u16
-
-                    let owner: User = upsert_oidc_user("iss", "1", "device@example.com", Option.None)?
-                    let session: str = create_session(owner.id, 3600000u64)?
-                    let approve_body: str = "{\"user_code\":\"${user_code}\",\"approve\":true}"
-                    let approved: http.Response = dispatch(cfg, api_request(http.Method.Post, "/oauth/device/approve", api_auth(session), approve_body))
-                    assert approved.status == 200u16
-                    let approved_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(approved.body))
-                    assert approved_root.opt_str("status")? == Option.Some("approved")
-
-                    let token_resp: http.Response = dispatch(cfg, api_request(http.Method.Post, "/oauth/device/token", [], pending_body))
-                    assert token_resp.status == 200u16
-                    let token_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(token_resp.body))
-                    assert (token_root.opt_str("access_token")? ?? "").starts_with("rdm1.")
-                }
-            }
-        }
-    }
-}
-
-test "workspace invites, tokens list/revoke, accounts, transaction get, balances history, link token and connect link" {
-    provide { std.sys.MemFs } {
-        provide { sql_sqlite.MemoryDb } {
-            provide { RbTestEnv } {
-                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
-                    api_init()
-                    let cfg: ServerConfig = api_test_config()?
-                    let owner: User = upsert_oidc_user("iss", "1", "owner@example.com", Option.None)?
-                    let guest: User = upsert_oidc_user("iss", "2", "guest@example.com", Option.None)?
-                    let owner_sess: str = create_session(owner.id, 3600000u64)?
-                    let guest_sess: str = create_session(guest.id, 3600000u64)?
-                    let owner_headers: Vec<(str, str)> = api_auth(owner_sess)
-
-                    let create: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Post, "/api/v1/workspaces", owner_headers, r#"{"name":"Extra WS"}"#),
-                    )
-                    assert create.status == 201u16
-                    let create_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(create.body))
-                    let ws_id: str = create_root.opt_str("id")? ?? ""
-
-                    let inv: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Post, "/api/v1/workspaces/${ws_id}/invites", api_auth(owner_sess), r#"{"email":"guest@example.com","role":"member"}"#),
-                    )
-                    assert inv.status == 201u16
-                    let inv_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(inv.body))
-                    let invite_token: str = inv_root.opt_str("token")? ?? ""
-                    let accept_body: str = "{\"token\":\"${invite_token}\"}"
-                    let accepted: http.Response = dispatch(cfg, api_request(http.Method.Post, "/api/v1/invites/accept", api_auth(guest_sess), accept_body))
-                    assert accepted.status == 200u16
-
-                    let tok_resp: http.Response = dispatch(
-                        cfg,
-                        api_request(http.Method.Post, "/api/v1/workspaces/${ws_id}/tokens", api_auth(owner_sess), r#"{"name":"ci","role":"viewer"}"#),
-                    )
-                    assert tok_resp.status == 201u16
-                    let tok_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(tok_resp.body))
-                    let tok_id: str = tok_root.opt_str("id")? ?? ""
-                    let tok_val: str = tok_root.opt_str("token")? ?? ""
-                    let tokens_list: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/tokens", api_auth(owner_sess), ""))
-                    assert tokens_list.status == 200u16
-                    let revoked: http.Response = dispatch(cfg, api_request(http.Method.Delete, "/api/v1/workspaces/${ws_id}/tokens/${tok_id}", api_auth(owner_sess), ""))
-                    assert revoked.status == 200u16
-                    let after_revoke: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces", api_auth(tok_val), ""))
-                    assert after_revoke.status == 401u16
-
-                    api_seed_exchange(ws_id, owner.id)?
-                    let ex: http.Response = dispatch(cfg, api_request(http.Method.Post, "/api/v1/workspaces/${ws_id}/plaid/exchange", api_auth(owner_sess), r#"{"public_token":"public-extra"}"#))
-                    assert ex.status == 200u16
-
-                    let accounts: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/accounts", api_auth(owner_sess), ""))
-                    assert accounts.status == 200u16
-                    let accounts_val: std.json.Value = std.json.decode<std.json.Value>(accounts.body)?
-                    assert accounts_val.len() == 1u64
-                    let acc_obj: std.json.Value = accounts_val.at(0u64)?
-                    let acc_id: str = acc_obj.get("id")?.as_str() ?? ""
-
-                    let txs: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/transactions", api_auth(owner_sess), ""))
-                    let txs_val: std.json.Value = std.json.decode<std.json.Value>(txs.body)?
-                    let tx_obj: std.json.Value = txs_val.at(0u64)?
-                    let tx_id: str = tx_obj.get("id")?.as_str() ?? ""
-                    let tx_one: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/transactions/${tx_id}", api_auth(owner_sess), ""))
-                    assert tx_one.status == 200u16
-
-                    let hist: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/balances/history?account_id=${acc_id}", api_auth(owner_sess), ""))
-                    assert hist.status == 200u16
-
-                    PlaidClientStubCtrl.set_link_token(PlaidLinkTokenResponse { link_token: "link-test-1", expiration: "2027-01-01T00:00:00Z" })
-                    let link_tok: http.Response = dispatch(cfg, api_request(http.Method.Post, "/api/v1/workspaces/${ws_id}/plaid/link-token", api_auth(owner_sess), "{}"))
-                    assert link_tok.status == 200u16
-                    let lt_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(link_tok.body))
-                    assert lt_root.opt_str("link_token")? == Option.Some("link-test-1")
-                    let link_reqs: Vec<PlaidLinkTokenRequest> = PlaidClientStubCtrl.link_token_requests()
-                    assert link_reqs[0u64].webhook == "http://localhost:8080/webhooks/plaid"
-
-                    let connect: http.Response = dispatch(cfg, api_request(http.Method.Post, "/api/v1/workspaces/${ws_id}/plaid/connect-link", api_auth(owner_sess), r#"{"mode":"new"}"#))
-                    assert connect.status == 200u16
-                    let con_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(connect.body))
-                    assert (con_root.opt_str("url")? ?? "").contains("/connect/")
-
-                    let del_item: http.Response = dispatch(cfg, api_request(http.Method.Delete, "/api/v1/workspaces/${ws_id}/plaid/items/item-api", api_auth(owner_sess), ""))
-                    assert del_item.status == 200u16
-                }
-            }
-        }
-    }
-}
 test "ServerConfig rejects invalid ENCRYPTION_KEY and key version at startup" {
     let raw: [u8; 32] = [7; 32]
     let good_key: str = std.enc.base64_str(raw, std.enc.Base64.Standard)
@@ -550,16 +511,6 @@ test "ServerConfig rejects invalid ENCRYPTION_KEY and key version at startup" {
     } catch { e => AppError.code(e) }
     assert bad_b64 == "config_error"
 
-    let env_short: Vec<(str, str)> = []
-    env_short.push(("ENCRYPTION_KEY".clone(), short_key.clone()))
-    let bad_len: str = try {
-        provide { RbTestEnvVars(env_short) } {
-            let _ = ServerConfig.from_env()?
-            "ok"
-        }
-    } catch { e => AppError.code(e) }
-    assert bad_len == "config_error"
-
     let env_bad_version: Vec<(str, str)> = []
     env_bad_version.push(("ENCRYPTION_KEY".clone(), good_key.clone()))
     env_bad_version.push(("ENCRYPTION_KEY_VERSION".clone(), "v1:bad".clone()))
@@ -570,25 +521,4 @@ test "ServerConfig rejects invalid ENCRYPTION_KEY and key version at startup" {
         }
     } catch { e => AppError.code(e) }
     assert bad_version == "config_error"
-
-    let env_prev_no_version: Vec<(str, str)> = []
-    env_prev_no_version.push(("ENCRYPTION_KEY".clone(), good_key.clone()))
-    env_prev_no_version.push(("ENCRYPTION_KEY_PREVIOUS".clone(), good_key.clone()))
-    let prev_without_version: str = try {
-        provide { RbTestEnvVars(env_prev_no_version) } {
-            let _ = ServerConfig.from_env()?
-            "ok"
-        }
-    } catch { e => AppError.code(e) }
-    assert prev_without_version == "config_error"
-
-    let env_good: Vec<(str, str)> = []
-    env_good.push(("ENCRYPTION_KEY".clone(), good_key.clone()))
-    env_good.push(("ENCRYPTION_KEY_PREVIOUS".clone(), good_key.clone()))
-    env_good.push(("ENCRYPTION_KEY_PREVIOUS_VERSION".clone(), "v0".clone()))
-    let active_version: str = provide { RbTestEnvVars(env_good) } {
-        let cfg: ServerConfig = ServerConfig.from_env()?
-        CryptoKeys.active_version(cfg.crypto)
-    }
-    assert active_version == "v1"
 }

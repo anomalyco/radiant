@@ -1271,3 +1271,121 @@ pub fn v2_disconnect_connection(
         SyncDisconnectOutcome.Internal { message } => fail AppError.Internal { message: message },
     }
 }
+
+// ---------------------------------------------------------------------------
+// End-to-end sync orchestration
+// ---------------------------------------------------------------------------
+
+@derive(sql.Row)
+priv struct SyncConnSecretRow {
+    provider: str,
+    external_item_id: str,
+    secret_enc: str,
+    key_version: str,
+}
+
+/// Decrypt and return the stored provider secret for an active connection.
+pub fn v2_load_connection_secret(
+    ws_id: str,
+    conn_id: str,
+    keys: CryptoKeys,
+) -> ProviderSecret needs { sql.Db } fails { AppError } {
+    let row_opt: Option<SyncConnSecretRow> = try {
+        sql.query_opt<SyncConnSecretRow>(
+            "SELECT ri.provider, ri.external_item_id, pc.secret_enc, pc.key_version FROM raw_item ri INNER JOIN provider_credential pc ON pc.workspace_id = ri.workspace_id AND pc.provider = ri.provider AND pc.external_item_id = ri.external_item_id WHERE ri.workspace_id = ? AND ri.id = ? AND ri.disconnected_at IS NULL AND pc.revoked_at IS NULL LIMIT 1",
+            [sql.text(ws_id.clone()), sql.text(conn_id.clone())],
+        )?
+    } catch {
+        e => fail sync_map_sql(e)
+    }
+    let row: SyncConnSecretRow = match row_opt {
+        Option.Some(value) => value,
+        Option.None => fail .NotFound { resource: "provider_credential" },
+    }
+    let provider: ProviderKind = try {
+        ProviderKind.parse(row.provider.clone())?
+    } catch {
+        _e => fail .Internal { message: "Invalid provider in raw_item" }
+    }
+    let plaintext: str = sync_decrypt_credential(
+        ws_id,
+        provider,
+        row.external_item_id.clone(),
+        row.secret_enc.clone(),
+        row.key_version.clone(),
+        keys,
+    )?
+    let secret: ProviderSecret = try {
+        std.json.decode<ProviderSecret>(plaintext)?
+    } catch {
+        _e => fail .Internal { message: "Invalid provider secret JSON" }
+    }
+    secret
+}
+
+priv fn sync_provider_error_to_app(err: ProviderError) -> AppError {
+    match err {
+        .ReauthRequired { code, message } => .Upstream { message: "${code}: ${message}" },
+        .PaginationMutation => .Upstream { message: "Pagination cursor mutated during sync" },
+        .RateLimited => .RateLimited,
+        .Upstream { code, message } => .Upstream { message: "${code}: ${message}" },
+        .UnsupportedProvider => .Validation { message: "Provider is not supported" },
+    }
+}
+
+/// Acquire a lease, pull from the provider, and commit (or record failure) atomically.
+pub fn run_sync(
+    ws_id: str,
+    conn_id: str,
+    trigger: SyncTrigger,
+    refresh: bool,
+    lease_ms: u64,
+    keys: CryptoKeys,
+) -> V2SyncRunSummary needs { sql.Db, PlaidClient, std.sys.Clock, std.sys.Random } fails { AppError, AuthError } {
+    let lease: SyncLease = acquire_sync_lease(ws_id, conn_id, trigger, lease_ms, keys)?
+    let target: SyncTarget = lease.target.clone()
+    let pulled: Result<SyncBatch, ProviderError> = try {
+        Result<SyncBatch, ProviderError>.Ok { value: provider_pull(target, refresh)? }
+    } catch {
+        err => Result<SyncBatch, ProviderError>.Err { error: err }
+    }
+    match pulled {
+        Result.Ok { value } => commit_sync(move lease, value)?,
+        Result.Err { error } => {
+            let mapped: AppError = sync_provider_error_to_app(error.clone())
+            fail_sync(move lease, error)?
+            fail mapped
+        },
+    }
+}
+
+/// Run a webhook-triggered sync for up to `limit` dirty connections, skipping lease conflicts.
+pub fn drain_dirty_connections(
+    limit: u64,
+    lease_ms: u64,
+    keys: CryptoKeys,
+) -> u64 needs { sql.Db, PlaidClient, std.sys.Clock, std.sys.Random } fails { AppError, AuthError } {
+    let dirty: Vec<DirtyConnection> = list_dirty_connections(limit)?
+    let drained: u64 = 0u64
+    for i in 0u64..dirty.len() {
+        let conn: DirtyConnection = dirty[i].clone()
+        let synced: bool = try {
+            let _ = run_sync(
+                conn.workspace_id.clone(),
+                conn.connection_id.clone(),
+                .Webhook,
+                false,
+                lease_ms,
+                keys,
+            )?
+            true
+        } catch {
+            AuthError.Conflict { .. } => false,
+            _ => ?,
+        }
+        if synced {
+            drained += 1u64
+        }
+    }
+    drained
+}
