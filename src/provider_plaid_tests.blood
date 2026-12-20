@@ -1,0 +1,347 @@
+/// Tests for the provider boundary: Plaid connect start/finish, normalized pull, disconnect.
+namespace radiant.blood
+
+priv fn pp_tx(
+    tx_id: str,
+    account_id: str,
+    amount: f64,
+    date: str,
+    name: str,
+    pending: bool,
+    pending_transaction_id: Option<str>,
+    raw_json: str,
+) -> PlaidTransaction {
+    PlaidTransaction {
+        transaction_id: tx_id.clone()
+        account_id: account_id.clone()
+        amount: amount
+        date: date.clone()
+        name: name.clone()
+        pending: pending
+        pending_transaction_id: pending_transaction_id.clone()
+        raw_json: raw_json.clone()
+    }
+}
+
+priv fn pp_account() -> PlaidAccount {
+    PlaidAccount {
+        account_id: "acc-1".clone()
+        name: "Checking".clone()
+        official_name: Option.Some("Primary Checking".clone())
+        mask: Option.Some("0000".clone())
+        account_type: "depository".clone()
+        subtype: Option.Some("checking".clone())
+        balances: PlaidBalances {
+            current: Option.Some(100.25)
+            available: Option.Some(90.0)
+            limit: Option.None
+            iso_currency_code: Option.Some("USD".clone())
+            unofficial_currency_code: Option.None
+        }
+    }
+}
+
+priv fn pp_accounts_response() -> PlaidAccountsResponse {
+    PlaidAccountsResponse {
+        accounts: [pp_account()]
+        item: PlaidItemSummary {
+            item_id: "item-1".clone()
+            institution_id: Option.Some("ins_1".clone())
+            consent_expiration_time: Option.None
+            error: Option.None
+        }
+    }
+}
+
+priv fn pp_sync_response(
+    added: Vec<PlaidTransaction>,
+    modified: Vec<PlaidTransaction>,
+    removed: Vec<PlaidRemovedTransaction>,
+    next_cursor: str,
+    has_more: bool,
+) -> PlaidSyncResponse {
+    PlaidSyncResponse {
+        added: added.clone()
+        modified: modified.clone()
+        removed: removed.clone()
+        next_cursor: next_cursor.clone()
+        has_more: has_more
+        accounts: []
+    }
+}
+
+priv fn pp_expect_unsupported_start(provider: ProviderKind) -> bool needs { PlaidClient } {
+    try {
+        let _ = provider_start_connect(provider, "ws-1", Option<ProviderSecret>.None, "https://example.com/hook")?
+        false
+    } catch {
+        err => err == ProviderError.UnsupportedProvider
+    }
+}
+
+priv fn pp_expect_unsupported_finish(finish: ConnectFinish) -> bool needs { PlaidClient } {
+    try {
+        let _ = provider_finish_connect(finish)?
+        false
+    } catch {
+        err => err == ProviderError.UnsupportedProvider
+    }
+}
+
+priv fn pp_expect_unsupported_pull(target: SyncTarget) -> bool needs { PlaidClient, std.sys.Clock } {
+    try {
+        let _ = provider_pull(target, false)?
+        false
+    } catch {
+        err => err == ProviderError.UnsupportedProvider
+    }
+}
+
+priv fn pp_expect_unsupported_disconnect(secret: ProviderSecret) -> bool needs { PlaidClient } {
+    try {
+        provider_disconnect(secret)?
+        false
+    } catch {
+        err => err == ProviderError.UnsupportedProvider
+    }
+}
+
+test "provider_pull plaid normalizes signs and preserves raw fields" {
+    let coffee: PlaidTransaction = PlaidTransaction {
+        transaction_id: "tx-coffee".clone()
+        account_id: "acc-1".clone()
+        amount: 12.34
+        iso_currency_code: Option.Some("USD".clone())
+        date: "2026-01-02".clone()
+        authorized_date: Option.Some("2026-01-01".clone())
+        name: "Coffee Shop".clone()
+        merchant_name: Option.Some("Coffee".clone())
+        pending: false
+        personal_finance_category: Option.Some(PlaidPersonalFinanceCategory {
+            primary: "FOOD_AND_DRINK".clone()
+            detailed: "FOOD_AND_DRINK_COFFEE".clone()
+            confidence_level: Option.Some("HIGH".clone())
+        })
+        raw_json: r#"{"transaction_id":"tx-coffee","amount":12.34}"#.clone()
+    }
+    let payroll: PlaidTransaction = PlaidTransaction {
+        transaction_id: "tx-payroll".clone()
+        account_id: "acc-1".clone()
+        amount: -2500.0
+        iso_currency_code: Option.Some("USD".clone())
+        date: "2026-01-01".clone()
+        name: "Payroll".clone()
+        pending: false
+        raw_json: r#"{"transaction_id":"tx-payroll","amount":-2500.0}"#.clone()
+    }
+
+    provide { PlaidClientStub(PlaidStubConfig.empty()), std.r#test.FixedClock } {
+        PlaidClientStubCtrl.set_accounts(pp_accounts_response())
+        PlaidClientStubCtrl.set_transactions_sync(pp_sync_response(
+            [coffee.clone(), payroll.clone()],
+            [],
+            [],
+            "cur-1",
+            false,
+        ))
+        let batch: SyncBatch = provider_pull(
+            SyncTarget.Plaid { access_token: "access-1".clone(), cursor: Option<str>.None },
+            false,
+        )?
+        assert batch.upserted.len() == 2u64
+        assert batch.upserted[0].external_tx_id == "tx-coffee"
+        assert batch.upserted[0].amount.cents == -1234i64
+        assert batch.upserted[0].amount.currency.code == "USD"
+        assert batch.upserted[0].raw_json == r#"{"transaction_id":"tx-coffee","amount":12.34}"#
+        assert batch.upserted[0].raw_category == Option.Some("FOOD_AND_DRINK_COFFEE".clone())
+        assert batch.upserted[0].date.as_str() == "2026-01-02"
+        assert batch.upserted[0].authorized_date is Option.Some(_)
+        assert batch.upserted[1].external_tx_id == "tx-payroll"
+        assert batch.upserted[1].amount.cents == 250000i64
+        assert batch.upserted[1].raw_json == r#"{"transaction_id":"tx-payroll","amount":-2500.0}"#
+        assert batch.accounts.len() == 1u64
+        assert batch.accounts[0].external_account_id == "acc-1"
+        assert batch.accounts[0].institution_id == "ins_1"
+        assert batch.accounts[0].current_cents == Option.Some(10025i64)
+        assert batch.next_cursor == SyncCursor.Plaid { cursor: Option.Some("cur-1".clone()) }
+        assert PlaidClientStubCtrl.refresh_tokens().len() == 0u64
+    }
+}
+
+test "provider_pull plaid paginates and retries pagination mutation from initial cursor" {
+    let page1: PlaidSyncResponse = pp_sync_response(
+        [pp_tx("tx-1", "acc-1", 5.0, "2026-01-02", "One", false, Option<str>.None, "{}")],
+        [],
+        [],
+        "c1",
+        true,
+    )
+    let page2: PlaidSyncResponse = pp_sync_response(
+        [pp_tx("tx-2", "acc-1", 7.5, "2026-01-03", "Two", false, Option<str>.None, "{}")],
+        [],
+        [],
+        "c2",
+        false,
+    )
+    let mutation: PlaidError = PlaidError {
+        error_type: "TRANSACTIONS_ERROR".clone()
+        error_code: "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION".clone()
+        error_message: "mutation during pagination".clone()
+        http_status: 400u16
+    }
+
+    provide { PlaidClientStub(PlaidStubConfig.empty()), std.r#test.FixedClock } {
+        PlaidClientStubCtrl.set_accounts(pp_accounts_response())
+        PlaidClientStubCtrl.set_transactions_sync_pages([page1.clone(), page2.clone()])
+        PlaidClientStubCtrl.set_transactions_sync_error_on_call(1u64, mutation.clone())
+        let batch: SyncBatch = provider_pull(
+            SyncTarget.Plaid { access_token: "access-1".clone(), cursor: Option.Some("c0".clone()) },
+            true,
+        )?
+        assert batch.upserted.len() == 2u64
+        assert batch.upserted[0].external_tx_id == "tx-1"
+        assert batch.upserted[1].external_tx_id == "tx-2"
+        assert batch.next_cursor == SyncCursor.Plaid { cursor: Option.Some("c2".clone()) }
+        let calls: Vec<PlaidSyncCall> = PlaidClientStubCtrl.sync_calls()
+        assert calls.len() == 3u64
+        assert calls[0].cursor == "c0" && calls[0].count == 500u64
+        assert calls[1].cursor == "c0" && calls[1].count == 500u64
+        assert calls[2].cursor == "c1" && calls[2].count == 500u64
+        assert PlaidClientStubCtrl.refresh_tokens() == ["access-1"]
+    }
+}
+
+test "provider_pull plaid maps pending, posted link, removed, and exhausts mutation retries" {
+    let pending_tx: PlaidTransaction = pp_tx(
+        "tx-pending", "acc-1", 4.0, "2026-01-04", "Pending Coffee", true, Option<str>.None, "{}",
+    )
+    let posted_tx: PlaidTransaction = pp_tx(
+        "tx-posted", "acc-1", 4.0, "2026-01-05", "Posted Coffee", false,
+        Option.Some("tx-pending".clone()), r#"{"posted":true}"#,
+    )
+    let removed: Vec<PlaidRemovedTransaction> = [
+        PlaidRemovedTransaction { transaction_id: "tx-gone".clone() },
+    ]
+
+    provide { PlaidClientStub(PlaidStubConfig.empty()), std.r#test.FixedClock } {
+        PlaidClientStubCtrl.set_accounts(pp_accounts_response())
+        PlaidClientStubCtrl.set_transactions_sync(pp_sync_response(
+            [pending_tx.clone(), posted_tx.clone()],
+            [],
+            removed.clone(),
+            "cur-final",
+            false,
+        ))
+        let batch: SyncBatch = provider_pull(
+            SyncTarget.Plaid { access_token: "access-1".clone(), cursor: Option<str>.None },
+            false,
+        )?
+        assert batch.upserted.len() == 2u64
+        assert batch.upserted[0].status == TxStatus.Pending
+        assert batch.upserted[1].status == TxStatus.Posted {
+            replaces_pending_ext_id: Option.Some("tx-pending".clone())
+        }
+        assert batch.removed == ["tx-gone"]
+        assert batch.next_cursor == SyncCursor.Plaid { cursor: Option.Some("cur-final".clone()) }
+        assert batch.status is ConnectionStatus.Healthy { last_synced_at: Option.Some(_) }
+
+        let mutation: PlaidError = PlaidError {
+            error_type: "TRANSACTIONS_ERROR".clone()
+            error_code: "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION".clone()
+            error_message: "mutation during pagination".clone()
+            http_status: 400u16
+        }
+        PlaidClientStubCtrl.clear_calls()
+        PlaidClientStubCtrl.set_transactions_sync_error(mutation.clone())
+        let err_opt: Option<ProviderError> = try {
+            let _ = provider_pull(
+                SyncTarget.Plaid { access_token: "access-1".clone(), cursor: Option<str>.None },
+                false,
+            )?
+            Option<ProviderError>.None
+        } catch {
+            err => Option.Some(err)
+        }
+        let .Some(err) = err_opt else { assert false; return }
+        assert err == ProviderError.PaginationMutation
+        assert PlaidClientStubCtrl.sync_calls().len() == 3u64
+    }
+}
+
+test "provider boundary reports unsupported providers for start, finish, pull, and disconnect" {
+    provide { PlaidClientStub(PlaidStubConfig.empty()), std.r#test.FixedClock } {
+        assert pp_expect_unsupported_start(ProviderKind.Mx)
+        assert pp_expect_unsupported_start(ProviderKind.SimpleFin)
+        assert pp_expect_unsupported_finish(ConnectFinish.Mx {
+            user_guid: "u".clone()
+            member_guid: "m".clone()
+        })
+        assert pp_expect_unsupported_finish(ConnectFinish.SimpleFin { setup_token: "s".clone() })
+        assert pp_expect_unsupported_pull(SyncTarget.Mx {
+            user_guid: "u".clone()
+            member_guid: "m".clone()
+            since: Option<IsoDate>.None
+        })
+        assert pp_expect_unsupported_pull(SyncTarget.SimpleFin {
+            access_url: "https://example.com".clone()
+            since: Option<IsoDate>.None
+        })
+        assert pp_expect_unsupported_disconnect(ProviderSecret.Mx {
+            user_guid: "u".clone()
+            member_guid: "m".clone()
+        })
+        assert pp_expect_unsupported_disconnect(ProviderSecret.SimpleFin { access_url: "https://example.com".clone() })
+    }
+}
+
+test "provider_start_connect and finish_connect plaid flow" {
+    provide { PlaidClientStub(PlaidStubConfig.empty()), std.r#test.FixedClock } {
+        PlaidClientStubCtrl.set_link_token(PlaidLinkTokenResponse {
+            link_token: "link-1".clone()
+            expiration: "2027-01-01T00:00:00Z".clone()
+        })
+        let started: ConnectStart = provider_start_connect(
+            ProviderKind.Plaid, "ws-1", Option<ProviderSecret>.None, "https://example.com/hook",
+        )?
+        assert started == ConnectStart.PlaidLink {
+            link_token: "link-1".clone()
+            expires_at: "2027-01-01T00:00:00Z".clone()
+        }
+        let update: ConnectStart = provider_start_connect(
+            ProviderKind.Plaid,
+            "ws-1",
+            Option.Some(ProviderSecret.Plaid { access_token: "old-access".clone() }),
+            "https://example.com/hook",
+        )?
+        assert update is ConnectStart.PlaidLink { .. }
+        let requests: Vec<PlaidLinkTokenRequest> = PlaidClientStubCtrl.link_token_requests()
+        assert requests.len() == 2u64
+        assert requests[0].access_token == "" && requests[0].webhook == "https://example.com/hook"
+        assert requests[1].access_token == "old-access" && requests[1].webhook == "https://example.com/hook"
+
+        PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse {
+            access_token: "access-new".clone()
+            item_id: "item-1".clone()
+        })
+        PlaidClientStubCtrl.set_accounts(pp_accounts_response())
+        PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse {
+            institution_id: "ins_1".clone()
+            name: "First Bank".clone()
+        })
+        let connected: ConnectedProvider = provider_finish_connect(ConnectFinish.Plaid {
+            public_token: "public-1".clone()
+        })?
+        assert connected.provider == ProviderKind.Plaid
+        assert connected.ext_item_id == "item-1"
+        assert connected.institution_id == "ins_1"
+        assert connected.institution_name == "First Bank"
+        assert connected.secret == ProviderSecret.Plaid { access_token: "access-new".clone() }
+        assert connected.raw_json.len() > 0u64
+        assert PlaidClientStubCtrl.exchange_public_tokens() == ["public-1"]
+        assert PlaidClientStubCtrl.accounts_get_tokens() == ["access-new"]
+        assert PlaidClientStubCtrl.institution_ids() == ["ins_1"]
+
+        provider_disconnect(ProviderSecret.Plaid { access_token: "access-new".clone() })?
+        assert PlaidClientStubCtrl.remove_tokens() == ["access-new"]
+    }
+}
