@@ -1,0 +1,1144 @@
+/// Plaid sync engine: connect handoff, exchange, cursor sync, item removal, webhooks, cron.
+namespace radiant.blood
+
+@derive(Eq, Show)
+pub struct CryptoKeys {
+    pub key_b64: str,
+    pub key_version: str,
+    pub prev_key_b64: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct SyncRunSummary {
+    pub sync_run_id: str,
+    pub item_id: str,
+    pub added: u64,
+    pub modified: u64,
+    pub removed: u64,
+    pub cursor: str,
+}
+
+@derive(Eq, Show)
+pub struct ConnectHandoff {
+    pub token: str,
+    pub url: str,
+    pub expires_at: str,
+}
+
+@derive(Eq, Show)
+pub struct ConnectTokenInfo {
+    pub token_hash: str,
+    pub workspace_id: str,
+    pub user_id: str,
+    pub mode: ConnectMode,
+    pub item_id: Option<str>,
+    pub expires_at: str,
+    pub consumed_at: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct ExchangeResult {
+    pub item_id: str,
+    pub institution_id: str,
+    pub institution_name: str,
+    pub accounts_count: u64,
+    pub sync: SyncRunSummary,
+}
+
+@derive(Eq, Show)
+pub struct RemoveItemResult {
+    pub item_id: str,
+    pub removed: bool,
+}
+
+@derive(Eq, Show)
+pub struct WebhookJob {
+    pub workspace_id: str,
+    pub item_id: str,
+    pub trigger: SyncTrigger,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct CronItem {
+    pub workspace_id: str,
+    pub item_id: str,
+}
+
+@derive(sql.Row)
+priv struct SyncIdRow {
+    id: str,
+}
+
+@derive(sql.Row)
+priv struct SyncWorkspaceIdRow {
+    workspace_id: str,
+}
+
+@derive(sql.Row)
+priv struct ConnectTokenRow {
+    token_hash: str,
+    workspace_id: str,
+    user_id: str,
+    mode: str,
+    item_id: Option<str>,
+    expires_at: str,
+    consumed_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct CredentialRow {
+    access_token_enc: str,
+    key_version: str,
+}
+
+@derive(sql.Row)
+priv struct RawItemSyncRow {
+    institution_id: str,
+    institution_name: str,
+    sync_cursor: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct RawAccountIdRow {
+    id: str,
+}
+
+@derive(sql.Row)
+priv struct AccLinkRow {
+    id: str,
+    plaid_account_id: str,
+}
+
+@derive(sql.Row)
+priv struct RawTxLinkRow {
+    id: str,
+    superseded_by: Option<str>,
+}
+
+priv struct SyncPages {
+    added: Vec<PlaidTransaction>,
+    modified: Vec<PlaidTransaction>,
+    removed: Vec<PlaidRemovedTransaction>,
+    next_cursor: str,
+}
+
+priv struct PendingLink {
+    posted_id: str,
+    pending_plaid_id: str,
+}
+
+@derive(std.Json)
+priv struct PlaidWebhookErrorBody {
+    error_type: Option<str> = Option.None,
+    error_code: Option<str> = Option.None,
+    error_message: Option<str> = Option.None,
+    display_message: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct PlaidWebhookBody {
+    webhook_type: Option<str> = Option.None,
+    webhook_code: Option<str> = Option.None,
+    item_id: Option<str> = Option.None,
+    error: Option<PlaidWebhookErrorBody> = Option.None,
+}
+
+priv fn plaid_sync_new_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } fails { AppError } {
+    try {
+        new_id(prefix)?
+    } catch {
+        _e => fail .Internal { message: "Failed to generate id" }
+    }
+}
+
+priv fn plaid_sync_to_cents(value: Option<f64>) -> Option<i64> {
+    match value {
+        Option.Some(v) => Option.Some(std.f64.round(v * 100.0).to_i64()),
+        Option.None => Option<i64>.None,
+    }
+}
+
+priv fn plaid_sync_currency_from(
+    iso: Option<str>,
+    unofficial: Option<str>,
+) -> str {
+    match iso {
+        Option.Some(code) => {
+            if code.len() > 0u64 { std.text.upper(code) } else {
+                match unofficial {
+                    Option.Some(u) => if u.len() > 0u64 { std.text.upper(u) } else { "USD".clone() },
+                    Option.None => "USD".clone(),
+                }
+            }
+        }
+        Option.None => match unofficial {
+            Option.Some(u) => if u.len() > 0u64 { std.text.upper(u) } else { "USD".clone() },
+            Option.None => "USD".clone(),
+        },
+    }
+}
+
+priv fn plaid_sync_account_currency(acc: PlaidAccount) -> str {
+    plaid_sync_currency_from(acc.balances.iso_currency_code.clone(), acc.balances.unofficial_currency_code.clone())
+}
+
+priv fn plaid_sync_tx_currency(ptx: PlaidTransaction) -> str {
+    plaid_sync_currency_from(ptx.iso_currency_code.clone(), ptx.unofficial_currency_code.clone())
+}
+
+priv fn plaid_sync_parse_connect_mode(raw: str) -> ConnectMode fails { AppError } {
+    match ConnectMode.parse(raw) {
+        Option.Some(mode) => mode,
+        Option.None => fail .Internal { message: "Invalid connect token mode in database" },
+    }
+}
+
+priv fn plaid_sync_fetch_connect_token(raw_token: str) -> ConnectTokenRow needs { sql.Db } fails { AppError } {
+    let hash: str = sha256_hex(raw_token)
+    let row: Option<ConnectTokenRow> = try {
+        sql.query_opt<ConnectTokenRow>(
+            "SELECT token_hash, workspace_id, user_id, mode, item_id, expires_at, consumed_at FROM connect_token WHERE token_hash = ? LIMIT 1",
+            [sql.text(hash)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match row {
+        Option.Some(value) => value,
+        Option.None => fail .NotFound { resource: "connect_token" },
+    }
+}
+
+pub fn create_connect_handoff_link(
+    ws_id: str,
+    user_id: str,
+    mode: ConnectMode,
+    item_id: Option<str>,
+    base_url: str,
+    ttl_ms: u64,
+) -> ConnectHandoff needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let stored_item: Option<str> = match mode {
+        .Update => match item_id {
+            Option.Some(id) => {
+                if id.len() == 0u64 {
+                    fail .Validation { message: "item_id is required for update mode" }
+                }
+                let found: Option<SyncIdRow> = try {
+                    sql.query_opt<SyncIdRow>(
+                        "SELECT item_id AS id FROM plaid_credential WHERE workspace_id = ? AND item_id = ? AND revoked_at IS NULL LIMIT 1",
+                        [sql.text(ws_id), sql.text(id.clone())],
+                    )?
+                } catch {
+                    e => fail map_sql_error(e)
+                }
+                match found {
+                    Option.Some(_) => Option.Some(id.clone()),
+                    Option.None => fail .NotFound { resource: "plaid_item" },
+                }
+            }
+            Option.None => fail .Validation { message: "item_id is required for update mode" },
+        },
+        .New => item_id.clone(),
+    }
+    let token: str = random_token("rdl1_", 24u64)
+    let token_hash: str = sha256_hex(token)
+    let now: str = auth_now_rfc3339()
+    let expires_at: str = auth_expiry_rfc3339(ttl_ms)
+    try {
+        let _ = sql.exec(
+            "INSERT INTO connect_token (token_hash, workspace_id, user_id, mode, item_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(token_hash), sql.text(ws_id), sql.text(user_id),
+                sql.text(mode.as_str()), sql.opt_text(stored_item), sql.text(expires_at.clone()), sql.text(now),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let base: str = base_url.clone()
+    while base.len() > 0u64 && base.ends_with("/") {
+        base = base[0u64..base.len() - 1u64].clone()
+    }
+    let url: str = base.clone()
+    url.push("/connect/")
+    url.push(token.clone())
+    ConnectHandoff { token, url, expires_at }
+}
+
+pub fn consume_connect_token(raw_token: str) -> ConnectTokenInfo needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let row: ConnectTokenRow = plaid_sync_fetch_connect_token(raw_token)?
+    if row.consumed_at is Option.Some || auth_is_expired(row.expires_at.clone()) {
+        fail .NotFound { resource: "connect_token" }
+    }
+    let now: str = auth_now_rfc3339()
+    try {
+        let _ = sql.exec(
+            "UPDATE connect_token SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL",
+            [sql.text(now.clone()), sql.text(row.token_hash.clone())],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let mode: ConnectMode = plaid_sync_parse_connect_mode(row.mode.clone())?
+    ConnectTokenInfo {
+        token_hash: row.token_hash,
+        workspace_id: row.workspace_id,
+        user_id: row.user_id,
+        mode: mode,
+        item_id: row.item_id,
+        expires_at: row.expires_at,
+        consumed_at: Option.Some(now),
+    }
+}
+
+pub fn create_plaid_link_token(
+    ws_id: str,
+    _user_id: str,
+    item_id: Option<str>,
+    webhook_url: str,
+    keys: CryptoKeys,
+) -> PlaidLinkTokenResponse needs { sql.Db, PlaidClient } fails { AppError } {
+    let req: PlaidLinkTokenRequest = match item_id {
+        Option.Some(id) => {
+            let cred: Option<CredentialRow> = try {
+                sql.query_opt<CredentialRow>(
+                    "SELECT access_token_enc, key_version FROM plaid_credential WHERE workspace_id = ? AND item_id = ? AND revoked_at IS NULL LIMIT 1",
+                    [sql.text(ws_id), sql.text(id.clone())],
+                )?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+            match cred {
+                Option.Some(row) => {
+                    let token: str = decrypt_secret(
+                        row.access_token_enc.clone(),
+                        keys.key_b64.clone(),
+                        keys.key_version.clone(),
+                        keys.prev_key_b64.clone(),
+                    )?
+                    let update_req: PlaidLinkTokenRequest = PlaidLinkTokenRequest.for_update(ws_id, token)
+                    PlaidLinkTokenRequest.with_webhook(move update_req, webhook_url.clone())
+                }
+                Option.None => fail .NotFound { resource: "plaid_item" },
+            }
+        }
+        Option.None => {
+            let new_req: PlaidLinkTokenRequest = PlaidLinkTokenRequest.new(ws_id)
+            PlaidLinkTokenRequest.with_webhook(move new_req, webhook_url.clone())
+        }
+    }
+    try {
+        PlaidClient.link_token_create(req)?
+    } catch {
+        e => fail e.to_app_error()
+    }
+}
+
+priv fn plaid_sync_upsert_item(
+    ws_id: str,
+    item_id: str,
+    institution_id: str,
+    institution_name: str,
+    consent_expires_at: Option<str>,
+    raw_json: str,
+    now: str,
+) -> () needs { sql.Db } fails { AppError } {
+    let existing: Option<SyncIdRow> = try {
+        sql.query_opt<SyncIdRow>(
+            "SELECT item_id AS id FROM raw_item WHERE workspace_id = ? AND item_id = ? LIMIT 1",
+            [sql.text(ws_id), sql.text(item_id.clone())],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match existing {
+        Option.Some(_) => {
+            try {
+                let _ = sql.exec(
+                    "UPDATE raw_item SET institution_id = ?, institution_name = ?, status = 'healthy', error_code = NULL, error_message = NULL, consent_expires_at = ?, raw_json = ?, disconnected_at = NULL, updated_at = ? WHERE workspace_id = ? AND item_id = ?",
+                    [
+                        sql.text(institution_id), sql.text(institution_name),
+                        sql.opt_text(consent_expires_at), sql.text(raw_json), sql.text(now),
+                        sql.text(ws_id), sql.text(item_id),
+                    ],
+                )?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+        }
+        Option.None => {
+            try {
+                let _ = sql.exec(
+                    "INSERT INTO raw_item (workspace_id, item_id, institution_id, institution_name, status, consent_expires_at, raw_json, created_at, updated_at) VALUES (?, ?, ?, ?, 'healthy', ?, ?, ?, ?)",
+                    [
+                        sql.text(ws_id), sql.text(item_id), sql.text(institution_id),
+                        sql.text(institution_name), sql.opt_text(consent_expires_at),
+                        sql.text(raw_json), sql.text(now.clone()), sql.text(now),
+                    ],
+                )?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+        }
+    }
+}
+
+priv fn plaid_sync_upsert_account(
+    ws_id: str,
+    item_id: str,
+    institution_id: str,
+    institution_name: str,
+    acc: PlaidAccount,
+    now: str,
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let plaid_account_id: str = acc.account_id.clone()
+    let name: str = acc.name.clone()
+    let official_name: Option<str> = acc.official_name.clone()
+    let mask: Option<str> = acc.mask.clone()
+    let account_type: str = acc.account_type.clone()
+    let subtype: Option<str> = acc.subtype.clone()
+    let current_cents: Option<i64> = plaid_sync_to_cents(acc.balances.current)
+    let available_cents: Option<i64> = plaid_sync_to_cents(acc.balances.available)
+    let limit_cents: Option<i64> = plaid_sync_to_cents(acc.balances.limit)
+    let currency: str = plaid_sync_account_currency(acc)
+    let raw_json: str = std.json.encode<PlaidAccount>(acc)
+
+    let existing: Option<RawAccountIdRow> = try {
+        sql.query_opt<RawAccountIdRow>(
+            "SELECT id FROM raw_account WHERE workspace_id = ? AND plaid_account_id = ? LIMIT 1",
+            [sql.text(ws_id), sql.text(plaid_account_id.clone())],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let found_id: Option<str> = match existing {
+        Option.Some(row) => Option.Some(row.id),
+        Option.None => match mask.clone() {
+            Option.Some(m) => {
+                if m.len() == 0u64 {
+                    Option<str>.None
+                } else {
+                    let dedup: Option<RawAccountIdRow> = try {
+                        sql.query_opt<RawAccountIdRow>(
+                            "SELECT id FROM raw_account WHERE workspace_id = ? AND institution_id = ? AND mask = ? AND type = ? LIMIT 1",
+                            [sql.text(ws_id), sql.text(institution_id.clone()), sql.text(m), sql.text(account_type.clone())],
+                        )?
+                    } catch {
+                        e => fail map_sql_error(e)
+                    }
+                    match dedup {
+                        Option.Some(row) => Option.Some(row.id),
+                        Option.None => Option<str>.None,
+                    }
+                }
+            }
+            Option.None => Option<str>.None,
+        },
+    }
+    let final_id: str = match found_id {
+        Option.Some(id) => {
+            try {
+                let _ = sql.exec(
+                    "UPDATE raw_account SET item_id = ?, plaid_account_id = ?, institution_id = ?, institution_name = ?, name = ?, official_name = ?, mask = ?, type = ?, subtype = ?, currency = ?, current_cents = ?, available_cents = ?, limit_cents = ?, raw_json = ?, removed_at = NULL, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                    [
+                        sql.text(item_id), sql.text(plaid_account_id), sql.text(institution_id),
+                        sql.text(institution_name), sql.text(name), sql.opt_text(official_name),
+                        sql.opt_text(mask), sql.text(account_type), sql.opt_text(subtype),
+                        sql.text(currency.clone()), sql.opt_int(current_cents.clone()),
+                        sql.opt_int(available_cents.clone()), sql.opt_int(limit_cents.clone()),
+                        sql.text(raw_json), sql.text(now.clone()), sql.text(ws_id), sql.text(id.clone()),
+                    ],
+                )?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+            id
+        }
+        Option.None => {
+            let new_account_id: str = plaid_sync_new_id("acc")?
+            try {
+                let _ = sql.exec(
+                    "INSERT INTO raw_account (workspace_id, id, item_id, plaid_account_id, institution_id, institution_name, name, official_name, mask, type, subtype, currency, current_cents, available_cents, limit_cents, raw_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        sql.text(ws_id), sql.text(new_account_id.clone()), sql.text(item_id),
+                        sql.text(plaid_account_id), sql.text(institution_id), sql.text(institution_name),
+                        sql.text(name), sql.opt_text(official_name), sql.opt_text(mask),
+                        sql.text(account_type), sql.opt_text(subtype), sql.text(currency.clone()),
+                        sql.opt_int(current_cents.clone()), sql.opt_int(available_cents.clone()),
+                        sql.opt_int(limit_cents.clone()), sql.text(raw_json),
+                        sql.text(now.clone()), sql.text(now.clone()),
+                    ],
+                )?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+            new_account_id
+        }
+    }
+    let snapshot_id: str = plaid_sync_new_id("snp")?
+    try {
+        let _ = sql.exec(
+            "INSERT INTO raw_balance_snapshot (workspace_id, id, account_id, captured_at, currency, current_cents, available_cents, limit_cents) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(ws_id), sql.text(snapshot_id), sql.text(final_id.clone()),
+                sql.text(now), sql.text(currency), sql.opt_int(current_cents),
+                sql.opt_int(available_cents), sql.opt_int(limit_cents),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    final_id
+}
+
+priv fn plaid_sync_upsert_transaction(
+    ws_id: str,
+    item_id: str,
+    account_id: str,
+    ptx: PlaidTransaction,
+    now: str,
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let plaid_tx_id: str = ptx.transaction_id.clone()
+    let pending_tx_id: Option<str> = ptx.pending_transaction_id.clone()
+    let raw_amount_cents: i64 = std.f64.round(ptx.amount * 100.0).to_i64()
+    let currency: str = plaid_sync_tx_currency(ptx)
+    let date: str = ptx.date.clone()
+    let authorized_date: Option<str> = ptx.authorized_date.clone()
+    let name: str = ptx.name.clone()
+    let merchant_name: Option<str> = ptx.merchant_name.clone()
+    let merchant_entity_id: Option<str> = ptx.merchant_entity_id.clone()
+    let pfc_primary: Option<str> = match ptx.personal_finance_category.clone() {
+        Option.Some(pfc) => Option.Some(pfc.primary.clone()),
+        Option.None => Option<str>.None,
+    }
+    let pfc_detailed: Option<str> = match ptx.personal_finance_category.clone() {
+        Option.Some(pfc) => Option.Some(pfc.detailed.clone()),
+        Option.None => Option<str>.None,
+    }
+    let pfc_confidence: Option<str> = match ptx.personal_finance_category.clone() {
+        Option.Some(pfc) => pfc.confidence_level.clone(),
+        Option.None => Option<str>.None,
+    }
+    let payment_channel: Option<str> = ptx.payment_channel.clone()
+    let pending_i: i64 = if ptx.pending { 1i64 } else { 0i64 }
+    let counterparty_name: Option<str> = if ptx.counterparties.len() > 0u64 {
+        Option.Some(ptx.counterparties[0u64].name.clone())
+    } else {
+        Option<str>.None
+    }
+    let raw_json: str = ptx.raw_json.clone()
+
+    let existing: Option<SyncIdRow> = try {
+        sql.query_opt<SyncIdRow>(
+            "SELECT id FROM raw_transaction WHERE workspace_id = ? AND plaid_transaction_id = ? LIMIT 1",
+            [sql.text(ws_id), sql.text(plaid_tx_id.clone())],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match existing {
+        Option.Some(row) => {
+            try {
+                let _ = sql.exec(
+                    "UPDATE raw_transaction SET account_id = ?, item_id = ?, pending_transaction_id = ?, raw_amount_cents = ?, currency = ?, date = ?, authorized_date = ?, name = ?, merchant_name = ?, merchant_entity_id = ?, pfc_primary = ?, pfc_detailed = ?, pfc_confidence = ?, payment_channel = ?, pending = ?, counterparty_name = ?, raw_json = ?, removed_at = NULL, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                    [
+                        sql.text(account_id), sql.text(item_id), sql.opt_text(pending_tx_id),
+                        sql.int(raw_amount_cents), sql.text(currency), sql.text(date),
+                        sql.opt_text(authorized_date), sql.text(name), sql.opt_text(merchant_name),
+                        sql.opt_text(merchant_entity_id), sql.opt_text(pfc_primary),
+                        sql.opt_text(pfc_detailed), sql.opt_text(pfc_confidence),
+                        sql.opt_text(payment_channel), sql.int(pending_i),
+                        sql.opt_text(counterparty_name), sql.text(raw_json), sql.text(now),
+                        sql.text(ws_id), sql.text(row.id.clone()),
+                    ],
+                )?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+            row.id
+        }
+        Option.None => {
+            let new_tx_id: str = plaid_sync_new_id("tx")?
+            try {
+                let _ = sql.exec(
+                    "INSERT INTO raw_transaction (workspace_id, id, account_id, item_id, plaid_transaction_id, pending_transaction_id, raw_amount_cents, currency, date, authorized_date, name, merchant_name, merchant_entity_id, pfc_primary, pfc_detailed, pfc_confidence, payment_channel, pending, counterparty_name, raw_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        sql.text(ws_id), sql.text(new_tx_id.clone()), sql.text(account_id),
+                        sql.text(item_id), sql.text(plaid_tx_id), sql.opt_text(pending_tx_id),
+                        sql.int(raw_amount_cents), sql.text(currency), sql.text(date),
+                        sql.opt_text(authorized_date), sql.text(name), sql.opt_text(merchant_name),
+                        sql.opt_text(merchant_entity_id), sql.opt_text(pfc_primary),
+                        sql.opt_text(pfc_detailed), sql.opt_text(pfc_confidence),
+                        sql.opt_text(payment_channel), sql.int(pending_i),
+                        sql.opt_text(counterparty_name), sql.text(raw_json),
+                        sql.text(now.clone()), sql.text(now),
+                    ],
+                )?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+            new_tx_id
+        }
+    }
+}
+
+pub fn exchange_public_token(
+    ws_id: str,
+    user_id: str,
+    public_token: str,
+    connect_token: Option<str>,
+    keys: CryptoKeys,
+) -> ExchangeResult needs { sql.Db, PlaidClient, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let connect_hash: Option<str> = match connect_token {
+        Option.Some(raw) => {
+            let row: ConnectTokenRow = plaid_sync_fetch_connect_token(raw)?
+            if row.workspace_id != ws_id || auth_is_expired(row.expires_at.clone()) {
+                fail .NotFound { resource: "connect_token" }
+            }
+            Option.Some(row.token_hash)
+        }
+        Option.None => Option<str>.None,
+    }
+
+    let exchanged: PlaidExchangeResponse = try {
+        PlaidClient.item_public_token_exchange(public_token)?
+    } catch {
+        e => fail e.to_app_error()
+    }
+    let encrypted: str = encrypt_secret(
+        exchanged.access_token.clone(),
+        keys.key_b64.clone(),
+        keys.key_version.clone(),
+    )?
+    let accounts_resp: PlaidAccountsResponse = try {
+        PlaidClient.accounts_get(exchanged.access_token.clone())?
+    } catch {
+        e => fail e.to_app_error()
+    }
+    let institution_id: str = match accounts_resp.item.institution_id.clone() {
+        Option.Some(value) => if value.len() > 0u64 { value } else { "unknown".clone() },
+        Option.None => "unknown".clone(),
+    }
+    let institution_name: str = if institution_id != "unknown" {
+        try {
+            let inst: PlaidInstitutionResponse = PlaidClient.institutions_get_by_id(institution_id.clone())?
+            inst.name
+        } catch {
+            _e => institution_id.clone()
+        }
+    } else {
+        "Connected Institution".clone()
+    }
+    let now: str = auth_now_rfc3339()
+    let item_raw_json: str = std.json.encode<PlaidItemSummary>(accounts_resp.item.clone())
+
+    try {
+        let _ = sql.exec(
+            "DELETE FROM plaid_credential WHERE workspace_id = ? AND item_id = ?",
+            [sql.text(ws_id), sql.text(exchanged.item_id.clone())],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO plaid_credential (workspace_id, item_id, access_token_enc, key_version, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(ws_id), sql.text(exchanged.item_id.clone()), sql.text(encrypted),
+                sql.text(keys.key_version.clone()), sql.text(user_id), sql.text(now.clone()),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    plaid_sync_upsert_item(
+        ws_id,
+        exchanged.item_id.clone(),
+        institution_id.clone(),
+        institution_name.clone(),
+        accounts_resp.item.consent_expiration_time.clone(),
+        item_raw_json,
+        now.clone(),
+    )?
+    for i in 0u64..accounts_resp.accounts.len() {
+        let _ = plaid_sync_upsert_account(
+            ws_id,
+            exchanged.item_id.clone(),
+            institution_id.clone(),
+            institution_name.clone(),
+            accounts_resp.accounts[i].clone(),
+            now.clone(),
+        )?
+    }
+    match connect_hash {
+        Option.Some(hash) => {
+            try {
+                let _ = sql.exec(
+                    "UPDATE connect_token SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL",
+                    [sql.text(now.clone()), sql.text(hash)],
+                )?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+        }
+        Option.None => (),
+    }
+    let sync_summary: SyncRunSummary = sync_item(ws_id, exchanged.item_id.clone(), .Initial, false, keys)?
+    ExchangeResult {
+        item_id: exchanged.item_id,
+        institution_id: institution_id,
+        institution_name: institution_name,
+        accounts_count: accounts_resp.accounts.len(),
+        sync: sync_summary,
+    }
+}
+
+priv fn plaid_sync_fetch_pages(access_token: str, initial_cursor: str) -> SyncPages needs { PlaidClient } fails { PlaidError } {
+    let attempt: u64 = 0u64
+    while attempt < 3u64 {
+        let cursor: str = initial_cursor.clone()
+        let added: Vec<PlaidTransaction> = []
+        let modified: Vec<PlaidTransaction> = []
+        let removed: Vec<PlaidRemovedTransaction> = []
+        let restart: bool = false
+        let done: bool = false
+        while !done && !restart {
+            let page: PlaidSyncResponse = try {
+                PlaidClient.transactions_sync(access_token.clone(), cursor.clone(), 500u64)?
+            } catch {
+                err => {
+                    if err.is_pagination_mutation() && attempt < 2u64 {
+                        restart = true
+                        PlaidSyncResponse {
+                            added: []
+                            modified: []
+                            removed: []
+                            next_cursor: cursor.clone()
+                            has_more: false
+                            accounts: []
+                        }
+                    } else {
+                        fail err
+                    }
+                }
+            }
+            if restart {
+                // Retry from the committed cursor with a fresh accumulation.
+            } else {
+                for i in 0u64..page.added.len() {
+                    added.push(page.added[i].clone())
+                }
+                for i in 0u64..page.modified.len() {
+                    modified.push(page.modified[i].clone())
+                }
+                for i in 0u64..page.removed.len() {
+                    removed.push(page.removed[i].clone())
+                }
+                cursor = page.next_cursor.clone()
+                if !page.has_more {
+                    done = true
+                }
+            }
+        }
+        if restart {
+            attempt += 1u64
+        } else {
+            return SyncPages { added, modified, removed, next_cursor: cursor }
+        }
+    }
+    fail PlaidError {
+        error_type: "TRANSACTIONS_ERROR"
+        error_code: "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION"
+        error_message: "Plaid sync cursor mutated repeatedly during pagination"
+        http_status: 400u16
+    }
+}
+
+priv fn plaid_sync_mark_failed(
+    ws_id: str,
+    item_id: str,
+    run_id: str,
+    err: PlaidError,
+    now: str,
+) -> () needs { sql.Db } fails { AppError } {
+    let next_status: str = if err.is_reauth() { "needs_reauth".clone() } else { "error".clone() }
+    try {
+        let _ = sql.exec(
+            "UPDATE raw_item SET status = ?, error_code = ?, error_message = ?, updated_at = ? WHERE workspace_id = ? AND item_id = ?",
+            [
+                sql.text(next_status), sql.text(err.error_code.clone()), sql.text(err.error_message.clone()),
+                sql.text(now.clone()), sql.text(ws_id), sql.text(item_id),
+            ],
+        )?
+        let _ = sql.exec(
+            "UPDATE sync_run SET status = 'failed', error_code = ?, error_message = ?, finished_at = ? WHERE workspace_id = ? AND id = ?",
+            [
+                sql.text(err.error_code.clone()), sql.text(err.error_message.clone()),
+                sql.text(now), sql.text(ws_id), sql.text(run_id),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+pub fn sync_item(
+    ws_id: str,
+    item_id: str,
+    trigger: SyncTrigger,
+    refresh: bool,
+    keys: CryptoKeys,
+) -> SyncRunSummary needs { sql.Db, PlaidClient, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let cred: Option<CredentialRow> = try {
+        sql.query_opt<CredentialRow>(
+            "SELECT access_token_enc, key_version FROM plaid_credential WHERE workspace_id = ? AND item_id = ? AND revoked_at IS NULL LIMIT 1",
+            [sql.text(ws_id), sql.text(item_id.clone())],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let cred_row: CredentialRow = match cred {
+        Option.Some(row) => row,
+        Option.None => fail .NotFound { resource: "plaid_item" },
+    }
+    let access_token: str = decrypt_secret(
+        cred_row.access_token_enc.clone(),
+        keys.key_b64.clone(),
+        keys.key_version.clone(),
+        keys.prev_key_b64.clone(),
+    )?
+    let item_row_opt: Option<RawItemSyncRow> = try {
+        sql.query_opt<RawItemSyncRow>(
+            "SELECT institution_id, institution_name, sync_cursor FROM raw_item WHERE workspace_id = ? AND item_id = ? LIMIT 1",
+            [sql.text(ws_id), sql.text(item_id.clone())],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let RawItemSyncRow { institution_id, institution_name, sync_cursor } = match item_row_opt {
+        Option.Some(row) => row,
+        Option.None => fail .NotFound { resource: "raw_item" },
+    }
+
+    let run_id: str = plaid_sync_new_id("syn")?
+    let started_at: str = auth_now_rfc3339()
+    try {
+        let _ = sql.exec(
+            "INSERT INTO sync_run (workspace_id, id, item_id, trigger, status, cursor_before, started_at) VALUES (?, ?, ?, ?, 'running', ?, ?)",
+            [
+                sql.text(ws_id), sql.text(run_id.clone()), sql.text(item_id.clone()),
+                sql.text(trigger.as_str()), sql.opt_text(sync_cursor.clone()), sql.text(started_at),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+
+    if refresh {
+        try {
+            PlaidClient.transactions_refresh(access_token.clone())?
+        } catch {
+            _e => ()
+        }
+    }
+
+    let accounts_resp: PlaidAccountsResponse = try {
+        PlaidClient.accounts_get(access_token.clone())?
+    } catch {
+        e => {
+            let fail_now: str = auth_now_rfc3339()
+            plaid_sync_mark_failed(ws_id, item_id.clone(), run_id.clone(), e, fail_now)?
+            fail e.to_app_error()
+        }
+    }
+
+    let initial_cursor: str = match sync_cursor.clone() {
+        Option.Some(value) => value,
+        Option.None => "".clone(),
+    }
+    let pages: SyncPages = try {
+        plaid_sync_fetch_pages(access_token.clone(), initial_cursor)?
+    } catch {
+        e => {
+            let fail_now: str = auth_now_rfc3339()
+            plaid_sync_mark_failed(ws_id, item_id.clone(), run_id.clone(), e, fail_now)?
+            fail e.to_app_error()
+        }
+    }
+
+    let now: str = auth_now_rfc3339()
+    for i in 0u64..accounts_resp.accounts.len() {
+        let _ = plaid_sync_upsert_account(
+            ws_id,
+            item_id.clone(),
+            institution_id.clone(),
+            institution_name.clone(),
+            accounts_resp.accounts[i].clone(),
+            now.clone(),
+        )?
+    }
+    let acc_rows: Vec<AccLinkRow> = try {
+        sql.query_as<AccLinkRow>(
+            "SELECT id, plaid_account_id FROM raw_account WHERE workspace_id = ? AND item_id = ?",
+            [sql.text(ws_id), sql.text(item_id.clone())],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+
+    let tx_batch: Vec<PlaidTransaction> = []
+    for i in 0u64..pages.added.len() {
+        tx_batch.push(pages.added[i].clone())
+    }
+    for i in 0u64..pages.modified.len() {
+        tx_batch.push(pages.modified[i].clone())
+    }
+    let links: Vec<PendingLink> = []
+    for i in 0u64..tx_batch.len() {
+        let ptx: PlaidTransaction = tx_batch[i].clone()
+        let account_internal: Option<str> = Option<str>.None
+        for k in 0u64..acc_rows.len() {
+            if acc_rows[k].plaid_account_id == ptx.account_id {
+                account_internal = Option.Some(acc_rows[k].id.clone())
+            }
+        }
+        match account_internal {
+            Option.Some(account_id) => {
+                let pending_plaid_id: Option<str> = ptx.pending_transaction_id.clone()
+                let is_pending: bool = ptx.pending
+                let tx_internal_id: str = plaid_sync_upsert_transaction(
+                    ws_id, item_id.clone(), account_id, ptx, now.clone(),
+                )?
+                if !is_pending {
+                    match pending_plaid_id {
+                        Option.Some(pid) => {
+                            if pid.len() > 0u64 {
+                                links.push(PendingLink { posted_id: tx_internal_id, pending_plaid_id: pid })
+                            }
+                        }
+                        Option.None => (),
+                    }
+                }
+            }
+            Option.None => (),
+        }
+    }
+    for i in 0u64..links.len() {
+        let pending_row: Option<RawTxLinkRow> = try {
+            sql.query_opt<RawTxLinkRow>(
+                "SELECT id, superseded_by FROM raw_transaction WHERE workspace_id = ? AND plaid_transaction_id = ? LIMIT 1",
+                [sql.text(ws_id), sql.text(links[i].pending_plaid_id.clone())],
+            )?
+        } catch {
+            e => fail map_sql_error(e)
+        }
+        match pending_row {
+            Option.Some(row) => {
+                if row.superseded_by is Option.None {
+                    try {
+                        let _ = sql.exec(
+                            "UPDATE raw_transaction SET superseded_by = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                            [
+                                sql.text(links[i].posted_id.clone()), sql.text(now.clone()),
+                                sql.text(ws_id), sql.text(row.id),
+                            ],
+                        )?
+                    } catch {
+                        e => fail map_sql_error(e)
+                    }
+                }
+            }
+            Option.None => (),
+        }
+    }
+    for i in 0u64..pages.removed.len() {
+        let removed_plaid_id: str = pages.removed[i].transaction_id.clone()
+        try {
+            let _ = sql.exec(
+                "UPDATE raw_transaction SET removed_at = ?, updated_at = ? WHERE workspace_id = ? AND plaid_transaction_id = ?",
+                [
+                    sql.text(now.clone()), sql.text(now.clone()),
+                    sql.text(ws_id), sql.text(removed_plaid_id),
+                ],
+            )?
+        } catch {
+            e => fail map_sql_error(e)
+        }
+    }
+
+    let added_count: u64 = pages.added.len()
+    let modified_count: u64 = pages.modified.len()
+    let removed_count: u64 = pages.removed.len()
+    try {
+        let _ = sql.exec(
+            "UPDATE raw_item SET status = 'healthy', error_code = NULL, error_message = NULL, sync_cursor = ?, last_synced_at = ?, updated_at = ? WHERE workspace_id = ? AND item_id = ?",
+            [
+                sql.text(pages.next_cursor.clone()), sql.text(now.clone()),
+                sql.text(now.clone()), sql.text(ws_id), sql.text(item_id.clone()),
+            ],
+        )?
+        let _ = sql.exec(
+            "UPDATE sync_run SET status = 'succeeded', added_count = ?, modified_count = ?, removed_count = ?, rules_applied_count = 0, cursor_after = ?, finished_at = ? WHERE workspace_id = ? AND id = ?",
+            [
+                sql.int(added_count.to_i64()), sql.int(modified_count.to_i64()),
+                sql.int(removed_count.to_i64()), sql.text(pages.next_cursor.clone()),
+                sql.text(now), sql.text(ws_id), sql.text(run_id.clone()),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    SyncRunSummary {
+        sync_run_id: run_id,
+        item_id: item_id.clone(),
+        added: added_count,
+        modified: modified_count,
+        removed: removed_count,
+        cursor: pages.next_cursor,
+    }
+}
+
+pub fn remove_plaid_item(
+    ws_id: str,
+    item_id: str,
+    keys: CryptoKeys,
+) -> RemoveItemResult needs { sql.Db, PlaidClient, std.sys.Clock } fails { AppError } {
+    let cred: Option<CredentialRow> = try {
+        sql.query_opt<CredentialRow>(
+            "SELECT access_token_enc, key_version FROM plaid_credential WHERE workspace_id = ? AND item_id = ? AND revoked_at IS NULL LIMIT 1",
+            [sql.text(ws_id), sql.text(item_id.clone())],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let cred_row: CredentialRow = match cred {
+        Option.Some(row) => row,
+        Option.None => fail .NotFound { resource: "plaid_item" },
+    }
+    let access_token: str = decrypt_secret(
+        cred_row.access_token_enc.clone(),
+        keys.key_b64.clone(),
+        keys.key_version.clone(),
+        keys.prev_key_b64.clone(),
+    )?
+    try {
+        PlaidClient.item_remove(access_token)?
+    } catch {
+        _e => ()
+    }
+    let now: str = auth_now_rfc3339()
+    try {
+        let _ = sql.exec(
+            "UPDATE plaid_credential SET revoked_at = ? WHERE workspace_id = ? AND item_id = ?",
+            [sql.text(now.clone()), sql.text(ws_id), sql.text(item_id.clone())],
+        )?
+        let _ = sql.exec(
+            "UPDATE raw_item SET status = 'disconnected', disconnected_at = ?, updated_at = ? WHERE workspace_id = ? AND item_id = ?",
+            [
+                sql.text(now.clone()), sql.text(now.clone()),
+                sql.text(ws_id), sql.text(item_id.clone()),
+            ],
+        )?
+        let _ = sql.exec(
+            "UPDATE raw_account SET removed_at = ?, updated_at = ? WHERE workspace_id = ? AND item_id = ?",
+            [sql.text(now.clone()), sql.text(now), sql.text(ws_id), sql.text(item_id.clone())],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    RemoveItemResult { item_id: item_id.clone(), removed: true }
+}
+
+pub fn resolve_webhook_job(raw_body: str) -> Option<WebhookJob> needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let body: PlaidWebhookBody = try {
+        std.json.decode<PlaidWebhookBody>(raw_body)?
+    } catch {
+        _e => fail .BadRequest { message: "Invalid Plaid webhook JSON" }
+    }
+    let item_id: str = match body.item_id.clone() {
+        Option.Some(value) => {
+            if value.len() == 0u64 {
+                return Option<WebhookJob>.None
+            }
+            value
+        }
+        Option.None => return Option<WebhookJob>.None,
+    }
+    let cred: Option<SyncWorkspaceIdRow> = try {
+        sql.query_opt<SyncWorkspaceIdRow>(
+            "SELECT workspace_id FROM plaid_credential WHERE item_id = ? AND revoked_at IS NULL LIMIT 1",
+            [sql.text(item_id.clone())],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let ws_id: str = match cred {
+        Option.Some(row) => row.workspace_id,
+        Option.None => return Option<WebhookJob>.None,
+    }
+    let webhook_type: str = match body.webhook_type.clone() {
+        Option.Some(value) => value,
+        Option.None => "".clone(),
+    }
+    let webhook_code: str = match body.webhook_code.clone() {
+        Option.Some(value) => value,
+        Option.None => "".clone(),
+    }
+    if webhook_type == "ITEM" {
+        let is_item_error: bool = webhook_code == "ERROR"
+            || webhook_code == "PENDING_EXPIRATION"
+            || webhook_code == "USER_PERMISSION_REVOKED"
+        if is_item_error {
+            let err_code: str = match body.error.clone() {
+                Option.Some(err) => match err.error_code {
+                    Option.Some(value) => value,
+                    Option.None => webhook_code.clone(),
+                },
+                Option.None => webhook_code.clone(),
+            }
+            let err_message: str = match body.error.clone() {
+                Option.Some(err) => match err.error_message {
+                    Option.Some(value) => value,
+                    Option.None => "Plaid item webhook error".clone(),
+                },
+                Option.None => "Plaid item webhook error".clone(),
+            }
+            let now: str = auth_now_rfc3339()
+            try {
+                let _ = sql.exec(
+                    "UPDATE raw_item SET status = 'needs_reauth', error_code = ?, error_message = ?, updated_at = ? WHERE workspace_id = ? AND item_id = ?",
+                    [
+                        sql.text(err_code), sql.text(err_message), sql.text(now),
+                        sql.text(ws_id), sql.text(item_id),
+                    ],
+                )?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+            return Option<WebhookJob>.None
+        }
+    }
+    if webhook_type == "TRANSACTIONS" {
+        let is_tx_event: bool = webhook_code == "SYNC_UPDATES_AVAILABLE"
+            || webhook_code == "INITIAL_UPDATE"
+            || webhook_code == "HISTORICAL_UPDATE"
+            || webhook_code == "DEFAULT_UPDATE"
+            || webhook_code == "TRANSACTIONS_REMOVED"
+        if is_tx_event {
+            return Option.Some(WebhookJob {
+                workspace_id: ws_id,
+                item_id: item_id,
+                trigger: .Webhook,
+            })
+        }
+    }
+    Option<WebhookJob>.None
+}
+
+pub fn list_active_items_for_cron() -> Vec<CronItem> needs { sql.Db } fails { AppError } {
+    let rows: Vec<CronItem> = try {
+        sql.query_as<CronItem>(
+            "SELECT ri.workspace_id, ri.item_id FROM raw_item ri LEFT JOIN workspace w ON w.id = ri.workspace_id WHERE ri.disconnected_at IS NULL AND ri.status = 'healthy' AND (w.id IS NULL OR w.deleted_at IS NULL)",
+            [],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    rows
+}

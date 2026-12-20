@@ -1,0 +1,533 @@
+/// Plaid sync engine, connect handoff, mutations, removal, and webhook job resolution.
+namespace radiant.blood
+
+priv fn ps_init() needs { sql.Db } {
+    try { init_schema()? } catch { _e => assert false }
+}
+
+priv fn ps_key(seed: u8) -> str {
+    let raw: [u8; 32] = [seed; 32]
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+priv fn ps_keys() -> CryptoKeys {
+    CryptoKeys {
+        key_b64: ps_key(7u8)
+        key_version: "v1"
+        prev_key_b64: Option.Some(ps_key(8u8))
+    }
+}
+
+priv fn ps_account(
+    plaid_id: str,
+    name: str,
+    mask: str,
+    acct_type: str,
+    subtype: str,
+    current: f64,
+    available: Option<f64>,
+    limit: Option<f64>,
+) -> PlaidAccount {
+    PlaidAccount {
+        account_id: plaid_id.clone()
+        name: name.clone()
+        official_name: Option.Some(name.clone())
+        mask: Option.Some(mask.clone())
+        account_type: acct_type.clone()
+        subtype: Option.Some(subtype.clone())
+        balances: PlaidBalances {
+            current: Option.Some(current)
+            available: available
+            limit: limit
+            iso_currency_code: Option.Some("USD")
+            unofficial_currency_code: Option.None
+        }
+    }
+}
+
+priv fn ps_tx(
+    plaid_id: str,
+    account_id: str,
+    amount: f64,
+    date: str,
+    name: str,
+    pending: bool,
+    pending_transaction_id: Option<str>,
+    raw_json: str,
+) -> PlaidTransaction {
+    PlaidTransaction {
+        transaction_id: plaid_id.clone()
+        account_id: account_id.clone()
+        amount: amount
+        date: date.clone()
+        name: name.clone()
+        pending: pending
+        pending_transaction_id: pending_transaction_id.clone()
+        raw_json: raw_json.clone()
+    }
+}
+
+priv fn ps_body(
+    accounts: Vec<PlaidAccount>,
+    item_id: str,
+    institution_id: str,
+) -> PlaidAccountsResponse {
+    PlaidAccountsResponse {
+        accounts: accounts.clone()
+        item: PlaidItemSummary {
+            item_id: item_id.clone()
+            institution_id: Option.Some(institution_id.clone())
+            consent_expiration_time: Option.Some("2030-01-01T00:00:00Z")
+            error: Option.None
+        }
+    }
+}
+
+priv fn ps_empty_sync(cursor: str) -> PlaidSyncResponse {
+    PlaidSyncResponse {
+        added: []
+        modified: []
+        removed: []
+        next_cursor: cursor.clone()
+        has_more: false
+        accounts: []
+    }
+}
+
+test "plaid sync connect handoff, exchange, encrypted credential, initial sync, and link tokens" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    ps_init()
+                    let keys: CryptoKeys = ps_keys()
+                    let chk: PlaidAccount = ps_account("plaid_chk", "Checking", "1234", "depository", "checking", 100.50, Option.Some(95.0), Option.None)
+                    let cc: PlaidAccount = ps_account("plaid_cc", "Sapphire", "9999", "credit", "credit card", 25.25, Option.None, Option.Some(2500.0))
+                    PlaidClientStubCtrl.set_link_token(PlaidLinkTokenResponse {
+                        link_token: "link-1"
+                        expiration: "2030-01-01T00:00:00Z"
+                    })
+                    PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse {
+                        access_token: "access-1"
+                        item_id: "item-1"
+                    })
+                    PlaidClientStubCtrl.set_accounts(ps_body([chk, cc], "item-1", "ins_1"))
+                    PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse {
+                        institution_id: "ins_1"
+                        name: "First Bank"
+                    })
+                    let coffee_raw: str = r#"{"transaction_id":"ptx_coffee","account_id":"plaid_chk","amount":12.75,"name":"BLUE BOTTLE"}"#
+                    let payroll_raw: str = r#"{"transaction_id":"ptx_payroll","account_id":"plaid_chk","amount":-5000.0,"name":"PAYROLL"}"#
+                    let coffee: PlaidTransaction = ps_tx("ptx_coffee", "plaid_chk", 12.75, "2026-01-02", "BLUE BOTTLE", true, Option.None, coffee_raw)
+                    let payroll: PlaidTransaction = ps_tx("ptx_payroll", "plaid_chk", -5000.0, "2026-01-01", "PAYROLL", false, Option.None, payroll_raw)
+                    payroll.payment_channel = Option.Some("ach")
+                    payroll.personal_finance_category = Option.Some(PlaidPersonalFinanceCategory {
+                        primary: "INCOME"
+                        detailed: "INCOME_WAGES"
+                        confidence_level: Option.Some("HIGH")
+                    })
+                    PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse {
+                        added: [coffee, payroll]
+                        modified: []
+                        removed: []
+                        next_cursor: "cur-1"
+                        has_more: false
+                        accounts: []
+                    })
+
+                    let handoff: ConnectHandoff = create_connect_handoff_link(
+                        "ws_test", "usr_test", .New, Option<str>.None, "https://app.example/", 900000u64
+                    )?
+                    assert handoff.token.starts_with("rdl1_")
+                    assert handoff.url == "https://app.example/connect/${handoff.token}"
+                    assert handoff.expires_at == "1970-01-01T00:15:00Z"
+                    let stored_hash: str = sql.scalar_str("SELECT token_hash FROM connect_token LIMIT 1", [])?
+                    assert stored_hash == sha256_hex(handoff.token)
+                    assert stored_hash != handoff.token
+                    let raw_count: i64 = sql.scalar_i64("SELECT COUNT(*) FROM connect_token WHERE token_hash = ?", [sql.text(handoff.token)])?
+                    assert raw_count == 0i64
+
+                    let resolved: ConnectTokenInfo = consume_connect_token(handoff.token)?
+                    assert resolved.workspace_id == "ws_test"
+                    assert resolved.user_id == "usr_test"
+                    assert resolved.mode is .New
+                    assert resolved.item_id is Option.None
+                    assert resolved.consumed_at is Option.Some
+                    let consume_twice: str = try {
+                        let _ = consume_connect_token(handoff.token)?
+                        "ok"
+                    } catch { e => AppError.code(e) }
+                    assert consume_twice == "not_found"
+
+                    let handoff2: ConnectHandoff = create_connect_handoff_link(
+                        "ws_test", "usr_test", .New, Option<str>.None, "https://app.example", 900000u64
+                    )?
+                    let linked: ExchangeResult = exchange_public_token(
+                        "ws_test", "usr_test", "public-1", Option.Some(handoff2.token.clone()), keys
+                    )?
+                    assert linked.item_id == "item-1"
+                    assert linked.institution_id == "ins_1"
+                    assert linked.institution_name == "First Bank"
+                    assert linked.accounts_count == 2u64
+                    assert linked.sync.added == 2u64
+                    assert linked.sync.modified == 0u64
+                    assert linked.sync.removed == 0u64
+                    assert linked.sync.cursor == "cur-1"
+
+                    let consumed_count: i64 = sql.scalar_i64(
+                        "SELECT COUNT(*) FROM connect_token WHERE token_hash = ? AND consumed_at IS NOT NULL",
+                        [sql.text(sha256_hex(handoff2.token))],
+                    )?
+                    assert consumed_count == 1i64
+
+                    let enc: str = sql.scalar_str(
+                        "SELECT access_token_enc FROM plaid_credential WHERE workspace_id = ? AND item_id = ?",
+                        [sql.text("ws_test"), sql.text("item-1")],
+                    )?
+                    assert enc != "access-1"
+                    assert enc.starts_with("v1:")
+                    assert decrypt_secret(enc, keys.key_b64, keys.key_version, keys.prev_key_b64.clone())? == "access-1"
+                    assert sql.scalar_str("SELECT key_version FROM plaid_credential WHERE item_id = ?", [sql.text("item-1")])? == "v1"
+                    assert sql.scalar_str("SELECT status FROM raw_item WHERE workspace_id = ? AND item_id = ?", [sql.text("ws_test"), sql.text("item-1")])? == "healthy"
+                    assert sql.scalar_str("SELECT institution_name FROM raw_item WHERE item_id = ?", [sql.text("item-1")])? == "First Bank"
+                    assert sql.scalar_str("SELECT sync_cursor FROM raw_item WHERE item_id = ?", [sql.text("item-1")])? == "cur-1"
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE item_id = ? AND last_synced_at IS NOT NULL AND raw_json != ''", [sql.text("item-1")])? == 1i64
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_account WHERE workspace_id = ?", [sql.text("ws_test")])? == 2i64
+                    assert sql.scalar_i64("SELECT current_cents FROM raw_account WHERE plaid_account_id = ?", [sql.text("plaid_chk")])? == 10050i64
+                    assert sql.scalar_i64("SELECT available_cents FROM raw_account WHERE plaid_account_id = ?", [sql.text("plaid_chk")])? == 9500i64
+                    assert sql.scalar_i64("SELECT limit_cents FROM raw_account WHERE plaid_account_id = ?", [sql.text("plaid_cc")])? == 250000i64
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_balance_snapshot WHERE workspace_id = ?", [sql.text("ws_test")])? == 4i64
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_transaction WHERE workspace_id = ?", [sql.text("ws_test")])? == 2i64
+                    assert sql.scalar_i64("SELECT raw_amount_cents FROM raw_transaction WHERE plaid_transaction_id = ?", [sql.text("ptx_coffee")])? == 1275i64
+                    assert sql.scalar_i64("SELECT raw_amount_cents FROM raw_transaction WHERE plaid_transaction_id = ?", [sql.text("ptx_payroll")])? == -500000i64
+                    assert sql.scalar_str("SELECT raw_json FROM raw_transaction WHERE plaid_transaction_id = ?", [sql.text("ptx_coffee")])? == coffee_raw
+                    assert sql.scalar_str("SELECT pfc_primary FROM raw_transaction WHERE plaid_transaction_id = ?", [sql.text("ptx_payroll")])? == "INCOME"
+                    assert sql.scalar_str("SELECT pfc_detailed FROM raw_transaction WHERE plaid_transaction_id = ?", [sql.text("ptx_payroll")])? == "INCOME_WAGES"
+                    assert sql.scalar_str("SELECT pfc_confidence FROM raw_transaction WHERE plaid_transaction_id = ?", [sql.text("ptx_payroll")])? == "HIGH"
+                    assert sql.scalar_str("SELECT payment_channel FROM raw_transaction WHERE plaid_transaction_id = ?", [sql.text("ptx_payroll")])? == "ach"
+                    assert sql.scalar_str("SELECT status FROM sync_run WHERE workspace_id = ? AND item_id = ?", [sql.text("ws_test"), sql.text("item-1")])? == "succeeded"
+                    assert sql.scalar_str("SELECT trigger FROM sync_run WHERE workspace_id = ? AND item_id = ?", [sql.text("ws_test"), sql.text("item-1")])? == "initial"
+                    assert sql.scalar_i64("SELECT added_count FROM sync_run WHERE workspace_id = ? AND item_id = ?", [sql.text("ws_test"), sql.text("item-1")])? == 2i64
+
+                    let update_link: PlaidLinkTokenResponse = create_plaid_link_token(
+                        "ws_test", "usr_test", Option.Some("item-1"), "https://app.example/webhook", keys
+                    )?
+                    assert update_link.link_token == "link-1"
+                    let reqs: Vec<PlaidLinkTokenRequest> = PlaidClientStubCtrl.link_token_requests()
+                    assert reqs.len() == 1u64
+                    assert reqs[0].access_token == "access-1"
+                    assert reqs[0].webhook == "https://app.example/webhook"
+                    assert reqs[0].products.len() == 0u64
+                    let _ = create_plaid_link_token(
+                        "ws_test", "usr_test", Option<str>.None, "https://app.example/webhook", keys
+                    )?
+                    let reqs2: Vec<PlaidLinkTokenRequest> = PlaidClientStubCtrl.link_token_requests()
+                    assert reqs2.len() == 2u64
+                    assert reqs2[1u64].access_token == ""
+                    assert reqs2[1u64].products.len() == 1u64
+                    assert reqs2[1u64].webhook == "https://app.example/webhook"
+
+                    let missing_link: str = try {
+                        let _ = create_plaid_link_token("ws_test", "usr_test", Option.Some("missing"), "", keys)?
+                        "ok"
+                    } catch { e => AppError.code(e) }
+                    assert missing_link == "not_found"
+                    let update_no_item: str = try {
+                        let _ = create_connect_handoff_link("ws_test", "usr_test", .Update, Option<str>.None, "https://app.example", 1000u64)?
+                        "ok"
+                    } catch { e => AppError.code(e) }
+                    assert update_no_item == "validation_error"
+                    let update_missing: str = try {
+                        let _ = create_connect_handoff_link("ws_test", "usr_test", .Update, Option.Some("missing"), "https://app.example", 1000u64)?
+                        "ok"
+                    } catch { e => AppError.code(e) }
+                    assert update_missing == "not_found"
+
+                    RbTestClockControl.advance(std.time.millis(1000i64))
+                    let short: ConnectHandoff = create_connect_handoff_link(
+                        "ws_test", "usr_test", .New, Option<str>.None, "https://app.example", 1000u64
+                    )?
+                    RbTestClockControl.advance(std.time.millis(1001i64))
+                    let expired: str = try {
+                        let _ = consume_connect_token(short.token)?
+                        "ok"
+                    } catch { e => AppError.code(e) }
+                    assert expired == "not_found"
+                }
+            }
+        }
+    }
+}
+
+test "plaid sync pagination retries mutation, links pending to posted, and soft deletes removals" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    ps_init()
+                    let keys: CryptoKeys = ps_keys()
+                    let chk: PlaidAccount = ps_account("plaid_chk", "Checking", "5555", "depository", "checking", 1000.0, Option.Some(900.0), Option.None)
+                    PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse {
+                        access_token: "access-sync"
+                        item_id: "item-sync"
+                    })
+                    PlaidClientStubCtrl.set_accounts(ps_body([chk.clone()], "item-sync", "ins_sync"))
+                    PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse {
+                        institution_id: "ins_sync"
+                        name: "Sync Bank"
+                    })
+
+                    let pending_raw: str = r#"{"transaction_id":"ptx_pending_1","amount":12.75,"pending":true}"#
+                    let payroll_raw: str = r#"{"transaction_id":"ptx_payroll_1","amount":-5000.0,"pending":false}"#
+                    let pending_tx: PlaidTransaction = ps_tx("ptx_pending_1", "plaid_chk", 12.75, "2026-01-02", "COFFEE", true, Option.None, pending_raw)
+                    let payroll_tx: PlaidTransaction = ps_tx("ptx_payroll_1", "plaid_chk", -5000.0, "2026-01-01", "PAYROLL", false, Option.None, payroll_raw)
+                    let partial_page: PlaidSyncResponse = PlaidSyncResponse {
+                        added: [pending_tx.clone()]
+                        modified: []
+                        removed: []
+                        next_cursor: "cur_partial"
+                        has_more: true
+                        accounts: []
+                    }
+                    let final_page: PlaidSyncResponse = PlaidSyncResponse {
+                        added: [pending_tx.clone(), payroll_tx]
+                        modified: []
+                        removed: []
+                        next_cursor: "cur_v1"
+                        has_more: false
+                        accounts: []
+                    }
+                    PlaidClientStubCtrl.set_transactions_sync_pages([partial_page, final_page])
+                    PlaidClientStubCtrl.set_transactions_sync_error_on_call(2u64, PlaidError {
+                        error_type: "TRANSACTIONS_ERROR"
+                        error_code: "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION"
+                        error_message: "cursor mutated"
+                        http_status: 400u16
+                    })
+
+                    let linked: ExchangeResult = exchange_public_token(
+                        "ws_sync", "usr_sync", "public-sync", Option<str>.None, keys
+                    )?
+                    assert linked.sync.added == 2u64
+                    assert linked.sync.modified == 0u64
+                    let calls: Vec<PlaidSyncCall> = PlaidClientStubCtrl.sync_calls()
+                    assert calls.len() == 3u64
+                    assert calls[0u64].cursor == "" && calls[0u64].count == 500u64
+                    assert calls[1u64].cursor == "cur_partial" && calls[1u64].count == 500u64
+                    assert calls[2u64].cursor == "" && calls[2u64].count == 500u64
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_transaction WHERE workspace_id = ?", [sql.text("ws_sync")])? == 2i64
+                    assert sql.scalar_i64("SELECT raw_amount_cents FROM raw_transaction WHERE plaid_transaction_id = ?", [sql.text("ptx_pending_1")])? == 1275i64
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_balance_snapshot WHERE workspace_id = ?", [sql.text("ws_sync")])? == 2i64
+
+                    RbTestClockControl.advance(std.time.millis(60000i64))
+                    let posted_raw: str = r#"{"transaction_id":"ptx_posted_1","amount":12.75,"pending":false,"pending_transaction_id":"ptx_pending_1"}"#
+                    let posted_tx: PlaidTransaction = ps_tx("ptx_posted_1", "plaid_chk", 12.75, "2026-01-03", "COFFEE POSTED", false, Option.Some("ptx_pending_1"), posted_raw)
+                    let second_page: PlaidSyncResponse = PlaidSyncResponse {
+                        added: [posted_tx]
+                        modified: []
+                        removed: [PlaidRemovedTransaction { transaction_id: "ptx_payroll_1" }]
+                        next_cursor: "cur_v2"
+                        has_more: false
+                        accounts: []
+                    }
+                    PlaidClientStubCtrl.set_transactions_sync_pages([second_page])
+                    let chk2: PlaidAccount = ps_account("plaid_chk", "Checking", "5555", "depository", "checking", 2000.0, Option.Some(1800.0), Option.None)
+                    PlaidClientStubCtrl.set_accounts(ps_body([chk2], "item-sync", "ins_sync"))
+
+                    let summary: SyncRunSummary = sync_item("ws_sync", "item-sync", .Manual, true, keys)?
+                    assert summary.added == 1u64
+                    assert summary.modified == 0u64
+                    assert summary.removed == 1u64
+                    assert summary.cursor == "cur_v2"
+                    assert PlaidClientStubCtrl.refresh_tokens() == ["access-sync"]
+                    assert sql.scalar_str("SELECT sync_cursor FROM raw_item WHERE item_id = ?", [sql.text("item-sync")])? == "cur_v2"
+                    assert sql.scalar_i64("SELECT current_cents FROM raw_account WHERE plaid_account_id = ?", [sql.text("plaid_chk")])? == 200000i64
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_balance_snapshot WHERE workspace_id = ?", [sql.text("ws_sync")])? == 3i64
+
+                    let pending_id: str = sql.scalar_str("SELECT id FROM raw_transaction WHERE workspace_id = ? AND plaid_transaction_id = ?", [sql.text("ws_sync"), sql.text("ptx_pending_1")])?
+                    let posted_id: str = sql.scalar_str("SELECT id FROM raw_transaction WHERE workspace_id = ? AND plaid_transaction_id = ?", [sql.text("ws_sync"), sql.text("ptx_posted_1")])?
+                    assert sql.scalar_str("SELECT superseded_by FROM raw_transaction WHERE id = ?", [sql.text(pending_id)])? == posted_id
+                    assert sql.scalar_str("SELECT pending_transaction_id FROM raw_transaction WHERE id = ?", [sql.text(posted_id)])? == "ptx_pending_1"
+                    assert sql.scalar_i64("SELECT pending FROM raw_transaction WHERE id = ?", [sql.text(posted_id)])? == 0i64
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_transaction WHERE plaid_transaction_id = ? AND removed_at IS NOT NULL", [sql.text("ptx_payroll_1")])? == 1i64
+                    assert sql.scalar_str("SELECT trigger FROM sync_run WHERE workspace_id = ? AND item_id = ? ORDER BY started_at DESC LIMIT 1", [sql.text("ws_sync"), sql.text("item-sync")])? == "manual"
+                    assert sql.scalar_i64("SELECT added_count FROM sync_run WHERE workspace_id = ? AND item_id = ? ORDER BY started_at DESC LIMIT 1", [sql.text("ws_sync"), sql.text("item-sync")])? == 1i64
+                    assert sql.scalar_i64("SELECT removed_count FROM sync_run WHERE workspace_id = ? AND item_id = ? ORDER BY started_at DESC LIMIT 1", [sql.text("ws_sync"), sql.text("item-sync")])? == 1i64
+                }
+            }
+        }
+    }
+}
+
+test "plaid sync marks needs_reauth and error failures then heals" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    ps_init()
+                    let keys: CryptoKeys = ps_keys()
+                    let chk: PlaidAccount = ps_account("plaid_err", "Checking", "1111", "depository", "checking", 10.0, Option.None, Option.None)
+                    PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse {
+                        access_token: "access-err"
+                        item_id: "item-err"
+                    })
+                    PlaidClientStubCtrl.set_accounts(ps_body([chk], "item-err", "ins_err"))
+                    PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse {
+                        institution_id: "ins_err"
+                        name: "Err Bank"
+                    })
+                    PlaidClientStubCtrl.set_transactions_sync(ps_empty_sync("cur-0"))
+                    let _ = exchange_public_token("ws_err", "usr_err", "public-err", Option<str>.None, keys)?
+
+                    RbTestClockControl.advance(std.time.millis(1000i64))
+                    PlaidClientStubCtrl.set_transactions_sync_error(PlaidError {
+                        error_type: "ITEM_ERROR"
+                        error_code: "ITEM_LOGIN_REQUIRED"
+                        error_message: "the login details of this item have changed"
+                        http_status: 400u16
+                    })
+                    let reauth_code: str = try {
+                        let _ = sync_item("ws_err", "item-err", .Webhook, false, keys)?
+                        "ok"
+                    } catch { e => AppError.code(e) }
+                    assert reauth_code == "unauthorized"
+                    assert sql.scalar_str("SELECT status FROM raw_item WHERE item_id = ?", [sql.text("item-err")])? == "needs_reauth"
+                    assert sql.scalar_str("SELECT error_code FROM raw_item WHERE item_id = ?", [sql.text("item-err")])? == "ITEM_LOGIN_REQUIRED"
+                    assert sql.scalar_str("SELECT status FROM sync_run WHERE workspace_id = ? AND item_id = ? ORDER BY started_at DESC LIMIT 1", [sql.text("ws_err"), sql.text("item-err")])? == "failed"
+                    assert sql.scalar_str("SELECT error_code FROM sync_run WHERE workspace_id = ? AND item_id = ? ORDER BY started_at DESC LIMIT 1", [sql.text("ws_err"), sql.text("item-err")])? == "ITEM_LOGIN_REQUIRED"
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM sync_run WHERE workspace_id = ? AND item_id = ? AND status = 'failed' AND finished_at IS NOT NULL", [sql.text("ws_err"), sql.text("item-err")])? == 1i64
+
+                    RbTestClockControl.advance(std.time.millis(1000i64))
+                    PlaidClientStubCtrl.set_transactions_sync_error(PlaidError {
+                        error_type: "API_ERROR"
+                        error_code: "INTERNAL_SERVER_ERROR"
+                        error_message: "boom"
+                        http_status: 500u16
+                    })
+                    let upstream_code: str = try {
+                        let _ = sync_item("ws_err", "item-err", .Manual, false, keys)?
+                        "ok"
+                    } catch { e => AppError.code(e) }
+                    assert upstream_code == "upstream_error"
+                    assert sql.scalar_str("SELECT status FROM raw_item WHERE item_id = ?", [sql.text("item-err")])? == "error"
+                    assert sql.scalar_str("SELECT error_code FROM raw_item WHERE item_id = ?", [sql.text("item-err")])? == "INTERNAL_SERVER_ERROR"
+
+                    RbTestClockControl.advance(std.time.millis(1000i64))
+                    PlaidClientStubCtrl.clear_transactions_sync_error()
+                    let healed: SyncRunSummary = sync_item("ws_err", "item-err", .Manual, false, keys)?
+                    assert healed.added == 0u64
+                    assert sql.scalar_str("SELECT status FROM raw_item WHERE item_id = ?", [sql.text("item-err")])? == "healthy"
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE item_id = ? AND error_code IS NULL AND error_message IS NULL", [sql.text("item-err")])? == 1i64
+                }
+            }
+        }
+    }
+}
+
+test "plaid remove item revokes credential and re-link dedups account by institution mask type" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    ps_init()
+                    let keys: CryptoKeys = ps_keys()
+                    let old_acc: PlaidAccount = ps_account("plaid_acc_old", "Checking", "1234", "depository", "checking", 50.0, Option.None, Option.None)
+                    PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse {
+                        access_token: "access-old"
+                        item_id: "item-old"
+                    })
+                    PlaidClientStubCtrl.set_accounts(ps_body([old_acc], "item-old", "ins_dedup"))
+                    PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse {
+                        institution_id: "ins_dedup"
+                        name: "Dedup Bank"
+                    })
+                    PlaidClientStubCtrl.set_transactions_sync(ps_empty_sync("cur-old"))
+                    let _ = exchange_public_token("ws_dedup", "usr_dedup", "public-old", Option<str>.None, keys)?
+                    let original_id: str = sql.scalar_str("SELECT id FROM raw_account WHERE workspace_id = ? AND plaid_account_id = ?", [sql.text("ws_dedup"), sql.text("plaid_acc_old")])?
+
+                    let removed: RemoveItemResult = remove_plaid_item("ws_dedup", "item-old", keys)?
+                    assert removed.item_id == "item-old"
+                    assert removed.removed
+                    assert PlaidClientStubCtrl.remove_tokens() == ["access-old"]
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM plaid_credential WHERE item_id = ? AND revoked_at IS NOT NULL", [sql.text("item-old")])? == 1i64
+                    assert sql.scalar_str("SELECT status FROM raw_item WHERE item_id = ?", [sql.text("item-old")])? == "disconnected"
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE item_id = ? AND disconnected_at IS NOT NULL", [sql.text("item-old")])? == 1i64
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_account WHERE plaid_account_id = ? AND removed_at IS NOT NULL", [sql.text("plaid_acc_old")])? == 1i64
+
+                    let new_acc: PlaidAccount = ps_account("plaid_acc_new", "Checking Relinked", "1234", "depository", "checking", 75.0, Option.None, Option.None)
+                    PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse {
+                        access_token: "access-new"
+                        item_id: "item-new"
+                    })
+                    PlaidClientStubCtrl.set_accounts(ps_body([new_acc], "item-new", "ins_dedup"))
+                    PlaidClientStubCtrl.set_transactions_sync(ps_empty_sync("cur-new"))
+                    let _ = exchange_public_token("ws_dedup", "usr_dedup", "public-new", Option<str>.None, keys)?
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_account WHERE workspace_id = ?", [sql.text("ws_dedup")])? == 1i64
+                    let relink_id: str = sql.scalar_str("SELECT id FROM raw_account WHERE workspace_id = ? AND plaid_account_id = ?", [sql.text("ws_dedup"), sql.text("plaid_acc_new")])?
+                    assert relink_id == original_id
+                    assert sql.scalar_str("SELECT item_id FROM raw_account WHERE id = ?", [sql.text(relink_id)])? == "item-new"
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_account WHERE id = ? AND removed_at IS NULL", [sql.text(relink_id)])? == 1i64
+                    assert sql.scalar_i64("SELECT current_cents FROM raw_account WHERE id = ?", [sql.text(relink_id)])? == 7500i64
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_account WHERE workspace_id = ? AND removed_at IS NOT NULL", [sql.text("ws_dedup")])? == 0i64
+                }
+            }
+        }
+    }
+}
+
+test "plaid webhook resolution updates item status and cron lists healthy active items" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    ps_init()
+                    let keys: CryptoKeys = ps_keys()
+                    let acc: PlaidAccount = ps_account("plaid_wh", "Checking", "7777", "depository", "checking", 1.0, Option.None, Option.None)
+                    PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse {
+                        access_token: "access-wh"
+                        item_id: "item-wh"
+                    })
+                    PlaidClientStubCtrl.set_accounts(ps_body([acc], "item-wh", "ins_wh"))
+                    PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse {
+                        institution_id: "ins_wh"
+                        name: "Webhook Bank"
+                    })
+                    PlaidClientStubCtrl.set_transactions_sync(ps_empty_sync("cur-wh"))
+                    let _ = exchange_public_token("ws_wh", "usr_wh", "public-wh", Option<str>.None, keys)?
+
+                    let cron: Vec<CronItem> = list_active_items_for_cron()?
+                    assert cron.len() == 1u64
+                    assert cron[0u64].workspace_id == "ws_wh"
+                    assert cron[0u64].item_id == "item-wh"
+
+                    let sync_body: str = r#"{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE","item_id":"item-wh"}"#
+                    let job: Option<WebhookJob> = resolve_webhook_job(sync_body)?
+                    let .Some(j) = job else { assert false; return }
+                    assert j.workspace_id == "ws_wh"
+                    assert j.item_id == "item-wh"
+                    assert j.trigger is .Webhook
+                    let ignored_code: Option<WebhookJob> = resolve_webhook_job(r#"{"webhook_type":"TRANSACTIONS","webhook_code":"CUSTOM_CODE","item_id":"item-wh"}"#)?
+                    assert ignored_code is Option.None
+                    let no_item: Option<WebhookJob> = resolve_webhook_job(r#"{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE"}"#)?
+                    assert no_item is Option.None
+                    let unknown_item: Option<WebhookJob> = resolve_webhook_job(r#"{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE","item_id":"missing"}"#)?
+                    assert unknown_item is Option.None
+                    let bad_json: str = try {
+                        let _ = resolve_webhook_job("{not-json")?
+                        "ok"
+                    } catch { e => AppError.code(e) }
+                    assert bad_json == "bad_request"
+
+                    let item_err_body: str = r#"{"webhook_type":"ITEM","webhook_code":"ERROR","item_id":"item-wh","error":{"error_type":"ITEM_ERROR","error_code":"ITEM_LOGIN_REQUIRED","error_message":"please relink"}}"#
+                    let err_job: Option<WebhookJob> = resolve_webhook_job(item_err_body)?
+                    assert err_job is Option.None
+                    assert sql.scalar_str("SELECT status FROM raw_item WHERE item_id = ?", [sql.text("item-wh")])? == "needs_reauth"
+                    assert sql.scalar_str("SELECT error_code FROM raw_item WHERE item_id = ?", [sql.text("item-wh")])? == "ITEM_LOGIN_REQUIRED"
+                    assert sql.scalar_str("SELECT error_message FROM raw_item WHERE item_id = ?", [sql.text("item-wh")])? == "please relink"
+                    let cron_after: Vec<CronItem> = list_active_items_for_cron()?
+                    assert cron_after.len() == 0u64
+                }
+            }
+        }
+    }
+}
