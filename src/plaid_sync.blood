@@ -1,11 +1,96 @@
 /// Plaid sync engine: connect handoff, exchange, cursor sync, item removal, webhooks, cron.
 namespace radiant.blood
 
-@derive(Eq, Show)
 pub struct CryptoKeys {
-    pub key_b64: str,
-    pub key_version: str,
-    pub prev_key_b64: Option<str>,
+    priv active_key: std.crypto.AesGcmKey,
+    priv prev_key: std.crypto.AesGcmKey,
+    priv version: str,
+    priv prev_version: Option<str>,
+}
+
+pub fn CryptoKeys.from_b64(
+    key_b64: str,
+    key_version: str,
+    prev_key_b64: Option<str>,
+    prev_key_version: Option<str>,
+) -> CryptoKeys fails { AppError } {
+    crypto_validate_key_version(key_version)?
+    match prev_key_b64 {
+        Option.Some(_) => match prev_key_version {
+            Option.Some(v) => crypto_validate_key_version(v)?,
+            Option.None => fail .Crypto { message: "Previous encryption key version is required" },
+        },
+        Option.None => match prev_key_version {
+            Option.Some(_) => fail .Crypto { message: "Previous encryption key is required for previous version" },
+            Option.None => (),
+        },
+    }
+    let active_key: std.crypto.AesGcmKey = crypto_expand_key(key_b64)?
+    let prev_key: std.crypto.AesGcmKey = match prev_key_b64 {
+        Option.Some(prev_b64) => crypto_expand_key(prev_b64)?,
+        Option.None => {
+            let blank: std.crypto.AesGcmKey = try {
+                std.crypto.AesGcmKey.new([0u8; 32])?
+            } catch {
+                _e => fail .Crypto { message: "Failed to initialize encryption key" }
+            }
+            blank.wipe()
+            blank
+        },
+    }
+    let stored_prev_version: Option<str> = match prev_key_version {
+        Option.Some(v) => Option.Some(v.clone()),
+        Option.None => Option<str>.None,
+    }
+    CryptoKeys {
+        active_key: active_key
+        prev_key: prev_key
+        version: key_version.clone()
+        prev_version: stored_prev_version
+    }
+}
+
+pub fn CryptoKeys.active_version(keys: CryptoKeys) -> str {
+    keys.version.clone()
+}
+
+pub fn CryptoKeys.encrypt_secret(keys: CryptoKeys, plaintext: str, aad: str) -> str needs { std.sys.Random } fails { AppError } {
+    crypto_seal_with_key(keys.active_key, plaintext, keys.version.clone(), aad)?
+}
+
+pub fn CryptoKeys.decrypt_secret(keys: CryptoKeys, envelope: str, aad: str) -> str fails { AppError } {
+    let version: str = secret_envelope_version(envelope.clone())?
+    if version == keys.version {
+        return crypto_open_with_key(keys.active_key, envelope, aad)?
+    }
+    match keys.prev_version.clone() {
+        Option.Some(prev_version) => {
+            if version != prev_version {
+                fail .Crypto { message: "Unknown encryption key version" }
+            }
+            crypto_open_with_key(keys.prev_key, envelope, aad)?
+        }
+        Option.None => fail .Crypto { message: "Unknown encryption key version" },
+    }
+}
+
+priv fn plaid_sync_credential_aad(version: str, ws_id: str, item_id: str) -> str {
+    "plaid_credential:${version}:${ws_id}:${item_id}"
+}
+
+priv fn plaid_sync_decrypt_credential(
+    ws_id: str,
+    item_id: str,
+    access_token_enc: str,
+    key_version: str,
+    keys: CryptoKeys,
+) -> str fails { AppError } {
+    let envelope_version: str = secret_envelope_version(access_token_enc.clone())?
+    if envelope_version != key_version {
+        fail .Crypto { message: "Credential key version does not match encrypted envelope" }
+    }
+    let aad: str = plaid_sync_credential_aad(key_version.clone(), ws_id.clone(), item_id.clone())
+    keys.decrypt_secret(access_token_enc.clone(), aad)?
 }
 
 @derive(Eq, Show)
@@ -240,7 +325,7 @@ pub fn create_connect_handoff_link(
         },
         .New => item_id.clone(),
     }
-    let token: str = random_token("rdl1_", 24u64)
+    let token: str = random_token("rdl1_", 24u64)?
     let token_hash: str = sha256_hex(token)
     let now: str = auth_now_rfc3339()
     let expires_at: str = auth_expiry_rfc3339(ttl_ms)
@@ -310,11 +395,12 @@ pub fn create_plaid_link_token(
             }
             match cred {
                 Option.Some(row) => {
-                    let token: str = decrypt_secret(
+                    let token: str = plaid_sync_decrypt_credential(
+                        ws_id.clone(),
+                        id.clone(),
                         row.access_token_enc.clone(),
-                        keys.key_b64.clone(),
-                        keys.key_version.clone(),
-                        keys.prev_key_b64.clone(),
+                        row.key_version.clone(),
+                        keys,
                     )?
                     let update_req: PlaidLinkTokenRequest = PlaidLinkTokenRequest.for_update(ws_id, token)
                     PlaidLinkTokenRequest.with_webhook(move update_req, webhook_url.clone())
@@ -605,11 +691,9 @@ pub fn exchange_public_token(
     } catch {
         e => fail e.to_app_error()
     }
-    let encrypted: str = encrypt_secret(
-        exchanged.access_token.clone(),
-        keys.key_b64.clone(),
-        keys.key_version.clone(),
-    )?
+    let active_version: str = keys.active_version()
+    let credential_aad: str = plaid_sync_credential_aad(active_version.clone(), ws_id.clone(), exchanged.item_id.clone())
+    let encrypted: str = keys.encrypt_secret(exchanged.access_token.clone(), credential_aad)?
     let accounts_resp: PlaidAccountsResponse = try {
         PlaidClient.accounts_get(exchanged.access_token.clone())?
     } catch {
@@ -641,7 +725,7 @@ pub fn exchange_public_token(
             "INSERT INTO plaid_credential (workspace_id, item_id, access_token_enc, key_version, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             [
                 sql.text(ws_id), sql.text(exchanged.item_id.clone()), sql.text(encrypted),
-                sql.text(keys.key_version.clone()), sql.text(user_id), sql.text(now.clone()),
+                sql.text(active_version.clone()), sql.text(user_id), sql.text(now.clone()),
             ],
         )?
     } catch {
@@ -797,12 +881,26 @@ pub fn sync_item(
         Option.Some(row) => row,
         Option.None => fail .NotFound { resource: "plaid_item" },
     }
-    let access_token: str = decrypt_secret(
+    let access_token: str = plaid_sync_decrypt_credential(
+        ws_id.clone(),
+        item_id.clone(),
         cred_row.access_token_enc.clone(),
-        keys.key_b64.clone(),
-        keys.key_version.clone(),
-        keys.prev_key_b64.clone(),
+        cred_row.key_version.clone(),
+        keys,
     )?
+    let active_version: str = keys.active_version()
+    if cred_row.key_version != active_version {
+        let reencrypt_aad: str = plaid_sync_credential_aad(active_version.clone(), ws_id.clone(), item_id.clone())
+        let reencrypted: str = keys.encrypt_secret(access_token.clone(), reencrypt_aad)?
+        try {
+            let _ = sql.exec(
+                "UPDATE plaid_credential SET access_token_enc = ?, key_version = ? WHERE workspace_id = ? AND item_id = ?",
+                [sql.text(reencrypted), sql.text(active_version.clone()), sql.text(ws_id.clone()), sql.text(item_id.clone())],
+            )?
+        } catch {
+            e => fail map_sql_error(e)
+        }
+    }
     let item_row_opt: Option<RawItemSyncRow> = try {
         sql.query_opt<RawItemSyncRow>(
             "SELECT institution_id, institution_name, sync_cursor FROM raw_item WHERE workspace_id = ? AND item_id = ? LIMIT 1",
@@ -1011,11 +1109,12 @@ pub fn remove_plaid_item(
         Option.Some(row) => row,
         Option.None => fail .NotFound { resource: "plaid_item" },
     }
-    let access_token: str = decrypt_secret(
+    let access_token: str = plaid_sync_decrypt_credential(
+        ws_id.clone(),
+        item_id.clone(),
         cred_row.access_token_enc.clone(),
-        keys.key_b64.clone(),
-        keys.key_version.clone(),
-        keys.prev_key_b64.clone(),
+        cred_row.key_version.clone(),
+        keys,
     )?
     try {
         PlaidClient.item_remove(access_token)?

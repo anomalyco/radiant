@@ -12,22 +12,21 @@ pub fn ct_eq_str(a: str, b: str) -> bool {
     std.crypto.ct_eq(a, b)
 }
 
-priv fn crypto_random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } {
-    let raw: Vec<u8> = try { std.sys.Random.bytes(n)? } catch {
-        _e => {
-            assert false
-            Vec.new<u8>()
-        }
+priv fn crypto_random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { AppError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        _e => fail .Crypto { message: "Failed to generate random bytes" }
     }
     if raw.len() < n {
-        assert false
+        fail .Crypto { message: "Failed to generate random bytes" }
     }
     raw
 }
 
 /// Random bytes base64url-encoded without padding, prefixed with `prefix`.
-pub fn random_token(prefix: str, bytes: u64) -> str needs { std.sys.Random } {
-    let raw: Vec<u8> = crypto_random_bytes(bytes)
+pub fn random_token(prefix: str, bytes: u64) -> str needs { std.sys.Random } fails { AppError } {
+    let raw: Vec<u8> = crypto_random_bytes(bytes)?
     let encoded: str = std.enc.base64_str(raw.view_of(), .UrlNoPad)
     let out: str = prefix.clone()
     out.push(encoded)
@@ -41,8 +40,8 @@ pub fn pkce_s256_challenge(verifier: str) -> str {
 }
 
 /// RFC 8628 user code: eight unambiguous characters as XXXX-XXXX.
-pub fn random_user_code() -> str needs { std.sys.Random } {
-    let raw: Vec<u8> = crypto_random_bytes(8u64)
+pub fn random_user_code() -> str needs { std.sys.Random } fails { AppError } {
+    let raw: Vec<u8> = crypto_random_bytes(8u64)?
     let alphabet: [u8] = "BCDFGHJKLMNPQRSTVWXZ"
     let out: str = ""
     for i in 0u64..8u64 {
@@ -53,21 +52,44 @@ pub fn random_user_code() -> str needs { std.sys.Random } {
     out
 }
 
-priv fn crypto_key_bytes(key_b64: str) -> Vec<u8> fails { AppError } {
-    let normalized: str = ""
-    let src: [u8] = key_b64
-    for i in 0u64..src.len() {
-        let c: u8 = src[i]
-        if c == '-' {
-            normalized.push_byte('+')
-        } else if c == '_' {
-            normalized.push_byte('/')
-        } else if c == '=' {
-            // Padding is optional and stripped before strict unpadded decoding.
-        } else {
-            normalized.push_byte(c)
+pub fn crypto_validate_key_version(key_version: str) -> () fails { AppError } {
+    if key_version.len() == 0u64 {
+        fail .Crypto { message: "Encryption key version is required" }
+    }
+    if key_version.contains(":") {
+        fail .Crypto { message: "Encryption key version must not contain ':'" }
+    }
+}
+
+/// Strips only trailing `=` or `==` padding and rejects any `=` elsewhere. URL-safe
+/// characters are normalized to the standard alphabet when `allow_url` is set.
+priv fn crypto_b64_unpadded(src: str, allow_url: bool, message: str) -> str fails { AppError } {
+    let n: u64 = src.len()
+    let mut end: u64 = n
+    if end > 0u64 && std.text.byte(src, end - 1u64) == '=' {
+        end -= 1u64
+        if end > 0u64 && std.text.byte(src, end - 1u64) == '=' {
+            end -= 1u64
         }
     }
+    let out: str = ""
+    for i in 0u64..end {
+        let c: u8 = std.text.byte(src, i)
+        if c == '=' {
+            fail .Crypto { message: message.clone() }
+        } else if c == '-' && allow_url {
+            out.push_byte('+')
+        } else if c == '_' && allow_url {
+            out.push_byte('/')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out
+}
+
+pub fn crypto_key_bytes(key_b64: str) -> Vec<u8> fails { AppError } {
+    let normalized: str = crypto_b64_unpadded(key_b64, true, "Encryption key is not valid base64")?
     let decoded: Vec<u8> = try {
         std.enc.base64_decode_vec(normalized, .StandardNoPad)?
     } catch {
@@ -77,6 +99,18 @@ priv fn crypto_key_bytes(key_b64: str) -> Vec<u8> fails { AppError } {
         fail .Crypto { message: "Encryption key must be 32 bytes" }
     }
     decoded
+}
+
+/// Decodes and validates a base64 AES-256 key, expands it into an `AesGcmKey`, and
+/// volatile-zeroes the temporary decoded bytes on every exit path.
+pub fn crypto_expand_key(key_b64: str) -> std.crypto.AesGcmKey fails { AppError } {
+    let raw: Vec<u8> = crypto_key_bytes(key_b64)?
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    try {
+        std.crypto.AesGcmKey.new(raw.view_of())?
+    } catch {
+        _e => fail .Crypto { message: "Encryption key must be 32 bytes" }
+    }
 }
 
 priv fn crypto_parse_envelope(envelope: str) -> (str, str, str) fails { AppError } {
@@ -91,22 +125,38 @@ priv fn crypto_parse_envelope(envelope: str) -> (str, str, str) fails { AppError
     let second: u64 = first + 1u64 + second_rel
     let iv_b64: str = envelope[first + 1u64..second].clone()
     let ct_b64: str = envelope[second + 1u64..].clone()
-    if version.len() == 0u64 || iv_b64.len() == 0u64 || ct_b64.len() == 0u64 || ct_b64.contains(":") {
+    if version.len() == 0u64 || version.contains(":") || iv_b64.len() == 0u64
+        || ct_b64.len() == 0u64 || iv_b64.contains(":") || ct_b64.contains(":") {
         fail .Crypto { message: "Malformed encrypted secret envelope" }
     }
     (version, iv_b64, ct_b64)
 }
 
-/// Encrypt `plaintext` with AES-256-GCM as `<version>:<iv_b64url>:<ct_b64url>`.
-pub fn encrypt_secret(plaintext: str, key_b64: str, key_version: str) -> str needs { std.sys.Random } fails { AppError } {
-    if key_version.len() == 0u64 {
-        fail .Crypto { message: "Encryption key version is required" }
+pub fn secret_envelope_version(envelope: str) -> str fails { AppError } {
+    let (version, _iv_b64, _ct_b64) = crypto_parse_envelope(envelope)?
+    version
+}
+
+priv fn crypto_decode_envelope_part(part: str) -> Vec<u8> fails { AppError } {
+    let normalized: str = crypto_b64_unpadded(part, true, "Malformed encrypted secret envelope")?
+    try {
+        std.enc.base64_decode_vec(normalized, .StandardNoPad)?
+    } catch {
+        _e => fail .Crypto { message: "Malformed encrypted secret envelope" }
     }
-    let key: Vec<u8> = crypto_key_bytes(key_b64)?
-    let iv: Vec<u8> = crypto_random_bytes(12u64)
+}
+
+pub fn crypto_seal_with_key(
+    key: std.crypto.AesGcmKey,
+    plaintext: str,
+    key_version: str,
+    aad: str,
+) -> str needs { std.sys.Random } fails { AppError } {
+    crypto_validate_key_version(key_version)?
+    let iv: Vec<u8> = crypto_random_bytes(12u64)?
     let sealed: std.bytes.Bytes = std.bytes.Bytes.new()
     try {
-        std.crypto.aes_gcm_seal(key.view_of(), iv.view_of(), b"", plaintext, mut sealed)?
+        std.crypto.AesGcmKey.seal(key, iv.view_of(), aad, plaintext, mut sealed)?
     } catch {
         _e => fail .Crypto { message: "Failed to encrypt secret" }
     }
@@ -120,36 +170,23 @@ pub fn encrypt_secret(plaintext: str, key_b64: str, key_version: str) -> str nee
     envelope
 }
 
-/// Decrypt a versioned AES-256-GCM envelope, using `prev_key_b64` for non-current versions.
-pub fn decrypt_secret(
+pub fn crypto_open_with_key(
+    key: std.crypto.AesGcmKey,
     envelope: str,
-    key_b64: str,
-    key_version: str,
-    prev_key_b64: Option<str>,
+    aad: str,
 ) -> str fails { AppError } {
-    let (version, iv_b64, ct_b64) = crypto_parse_envelope(envelope)?
-    let chosen_key_b64: str = if version == key_version {
-        key_b64.clone()
-    } else {
-        match prev_key_b64 {
-            Option.Some(prev) => prev.clone(),
-            Option.None => fail .Crypto { message: "Unknown encryption key version" },
-        }
+    let (_version, iv_b64, ct_b64) = crypto_parse_envelope(envelope)?
+    let iv: Vec<u8> = crypto_decode_envelope_part(iv_b64)?
+    let ct: Vec<u8> = crypto_decode_envelope_part(ct_b64)?
+    if iv.len() != 12u64 {
+        fail .Crypto { message: "Malformed encrypted secret envelope" }
     }
-    let key: Vec<u8> = crypto_key_bytes(chosen_key_b64)?
-    let iv: Vec<u8> = try {
-        std.enc.base64_decode_vec(iv_b64, .UrlNoPad)?
-    } catch {
-        _e => fail .Crypto { message: "Malformed encrypted secret envelope" }
-    }
-    let ct: Vec<u8> = try {
-        std.enc.base64_decode_vec(ct_b64, .UrlNoPad)?
-    } catch {
-        _e => fail .Crypto { message: "Malformed encrypted secret envelope" }
+    if ct.len() < 16u64 {
+        fail .Crypto { message: "Malformed encrypted secret envelope" }
     }
     let plain: std.bytes.Bytes = std.bytes.Bytes.new()
     try {
-        std.crypto.aes_gcm_open(key.view_of(), iv.view_of(), b"", ct.view_of(), mut plain)?
+        std.crypto.AesGcmKey.open(key, iv.view_of(), aad, ct.view_of(), mut plain)?
     } catch {
         _e => fail .Crypto { message: "Failed to decrypt secret" }
     }
@@ -158,4 +195,24 @@ pub fn decrypt_secret(
     } catch {
         _e => fail .Crypto { message: "Failed to decrypt secret" }
     }
+}
+
+/// Encrypt `plaintext` with AES-256-GCM as `<version>:<iv_b64url>:<ct_b64url>`, binding `aad`.
+pub fn encrypt_secret(plaintext: str, key_b64: str, key_version: str, aad: str) -> str needs { std.sys.Random } fails { AppError } {
+    let keys: CryptoKeys = CryptoKeys.from_b64(key_b64, key_version, Option<str>.None, Option<str>.None)?
+    keys.encrypt_secret(plaintext, aad)?
+}
+
+/// Decrypt a versioned AES-256-GCM envelope, matching `key_version` or the explicit
+/// `prev_key_version`, and verifying `aad`.
+pub fn decrypt_secret(
+    envelope: str,
+    key_b64: str,
+    key_version: str,
+    prev_key_b64: Option<str>,
+    prev_key_version: Option<str>,
+    aad: str,
+) -> str fails { AppError } {
+    let keys: CryptoKeys = CryptoKeys.from_b64(key_b64, key_version, prev_key_b64, prev_key_version)?
+    keys.decrypt_secret(envelope, aad)?
 }
