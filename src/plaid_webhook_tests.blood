@@ -1,0 +1,203 @@
+/// Tests for ES256 Plaid webhook JWT verification against a real P-256 keypair.
+namespace radiant.blood
+
+priv fn test_b64u(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+priv fn test_sha256_hex(text: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(text))
+    std.enc.hex_str(digest)
+}
+
+priv fn test_p256_public(priv_scalar: [u8; 32]) -> [u8; 65] {
+    assert tls.p256_scalar_valid(priv_scalar)
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(priv_scalar, mut point)
+    point
+}
+
+priv fn test_jwk(priv_scalar: [u8; 32], kid: str, expired_at: Option<i64>) -> PlaidJwk {
+    let point: [u8; 65] = test_p256_public(priv_scalar)
+    PlaidJwk {
+        kty: "EC"
+        crv: "P-256"
+        x: test_b64u(point[1..33])
+        y: test_b64u(point[33..65])
+        alg: Option.Some("ES256")
+        kid: Option.Some(kid.clone())
+        expired_at
+    }
+}
+
+priv fn test_der_sig_to_raw(der: Vec<u8>) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    let at: u64 = 0
+    assert der.len() >= 8u64 && der[0] == 0x30
+    at = 1
+    let seq_len: u8 = der[at]
+    assert (seq_len & 0x80) == 0
+    at += 1
+
+    assert der[at] == 0x02
+    at += 1
+    let rlen: u64 = der[at].to_u64()
+    at += 1
+    let rsrc_len: u64 = if rlen > 32u64 { rlen - 1u64 } else { rlen }
+    let rsrc_at: u64 = at + (rlen - rsrc_len)
+    for i in 0..rsrc_len {
+        out[32u64 - rsrc_len + i] = der[rsrc_at + i]
+    }
+    at += rlen
+
+    assert der[at] == 0x02
+    at += 1
+    let slen: u64 = der[at].to_u64()
+    at += 1
+    let ssrc_len: u64 = if slen > 32u64 { slen - 1u64 } else { slen }
+    let ssrc_at: u64 = at + (slen - ssrc_len)
+    for i in 0..ssrc_len {
+        out[64u64 - ssrc_len + i] = der[ssrc_at + i]
+    }
+    out
+}
+
+priv fn test_sign_jwt(priv_scalar: [u8; 32], header_json: str, payload_json: str) -> str {
+    let h: str = test_b64u(std.bytes.of_str(header_json))
+    let p: str = test_b64u(std.bytes.of_str(payload_json))
+    let signing_input: str = "${h}.${p}"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(signing_input))
+    let der: Vec<u8> = tls.ecdsa_p256_sign(priv_scalar, digest)
+    let raw_sig: [u8; 64] = test_der_sig_to_raw(der)
+    let sig: str = test_b64u(raw_sig)
+    "${signing_input}.${sig}"
+}
+
+priv fn test_payload(iat: i64, body_hash: str) -> str {
+    "{\"iat\":${iat},\"request_body_sha256\":\"${body_hash}\"}"
+}
+
+priv fn test_tamper_signature(jwt: str) -> str {
+    let parts: Vec<str> = std.text.split(jwt, ".")
+    assert parts.len() == 3u64
+    let sig_bytes: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad) ?? []
+    assert sig_bytes.len() == 64u64
+    sig_bytes[0] = sig_bytes[0] ^ 1u8
+    "${parts[0]}.${parts[1]}.${test_b64u(sig_bytes)}"
+}
+
+priv fn test_verify_rejected(jwt: str, raw_body: str) -> bool needs { PlaidClient, std.sys.Clock } {
+    try {
+        verify_plaid_webhook(jwt, raw_body)?
+        false
+    } catch {
+        err => {
+            let _ = err
+            true
+        }
+    }
+}
+
+test "verify_plaid_webhook accepts a valid ES256 signed webhook" {
+    let priv_scalar: [u8; 32] = [0x42; 32]
+    let raw_body: str = r#"{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE","item_id":"item-1"}"#
+    let iat: i64 = 0
+    let payload: str = test_payload(iat, test_sha256_hex(raw_body))
+    let jwt: str = test_sign_jwt(priv_scalar, r#"{"alg":"ES256","kid":"kid-1","typ":"JWT"}"#, payload)
+    let jwk: PlaidJwk = test_jwk(priv_scalar, "kid-1", Option.None)
+
+    provide { PlaidClientStub(PlaidStubConfig.empty()), std.r#test.FixedClock } {
+        PlaidClientStubCtrl.set_webhook_key(jwk)
+        verify_plaid_webhook(jwt, raw_body)?
+        assert PlaidClientStubCtrl.webhook_key_ids() == ["kid-1"]
+    }
+}
+
+test "verify_plaid_webhook rejects a wrong body hash" {
+    let priv_scalar: [u8; 32] = [0x43; 32]
+    let raw_body: str = r#"{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE"}"#
+    let iat: i64 = 0
+    let payload: str = test_payload(iat, test_sha256_hex("different body"))
+    let jwt: str = test_sign_jwt(priv_scalar, r#"{"alg":"ES256","kid":"kid-1"}"#, payload)
+    let jwk: PlaidJwk = test_jwk(priv_scalar, "kid-1", Option.None)
+
+    provide { PlaidClientStub(PlaidStubConfig.empty()), std.r#test.FixedClock } {
+        PlaidClientStubCtrl.set_webhook_key(jwk)
+        assert test_verify_rejected(jwt, raw_body)
+    }
+}
+
+test "verify_plaid_webhook rejects an expired iat" {
+    let priv_scalar: [u8; 32] = [0x44; 32]
+    let raw_body: str = r#"{"webhook_type":"ITEM","webhook_code":"ERROR"}"#
+    let old_payload: str = test_payload(-301, test_sha256_hex(raw_body))
+    let old_jwt: str = test_sign_jwt(priv_scalar, r#"{"alg":"ES256","kid":"kid-1"}"#, old_payload)
+    let future_payload: str = test_payload(301, test_sha256_hex(raw_body))
+    let future_jwt: str = test_sign_jwt(priv_scalar, r#"{"alg":"ES256","kid":"kid-1"}"#, future_payload)
+    let jwk: PlaidJwk = test_jwk(priv_scalar, "kid-1", Option.None)
+
+    provide { PlaidClientStub(PlaidStubConfig.empty()), std.r#test.FixedClock } {
+        PlaidClientStubCtrl.set_webhook_key(jwk)
+        assert test_verify_rejected(old_jwt, raw_body)
+        assert test_verify_rejected(future_jwt, raw_body)
+    }
+}
+
+test "verify_plaid_webhook rejects a tampered signature" {
+    let priv_scalar: [u8; 32] = [0x45; 32]
+    let raw_body: str = r#"{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE"}"#
+    let iat: i64 = 0
+    let payload: str = test_payload(iat, test_sha256_hex(raw_body))
+    let jwt: str = test_sign_jwt(priv_scalar, r#"{"alg":"ES256","kid":"kid-1"}"#, payload)
+    let tampered: str = test_tamper_signature(jwt)
+    let jwk: PlaidJwk = test_jwk(priv_scalar, "kid-1", Option.None)
+
+    provide { PlaidClientStub(PlaidStubConfig.empty()), std.r#test.FixedClock } {
+        PlaidClientStubCtrl.set_webhook_key(jwk)
+        assert test_verify_rejected(tampered, raw_body)
+    }
+}
+
+test "verify_plaid_webhook rejects wrong alg and missing kid" {
+    let priv_scalar: [u8; 32] = [0x46; 32]
+    let raw_body: str = r#"{"webhook_type":"TRANSACTIONS"}"#
+    let iat: i64 = 0
+    let payload: str = test_payload(iat, test_sha256_hex(raw_body))
+    let jwt: str = test_sign_jwt(priv_scalar, r#"{"alg":"RS256","kid":"kid-1"}"#, payload)
+    let missing_kid: str = test_sign_jwt(priv_scalar, r#"{"alg":"ES256"}"#, payload)
+    let jwk: PlaidJwk = test_jwk(priv_scalar, "kid-1", Option.None)
+
+    provide { PlaidClientStub(PlaidStubConfig.empty()), std.r#test.FixedClock } {
+        PlaidClientStubCtrl.set_webhook_key(jwk)
+        assert test_verify_rejected(jwt, raw_body)
+        assert test_verify_rejected(missing_kid, raw_body)
+    }
+}
+
+test "verify_plaid_webhook rejects an expired JWK" {
+    let priv_scalar: [u8; 32] = [0x47; 32]
+    let raw_body: str = r#"{"webhook_type":"TRANSACTIONS"}"#
+    let iat: i64 = 0
+    let payload: str = test_payload(iat, test_sha256_hex(raw_body))
+    let jwt: str = test_sign_jwt(priv_scalar, r#"{"alg":"ES256","kid":"kid-1"}"#, payload)
+    let jwk: PlaidJwk = test_jwk(priv_scalar, "kid-1", Option.Some(0))
+
+    provide { PlaidClientStub(PlaidStubConfig.empty()), std.r#test.FixedClock } {
+        PlaidClientStubCtrl.set_webhook_key(jwk)
+        assert test_verify_rejected(jwt, raw_body)
+    }
+}
+
+test "verify_plaid_webhook rejects malformed jwt and missing payload hash" {
+    let priv_scalar: [u8; 32] = [0x48; 32]
+    let raw_body: str = r#"{"webhook_type":"TRANSACTIONS"}"#
+    let iat: i64 = 0
+    let no_hash: str = test_sign_jwt(priv_scalar, r#"{"alg":"ES256","kid":"kid-1"}"#, "{\"iat\":${iat}}")
+    let jwk: PlaidJwk = test_jwk(priv_scalar, "kid-1", Option.None)
+
+    provide { PlaidClientStub(PlaidStubConfig.empty()), std.r#test.FixedClock } {
+        PlaidClientStubCtrl.set_webhook_key(jwk)
+        assert test_verify_rejected("not.a.jwt.at.all", raw_body)
+        assert test_verify_rejected(no_hash, raw_body)
+    }
+}
