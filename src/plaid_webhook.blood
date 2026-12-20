@@ -96,14 +96,21 @@ priv fn plaid_webhook_raw_sig_to_der(raw: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// Verify a Plaid webhook JWT against `raw_body` and the current wall clock.
-///
-/// Checks ES256 alg/kid, JWK expiry, P-256 ECDSA signature over `header.payload`, `iat` within
-/// 300 seconds, and constant-time equality with `sha256_hex(raw_body)`.
-pub fn verify_plaid_webhook(
-    jwt_header: str,
-    raw_body: str,
-) -> () needs { PlaidClient, std.sys.Clock } fails { AppError } {
+/// In-memory JWK cache keyed by `kid`, honoring each key's `expired_at`.
+pub struct PlaidJwkCache {
+    entries: Map<str, PlaidJwk>,
+}
+
+pub fn PlaidJwkCache.new() -> PlaidJwkCache {
+    PlaidJwkCache { entries: Map.new() }
+}
+
+priv struct PlaidWebhookToken {
+    parts: Vec<str>,
+    kid: str,
+}
+
+priv fn plaid_webhook_parse_token(jwt_header: str) -> PlaidWebhookToken fails { AppError } {
     let parts: Vec<str> = std.text.split(jwt_header, ".")
     if parts.len() != 3u64 || parts[0].len() == 0u64 || parts[1].len() == 0u64 || parts[2].len() == 0u64 {
         fail AppError.Unauthorized
@@ -131,24 +138,35 @@ pub fn verify_plaid_webhook(
     if kid.len() == 0u64 {
         fail AppError.Unauthorized
     }
+    PlaidWebhookToken { parts, kid }
+}
 
-    let jwk: PlaidJwk = try {
-        PlaidClient.webhook_verification_key_get(kid.clone())?
+priv fn plaid_jwk_is_expired(jwk: PlaidJwk, now_secs: i64) -> bool {
+    match jwk.expired_at {
+        .Some(expired_at) => expired_at <= now_secs,
+        .None => false,
+    }
+}
+
+priv fn plaid_webhook_fetch_jwk(kid: str) -> PlaidJwk needs { PlaidClient } fails { AppError } {
+    try {
+        PlaidClient.webhook_verification_key_get(kid)?
     } catch {
         err => {
             let _ = err
             fail AppError.Unauthorized
         }
     }
+}
 
+priv fn plaid_webhook_verify_with_jwk(
+    parts: Vec<str>,
+    raw_body: str,
+    jwk: PlaidJwk,
+) -> () needs { std.sys.Clock } fails { AppError } {
     let now_secs: i64 = plaid_webhook_now_secs()
-    match jwk.expired_at {
-        .Some(expired_at) => {
-            if expired_at <= now_secs {
-                fail AppError.Unauthorized
-            }
-        }
-        .None => (),
+    if plaid_jwk_is_expired(jwk, now_secs) {
+        fail AppError.Unauthorized
     }
 
     if jwk.kty != "EC" || jwk.crv != "P-256" {
@@ -224,4 +242,48 @@ pub fn verify_plaid_webhook(
         fail AppError.Unauthorized
     }
     ()
+}
+
+/// Verify a Plaid webhook JWT against `raw_body` and the current wall clock.
+///
+/// Checks ES256 alg/kid, JWK expiry, P-256 ECDSA signature over `header.payload`, `iat` within
+/// 300 seconds, and constant-time equality with `sha256_hex(raw_body)`.
+pub fn verify_plaid_webhook(
+    jwt_header: str,
+    raw_body: str,
+) -> () needs { PlaidClient, std.sys.Clock } fails { AppError } {
+    let token: PlaidWebhookToken = plaid_webhook_parse_token(jwt_header)?
+    let jwk: PlaidJwk = plaid_webhook_fetch_jwk(token.kid.clone())?
+    plaid_webhook_verify_with_jwk(token.parts.clone(), raw_body, jwk)?
+}
+
+/// Verify a Plaid webhook JWT using an in-memory JWK cache keyed by `kid`.
+pub fn verify_plaid_webhook_cached(
+    jwt_header: str,
+    raw_body: str,
+    mut cache: PlaidJwkCache,
+) -> () needs { PlaidClient, std.sys.Clock } fails { AppError } {
+    let token: PlaidWebhookToken = plaid_webhook_parse_token(jwt_header)?
+    let now_secs: i64 = plaid_webhook_now_secs()
+    let cached: Option<PlaidJwk> = match cache.entries.get_cloned_str(token.kid.clone()) {
+        .Some(jwk) => {
+            if plaid_jwk_is_expired(jwk, now_secs) {
+                Option.None
+            } else {
+                Option.Some(jwk)
+            }
+        }
+        .None => Option.None,
+    }
+    let jwk: PlaidJwk = match cached {
+        .Some(value) => value,
+        .None => {
+            let fetched: PlaidJwk = plaid_webhook_fetch_jwk(token.kid.clone())?
+            if !plaid_jwk_is_expired(fetched, now_secs) {
+                cache.entries.put(token.kid.clone(), fetched.clone())
+            }
+            fetched
+        }
+    }
+    plaid_webhook_verify_with_jwk(token.parts.clone(), raw_body, jwk)?
 }
