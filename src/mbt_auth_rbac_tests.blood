@@ -1,0 +1,1880 @@
+/// Model-Based Test suite for radiant-blood Model 3:
+/// multi-workspace auth, RBAC, and workspace-scoped API token isolation.
+///
+/// The pure model (verify.Model) states 2 users (U1, U2), 2 workspaces (W1 owned by U1,
+/// W2 owned by U2), U2's role in W1, U1's session state, W1's API token state, and the
+/// last observed auth outcome. The model audit asserts:
+///   1. W1 always has at least one Owner (last-owner removal/demotion is refused).
+///   2. A workspace-scoped rdt1_* token for W1 never sees W2 in GET /api/v1/workspaces
+///      and never succeeds on POST /api/v1/workspaces (403 while active).
+///   3. Revoked or expired sessions/tokens always fail auth with 401.
+///   4. An Active Viewer token can read W1 while its owner is a member, and always fails
+///      Member/Admin/Write operations with 403.
+///   5. v2_verify_api_token never executes an UPDATE on api_token: a BEFORE UPDATE
+///      trigger (installed in the SUT / real MemoryDb setup) aborts any non-revocation
+///      update of api_token.
+///
+/// The Sut drives REAL auth_v2.blood and http_api.blood handlers (dispatch, v2_*,
+/// authenticate_headers, authorize_workspace, v2_verify_api_token, ...). Pure Blood
+/// traits are strictly capability-free in Blood v0.0.13, so the Sut provides a
+/// deterministic, pure in-memory sql.Db/Clock/Random layer that mirrors the exact SQL
+/// surface used by the auth/workspace paths; a companion test drives the same setup and
+/// action helpers against sql_sqlite.MemoryDb in the test root to prove equivalence on
+/// the real SQLite implementation (including the real BEFORE UPDATE trigger).
+namespace radiant.blood
+
+// ---------------------------------------------------------------------------
+// Pure in-memory backing world for the effect-free Sut
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct MbtUserRowV {
+    id: str,
+    issuer: str,
+    sub: str,
+    email: str,
+    name: Option<str>,
+    disabled_at: Option<str>,
+    created_at: str,
+    updated_at: str,
+}
+
+@derive(Eq, Show)
+priv struct MbtSessionV {
+    id: str,
+    user_id: str,
+    token_hash: str,
+    expires_at: str,
+    created_at: str,
+    revoked_at: Option<str>,
+}
+
+@derive(Eq, Show)
+priv struct MbtTokenV {
+    id: str,
+    workspace_id: str,
+    user_id: str,
+    name: str,
+    role: str,
+    token_hash: str,
+    expires_at: Option<str>,
+    revoked_at: Option<str>,
+    created_at: str,
+}
+
+@derive(Eq, Show)
+priv struct MbtWorkspaceV {
+    id: str,
+    slug: str,
+    name: str,
+    currency: str,
+    created_by: str,
+    created_at: str,
+    updated_at: str,
+    deleted_at: Option<str>,
+}
+
+@derive(Eq, Show)
+priv struct MbtMemberV {
+    workspace_id: str,
+    user_id: str,
+    role: str,
+    created_at: str,
+    updated_at: str,
+}
+
+@derive(Eq, Show)
+priv struct MbtWorld {
+    users: Vec<MbtUserRowV>,
+    sessions: Vec<MbtSessionV>,
+    tokens: Vec<MbtTokenV>,
+    workspaces: Vec<MbtWorkspaceV>,
+    members: Vec<MbtMemberV>,
+    time_ms: i64,
+    rng_pos: u64,
+    api_token_trigger: bool,
+    api_token_updates: u64,
+}
+
+priv fn mbt_empty_world() -> MbtWorld {
+    MbtWorld {
+        users: [],
+        sessions: [],
+        tokens: [],
+        workspaces: [],
+        members: [],
+        time_ms: 0i64,
+        rng_pos: 0u64,
+        api_token_trigger: false,
+        api_token_updates: 0u64,
+    }
+}
+
+priv const MBT_TRIGGER_SQL: str = "CREATE TRIGGER mbt_api_token_guard BEFORE UPDATE ON api_token WHEN NOT (OLD.revoked_at IS NULL AND NEW.revoked_at IS NOT NULL AND NEW.id = OLD.id AND NEW.workspace_id = OLD.workspace_id AND NEW.user_id = OLD.user_id AND NEW.name = OLD.name AND NEW.role = OLD.role AND NEW.token_hash = OLD.token_hash AND NEW.expires_at IS OLD.expires_at AND NEW.created_at = OLD.created_at) BEGIN SELECT RAISE(ABORT, 'api_token verify must be read-only'); END;"
+
+priv fn mbt_p_str(params: [sql.Val], i: u64) -> str {
+    let v: sql.Val = params[i]
+    match v {
+        sql.Val.Text(s) => s.clone(),
+        _ => "".clone(),
+    }
+}
+
+priv fn mbt_p_opt_str(params: [sql.Val], i: u64) -> Option<str> {
+    let v: sql.Val = params[i]
+    match v {
+        sql.Val.Text(s) => Option.Some(s.clone()),
+        sql.Val.Null => Option<str>.None,
+        _ => Option<str>.None,
+    }
+}
+
+priv fn mbt_val_text_opt(v: Option<str>) -> sql.Val {
+    match v {
+        Option.Some(s) => sql.text(s.clone()),
+        Option.None => sql.null(),
+    }
+}
+
+priv fn mbt_rec(vals: Vec<sql.Val>) -> sql.Record {
+    sql.Record { vals: vals.clone() }
+}
+
+priv fn mbt_rows(cols: Vec<str>, items: Vec<sql.Record>) -> sql.Rows {
+    sql.Rows { columns: cols.clone(), items: items.clone() }
+}
+
+priv fn mbt_user_cols() -> Vec<str> {
+    ["id".clone(), "issuer".clone(), "external_sub".clone(), "email".clone(), "name".clone(), "disabled_at".clone(), "created_at".clone(), "updated_at".clone()]
+}
+
+priv fn mbt_user_rec(u: MbtUserRowV) -> sql.Record {
+    mbt_rec([
+        sql.text(u.id), sql.text(u.issuer), sql.text(u.sub), sql.text(u.email),
+        mbt_val_text_opt(u.name), mbt_val_text_opt(u.disabled_at),
+        sql.text(u.created_at), sql.text(u.updated_at),
+    ])
+}
+
+priv fn mbt_find_user_id(w: MbtWorld, id: str) -> Option<MbtUserRowV> {
+    for i in 0u64..w.users.len() {
+        if w.users[i].id == id { return Option.Some(w.users[i].clone()) }
+    }
+    Option<MbtUserRowV>.None
+}
+
+priv fn mbt_find_user_issuer_sub(w: MbtWorld, issuer: str, sub: str) -> Option<MbtUserRowV> {
+    for i in 0u64..w.users.len() {
+        if w.users[i].issuer == issuer && w.users[i].sub == sub { return Option.Some(w.users[i].clone()) }
+    }
+    Option<MbtUserRowV>.None
+}
+
+priv fn mbt_find_session_hash(w: MbtWorld, hash: str) -> Option<MbtSessionV> {
+    for i in 0u64..w.sessions.len() {
+        if w.sessions[i].token_hash == hash { return Option.Some(w.sessions[i].clone()) }
+    }
+    Option<MbtSessionV>.None
+}
+
+priv fn mbt_find_token_hash(w: MbtWorld, hash: str) -> Option<MbtTokenV> {
+    for i in 0u64..w.tokens.len() {
+        if w.tokens[i].token_hash == hash { return Option.Some(w.tokens[i].clone()) }
+    }
+    Option<MbtTokenV>.None
+}
+
+priv fn mbt_find_token_id(w: MbtWorld, id: str) -> Option<MbtTokenV> {
+    for i in 0u64..w.tokens.len() {
+        if w.tokens[i].id == id { return Option.Some(w.tokens[i].clone()) }
+    }
+    Option<MbtTokenV>.None
+}
+
+priv fn mbt_find_workspace_slug(w: MbtWorld, slug: str) -> Option<MbtWorkspaceV> {
+    for i in 0u64..w.workspaces.len() {
+        if w.workspaces[i].slug == slug { return Option.Some(w.workspaces[i].clone()) }
+    }
+    Option<MbtWorkspaceV>.None
+}
+
+priv fn mbt_find_workspace_id(w: MbtWorld, id: str) -> Option<MbtWorkspaceV> {
+    for i in 0u64..w.workspaces.len() {
+        if w.workspaces[i].id == id && w.workspaces[i].deleted_at is Option.None {
+            return Option.Some(w.workspaces[i].clone())
+        }
+    }
+    Option<MbtWorkspaceV>.None
+}
+
+priv fn mbt_member_role_str(w: MbtWorld, ws: str, user: str) -> Option<str> {
+    for i in 0u64..w.members.len() {
+        if w.members[i].workspace_id == ws && w.members[i].user_id == user {
+            return Option.Some(w.members[i].role.clone())
+        }
+    }
+    Option<str>.None
+}
+
+// SQL dispatcher inside the pure layer. It mirrors only the SQL used by auth_v2,
+// http_api auth/workspace routes and sync handoff. Unknown SQL fails loudly.
+priv fn mbt_query_world(w: MbtWorld, s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+    if s.contains("FROM user WHERE issuer = ? AND external_sub = ?") {
+        let issuer: str = mbt_p_str(params, 0u64)
+        let sub: str = mbt_p_str(params, 1u64)
+        let items: Vec<sql.Record> = []
+        match mbt_find_user_issuer_sub(w, issuer, sub) {
+            Option.Some(u) => items.push(mbt_user_rec(u)),
+            Option.None => (),
+        }
+        return mbt_rows(mbt_user_cols(), items)
+    }
+    if s.contains("FROM user WHERE id = ?") {
+        let id: str = mbt_p_str(params, 0u64)
+        let items: Vec<sql.Record> = []
+        match mbt_find_user_id(w, id) {
+            Option.Some(u) => items.push(mbt_user_rec(u)),
+            Option.None => (),
+        }
+        return mbt_rows(mbt_user_cols(), items)
+    }
+    if s.contains("FROM session s INNER JOIN user u") {
+        let hash: str = mbt_p_str(params, 0u64)
+        let items: Vec<sql.Record> = []
+        match mbt_find_session_hash(w, hash) {
+            Option.Some(sess) => match mbt_find_user_id(w, sess.user_id) {
+                Option.Some(u) => items.push(mbt_rec([
+                    sql.text(sess.id), sql.text(sess.user_id), sql.text(u.email), mbt_val_text_opt(u.name),
+                    sql.text(sess.expires_at), mbt_val_text_opt(sess.revoked_at), mbt_val_text_opt(u.disabled_at),
+                ])),
+                Option.None => (),
+            },
+            Option.None => (),
+        }
+        return mbt_rows(["session_id".clone(), "user_id".clone(), "email".clone(), "name".clone(), "expires_at".clone(), "revoked_at".clone(), "disabled_at".clone()], items)
+    }
+    if s.contains("SELECT revoked_at, expires_at FROM session WHERE token_hash = ?") {
+        let hash: str = mbt_p_str(params, 0u64)
+        let items: Vec<sql.Record> = []
+        match mbt_find_session_hash(w, hash) {
+            Option.Some(sess) => items.push(mbt_rec([mbt_val_text_opt(sess.revoked_at), sql.text(sess.expires_at)])),
+            Option.None => (),
+        }
+        return mbt_rows(["revoked_at".clone(), "expires_at".clone()], items)
+    }
+    if s.contains("FROM api_token t INNER JOIN user u") {
+        let hash: str = mbt_p_str(params, 0u64)
+        let items: Vec<sql.Record> = []
+        match mbt_find_token_hash(w, hash) {
+            Option.Some(tok) => match mbt_find_user_id(w, tok.user_id) {
+                Option.Some(u) => items.push(mbt_rec([
+                    sql.text(tok.id), sql.text(tok.workspace_id), sql.text(tok.user_id), sql.text(tok.name),
+                    sql.text(tok.role), sql.text(u.email), mbt_val_text_opt(u.name),
+                    mbt_val_text_opt(tok.expires_at), mbt_val_text_opt(tok.revoked_at), mbt_val_text_opt(u.disabled_at),
+                ])),
+                Option.None => (),
+            },
+            Option.None => (),
+        }
+        return mbt_rows([
+            "id".clone(), "workspace_id".clone(), "user_id".clone(), "name".clone(), "role".clone(),
+            "email".clone(), "user_name".clone(), "expires_at".clone(), "revoked_at".clone(), "disabled_at".clone(),
+        ], items)
+    }
+    if s.contains("FROM api_token WHERE workspace_id = ?") {
+        let ws: str = mbt_p_str(params, 0u64)
+        let items: Vec<sql.Record> = []
+        let n: u64 = w.tokens.len()
+        for k in 0u64..n {
+            let i: u64 = n - 1u64 - k
+            let tok: MbtTokenV = w.tokens[i].clone()
+            if tok.workspace_id == ws {
+                items.push(mbt_rec([
+                    sql.text(tok.id), sql.text(tok.workspace_id), sql.text(tok.user_id), sql.text(tok.name),
+                    sql.text(tok.role), mbt_val_text_opt(tok.expires_at), mbt_val_text_opt(tok.revoked_at), sql.text(tok.created_at),
+                ]))
+            }
+        }
+        return mbt_rows(["id".clone(), "workspace_id".clone(), "user_id".clone(), "name".clone(), "role".clone(), "expires_at".clone(), "revoked_at".clone(), "created_at".clone()], items)
+    }
+    if s.contains("FROM api_token WHERE id = ?") {
+        let id: str = mbt_p_str(params, 0u64)
+        let items: Vec<sql.Record> = []
+        match mbt_find_token_id(w, id) {
+            Option.Some(tok) => items.push(mbt_rec([
+                sql.text(tok.role), mbt_val_text_opt(tok.expires_at), mbt_val_text_opt(tok.revoked_at),
+            ])),
+            Option.None => (),
+        }
+        return mbt_rows(["role".clone(), "expires_at".clone(), "revoked_at".clone()], items)
+    }
+    if s.contains("FROM workspace WHERE slug = ?") {
+        let slug: str = mbt_p_str(params, 0u64)
+        let items: Vec<sql.Record> = []
+        match mbt_find_workspace_slug(w, slug) {
+            Option.Some(ws) => items.push(mbt_rec([sql.text(ws.id)])),
+            Option.None => (),
+        }
+        return mbt_rows(["id".clone()], items)
+    }
+    if s.contains("FROM workspace WHERE id = ? AND deleted_at IS NULL") {
+        let id: str = mbt_p_str(params, 0u64)
+        let items: Vec<sql.Record> = []
+        match mbt_find_workspace_id(w, id) {
+            Option.Some(ws) => items.push(mbt_rec([
+                sql.text(ws.id), sql.text(ws.slug), sql.text(ws.name), sql.text(ws.currency),
+                sql.text(ws.created_by), sql.text(ws.created_at), sql.text(ws.updated_at),
+            ])),
+            Option.None => (),
+        }
+        return mbt_rows(["id".clone(), "slug".clone(), "name".clone(), "currency".clone(), "created_by".clone(), "created_at".clone(), "updated_at".clone()], items)
+    }
+    if s.contains("FROM workspace w INNER JOIN workspace_member m") {
+        let user: str = mbt_p_str(params, 0u64)
+        let items: Vec<sql.Record> = []
+        for i in 0u64..w.workspaces.len() {
+            let ws: MbtWorkspaceV = w.workspaces[i].clone()
+            if !(ws.deleted_at is Option.None) { continue }
+            match mbt_member_role_str(w, ws.id.clone(), user.clone()) {
+                Option.Some(role) => items.push(mbt_rec([
+                    sql.text(ws.id), sql.text(ws.slug), sql.text(ws.name), sql.text(ws.currency),
+                    sql.text(role), sql.text(ws.created_at),
+                ])),
+                Option.None => (),
+            }
+        }
+        return mbt_rows(["id".clone(), "slug".clone(), "name".clone(), "currency".clone(), "role".clone(), "created_at".clone()], items)
+    }
+    if s.contains("SELECT COUNT(*) FROM workspace_member") {
+        let ws: str = mbt_p_str(params, 0u64)
+        let role: str = mbt_p_str(params, 1u64)
+        let n: i64 = 0i64
+        for i in 0u64..w.members.len() {
+            if w.members[i].workspace_id == ws && w.members[i].role == role { n = n + 1i64 }
+        }
+        return mbt_rows(["count".clone()], [mbt_rec([sql.int(n)])])
+    }
+    if s.contains("SELECT m.user_id, u.email") {
+        let ws: str = mbt_p_str(params, 0u64)
+        let items: Vec<sql.Record> = []
+        for i in 0u64..w.members.len() {
+            let m: MbtMemberV = w.members[i].clone()
+            if m.workspace_id == ws {
+                match mbt_find_user_id(w, m.user_id.clone()) {
+                    Option.Some(u) => items.push(mbt_rec([
+                        sql.text(m.user_id), sql.text(u.email), mbt_val_text_opt(u.name), sql.text(m.role), sql.text(m.created_at),
+                    ])),
+                    Option.None => (),
+                }
+            }
+        }
+        return mbt_rows(["user_id".clone(), "email".clone(), "name".clone(), "role".clone(), "created_at".clone()], items)
+    }
+    if s.contains("SELECT role FROM workspace_member WHERE workspace_id = ? AND user_id = ?") {
+        let ws: str = mbt_p_str(params, 0u64)
+        let user: str = mbt_p_str(params, 1u64)
+        let items: Vec<sql.Record> = []
+        match mbt_member_role_str(w, ws, user) {
+            Option.Some(role) => items.push(mbt_rec([sql.text(role)])),
+            Option.None => (),
+        }
+        return mbt_rows(["role".clone()], items)
+    }
+    fail sql.SqlError.Usage
+}
+
+priv fn mbt_exec_world(mut w: MbtWorld, s: str, params: [sql.Val]) -> i64 fails { sql.SqlError } {
+    if s.contains("INSERT INTO user (") {
+        w.users.push(MbtUserRowV {
+            id: mbt_p_str(params, 0u64), sub: mbt_p_str(params, 1u64), issuer: mbt_p_str(params, 2u64),
+            email: mbt_p_str(params, 3u64), name: mbt_p_opt_str(params, 4u64),
+            disabled_at: Option<str>.None, created_at: mbt_p_str(params, 5u64), updated_at: mbt_p_str(params, 6u64),
+        })
+        return 1i64
+    }
+    if s.contains("UPDATE user SET email = ?") {
+        let id: str = mbt_p_str(params, 3u64)
+        for i in 0u64..w.users.len() {
+            if w.users[i].id == id {
+                w.users[i].email = mbt_p_str(params, 0u64)
+                w.users[i].name = mbt_p_opt_str(params, 1u64)
+                w.users[i].updated_at = mbt_p_str(params, 2u64)
+                return 1i64
+            }
+        }
+        return 0i64
+    }
+    if s.contains("INSERT INTO session (") {
+        w.sessions.push(MbtSessionV {
+            id: mbt_p_str(params, 0u64), user_id: mbt_p_str(params, 1u64),
+            token_hash: mbt_p_str(params, 2u64), expires_at: mbt_p_str(params, 3u64),
+            created_at: mbt_p_str(params, 4u64), revoked_at: Option<str>.None,
+        })
+        return 1i64
+    }
+    if s.contains("UPDATE session SET revoked_at = ?") {
+        let now: str = mbt_p_str(params, 0u64)
+        let hash: str = mbt_p_str(params, 1u64)
+        for i in 0u64..w.sessions.len() {
+            if w.sessions[i].token_hash == hash && w.sessions[i].revoked_at is Option.None {
+                w.sessions[i].revoked_at = Option.Some(now.clone())
+                return 1i64
+            }
+        }
+        return 0i64
+    }
+    if s.contains("INSERT INTO api_token (") {
+        w.tokens.push(MbtTokenV {
+            id: mbt_p_str(params, 0u64), workspace_id: mbt_p_str(params, 1u64),
+            user_id: mbt_p_str(params, 2u64), name: mbt_p_str(params, 3u64),
+            role: mbt_p_str(params, 4u64), token_hash: mbt_p_str(params, 5u64),
+            expires_at: mbt_p_opt_str(params, 6u64), revoked_at: Option<str>.None,
+            created_at: mbt_p_str(params, 7u64),
+        })
+        return 1i64
+    }
+    if s.contains("UPDATE api_token SET revoked_at = ?") {
+        let now: str = mbt_p_str(params, 0u64)
+        let ws: str = mbt_p_str(params, 1u64)
+        let id: str = mbt_p_str(params, 2u64)
+        let idx: Option<u64> = Option<u64>.None
+        for i in 0u64..w.tokens.len() {
+            if w.tokens[i].id == id && w.tokens[i].workspace_id == ws && w.tokens[i].revoked_at is Option.None {
+                idx = Option.Some(i)
+                break
+            }
+        }
+        match idx {
+            Option.Some(i) => {
+                if w.api_token_trigger {
+                    let old: MbtTokenV = w.tokens[i].clone()
+                    let ok_revoke: bool = old.revoked_at is Option.None
+                        && s.contains("SET revoked_at = ? WHERE workspace_id = ? AND id = ? AND revoked_at IS NULL")
+                        && params.len() == 3u64
+                    if !ok_revoke { fail sql.SqlError.Constraint }
+                }
+                w.tokens[i].revoked_at = Option.Some(now.clone())
+                w.api_token_updates = w.api_token_updates + 1u64
+                return 1i64
+            },
+            Option.None => return 0i64,
+        }
+    }
+    if s.contains("UPDATE api_token") {
+        if w.api_token_trigger { fail sql.SqlError.Constraint }
+        return 0i64
+    }
+    if s.contains("INSERT INTO workspace (") {
+        w.workspaces.push(MbtWorkspaceV {
+            id: mbt_p_str(params, 0u64), slug: mbt_p_str(params, 1u64), name: mbt_p_str(params, 2u64),
+            currency: mbt_p_str(params, 3u64), created_by: mbt_p_str(params, 4u64),
+            created_at: mbt_p_str(params, 5u64), updated_at: mbt_p_str(params, 6u64),
+            deleted_at: Option<str>.None,
+        })
+        return 1i64
+    }
+    if s.contains("INSERT INTO workspace_member (") {
+        w.members.push(MbtMemberV {
+            workspace_id: mbt_p_str(params, 0u64), user_id: mbt_p_str(params, 1u64),
+            role: mbt_p_str(params, 2u64), created_at: mbt_p_str(params, 3u64), updated_at: mbt_p_str(params, 4u64),
+        })
+        return 1i64
+    }
+    if s.contains("UPDATE workspace_member SET role = ?") {
+        let ws: str = mbt_p_str(params, 2u64)
+        let user: str = mbt_p_str(params, 3u64)
+        for i in 0u64..w.members.len() {
+            if w.members[i].workspace_id == ws && w.members[i].user_id == user {
+                w.members[i].role = mbt_p_str(params, 0u64)
+                w.members[i].updated_at = mbt_p_str(params, 1u64)
+                return 1i64
+            }
+        }
+        return 0i64
+    }
+    if s.contains("DELETE FROM workspace_member WHERE workspace_id = ? AND user_id = ?") {
+        let ws: str = mbt_p_str(params, 0u64)
+        let user: str = mbt_p_str(params, 1u64)
+        let out: Vec<MbtMemberV> = []
+        let before: u64 = w.members.len()
+        for i in 0u64..w.members.len() {
+            if !(w.members[i].workspace_id == ws && w.members[i].user_id == user) {
+                out.push(w.members[i].clone())
+            }
+        }
+        w.members = out
+        if w.members.len() < before { return 1i64 } else { return 0i64 }
+    }
+    if s.contains("INSERT INTO connect_token (") {
+        return 1i64
+    }
+    fail sql.SqlError.Usage
+}
+
+// ---------------------------------------------------------------------------
+// Pure parameterized layer: sql.Db + Clock + Random + Plaid stubs + control
+// ---------------------------------------------------------------------------
+
+service MbtAuthCtl {
+    fn snapshot() -> MbtWorld;
+    fn advance(ms: i64);
+    fn updates() -> u64;
+    fn set_trigger(on: bool);
+}
+
+layer MbtAuthLayer(st: view std.sync.Shared<std.sync.Mutex<MbtWorld>>): sql.Db, std.sys.Clock, std.sys.Random, MbtAuthCtl, PlaidClient, PlaidWebhookCache {
+    fn dialect() -> sql.Dialect { sql.Dialect.Sqlite }
+
+    fn query(s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+        let res: Result<sql.Rows, sql.SqlError> = std.sync.Shared.with_mutex<MbtWorld, Result<sql.Rows, sql.SqlError>>(st, |mut w: MbtWorld| -> Result<sql.Rows, sql.SqlError> {
+            try {
+                Result.Ok(mbt_query_world(w.clone(), s.clone(), params)?)
+            } catch {
+                e => Result.Err(e)
+            }
+        })
+        match res {
+            Result.Ok(value) => value,
+            Result.Err(error) => fail error,
+        }
+    }
+
+    fn exec(s: str, params: [sql.Val]) -> i64 fails { sql.SqlError } {
+        let res: Result<i64, sql.SqlError> = std.sync.Shared.with_mutex<MbtWorld, Result<i64, sql.SqlError>>(st, |mut w: MbtWorld| -> Result<i64, sql.SqlError> {
+            try {
+                Result.Ok(mbt_exec_world(mut w, s.clone(), params)?)
+            } catch {
+                e => Result.Err(e)
+            }
+        })
+        match res {
+            Result.Ok(value) => value,
+            Result.Err(error) => fail error,
+        }
+    }
+
+    fn exec_script(s: str) fails { sql.SqlError } {
+        std.sync.Shared.with_mutex<MbtWorld, ()>(st, |mut w: MbtWorld| -> () {
+            if s.contains("CREATE TRIGGER") {
+                w.api_token_trigger = true
+            }
+            if s.contains("DROP TRIGGER") {
+                w.api_token_trigger = false
+            }
+        })
+    }
+
+    fn returning(s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+        let _ = s
+        let _ = params
+        fail sql.SqlError.Usage
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.SqlError } {
+        let _ = mode
+        1u64
+    }
+
+    fn commit(tx_id: u64) fails { sql.SqlError } { let _ = tx_id }
+    fn rollback(tx_id: u64) fails { sql.SqlError } { let _ = tx_id }
+
+    fn tx_query(tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+        let _ = tx_id
+        let res: Result<sql.Rows, sql.SqlError> = std.sync.Shared.with_mutex<MbtWorld, Result<sql.Rows, sql.SqlError>>(st, |mut w: MbtWorld| -> Result<sql.Rows, sql.SqlError> {
+            try {
+                Result.Ok(mbt_query_world(w.clone(), s.clone(), params)?)
+            } catch {
+                e => Result.Err(e)
+            }
+        })
+        match res {
+            Result.Ok(value) => value,
+            Result.Err(error) => fail error,
+        }
+    }
+
+    fn tx_exec(tx_id: u64, s: str, params: [sql.Val]) -> i64 fails { sql.SqlError } {
+        let _ = tx_id
+        let res: Result<i64, sql.SqlError> = std.sync.Shared.with_mutex<MbtWorld, Result<i64, sql.SqlError>>(st, |mut w: MbtWorld| -> Result<i64, sql.SqlError> {
+            try {
+                Result.Ok(mbt_exec_world(mut w, s.clone(), params)?)
+            } catch {
+                e => Result.Err(e)
+            }
+        })
+        match res {
+            Result.Ok(value) => value,
+            Result.Err(error) => fail error,
+        }
+    }
+
+    fn tx_returning(tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+        let _ = tx_id
+        let _ = s
+        let _ = params
+        fail sql.SqlError.Usage
+    }
+
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex<MbtWorld, u64>(st, |mut w: MbtWorld| -> u64 {
+            if w.time_ms <= 0i64 { 0u64 } else { w.time_ms.to_u64() * 1_000_000u64 }
+        })
+    }
+
+    fn wall() -> std.time.Timestamp {
+        std.sync.Shared.with_mutex<MbtWorld, std.time.Timestamp>(st, |mut w: MbtWorld| -> std.time.Timestamp {
+            std.time.Timestamp { ns: w.time_ms * 1_000_000i64 }
+        })
+    }
+
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+
+    fn sleep(d: std.time.Duration) {
+        std.sync.Shared.with_mutex<MbtWorld, ()>(st, |mut w: MbtWorld| -> () {
+            w.time_ms = w.time_ms + d.ns / 1_000_000i64
+        })
+    }
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.sync.Shared.with_mutex<MbtWorld, Vec<u8>>(st, |mut w: MbtWorld| -> Vec<u8> {
+            let cur: u64 = w.rng_pos
+            w.rng_pos = cur + n + 1u64
+            std.rand.stream_bytes(cur, n)
+        })
+    }
+
+    fn snapshot() -> MbtWorld {
+        std.sync.Shared.with_mutex<MbtWorld, MbtWorld>(st, |mut w: MbtWorld| -> MbtWorld { w.clone() })
+    }
+
+    fn advance(ms: i64) {
+        std.sync.Shared.with_mutex<MbtWorld, ()>(st, |mut w: MbtWorld| -> () { w.time_ms = w.time_ms + ms })
+    }
+
+    fn updates() -> u64 {
+        std.sync.Shared.with_mutex<MbtWorld, u64>(st, |mut w: MbtWorld| -> u64 { w.api_token_updates })
+    }
+
+    fn set_trigger(on: bool) {
+        std.sync.Shared.with_mutex<MbtWorld, ()>(st, |mut w: MbtWorld| -> () { w.api_token_trigger = on })
+    }
+
+    fn link_token_create(req: PlaidLinkTokenRequest) -> PlaidLinkTokenResponse fails { PlaidError } {
+        let _ = req
+        fail PlaidError { error_type: "MBT".clone(), error_code: "STUB".clone(), error_message: "unused in auth model".clone(), http_status: 500u16 }
+    }
+    fn item_public_token_exchange(public_token: str) -> PlaidExchangeResponse fails { PlaidError } {
+        let _ = public_token
+        fail PlaidError { error_type: "MBT".clone(), error_code: "STUB".clone(), error_message: "unused in auth model".clone(), http_status: 500u16 }
+    }
+    fn accounts_get(access_token: str) -> PlaidAccountsResponse fails { PlaidError } {
+        let _ = access_token
+        fail PlaidError { error_type: "MBT".clone(), error_code: "STUB".clone(), error_message: "unused in auth model".clone(), http_status: 500u16 }
+    }
+    fn institutions_get_by_id(institution_id: str) -> PlaidInstitutionResponse fails { PlaidError } {
+        let _ = institution_id
+        fail PlaidError { error_type: "MBT".clone(), error_code: "STUB".clone(), error_message: "unused in auth model".clone(), http_status: 500u16 }
+    }
+    fn transactions_sync(access_token: str, cursor: str, count: u64) -> PlaidSyncResponse fails { PlaidError } {
+        let _ = access_token
+        let _ = cursor
+        let _ = count
+        fail PlaidError { error_type: "MBT".clone(), error_code: "STUB".clone(), error_message: "unused in auth model".clone(), http_status: 500u16 }
+    }
+    fn transactions_refresh(access_token: str) fails { PlaidError } {
+        let _ = access_token
+        fail PlaidError { error_type: "MBT".clone(), error_code: "STUB".clone(), error_message: "unused in auth model".clone(), http_status: 500u16 }
+    }
+    fn item_remove(access_token: str) fails { PlaidError } {
+        let _ = access_token
+        fail PlaidError { error_type: "MBT".clone(), error_code: "STUB".clone(), error_message: "unused in auth model".clone(), http_status: 500u16 }
+    }
+    fn webhook_verification_key_get(key_id: str) -> PlaidJwk fails { PlaidError } {
+        let _ = key_id
+        fail PlaidError { error_type: "MBT".clone(), error_code: "STUB".clone(), error_message: "unused in auth model".clone(), http_status: 500u16 }
+    }
+
+    fn verify(jwt_header: str, raw_body: str) fails { AppError } {
+        let _ = jwt_header
+        let _ = raw_body
+        fail .Unauthorized
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model state and actions
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MbtRole {
+    None
+    Viewer
+    Member
+    Admin
+    Owner
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MbtSession {
+    Active
+    Revoked
+    Expired
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MbtToken {
+    None
+    ActiveViewer
+    ActiveAdmin
+    Revoked
+    Expired
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MbtObs {
+    None
+    Read200
+    Read401
+    Read403
+    Read404
+    ReadOther
+    Write200
+    Write401
+    Write403
+    Write404
+    WriteOther
+    List200Scoped
+    List200Leaked
+    List401
+    ListOther
+    Create403
+    Create401
+    CreateSuccess
+    CreateOther
+    Mint201
+    Mint401
+    Mint404
+    MintOther
+    Revoke200
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MbtState {
+    u1_present: bool,
+    u2_role: MbtRole,
+    session: MbtSession,
+    token: MbtToken,
+    obs: MbtObs,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MbtAct {
+    AddOrPromoteU2InW1 { role: MbtRole }
+    RemoveU1FromW1
+    RemoveU2FromW1
+    RevokeU1Session
+    ExpireTokens
+    MintW1ViewerToken
+    MintW1AdminToken
+    RevokeW1Token
+    ReadW1WithToken
+    WriteW1WithToken
+    ListWorkspacesWithW1Token
+    CreateWorkspaceWithW1Token
+}
+
+@derive(Copy)
+pub struct MbtModel { mutant: bool }
+
+priv fn mbt_role_owner_count(s: MbtState) -> u64 {
+    let n: u64 = if s.u1_present { 1u64 } else { 0u64 }
+    if s.u2_role is MbtRole.Owner { n + 1u64 } else { n }
+}
+
+priv fn mbt_token_active(t: MbtToken) -> bool {
+    t is MbtToken.ActiveViewer || t is MbtToken.ActiveAdmin
+}
+
+impl verify.Model<MbtState, MbtAct> for MbtModel {
+    fn init(_m: Self, mut out: Vec<MbtState>) {
+        out.push(MbtState {
+            u1_present: true,
+            u2_role: MbtRole.None,
+            session: MbtSession.Active,
+            token: MbtToken.None,
+            obs: MbtObs.None,
+        })
+    }
+
+    fn actions(_m: Self, _s: MbtState, mut out: Vec<MbtAct>) {
+        out.push(MbtAct.AddOrPromoteU2InW1 { role: MbtRole.Viewer })
+        out.push(MbtAct.AddOrPromoteU2InW1 { role: MbtRole.Member })
+        out.push(MbtAct.AddOrPromoteU2InW1 { role: MbtRole.Admin })
+        out.push(MbtAct.AddOrPromoteU2InW1 { role: MbtRole.Owner })
+        out.push(MbtAct.RemoveU1FromW1)
+        out.push(MbtAct.RemoveU2FromW1)
+        out.push(MbtAct.RevokeU1Session)
+        out.push(MbtAct.ExpireTokens)
+        out.push(MbtAct.MintW1ViewerToken)
+        out.push(MbtAct.MintW1AdminToken)
+        out.push(MbtAct.RevokeW1Token)
+        out.push(MbtAct.ReadW1WithToken)
+        out.push(MbtAct.WriteW1WithToken)
+        out.push(MbtAct.ListWorkspacesWithW1Token)
+        out.push(MbtAct.CreateWorkspaceWithW1Token)
+    }
+
+    fn step(m: Self, s: MbtState, a: MbtAct) -> Option<MbtState> {
+        match a {
+            MbtAct.AddOrPromoteU2InW1 { role } => {
+                if role is MbtRole.None { return Option<MbtState>.None }
+                if s.u2_role is MbtRole.Owner && role != MbtRole.Owner && !s.u1_present {
+                    if !m.mutant {
+                        return Option<MbtState>.None
+                    } else {
+                        return Option<MbtState>.Some { value: MbtState { u2_role: role, obs: MbtObs.None, ..s } }
+                    }
+                }
+                Option<MbtState>.Some { value: MbtState { u2_role: role, obs: MbtObs.None, ..s } }
+            },
+            MbtAct.RemoveU1FromW1 => {
+                if !(s.u1_present && s.u2_role is MbtRole.Owner) && !m.mutant {
+                    return Option<MbtState>.None
+                }
+                Option<MbtState>.Some { value: MbtState { u1_present: false, obs: MbtObs.None, ..s } }
+            },
+            MbtAct.RemoveU2FromW1 => {
+                if s.u2_role is MbtRole.None { return Option<MbtState>.None }
+                if s.u2_role is MbtRole.Owner && !s.u1_present && !m.mutant {
+                    return Option<MbtState>.None
+                }
+                Option<MbtState>.Some { value: MbtState { u2_role: MbtRole.None, obs: MbtObs.None, ..s } }
+            },
+            MbtAct.RevokeU1Session => {
+                Option<MbtState>.Some { value: MbtState { session: MbtSession.Revoked, obs: MbtObs.None, ..s } }
+            },
+            MbtAct.ExpireTokens => {
+                let nsess: MbtSession = if s.session is MbtSession.Active { MbtSession.Expired } else { s.session }
+                let ntok: MbtToken = if mbt_token_active(s.token) { MbtToken.Expired } else { s.token }
+                Option<MbtState>.Some { value: MbtState { session: nsess, token: ntok, obs: MbtObs.None, ..s } }
+            },
+            MbtAct.MintW1ViewerToken => mbt_step_mint(s, MbtToken.ActiveViewer),
+            MbtAct.MintW1AdminToken => mbt_step_mint(s, MbtToken.ActiveAdmin),
+            MbtAct.RevokeW1Token => {
+                if s.token is MbtToken.None || s.token is MbtToken.Revoked { return Option<MbtState>.None }
+                Option<MbtState>.Some { value: MbtState { token: MbtToken.Revoked, obs: MbtObs.Revoke200, ..s } }
+            },
+            MbtAct.ReadW1WithToken => {
+                let obs: MbtObs = match s.token {
+                    MbtToken.None | MbtToken.Revoked | MbtToken.Expired => MbtObs.Read401,
+                    MbtToken.ActiveViewer | MbtToken.ActiveAdmin => if s.u1_present { MbtObs.Read200 } else { MbtObs.Read404 },
+                }
+                Option<MbtState>.Some { value: MbtState { obs: obs, ..s } }
+            },
+            MbtAct.WriteW1WithToken => {
+                let obs: MbtObs = match s.token {
+                    MbtToken.None | MbtToken.Revoked | MbtToken.Expired => MbtObs.Write401,
+                    MbtToken.ActiveViewer => MbtObs.Write403,
+                    MbtToken.ActiveAdmin => if s.u1_present { MbtObs.Write200 } else { MbtObs.Write404 },
+                }
+                Option<MbtState>.Some { value: MbtState { obs: obs, ..s } }
+            },
+            MbtAct.ListWorkspacesWithW1Token => {
+                let obs: MbtObs = if mbt_token_active(s.token) { MbtObs.List200Scoped } else { MbtObs.List401 }
+                Option<MbtState>.Some { value: MbtState { obs: obs, ..s } }
+            },
+            MbtAct.CreateWorkspaceWithW1Token => {
+                let obs: MbtObs = if mbt_token_active(s.token) { MbtObs.Create403 } else { MbtObs.Create401 }
+                Option<MbtState>.Some { value: MbtState { obs: obs, ..s } }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: MbtState, mut broken: Vec<verify.FailureId>) {
+        if mbt_role_owner_count(s) == 0u64 {
+            broken.push(verify.FailureId.invariant("owner", verify.FailureKind.Custom("no-owner")))
+        }
+        if s.obs is MbtObs.List200Leaked {
+            broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("saw-w2")))
+        }
+        if s.obs is MbtObs.CreateSuccess {
+            broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("created-workspace")))
+        }
+        if mbt_token_active(s.token) && (s.obs is MbtObs.Create401 || s.obs is MbtObs.CreateSuccess || s.obs is MbtObs.CreateOther) {
+            broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("create-not-403")))
+        }
+        if !mbt_token_active(s.token) {
+            let authed: bool = s.obs is MbtObs.Read200 || s.obs is MbtObs.Read403 || s.obs is MbtObs.Read404
+                || s.obs is MbtObs.Write200 || s.obs is MbtObs.Write403 || s.obs is MbtObs.Write404
+                || s.obs is MbtObs.List200Scoped || s.obs is MbtObs.List200Leaked
+                || s.obs is MbtObs.Create403 || s.obs is MbtObs.CreateSuccess || s.obs is MbtObs.CreateOther
+            if authed {
+                broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("inactive-token-authed")))
+            }
+        }
+        if s.token is MbtToken.ActiveViewer && (s.obs is MbtObs.Write200 || s.obs is MbtObs.Write401 || s.obs is MbtObs.Write404) {
+            broken.push(verify.FailureId.invariant("viewer", verify.FailureKind.Custom("write-not-forbidden")))
+        }
+        if s.token is MbtToken.ActiveViewer && s.u1_present && s.obs is MbtObs.Read404 {
+            broken.push(verify.FailureId.invariant("viewer", verify.FailureKind.Custom("read-denied")))
+        }
+        if s.token is MbtToken.ActiveAdmin && s.u1_present && s.obs is MbtObs.Write403 {
+            broken.push(verify.FailureId.invariant("admin", verify.FailureKind.Custom("write-denied")))
+        }
+        if s.session != MbtSession.Active && s.obs is MbtObs.Mint201 {
+            broken.push(verify.FailureId.invariant("session", verify.FailureKind.Custom("inactive-session-minted")))
+        }
+        if s.session is MbtSession.Active && !s.u1_present && s.obs is MbtObs.Mint201 {
+            broken.push(verify.FailureId.invariant("session", verify.FailureKind.Custom("removed-user-minted")))
+        }
+        if s.obs is MbtObs.ReadOther { broken.push(verify.FailureId.invariant("http", verify.FailureKind.Custom("read-unexpected"))) }
+        if s.obs is MbtObs.WriteOther { broken.push(verify.FailureId.invariant("http", verify.FailureKind.Custom("write-unexpected"))) }
+        if s.obs is MbtObs.ListOther { broken.push(verify.FailureId.invariant("http", verify.FailureKind.Custom("list-unexpected"))) }
+        if s.obs is MbtObs.MintOther { broken.push(verify.FailureId.invariant("http", verify.FailureKind.Custom("mint-unexpected"))) }
+        if s.obs is MbtObs.CreateOther { broken.push(verify.FailureId.invariant("http", verify.FailureKind.Custom("create-unexpected"))) }
+    }
+}
+
+priv fn mbt_step_mint(s: MbtState, new_tok: MbtToken) -> Option<MbtState> {
+    match s.session {
+        MbtSession.Active => {
+            if s.u1_present {
+                Option<MbtState>.Some { value: MbtState { token: new_tok, obs: MbtObs.Mint201, ..s } }
+            } else {
+                Option<MbtState>.Some { value: MbtState { obs: MbtObs.Mint404, ..s } }
+            }
+        },
+        _ => Option<MbtState>.Some { value: MbtState { obs: MbtObs.Mint401, ..s } },
+    }
+}
+
+impl verify.Named<MbtAct> for MbtModel {
+    fn action_name(_m: Self, a: MbtAct) -> str {
+        match a {
+            MbtAct.AddOrPromoteU2InW1 { role } => match role {
+                MbtRole.Viewer => "add_or_promote_u2_viewer",
+                MbtRole.Member => "add_or_promote_u2_member",
+                MbtRole.Admin => "add_or_promote_u2_admin",
+                MbtRole.Owner => "add_or_promote_u2_owner",
+                MbtRole.None => "add_or_promote_u2_none",
+            },
+            MbtAct.RemoveU1FromW1 => "remove_u1_from_w1",
+            MbtAct.RemoveU2FromW1 => "remove_u2_from_w1",
+            MbtAct.RevokeU1Session => "revoke_u1_session",
+            MbtAct.ExpireTokens => "expire_tokens",
+            MbtAct.MintW1ViewerToken => "mint_w1_viewer_token",
+            MbtAct.MintW1AdminToken => "mint_w1_admin_token",
+            MbtAct.RevokeW1Token => "revoke_w1_token",
+            MbtAct.ReadW1WithToken => "read_w1_with_token",
+            MbtAct.WriteW1WithToken => "write_w1_with_token",
+            MbtAct.ListWorkspacesWithW1Token => "list_workspaces_with_w1_token",
+            MbtAct.CreateWorkspaceWithW1Token => "create_workspace_with_w1_token",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared setup/action logic driving REAL auth_v2 + http_api handlers
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct MbtSetup {
+    u1_id: str,
+    u2_id: str,
+    ws1_id: str,
+    ws2_id: str,
+    session_token: str,
+}
+
+@derive(Eq, Show)
+priv struct MbtActionResult {
+    obs: MbtObs,
+    token: Option<(str, str)>,
+}
+
+priv fn mbt_config() -> ServerConfig fails { AppError } {
+    let raw: [u8; 32] = [7; 32]
+    let crypto: CryptoKeys = CryptoKeys.from_b64(std.enc.base64_str(raw, std.enc.Base64.Standard), "v1", Option<str>.None, Option<str>.None)?
+    ServerConfig {
+        port: 0u16,
+        db_path: "",
+        base_url: "http://localhost:8080",
+        plaid: PlaidConfig.sandbox("test-client", "test-secret"),
+        crypto: crypto,
+    }
+}
+
+priv fn mbt_auth_headers(token: str) -> Vec<(str, str)> {
+    if token.len() == 0u64 { return [] }
+    let headers: Vec<(str, str)> = []
+    let value: str = "Bearer "
+    value.push(token.clone())
+    headers.push(("Authorization", value))
+    headers
+}
+
+priv fn mbt_cookie_headers(session: str) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    let value: str = "radiant_session="
+    value.push(session.clone())
+    headers.push(("Cookie", value))
+    headers
+}
+
+priv fn mbt_setup_real() -> MbtSetup needs { sql.Db, std.sys.Clock, std.sys.Random } fails { verify.Refused } {
+    try {
+        let _ = sql.exec_script("DROP TRIGGER IF EXISTS mbt_api_token_guard;")?
+        init_schema_v2()?
+        sql.exec_script(MBT_TRIGGER_SQL)?
+        let u1: V2User = v2_upsert_user("https://id.example", "u1", "u1@example.com", Option.Some("User One"))?
+        let u2: V2User = v2_upsert_user("https://id.example", "u2", "u2@example.com", Option.Some("User Two"))?
+        let usd: Currency = Currency.parse("USD")?
+        let ws1: V2Workspace = v2_create_workspace(u1.id, "Workspace One", "w1", usd.clone())?
+        let ws2: V2Workspace = v2_create_workspace(u2.id, "Workspace Two", "w2", usd.clone())?
+        let session_token: str = v2_create_session(u1.id, 3600000u64)?
+        MbtSetup {
+            u1_id: u1.id.raw.clone(),
+            u2_id: u2.id.raw.clone(),
+            ws1_id: ws1.id.raw.clone(),
+            ws2_id: ws2.id.raw.clone(),
+            session_token: session_token,
+        }
+    } catch {
+        _ => fail verify.Refused {}
+    }
+}
+
+priv fn mbt_role_str(role: MbtRole) -> str {
+    match role {
+        MbtRole.Viewer => "viewer",
+        MbtRole.Member => "member",
+        MbtRole.Admin => "admin",
+        MbtRole.Owner => "owner",
+        MbtRole.None => "",
+    }
+}
+
+priv fn mbt_role_from_str(raw: str) -> MbtRole {
+    if raw == "viewer" { MbtRole.Viewer }
+    else if raw == "member" { MbtRole.Member }
+    else if raw == "admin" { MbtRole.Admin }
+    else if raw == "owner" { MbtRole.Owner }
+    else { MbtRole.None }
+}
+
+priv fn mbt_status_to_obs(kind: u8, status: u16) -> MbtObs {
+    if kind == 0u8 {
+        if status == 200u16 { MbtObs.Read200 }
+        else if status == 401u16 { MbtObs.Read401 }
+        else if status == 403u16 { MbtObs.Read403 }
+        else if status == 404u16 { MbtObs.Read404 }
+        else { MbtObs.ReadOther }
+    } else if kind == 1u8 {
+        if status == 200u16 { MbtObs.Write200 }
+        else if status == 401u16 { MbtObs.Write401 }
+        else if status == 403u16 { MbtObs.Write403 }
+        else if status == 404u16 { MbtObs.Write404 }
+        else { MbtObs.WriteOther }
+    } else if kind == 2u8 {
+        if status == 200u16 { MbtObs.List200Scoped }
+        else if status == 401u16 { MbtObs.List401 }
+        else { MbtObs.ListOther }
+    } else if kind == 3u8 {
+        if status == 403u16 { MbtObs.Create403 }
+        else if status == 401u16 { MbtObs.Create401 }
+        else if status == 200u16 || status == 201u16 { MbtObs.CreateSuccess }
+        else { MbtObs.CreateOther }
+    } else {
+        if status == 201u16 { MbtObs.Mint201 }
+        else if status == 401u16 { MbtObs.Mint401 }
+        else if status == 404u16 { MbtObs.Mint404 }
+        else { MbtObs.MintOther }
+    }
+}
+
+@derive(sql.Row)
+priv struct V2MemberRoleRowExists {
+    role: str,
+}
+
+priv fn mbt_role_workspace(role: MbtRole) -> WorkspaceRole {
+    match role {
+        MbtRole.Owner => WorkspaceRole.Owner,
+        MbtRole.Admin => WorkspaceRole.Admin,
+        MbtRole.Member => WorkspaceRole.Member,
+        MbtRole.Viewer => WorkspaceRole.Viewer,
+        MbtRole.None => WorkspaceRole.Viewer,
+    }
+}
+
+priv fn mbt_mint(setup: MbtSetup, role: str) -> MbtActionResult needs { sql.Db, std.sys.Clock, std.sys.Random, PlaidClient, PlaidWebhookCache, MbtAuthCtl } fails { verify.Refused } {
+    let cfg: ServerConfig = try { mbt_config()? } catch { _ => fail verify.Refused {} }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let exp: str = std.time.format_rfc3339(std.time.Timestamp { ns: now.ns + 3600i64 * 1_000_000_000i64 })
+    let body: str = "{\"name\":\"mbt-${role}\",\"role\":\"${role}\",\"expires_at\":\"${exp}\"}"
+    let resp: http.Response = dispatch(
+        cfg,
+        api_request(http.Method.Post, "/api/v1/workspaces/${setup.ws1_id}/tokens", mbt_cookie_headers(setup.session_token.clone()), body),
+    )
+    if resp.status == 201u16 {
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(resp.body.clone()))
+        let raw: str = try { root.opt_str("token")? ?? "" } catch { _ => "" }
+        let id: str = try { root.opt_str("id")? ?? "" } catch { _ => "" }
+        if raw.len() > 0u64 && id.len() > 0u64 {
+            return MbtActionResult { obs: MbtObs.Mint201, token: Option.Some((raw, id)) }
+        }
+        return MbtActionResult { obs: MbtObs.MintOther, token: Option<(str, str)>.None }
+    }
+    MbtActionResult { obs: mbt_status_to_obs(4u8, resp.status), token: Option<(str, str)>.None }
+}
+
+priv fn mbt_do_action(
+    setup: MbtSetup,
+    token_raw: str,
+    token_id: str,
+    a: MbtAct,
+) -> MbtActionResult needs { sql.Db, std.sys.Clock, std.sys.Random, PlaidClient, PlaidWebhookCache, MbtAuthCtl } fails { verify.Refused } {
+    let ws1: str = setup.ws1_id.clone()
+    match a {
+        MbtAct.AddOrPromoteU2InW1 { role } => {
+            let r: str = mbt_role_str(role)
+            if r.len() == 0u64 { fail verify.Refused {} }
+            try {
+                let existing: Option<V2MemberRoleRowExists> = sql.query_opt<V2MemberRoleRowExists>(
+                    "SELECT role FROM workspace_member WHERE workspace_id = ? AND user_id = ? LIMIT 1",
+                    [sql.text(ws1.clone()), sql.text(setup.u2_id.clone())],
+                )?
+                match existing {
+                    Option.Some(_) => {
+                        v2_update_member_role(Id.new<WorkspaceTag>(ws1.clone()), Id.new<UserTag>(setup.u2_id.clone()), mbt_role_workspace(role))?
+                    },
+                    Option.None => {
+                        let _ = sql.exec(
+                            "INSERT INTO workspace_member (workspace_id, user_id, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                            [sql.text(ws1.clone()), sql.text(setup.u2_id.clone()), sql.text(r), sql.text("1970-01-01T00:00:00Z"), sql.text("1970-01-01T00:00:00Z")],
+                        )?
+                    },
+                }
+                MbtActionResult { obs: MbtObs.None, token: Option<(str, str)>.None }
+            } catch {
+                _ => fail verify.Refused {}
+            }
+        },
+        MbtAct.RemoveU1FromW1 => {
+            try {
+                v2_remove_member(Id.new<WorkspaceTag>(ws1.clone()), Id.new<UserTag>(setup.u1_id.clone()))?
+                MbtActionResult { obs: MbtObs.None, token: Option<(str, str)>.None }
+            } catch {
+                _ => fail verify.Refused {}
+            }
+        },
+        MbtAct.RemoveU2FromW1 => {
+            try {
+                v2_remove_member(Id.new<WorkspaceTag>(ws1.clone()), Id.new<UserTag>(setup.u2_id.clone()))?
+                MbtActionResult { obs: MbtObs.None, token: Option<(str, str)>.None }
+            } catch {
+                _ => fail verify.Refused {}
+            }
+        },
+        MbtAct.RevokeU1Session => {
+            let _ = try { v2_revoke_session(setup.session_token.clone())?; true } catch { _ => false }
+            MbtActionResult { obs: MbtObs.None, token: Option<(str, str)>.None }
+        },
+        MbtAct.ExpireTokens => {
+            MbtAuthCtl.advance(7_200_000i64)
+            MbtActionResult { obs: MbtObs.None, token: Option<(str, str)>.None }
+        },
+        MbtAct.MintW1ViewerToken => mbt_mint(setup, "viewer")?,
+        MbtAct.MintW1AdminToken => mbt_mint(setup, "admin")?,
+        MbtAct.RevokeW1Token => {
+            if token_id.len() == 0u64 { fail verify.Refused {} }
+            try {
+                v2_revoke_api_token(Id.new<WorkspaceTag>(ws1), token_id.clone())?
+                MbtActionResult { obs: MbtObs.Revoke200, token: Option<(str, str)>.None }
+            } catch {
+                _ => fail verify.Refused {}
+            }
+        },
+        MbtAct.ReadW1WithToken => {
+            let cfg: ServerConfig = try { mbt_config()? } catch { _ => fail verify.Refused {} }
+            let resp: http.Response = dispatch(
+                cfg,
+                api_request(http.Method.Get, "/api/v1/workspaces/${ws1}/members", mbt_auth_headers(token_raw.clone()), ""),
+            )
+            MbtActionResult { obs: mbt_status_to_obs(0u8, resp.status), token: Option<(str, str)>.None }
+        },
+        MbtAct.WriteW1WithToken => {
+            let cfg: ServerConfig = try { mbt_config()? } catch { _ => fail verify.Refused {} }
+            let resp: http.Response = dispatch(
+                cfg,
+                api_request(http.Method.Post, "/api/v1/workspaces/${ws1}/connections/handoff", mbt_auth_headers(token_raw.clone()), r#"{"provider":"plaid","mode":"new"}"#),
+            )
+            MbtActionResult { obs: mbt_status_to_obs(1u8, resp.status), token: Option<(str, str)>.None }
+        },
+        MbtAct.ListWorkspacesWithW1Token => {
+            let cfg: ServerConfig = try { mbt_config()? } catch { _ => fail verify.Refused {} }
+            let resp: http.Response = dispatch(
+                cfg,
+                api_request(http.Method.Get, "/api/v1/workspaces", mbt_auth_headers(token_raw.clone()), ""),
+            )
+            let obs: MbtObs = if resp.status != 200u16 {
+                mbt_status_to_obs(2u8, resp.status)
+            } else {
+                let vals: Vec<std.json.Value> = try {
+                    std.json.decode<Vec<std.json.Value>>(resp.body.clone())?
+                } catch { _ => fail verify.Refused {} }
+                let leaked: bool = false
+                for i in 0u64..vals.len() {
+                    try {
+                        let v: std.json.Value = vals[i].get("id")?
+                        if v.as_str() is Option.Some { value } && value == setup.ws2_id {
+                            leaked = true
+                        }
+                    } catch {
+                        _ => (),
+                    }
+                }
+                if leaked { MbtObs.List200Leaked } else { MbtObs.List200Scoped }
+            }
+            MbtActionResult { obs: obs, token: Option<(str, str)>.None }
+        },
+        MbtAct.CreateWorkspaceWithW1Token => {
+            let cfg: ServerConfig = try { mbt_config()? } catch { _ => fail verify.Refused {} }
+            let resp: http.Response = dispatch(
+                cfg,
+                api_request(http.Method.Post, "/api/v1/workspaces", mbt_auth_headers(token_raw.clone()), r#"{"name":"Nope","currency":"USD"}"#),
+            )
+            MbtActionResult { obs: mbt_status_to_obs(3u8, resp.status), token: Option<(str, str)>.None }
+        },
+    }
+}
+
+// Observe the pure model state from the real rows of the in-memory world.
+priv fn mbt_is_expired_at(ts: str, now_ms: i64) -> bool {
+    let parsed: Option<std.time.Timestamp> = try {
+        Option.Some(std.time.parse_rfc3339(ts)?)
+    } catch {
+        _ => Option.None
+    }
+    match parsed {        Option.Some(t) => t.ns <= now_ms * 1_000_000i64,
+        Option.None => true,
+    }
+}
+
+priv fn mbt_obs_from_world(w: MbtWorld, setup: MbtSetup, token_id: str, last_obs: MbtObs) -> MbtState {
+    let u1p: bool = mbt_member_role_str(w.clone(), setup.ws1_id.clone(), setup.u1_id.clone()) is Option.Some
+    let u2role: MbtRole = match mbt_member_role_str(w.clone(), setup.ws1_id.clone(), setup.u2_id.clone()) {
+        Option.Some(r) => mbt_role_from_str(r),
+        Option.None => MbtRole.None,
+    }
+    let sess_hash: str = sha256_hex(setup.session_token.clone())
+    let sess_state: MbtSession = match mbt_find_session_hash(w.clone(), sess_hash) {
+        Option.Some(sess) => {
+            if sess.revoked_at is Option.Some { MbtSession.Revoked }
+            else if mbt_is_expired_at(sess.expires_at.clone(), w.time_ms) { MbtSession.Expired }
+            else { MbtSession.Active }
+        },
+        Option.None => MbtSession.Revoked,
+    }
+    let tok_state: MbtToken = if token_id.len() == 0u64 {
+        MbtToken.None
+    } else {
+        match mbt_find_token_id(w.clone(), token_id.clone()) {
+            Option.Some(tok) => {
+                if tok.revoked_at is Option.Some { MbtToken.Revoked }
+                else {
+                    let exp: bool = match tok.expires_at {
+                        Option.Some(ts) => mbt_is_expired_at(ts, w.time_ms),
+                        Option.None => false,
+                    }
+                    if exp { MbtToken.Expired }
+                    else if tok.role == "viewer" { MbtToken.ActiveViewer }
+                    else if tok.role == "admin" { MbtToken.ActiveAdmin }
+                    else { MbtToken.ActiveAdmin }
+                }
+            },
+            Option.None => MbtToken.None,
+        }
+    }
+    MbtState { u1_present: u1p, u2_role: u2role, session: sess_state, token: tok_state, obs: last_obs }
+}
+
+// ---------------------------------------------------------------------------
+// Real-code Sut
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct MbtAuthSut {
+    world: MbtWorld,
+    setup: MbtSetup,
+    token_raw: str,
+    token_id: str,
+    last_obs: MbtObs,
+}
+
+priv fn mbt_empty_setup() -> MbtSetup {
+    MbtSetup { u1_id: "".clone(), u2_id: "".clone(), ws1_id: "".clone(), ws2_id: "".clone(), session_token: "".clone() }
+}
+
+priv fn mbt_apply_with_world(
+    setup: MbtSetup,
+    token_raw: str,
+    token_id: str,
+    a: MbtAct,
+) -> (MbtActionResult, MbtWorld) needs { sql.Db, std.sys.Clock, std.sys.Random, PlaidClient, PlaidWebhookCache, MbtAuthCtl } fails { verify.Refused } {
+    let r: MbtActionResult = mbt_do_action(setup, token_raw, token_id, a)?
+    let w: MbtWorld = MbtAuthCtl.snapshot()
+    (r, w)
+}
+
+impl verify.Sut<MbtState, MbtAct, u16> for MbtAuthSut {
+    fn reset(mut sut: Self) {
+        let st: std.sync.Shared<std.sync.Mutex<MbtWorld>> =
+            std.sync.Shared.new_mutex<MbtWorld>(mbt_empty_world())
+        let res: Result<(MbtWorld, MbtSetup), verify.Refused> = provide { MbtAuthLayer(st) } {
+            try {
+                let s: MbtSetup = mbt_setup_real()?
+                Result.Ok((MbtAuthCtl.snapshot(), s))
+            } catch {
+                e => Result.Err(e)
+            }
+        }
+        std.sync.Shared.release_mutex(move st)
+        match res {
+            Result.Ok(value) => {
+                let (w, s) = value
+                sut.world = w
+                sut.setup = s
+            },
+            Result.Err(_) => {
+                sut.world = mbt_empty_world()
+                sut.setup = mbt_empty_setup()
+            },
+        }
+        sut.token_raw = "".clone()
+        sut.token_id = "".clone()
+        sut.last_obs = MbtObs.None
+    }
+
+    fn apply(mut sut: Self, a: MbtAct) -> u16 fails { verify.Refused } {
+        let st: std.sync.Shared<std.sync.Mutex<MbtWorld>> =
+            std.sync.Shared.new_mutex<MbtWorld>(sut.world.clone())
+        let res: Result<(MbtActionResult, MbtWorld), verify.Refused> = provide { MbtAuthLayer(st) } {
+            try {
+                Result.Ok(mbt_apply_with_world(sut.setup.clone(), sut.token_raw.clone(), sut.token_id.clone(), a)?)
+            } catch {
+                e => Result.Err(e)
+            }
+        }
+        std.sync.Shared.release_mutex(move st)
+        match res {
+            Result.Ok(value) => {
+                let (r, w) = value
+                sut.world = w
+                sut.last_obs = r.obs
+                match r.token {
+                    Option.Some(t) => {
+                        let (raw, id) = t
+                        sut.token_raw = raw
+                        sut.token_id = id
+                    },
+                    Option.None => (),
+                }
+                0u16
+            },
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn observe(sut: Self) -> MbtState {
+        mbt_obs_from_world(sut.world.clone(), sut.setup, sut.token_id, sut.last_obs)
+    }
+}
+// ---------------------------------------------------------------------------
+// Test-local real MemoryDb control layer (advances RbTestEnv clock)
+// ---------------------------------------------------------------------------
+
+layer MbtRealCtl: MbtAuthCtl needs { RbTestClockControl } {
+    fn snapshot() -> MbtWorld { mbt_empty_world() }
+    fn advance(ms: i64) { RbTestClockControl.advance(std.time.millis(ms)) }
+    fn updates() -> u64 { 0u64 }
+    fn set_trigger(_on: bool) { () }
+}
+
+priv fn mbt_real_clear() needs { sql.Db } {
+    let _ = try {
+        sql.exec_script("DELETE FROM user; DELETE FROM session; DELETE FROM api_token; DELETE FROM workspace; DELETE FROM workspace_member; DELETE FROM connect_token;")?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn mbt_real_reset() -> MbtSetup needs { sql.Db, std.sys.Clock, std.sys.Random, RbTestClockControl } fails { verify.Refused } {
+    RbTestClockControl.reset()
+    mbt_real_clear()
+    let s: MbtSetup = mbt_setup_real()?
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Pure exploration, mutation gate, and real-code conformance
+// ---------------------------------------------------------------------------
+
+test "mbt auth/rbac model: exhaustive safety proof" {
+    let found: verify.Found<MbtState, MbtAct> = verify.explore<MbtModel, MbtState, MbtAct>(
+        "mbt_auth_rbac",
+        MbtModel { mutant: false },
+        verify.ExploreCfg.all(),
+    )
+    match found.verdict {
+        verify.Proof.Proved { states, edges, depth, .. } => {
+            let _ = dbg("mbt_auth_rbac explore: Proved states=${states} edges=${edges} depth=${depth}")
+            assert states > 0u64 && edges > 0u64
+        },
+        verify.Proof.Violated { id, detail, .. } => {
+            let _ = dbg("mbt_auth_rbac explore violated: ${id.text()} ${detail}")
+            assert false
+        },
+        verify.Proof.Bounded { .. } => {
+            let _ = dbg("mbt_auth_rbac explore bounded")
+            assert false
+        },
+        _ => assert false,
+    }
+}
+
+test "mbt auth/rbac mutation gate: allowing last-owner removal is caught" {
+    let mutant: verify.Found<MbtState, MbtAct> = verify.explore<MbtModel, MbtState, MbtAct>(
+        "mbt_auth_rbac",
+        MbtModel { mutant: true },
+        verify.ExploreCfg.all(),
+    )
+    let proof: verify.Proof<MbtAct> = mutant.verdict
+    verify.assert_breaks("last_owner_removal_allowed", proof)
+    let mutant2: verify.Found<MbtState, MbtAct> = verify.explore<MbtModel, MbtState, MbtAct>(
+        "mbt_auth_rbac",
+        MbtModel { mutant: true },
+        verify.ExploreCfg.all(),
+    )
+    let proof2: verify.Proof<MbtAct> = mutant2.verdict
+    let want_kind: Option<verify.FailureKind> = Option.Some(verify.FailureKind.Custom("no-owner".clone()))
+    verify.assert_breaks_id(
+        "last_owner_removal_allowed",
+        "owner".clone(),
+        want_kind,
+        proof2,
+    )
+}
+
+test "mbt auth/rbac model: conform_edges drives real auth_v2 + http_api handlers" {
+    let model: MbtModel = MbtModel { mutant: false }
+    let found: verify.Found<MbtState, MbtAct> = verify.explore<MbtModel, MbtState, MbtAct>(
+        "mbt_auth_rbac",
+        model,
+        verify.ExploreCfg.all(),
+    )
+    let sut: MbtAuthSut = MbtAuthSut {
+        world: mbt_empty_world(),
+        setup: mbt_empty_setup(),
+        token_raw: "".clone(),
+        token_id: "".clone(),
+        last_obs: MbtObs.None,
+    }
+    let proof: verify.Proof<MbtAct> = verify.conform_edges<MbtModel, MbtAuthSut, MbtState, MbtAct, u16>(
+        "mbt_auth_rbac",
+        model,
+        found.space,
+        mut sut,
+        verify.SweepMode.FirstFailure,
+    )
+    match proof {
+        verify.Proof.Proved { states, edges, .. } => {
+            let _ = dbg("mbt_auth_rbac conform_edges: Proved states=${states} edges=${edges}")
+            assert edges > 0u64
+        },
+        verify.Proof.Violated { id, detail, .. } => {
+            let _ = dbg("mbt_auth_rbac conform_edges violated: ${id.text()} ${detail}")
+            assert false
+        },
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Companion test: same setup/actions on REAL sql_sqlite.MemoryDb + real trigger
+// ---------------------------------------------------------------------------
+
+test "mbt auth/rbac real MemoryDb: token scoping, RBAC, last-owner, expiry, and read-only verify trigger" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql_sqlite.MemoryDb } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        provide { MbtRealCtl } {
+                            // Scenario 1: viewer token scope + viewer RBAC + revocation.
+                            let setup: MbtSetup = mbt_real_reset()?
+                            let r_mint: MbtActionResult = mbt_do_action(setup.clone(), "", "", MbtAct.MintW1ViewerToken)?
+                            assert r_mint.obs is MbtObs.Mint201
+                            let token_raw: str = ""
+                            let token_id: str = ""
+                            match r_mint.token {
+                                Option.Some(p) => {
+                                    token_raw = p.0.clone()
+                                    token_id = p.1.clone()
+                                },
+                                Option.None => assert false,
+                            }
+                            assert token_raw.starts_with("rdt1_")
+
+                            let r_read: MbtActionResult = mbt_do_action(setup.clone(), token_raw.clone(), token_id.clone(), MbtAct.ReadW1WithToken)?
+                            assert r_read.obs is MbtObs.Read200
+                            let r_write: MbtActionResult = mbt_do_action(setup.clone(), token_raw.clone(), token_id.clone(), MbtAct.WriteW1WithToken)?
+                            assert r_write.obs is MbtObs.Write403
+                            let r_list: MbtActionResult = mbt_do_action(setup.clone(), token_raw.clone(), token_id.clone(), MbtAct.ListWorkspacesWithW1Token)?
+                            assert r_list.obs is MbtObs.List200Scoped
+                            let r_create: MbtActionResult = mbt_do_action(setup.clone(), token_raw.clone(), token_id.clone(), MbtAct.CreateWorkspaceWithW1Token)?
+                            assert r_create.obs is MbtObs.Create403
+
+                            // verify_api_token must not update api_token; trigger aborts rogue UPDATEs.
+                            let before: i64 = sql.scalar_i64("SELECT COUNT(*) FROM api_token WHERE id = ? AND revoked_at IS NULL", [sql.text(token_id.clone())])?
+                            assert before == 1i64
+                            let principal: Option<V2ApiTokenPrincipal> = v2_verify_api_token(token_raw.clone())?
+                            assert principal is Option.Some
+                            let after: i64 = sql.scalar_i64("SELECT COUNT(*) FROM api_token WHERE id = ? AND revoked_at IS NULL", [sql.text(token_id.clone())])?
+                            assert after == 1i64
+                            let rogue_aborted: bool = try {
+                                let _ = sql.exec("UPDATE api_token SET name = 'rogue' WHERE id = ?", [sql.text(token_id.clone())])?
+                                false
+                            } catch {
+                                _ => true
+                            }
+                            assert rogue_aborted
+
+                            let r_revoke: MbtActionResult = mbt_do_action(setup.clone(), token_raw.clone(), token_id.clone(), MbtAct.RevokeW1Token)?
+                            assert r_revoke.obs is MbtObs.Revoke200
+                            assert v2_verify_api_token(token_raw.clone())? is Option.None
+                            let r_read2: MbtActionResult = mbt_do_action(setup.clone(), token_raw.clone(), token_id.clone(), MbtAct.ReadW1WithToken)?
+                            assert r_read2.obs is MbtObs.Read401
+                            let r_list2: MbtActionResult = mbt_do_action(setup.clone(), token_raw.clone(), token_id.clone(), MbtAct.ListWorkspacesWithW1Token)?
+                            assert r_list2.obs is MbtObs.List401
+                            let r_create2: MbtActionResult = mbt_do_action(setup.clone(), token_raw.clone(), token_id.clone(), MbtAct.CreateWorkspaceWithW1Token)?
+                            assert r_create2.obs is MbtObs.Create401
+
+                            // Scenario 2: admin token write, revoked session 401.
+                            let setup2: MbtSetup = mbt_real_reset()?
+                            let r_mint2: MbtActionResult = mbt_do_action(setup2.clone(), "", "", MbtAct.MintW1AdminToken)?
+                            assert r_mint2.obs is MbtObs.Mint201
+                            let raw2: str = ""
+                            let id2: str = ""
+                            match r_mint2.token {
+                                Option.Some(p) => {
+                                    raw2 = p.0.clone()
+                                    id2 = p.1.clone()
+                                },
+                                Option.None => assert false,
+                            }
+                            let r_write2: MbtActionResult = mbt_do_action(setup2.clone(), raw2.clone(), id2.clone(), MbtAct.WriteW1WithToken)?
+                            assert r_write2.obs is MbtObs.Write200
+                            let r_read3: MbtActionResult = mbt_do_action(setup2.clone(), raw2.clone(), id2.clone(), MbtAct.ReadW1WithToken)?
+                            assert r_read3.obs is MbtObs.Read200
+                            let _ = mbt_do_action(setup2.clone(), raw2.clone(), id2.clone(), MbtAct.RevokeU1Session)?
+                            let r_mint3: MbtActionResult = mbt_do_action(setup2.clone(), raw2.clone(), id2.clone(), MbtAct.MintW1ViewerToken)?
+                            assert r_mint3.obs is MbtObs.Mint401
+
+                            // Scenario 3: last-owner refusal and owner removal rules.
+                            let setup3: MbtSetup = mbt_real_reset()?
+                            let refused_remove_u1: bool = try {
+                                let _ = mbt_do_action(setup3.clone(), "", "", MbtAct.RemoveU1FromW1)?
+                                false
+                            } catch {
+                                _ => true
+                            }
+                            assert refused_remove_u1
+                            let refused_remove_u2_none: bool = try {
+                                let _ = mbt_do_action(setup3.clone(), "", "", MbtAct.RemoveU2FromW1)?
+                                false
+                            } catch {
+                                _ => true
+                            }
+                            assert refused_remove_u2_none
+                            let _ = mbt_do_action(setup3.clone(), "", "", MbtAct.AddOrPromoteU2InW1 { role: MbtRole.Owner })?
+                            // U1 present => removing U1 is legal, W1 still has owner U2.
+                            let _ = mbt_do_action(setup3.clone(), "", "", MbtAct.RemoveU1FromW1)?
+                            let refused_demote_sole: bool = try {
+                                let _ = mbt_do_action(setup3.clone(), "", "", MbtAct.AddOrPromoteU2InW1 { role: MbtRole.Admin })?
+                                false
+                            } catch {
+                                _ => true
+                            }
+                            assert refused_demote_sole
+                            let refused_remove_sole: bool = try {
+                                let _ = mbt_do_action(setup3.clone(), "", "", MbtAct.RemoveU2FromW1)?
+                                false
+                            } catch {
+                                _ => true
+                            }
+                            assert refused_remove_sole
+
+                            // Scenario 4: expiry; viewer read/write and session mint must be 401.
+                            let setup4: MbtSetup = mbt_real_reset()?
+                            let r_mint4: MbtActionResult = mbt_do_action(setup4.clone(), "", "", MbtAct.MintW1ViewerToken)?
+                            let raw4: str = ""
+                            let id4: str = ""
+                            match r_mint4.token {
+                                Option.Some(p) => {
+                                    raw4 = p.0.clone()
+                                    id4 = p.1.clone()
+                                },
+                                Option.None => assert false,
+                            }
+                            let _ = mbt_do_action(setup4.clone(), raw4.clone(), id4.clone(), MbtAct.ExpireTokens)?
+                            let r_read4: MbtActionResult = mbt_do_action(setup4.clone(), raw4.clone(), id4.clone(), MbtAct.ReadW1WithToken)?
+                            assert r_read4.obs is MbtObs.Read401
+                            let r_write4: MbtActionResult = mbt_do_action(setup4.clone(), raw4.clone(), id4.clone(), MbtAct.WriteW1WithToken)?
+                            assert r_write4.obs is MbtObs.Write401
+                            let r_mint5: MbtActionResult = mbt_do_action(setup4.clone(), raw4.clone(), id4.clone(), MbtAct.MintW1AdminToken)?
+                            assert r_mint5.obs is MbtObs.Mint401
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// Real-MemoryDb random-walk model-based test (same model, real SQLite)
+// ---------------------------------------------------------------------------
+
+@derive(sql.Row)
+priv struct MbtObsSessionRow {
+    revoked_at: Option<str>,
+    expires_at: str,
+}
+
+@derive(sql.Row)
+priv struct MbtObsTokenRow {
+    role: str,
+    expires_at: Option<str>,
+    revoked_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct MbtObsMemberRow {
+    role: str,
+}
+
+priv fn mbt_real_observe(
+    setup: MbtSetup,
+    token_id: str,
+    last_obs: MbtObs,
+) -> MbtState needs { sql.Db, std.sys.Clock } fails { verify.Refused } {
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
+    let u1_present: bool = match try {
+        sql.query_opt<MbtObsMemberRow>(
+            "SELECT role FROM workspace_member WHERE workspace_id = ? AND user_id = ? LIMIT 1",
+            [sql.text(setup.ws1_id.clone()), sql.text(setup.u1_id.clone())],
+        )?
+    } catch {
+        _ => fail verify.Refused {}
+    } {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+    let u2_role: MbtRole = match try {
+        sql.query_opt<MbtObsMemberRow>(
+            "SELECT role FROM workspace_member WHERE workspace_id = ? AND user_id = ? LIMIT 1",
+            [sql.text(setup.ws1_id.clone()), sql.text(setup.u2_id.clone())],
+        )?
+    } catch {
+        _ => fail verify.Refused {}
+    } {
+        Option.Some(row) => mbt_role_from_str(row.role),
+        Option.None => MbtRole.None,
+    }
+    let sess_hash: str = sha256_hex(setup.session_token.clone())
+    let sess_state: MbtSession = match try {
+        sql.query_opt<MbtObsSessionRow>(
+            "SELECT revoked_at, expires_at FROM session WHERE token_hash = ? LIMIT 1",
+            [sql.text(sess_hash)],
+        )?
+    } catch {
+        _ => fail verify.Refused {}
+    } {
+        Option.Some(row) => {
+            if row.revoked_at is Option.Some { MbtSession.Revoked }
+            else if mbt_is_expired_at(row.expires_at, now_ms) { MbtSession.Expired }
+            else { MbtSession.Active }
+        },
+        Option.None => MbtSession.Revoked,
+    }
+    let tok_state: MbtToken = if token_id.len() == 0u64 {
+        MbtToken.None
+    } else {
+        match try {
+            sql.query_opt<MbtObsTokenRow>(
+                "SELECT role, expires_at, revoked_at FROM api_token WHERE id = ? LIMIT 1",
+                [sql.text(token_id.clone())],
+            )?
+        } catch {
+            _ => fail verify.Refused {}
+        } {
+            Option.Some(row) => {
+                if row.revoked_at is Option.Some { MbtToken.Revoked }
+                else {
+                    let exp: bool = match row.expires_at {
+                        Option.Some(ts) => mbt_is_expired_at(ts, now_ms),
+                        Option.None => false,
+                    }
+                    if exp { MbtToken.Expired }
+                    else if row.role == "viewer" { MbtToken.ActiveViewer }
+                    else { MbtToken.ActiveAdmin }
+                }
+            },
+            Option.None => MbtToken.None,
+        }
+    }
+    MbtState { u1_present: u1_present, u2_role: u2_role, session: sess_state, token: tok_state, obs: last_obs }
+}
+
+priv fn mbt_draw_action(mut t: std.Tape) -> MbtAct {
+    let k: u64 = t.pick(15u64)
+    if k == 0u64 {
+        let r: u64 = t.pick(4u64)
+        let role: MbtRole = if r == 0u64 { MbtRole.Viewer } else if r == 1u64 { MbtRole.Member } else if r == 2u64 { MbtRole.Admin } else { MbtRole.Owner }
+        MbtAct.AddOrPromoteU2InW1 { role: role }
+    } else if k == 1u64 { MbtAct.RemoveU1FromW1 }
+    else if k == 2u64 { MbtAct.RemoveU2FromW1 }
+    else if k == 3u64 { MbtAct.RevokeU1Session }
+    else if k == 4u64 { MbtAct.ExpireTokens }
+    else if k == 5u64 { MbtAct.MintW1ViewerToken }
+    else if k == 6u64 { MbtAct.MintW1AdminToken }
+    else if k == 7u64 { MbtAct.RevokeW1Token }
+    else if k == 8u64 { MbtAct.ReadW1WithToken }
+    else if k == 9u64 { MbtAct.WriteW1WithToken }
+    else if k == 10u64 { MbtAct.ListWorkspacesWithW1Token }
+    else if k == 11u64 { MbtAct.CreateWorkspaceWithW1Token }
+    else if k == 12u64 { MbtAct.ReadW1WithToken }
+    else if k == 13u64 { MbtAct.WriteW1WithToken }
+    else { MbtAct.ListWorkspacesWithW1Token }
+}
+
+test "mbt auth/rbac real MemoryDb: seeded random-walk conformance against the model" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql_sqlite.MemoryDb } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        provide { MbtRealCtl } {
+                            let model: MbtModel = MbtModel { mutant: false }
+                            let steps: u64 = 0u64
+                            for trial in 0u64..48u64 {
+                                let setup: MbtSetup = mbt_real_reset()?
+                                let raw: str = ""
+                                let id: str = ""
+                                let cur0: MbtState = mbt_real_observe(setup.clone(), id.clone(), MbtObs.None)?
+                                assert cur0 == MbtState { u1_present: true, u2_role: MbtRole.None, session: MbtSession.Active, token: MbtToken.None, obs: MbtObs.None }
+                                let mut cur: MbtState = cur0
+                                let mut token_raw: str = raw
+                                let mut token_id: str = id
+                                let tape: std.Tape = std.tape.fresh(7000u64 + trial)
+                                let mut t: std.Tape = tape
+                                for _step in 0u64..18u64 {
+                                    let a: MbtAct = mbt_draw_action(mut t)
+                                    match verify.Model.step(model, cur, a) {
+                                        Option.Some(next) => {
+                                            let res: MbtActionResult = mbt_do_action(setup.clone(), token_raw.clone(), token_id.clone(), a)?
+                                            match res.token {
+                                                Option.Some(p) => {
+                                                    token_raw = p.0.clone()
+                                                    token_id = p.1.clone()
+                                                },
+                                                Option.None => (),
+                                            }
+                                            let seen: MbtState = mbt_real_observe(setup.clone(), token_id.clone(), res.obs)?
+                                            if !(seen == next) {
+                                                let _ = dbg("mbt real walk mismatch: action=${verify.Named.action_name(model, a)} seen=${seen.obs} want=${next.obs} u1=${seen.u1_present} u2=${seen.u2_role} sess=${seen.session} tok=${seen.token}")
+                                            }
+                                            assert seen == next
+                                            cur = next
+                                        },
+                                        Option.None => {
+                                            let refused: bool = try {
+                                                let _ = mbt_do_action(setup.clone(), token_raw.clone(), token_id.clone(), a)?
+                                                false
+                                            } catch {
+                                                _ => true
+                                            }
+                                            assert refused
+                                        },
+                                    }
+                                    steps = steps + 1u64
+                                }
+                            }
+                            let _ = dbg("mbt_auth_rbac real MemoryDb random walk: 48 trials x 18 steps = ${steps} actions conformed")
+                            assert steps == 48u64 * 18u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// Temporal liveness: under weak fairness of token revocation, an active token is
+// eventually revoked or expired ([]<> token is not active).
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum MbtPred {
+    TokenNotActive
+}
+
+@derive(Copy, Eq, Show)
+pub enum MbtLaw {
+    RevokeToken
+}
+
+impl verify.Temporal<MbtState, MbtAct, MbtPred, MbtLaw> for MbtModel {
+    fn holds(_m: Self, p: MbtPred, s: MbtState) -> bool {
+        match p {
+            MbtPred.TokenNotActive => !mbt_token_active(s.token),
+        }
+    }
+    fn law(_m: Self, a: MbtAct) -> Option<MbtLaw> {
+        match a {
+            MbtAct.RevokeW1Token => Option.Some(MbtLaw.RevokeToken),
+            _ => Option<MbtLaw>.None,
+        }
+    }
+    fn law_bit(_m: Self, _law: MbtLaw) -> u8 { 0u8 }
+    fn properties(_m: Self, mut props: Vec<verify.Property<MbtPred>>, mut fair: Vec<verify.Fairness<MbtLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: MbtPred.TokenNotActive })
+        fair.push(verify.Fairness.Weak { law: MbtLaw.RevokeToken })
+    }
+}
+
+test "mbt auth/rbac liveness: weak fairness of revoke keeps []<>(token not active)" {
+    let model: MbtModel = MbtModel { mutant: false }
+    let found: verify.Found<MbtState, MbtAct> = verify.explore<MbtModel, MbtState, MbtAct>(
+        "mbt_auth_rbac",
+        model,
+        verify.ExploreCfg.all(),
+    )
+    let live: verify.Proof<MbtAct> = verify.verify_temporal<MbtModel, MbtState, MbtAct, MbtPred, MbtLaw>(
+        "mbt_auth_rbac",
+        model,
+        found.space,
+    )
+    match live {
+        verify.Proof.Proved { states, sccs, fair, .. } => {
+            let _ = dbg("mbt_auth_rbac liveness: Proved states=${states} sccs=${sccs} fair=${fair}")
+            assert states > 0u64
+        },
+        verify.Proof.Violated { id, detail, .. } => {
+            let _ = dbg("mbt_auth_rbac liveness violated: ${id.text()} ${detail}")
+            assert false
+        },
+        _ => assert false,
+    }
+}
