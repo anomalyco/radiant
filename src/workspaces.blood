@@ -1,0 +1,576 @@
+/// Workspaces, membership roles, and email invitations.
+namespace radiant.blood
+
+priv fn workspace_new_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } fails { AppError } {
+    try {
+        new_id(prefix)?
+    } catch {
+        _e => fail .Internal { message: "Failed to generate id" }
+    }
+}
+
+priv fn workspace_parse_role(raw: str) -> WorkspaceRole fails { AppError } {
+    match WorkspaceRole.parse(raw) {
+        Option.Some(role) => role,
+        Option.None => fail .Internal { message: "Invalid workspace role in database" },
+    }
+}
+
+priv fn workspace_role_rank(role: WorkspaceRole) -> u64 {
+    match role {
+        WorkspaceRole.Owner => 4u64,
+        WorkspaceRole.Admin => 3u64,
+        WorkspaceRole.Member => 2u64,
+        WorkspaceRole.Viewer => 1u64,
+    }
+}
+
+/// Whether `actual` satisfies at least `required` (owner > admin > member/editor > viewer).
+pub fn has_role(actual: WorkspaceRole, required: WorkspaceRole) -> bool {
+    workspace_role_rank(actual) >= workspace_role_rank(required)
+}
+
+/// Lowercase ASCII slug from a display name (1..48 bytes, collapsed dashes).
+pub fn slugify(name: str) -> str {
+    let lowered: str = std.text.lower(std.text.trim(name))
+    let bytes: [u8] = lowered
+    let out: str = ""
+    let prev_dash: bool = false
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        let is_alnum: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            if out.len() < 48u64 {
+                out.push_byte(b)
+                prev_dash = false
+            }
+        } else if !prev_dash && out.len() > 0u64 && out.len() < 48u64 {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    while out.len() > 0u64 && out.ends_with("-") {
+        out = out[0u64..out.len() - 1u64].clone()
+    }
+    out
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Workspace {
+    pub id: str,
+    pub slug: str,
+    pub name: str,
+    pub currency: str,
+    pub created_by: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceListing {
+    pub id: str,
+    pub slug: str,
+    pub name: str,
+    pub currency: str,
+    pub role: WorkspaceRole,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct WorkspaceListingRow {
+    id: str,
+    slug: str,
+    name: str,
+    currency: str,
+    role: str,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct WorkspaceIdRow {
+    id: str,
+}
+
+@derive(Eq, Show)
+pub struct Member {
+    pub user_id: str,
+    pub email: str,
+    pub name: Option<str>,
+    pub role: WorkspaceRole,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct MemberRow {
+    user_id: str,
+    email: str,
+    name: Option<str>,
+    role: str,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct MemberRoleRow {
+    role: str,
+}
+
+@derive(Eq, Show)
+pub struct Invite {
+    pub id: str,
+    pub workspace_id: str,
+    pub email: str,
+    pub role: WorkspaceRole,
+    pub invited_by: str,
+    pub expires_at: str,
+    pub accepted_at: Option<str>,
+    pub accepted_by: Option<str>,
+    pub revoked_at: Option<str>,
+    pub created_at: str,
+}
+
+@derive(Eq, Show)
+pub struct CreatedInvite {
+    pub id: str,
+    pub workspace_id: str,
+    pub email: str,
+    pub role: WorkspaceRole,
+    pub invited_by: str,
+    pub token: str,
+    pub expires_at: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct InviteRow {
+    id: str,
+    workspace_id: str,
+    email: str,
+    role: str,
+    invited_by: str,
+    expires_at: str,
+    accepted_at: Option<str>,
+    accepted_by: Option<str>,
+    revoked_at: Option<str>,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct InviteAcceptRow {
+    workspace_id: str,
+    id: str,
+    role: str,
+    expires_at: str,
+    accepted_at: Option<str>,
+    revoked_at: Option<str>,
+}
+
+priv fn workspace_valid_currency(raw: str) -> bool {
+    let b: [u8] = raw
+    if b.len() != 3u64 { return false }
+    for i in 0u64..3u64 {
+        let c: u8 = b[i]
+        if c < 'A' || c > 'Z' { return false }
+    }
+    true
+}
+
+pub fn create_workspace(
+    user_id: str,
+    name: str,
+    slug: str,
+    currency: str,
+) -> Workspace needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let clean_name: str = std.text.trim(name)
+    if clean_name.len() < 1u64 || clean_name.len() > 120u64 {
+        fail .Validation { message: "Workspace name must be 1..120 characters" }
+    }
+    let raw_currency: str = std.text.trim(currency)
+    let clean_currency: str = if raw_currency.len() == 0u64 { "USD".clone() } else { std.text.upper(raw_currency) }
+    if !workspace_valid_currency(clean_currency) {
+        fail .Validation { message: "Currency must be a 3-letter ISO code" }
+    }
+    let id: str = workspace_new_id("ws")?
+    let tail_start: u64 = if id.len() > 8u64 { id.len() - 8u64 } else { 0u64 }
+    let suffix: str = std.text.lower(id[tail_start..id.len()].clone())
+    let supplied_slug: str = std.text.trim(slug)
+    let raw_base: str = if supplied_slug.len() > 0u64 { slugify(supplied_slug) } else { slugify(clean_name) }
+    let base_slug: str = if raw_base.len() >= 2u64 {
+        raw_base
+    } else {
+        let s: str = "ws-"
+        s.push(suffix.clone())
+        s
+    }
+    let existing: Option<WorkspaceIdRow> = try {
+        sql.query_opt<WorkspaceIdRow>(
+            "SELECT id FROM workspace WHERE slug = ? LIMIT 1",
+            [sql.text(base_slug)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let final_slug: str = match existing {
+        Option.None => base_slug,
+        Option.Some(_) => {
+            if supplied_slug.len() > 0u64 {
+                fail .Conflict { message: "Workspace slug is already taken" }
+            }
+            let next: str = base_slug.clone()
+            next.push("-")
+            next.push(suffix)
+            next
+        },
+    }
+    let now: str = auth_now_rfc3339()
+    let _ = try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(
+                "INSERT INTO workspace (id, slug, name, currency, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(id), sql.text(final_slug), sql.text(clean_name), sql.text(clean_currency),
+                    sql.text(user_id), sql.text(now), sql.text(now),
+                ],
+            )?
+            let _ = tx.exec(
+                "INSERT INTO workspace_member (workspace_id, user_id, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                [
+                    sql.text(id), sql.text(user_id), sql.text(WorkspaceRole.Owner.as_str()),
+                    sql.text(now), sql.text(now),
+                ],
+            )?
+        })?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    get_workspace(id)?
+}
+
+pub fn get_workspace(ws_id: str) -> Workspace needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let found: Option<Workspace> = try {
+        sql.query_opt<Workspace>(
+            "SELECT id, slug, name, currency, created_by, created_at, updated_at FROM workspace WHERE id = ? AND deleted_at IS NULL LIMIT 1",
+            [sql.text(ws_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match found {
+        Option.Some(ws) => ws,
+        Option.None => fail .NotFound { resource: "workspace" },
+    }
+}
+
+pub fn list_workspaces(user_id: str) -> Vec<WorkspaceListing> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let rows: Vec<WorkspaceListingRow> = try {
+        sql.query_as<WorkspaceListingRow>(
+            "SELECT w.id, w.slug, w.name, w.currency, m.role, w.created_at FROM workspace w INNER JOIN workspace_member m ON m.workspace_id = w.id AND m.user_id = ? WHERE w.deleted_at IS NULL ORDER BY w.created_at ASC, w.id ASC",
+            [sql.text(user_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let out: Vec<WorkspaceListing> = []
+    for row in rows {
+        let role: WorkspaceRole = workspace_parse_role(row.role)?
+        out.push(WorkspaceListing {
+            id: row.id.clone(),
+            slug: row.slug.clone(),
+            name: row.name.clone(),
+            currency: row.currency.clone(),
+            role: role,
+            created_at: row.created_at.clone(),
+        })
+    }
+    out
+}
+
+priv fn workspace_listing_for(ws_id: str, user_id: str) -> Option<WorkspaceListing> needs { sql.Db } fails { AppError } {
+    let row: Option<WorkspaceListingRow> = try {
+        sql.query_opt<WorkspaceListingRow>(
+            "SELECT w.id, w.slug, w.name, w.currency, m.role, w.created_at FROM workspace w INNER JOIN workspace_member m ON m.workspace_id = w.id AND m.user_id = ? WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
+            [sql.text(user_id), sql.text(ws_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match row {
+        Option.None => Option<WorkspaceListing>.None,
+        Option.Some(r) => {
+            let role: WorkspaceRole = workspace_parse_role(r.role)?
+            Option<WorkspaceListing>.Some(WorkspaceListing {
+                id: r.id,
+                slug: r.slug,
+                name: r.name,
+                currency: r.currency,
+                role: role,
+                created_at: r.created_at,
+            })
+        },
+    }
+}
+
+pub fn require_role(
+    ws_id: str,
+    user_id: str,
+    min_role: WorkspaceRole,
+) -> WorkspaceRole needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let _ = get_workspace(ws_id)?
+    let row: Option<MemberRoleRow> = try {
+        sql.query_opt<MemberRoleRow>(
+            "SELECT role FROM workspace_member WHERE workspace_id = ? AND user_id = ? LIMIT 1",
+            [sql.text(ws_id), sql.text(user_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match row {
+        Option.None => fail .NotFound { resource: "workspace_member" },
+        Option.Some(r) => {
+            let role: WorkspaceRole = workspace_parse_role(r.role)?
+            if !has_role(role, min_role) {
+                fail .Forbidden
+            }
+            role
+        },
+    }
+}
+
+pub fn list_members(ws_id: str) -> Vec<Member> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let rows: Vec<MemberRow> = try {
+        sql.query_as<MemberRow>(
+            "SELECT m.user_id, u.email, u.name, m.role, m.created_at FROM workspace_member m INNER JOIN user u ON u.id = m.user_id WHERE m.workspace_id = ? ORDER BY m.created_at ASC, m.user_id ASC",
+            [sql.text(ws_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let out: Vec<Member> = []
+    for row in rows {
+        let role: WorkspaceRole = workspace_parse_role(row.role)?
+        out.push(Member {
+            user_id: row.user_id.clone(),
+            email: row.email.clone(),
+            name: row.name.clone(),
+            role: role,
+            created_at: row.created_at.clone(),
+        })
+    }
+    out
+}
+
+priv fn workspace_owner_count(ws_id: str) -> i64 needs { sql.Db } fails { AppError } {
+    try {
+        sql.scalar_i64(
+            "SELECT COUNT(*) FROM workspace_member WHERE workspace_id = ? AND role = ?",
+            [sql.text(ws_id), sql.text(WorkspaceRole.Owner.as_str())],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+pub fn update_member_role(
+    ws_id: str,
+    target_user_id: str,
+    role: WorkspaceRole,
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let current: Option<MemberRoleRow> = try {
+        sql.query_opt<MemberRoleRow>(
+            "SELECT role FROM workspace_member WHERE workspace_id = ? AND user_id = ? LIMIT 1",
+            [sql.text(ws_id), sql.text(target_user_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let Some(row) = current else {
+        fail .NotFound { resource: "workspace_member" }
+    }
+    let current_role: WorkspaceRole = workspace_parse_role(row.role)?
+    if current_role is .Owner && role != .Owner {
+        if workspace_owner_count(ws_id)? <= 1i64 {
+            fail .Conflict { message: "Cannot demote the last owner of a workspace" }
+        }
+    }
+    let now: str = auth_now_rfc3339()
+    let role_str: str = role.as_str()
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE workspace_member SET role = ?, updated_at = ? WHERE workspace_id = ? AND user_id = ?",
+            [sql.text(role_str), sql.text(now), sql.text(ws_id), sql.text(target_user_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    if changed == 0i64 {
+        fail .NotFound { resource: "workspace_member" }
+    }
+}
+
+pub fn remove_member(ws_id: str, target_user_id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let current: Option<MemberRoleRow> = try {
+        sql.query_opt<MemberRoleRow>(
+            "SELECT role FROM workspace_member WHERE workspace_id = ? AND user_id = ? LIMIT 1",
+            [sql.text(ws_id), sql.text(target_user_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let Some(row) = current else {
+        fail .NotFound { resource: "workspace_member" }
+    }
+    let current_role: WorkspaceRole = workspace_parse_role(row.role)?
+    if current_role is .Owner {
+        if workspace_owner_count(ws_id)? <= 1i64 {
+            fail .Conflict { message: "Cannot remove the last owner of a workspace" }
+        }
+    }
+    let changed: i64 = try {
+        sql.exec(
+            "DELETE FROM workspace_member WHERE workspace_id = ? AND user_id = ?",
+            [sql.text(ws_id), sql.text(target_user_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    if changed == 0i64 {
+        fail .NotFound { resource: "workspace_member" }
+    }
+}
+
+pub fn create_invite(
+    ws_id: str,
+    inviter_id: str,
+    email: str,
+    role: WorkspaceRole,
+    ttl_ms: u64,
+) -> CreatedInvite needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let _ = get_workspace(ws_id)?
+    let clean_email: str = std.text.lower(std.text.trim(email))
+    if clean_email.len() == 0u64 || clean_email.len() > 320u64 || !clean_email.contains("@") {
+        fail .Validation { message: "Valid email address is required" }
+    }
+    let id: str = workspace_new_id("inv")?
+    let raw_token: str = random_token("rdi1_", 24u64)
+    let token_hash: str = sha256_hex(raw_token)
+    let now: str = auth_now_rfc3339()
+    let expires_at: str = auth_expiry_rfc3339(ttl_ms)
+    let role_str: str = role.as_str()
+    let _ = try {
+        sql.exec(
+            "INSERT INTO workspace_invite (workspace_id, id, email, role, token_hash, invited_by, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(ws_id), sql.text(id), sql.text(clean_email), sql.text(role_str),
+                sql.text(token_hash), sql.text(inviter_id), sql.text(expires_at), sql.text(now),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    CreatedInvite {
+        id: id,
+        workspace_id: ws_id.clone(),
+        email: clean_email,
+        role: role,
+        invited_by: inviter_id.clone(),
+        token: raw_token,
+        expires_at: expires_at,
+        created_at: now,
+    }
+}
+
+pub fn list_invites(ws_id: str) -> Vec<Invite> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let rows: Vec<InviteRow> = try {
+        sql.query_as<InviteRow>(
+            "SELECT id, workspace_id, email, role, invited_by, expires_at, accepted_at, accepted_by, revoked_at, created_at FROM workspace_invite WHERE workspace_id = ? ORDER BY created_at DESC, id DESC",
+            [sql.text(ws_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let out: Vec<Invite> = []
+    for row in rows {
+        let role: WorkspaceRole = workspace_parse_role(row.role)?
+        out.push(Invite {
+            id: row.id.clone(),
+            workspace_id: row.workspace_id.clone(),
+            email: row.email.clone(),
+            role: role,
+            invited_by: row.invited_by.clone(),
+            expires_at: row.expires_at.clone(),
+            accepted_at: row.accepted_at.clone(),
+            accepted_by: row.accepted_by.clone(),
+            revoked_at: row.revoked_at.clone(),
+            created_at: row.created_at.clone(),
+        })
+    }
+    out
+}
+
+pub fn revoke_invite(ws_id: str, invite_id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let now: str = auth_now_rfc3339()
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE workspace_invite SET revoked_at = ? WHERE workspace_id = ? AND id = ? AND accepted_at IS NULL AND revoked_at IS NULL",
+            [sql.text(now), sql.text(ws_id), sql.text(invite_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    if changed == 0i64 {
+        fail .NotFound { resource: "workspace_invite" }
+    }
+}
+
+pub fn accept_invite(raw_token: str, user_id: str) -> WorkspaceListing needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let token_hash: str = sha256_hex(std.text.trim(raw_token))
+    let invite: Option<InviteAcceptRow> = try {
+        sql.query_opt<InviteAcceptRow>(
+            "SELECT workspace_id, id, role, expires_at, accepted_at, revoked_at FROM workspace_invite WHERE token_hash = ? LIMIT 1",
+            [sql.text(token_hash)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let Some(inv) = invite else {
+        fail .NotFound { resource: "workspace_invite" }
+    }
+    if inv.revoked_at is .Some {
+        fail .Forbidden
+    }
+    if inv.accepted_at is .Some {
+        fail .Conflict { message: "Invite has already been accepted" }
+    }
+    if auth_is_expired(inv.expires_at) {
+        fail .Forbidden
+    }
+    let role: WorkspaceRole = workspace_parse_role(inv.role)?
+    let role_str: str = role.as_str()
+    let now: str = auth_now_rfc3339()
+    let _ = try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(
+                "UPDATE workspace_invite SET accepted_at = ?, accepted_by = ? WHERE workspace_id = ? AND id = ? AND accepted_at IS NULL",
+                [sql.text(now), sql.text(user_id), sql.text(inv.workspace_id), sql.text(inv.id)],
+            )?
+            let existing: i64 = tx.scalar_i64(
+                "SELECT COUNT(*) FROM workspace_member WHERE workspace_id = ? AND user_id = ?",
+                [sql.text(inv.workspace_id), sql.text(user_id)],
+            )?
+            if existing == 0i64 {
+                let _ = tx.exec(
+                    "INSERT INTO workspace_member (workspace_id, user_id, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    [
+                        sql.text(inv.workspace_id), sql.text(user_id), sql.text(role_str),
+                        sql.text(now), sql.text(now),
+                    ],
+                )?
+            }
+        })?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match workspace_listing_for(inv.workspace_id, user_id)? {
+        Option.Some(listing) => listing,
+        Option.None => fail .NotFound { resource: "workspace" },
+    }
+}

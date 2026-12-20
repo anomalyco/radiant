@@ -1,0 +1,1227 @@
+/// Users, sessions, API tokens, OAuth 2.1 authorization server, and RFC 8628 device flow.
+namespace radiant.blood
+
+// ── Shared helpers ──────────────────────────────────────────────────────────
+
+pub fn map_sql_error(err: sql.SqlError) -> AppError {
+    match err {
+        .Connection => .Database { message: "database connection failed" },
+        .Busy => .Database { message: "database busy" },
+        .Timeout => .Database { message: "database timeout" },
+        .UniqueViolation => .Conflict { message: "unique constraint violation" },
+        .ForeignKeyViolation => .Conflict { message: "foreign key violation" },
+        .Constraint => .Conflict { message: "constraint violation" },
+        .Syntax { .. } => .Internal { message: "database syntax error" },
+        .NotFound => .NotFound { resource: "record" },
+        .Decode => .Internal { message: "database decode error" },
+        .Transaction => .Database { message: "database transaction error" },
+        .MigrationMismatch { .. } => .Database { message: "database migration mismatch" },
+        .Usage => .Internal { message: "database usage error" },
+        .Internal => .Internal { message: "database internal error" },
+    }
+}
+
+pub fn auth_add_ms(t: std.time.Timestamp, ms: u64) -> std.time.Timestamp {
+    let capped_ms: i64 = if ms > 9000000000000u64 { 9000000000000i64 } else { ms.to_i64() }
+    let delta: i64 = capped_ms * 1000000i64
+    let base: i64 = t.ns
+    let ns: i64 = if base > std.i64.MAX - delta { std.i64.MAX } else { base + delta }
+    std.time.Timestamp { ns: ns }
+}
+
+pub fn auth_now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn auth_expiry_rfc3339(ttl_ms: u64) -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(auth_add_ms(std.sys.Clock.wall(), ttl_ms))
+}
+
+pub fn auth_is_expired(ts: str) -> bool needs { std.sys.Clock } {
+    let parsed: std.time.Timestamp = try {
+        std.time.parse_rfc3339(ts)?
+    } catch {
+        _e => return true
+    }
+    parsed.ns <= std.sys.Clock.wall().ns
+}
+
+priv fn auth_valid_timestamp(ts: str) -> bool {
+    let ok: bool = try {
+        let _ = std.time.parse_rfc3339(ts)?
+        true
+    } catch {
+        _e => false
+    }
+    ok
+}
+
+priv fn auth_new_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } fails { AppError } {
+    try {
+        new_id(prefix)?
+    } catch {
+        _e => fail .Internal { message: "Failed to generate id" }
+    }
+}
+
+priv fn auth_parse_role(raw: str) -> WorkspaceRole fails { AppError } {
+    match WorkspaceRole.parse(raw) {
+        Option.Some(role) => role,
+        Option.None => fail .Internal { message: "Invalid workspace role in database" },
+    }
+}
+
+priv fn auth_opt_expired(ts: Option<str>) -> bool needs { std.sys.Clock } {
+    match ts {
+        Option.None => false,
+        Option.Some(value) => auth_is_expired(value),
+    }
+}
+
+// ── Users ───────────────────────────────────────────────────────────────────
+
+@derive(sql.Row, Eq, Show)
+pub struct User {
+    pub id: str,
+    pub issuer: str,
+    @sql.Row(column: "external_sub")
+    pub sub: str,
+    pub email: str,
+    pub name: Option<str>,
+    pub disabled_at: Option<str>,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+pub fn upsert_oidc_user(
+    issuer: str,
+    sub: str,
+    email: str,
+    name: Option<str>,
+) -> User needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let existing: Option<User> = try {
+        sql.query_opt<User>(
+            "SELECT id, issuer, external_sub, email, name, disabled_at, created_at, updated_at FROM user WHERE issuer = ? AND external_sub = ? LIMIT 1",
+            [sql.text(issuer), sql.text(sub)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let now: str = auth_now_rfc3339()
+    match existing {
+        Option.Some(user) => {
+            if user.disabled_at is .Some {
+                fail .Forbidden
+            }
+            let _ = try {
+                sql.exec(
+                    "UPDATE user SET email = ?, name = ?, updated_at = ? WHERE id = ?",
+                    [sql.text(email), sql.opt_text(name), sql.text(now), sql.text(user.id)],
+                )?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+            get_user(user.id)?
+        },
+        Option.None => {
+            let id: str = auth_new_id("usr")?
+            let _ = try {
+                sql.exec(
+                    "INSERT INTO user (id, external_sub, issuer, email, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        sql.text(id), sql.text(sub), sql.text(issuer), sql.text(email),
+                        sql.opt_text(name), sql.text(now), sql.text(now),
+                    ],
+                )?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+            get_user(id)?
+        },
+    }
+}
+
+pub fn get_user(id: str) -> User needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let found: Option<User> = try {
+        sql.query_opt<User>(
+            "SELECT id, issuer, external_sub, email, name, disabled_at, created_at, updated_at FROM user WHERE id = ? LIMIT 1",
+            [sql.text(id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match found {
+        Option.Some(user) => user,
+        Option.None => fail .NotFound { resource: "user" },
+    }
+}
+
+// ── Sessions ────────────────────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct SessionUser {
+    pub session_id: str,
+    pub user_id: str,
+    pub email: str,
+    pub name: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct SessionAuthRow {
+    session_id: str,
+    user_id: str,
+    email: str,
+    name: Option<str>,
+    expires_at: str,
+    revoked_at: Option<str>,
+    disabled_at: Option<str>,
+}
+
+pub fn create_session(user_id: str, ttl_ms: u64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let id: str = auth_new_id("ses")?
+    let token: str = random_token("rds1_", 32u64)
+    let token_hash: str = sha256_hex(token)
+    let now: str = auth_now_rfc3339()
+    let expires_at: str = auth_expiry_rfc3339(ttl_ms)
+    let _ = try {
+        sql.exec(
+            "INSERT INTO session (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+            [sql.text(id), sql.text(user_id), sql.text(token_hash), sql.text(expires_at), sql.text(now)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    token
+}
+
+pub fn verify_session(raw_token: str) -> Option<SessionUser> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    if !raw_token.starts_with("rds1_") {
+        return Option<SessionUser>.None
+    }
+    let token_hash: str = sha256_hex(raw_token)
+    let row: Option<SessionAuthRow> = try {
+        sql.query_opt<SessionAuthRow>(
+            "SELECT s.id AS session_id, s.user_id, u.email, u.name, s.expires_at, s.revoked_at, u.disabled_at FROM session s INNER JOIN user u ON u.id = s.user_id WHERE s.token_hash = ? LIMIT 1",
+            [sql.text(token_hash)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match row {
+        Option.None => Option<SessionUser>.None,
+        Option.Some(r) => {
+            if r.revoked_at is .Some || r.disabled_at is .Some || auth_is_expired(r.expires_at) {
+                Option<SessionUser>.None
+            } else {
+                Option<SessionUser>.Some(SessionUser {
+                    session_id: r.session_id,
+                    user_id: r.user_id,
+                    email: r.email,
+                    name: r.name,
+                })
+            }
+        },
+    }
+}
+
+pub fn revoke_session(raw_token: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let token_hash: str = sha256_hex(raw_token)
+    let now: str = auth_now_rfc3339()
+    let _ = try {
+        sql.exec(
+            "UPDATE session SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+            [sql.text(now), sql.text(token_hash)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+// ── Workspace API tokens ────────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct ApiTokenCreated {
+    pub id: str,
+    pub workspace_id: str,
+    pub user_id: str,
+    pub name: str,
+    pub role: WorkspaceRole,
+    pub token: str,
+    pub expires_at: Option<str>,
+    pub created_at: str,
+}
+
+@derive(Eq, Show)
+pub struct ApiToken {
+    pub id: str,
+    pub workspace_id: str,
+    pub user_id: str,
+    pub name: str,
+    pub role: WorkspaceRole,
+    pub last_used_at: Option<str>,
+    pub expires_at: Option<str>,
+    pub revoked_at: Option<str>,
+    pub created_at: str,
+}
+
+@derive(Eq, Show)
+pub struct ApiTokenPrincipal {
+    pub token_id: str,
+    pub workspace_id: str,
+    pub user_id: str,
+    pub token_name: str,
+    pub role: WorkspaceRole,
+    pub email: str,
+    pub user_name: Option<str>,
+    pub client_name: str,
+}
+
+@derive(sql.Row)
+priv struct ApiTokenRow {
+    id: str,
+    workspace_id: str,
+    user_id: str,
+    name: str,
+    role: str,
+    last_used_at: Option<str>,
+    expires_at: Option<str>,
+    revoked_at: Option<str>,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct ApiTokenAuthRow {
+    id: str,
+    workspace_id: str,
+    user_id: str,
+    name: str,
+    role: str,
+    email: str,
+    user_name: Option<str>,
+    expires_at: Option<str>,
+    revoked_at: Option<str>,
+    disabled_at: Option<str>,
+}
+
+pub fn create_api_token(
+    ws_id: str,
+    user_id: str,
+    name: str,
+    role: WorkspaceRole,
+    expires_at: Option<str>,
+) -> ApiTokenCreated needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let clean_name: str = std.text.trim(name)
+    if clean_name.len() < 1u64 || clean_name.len() > 120u64 {
+        fail .Validation { message: "Token name must be 1..120 characters" }
+    }
+    if expires_at is .Some {
+        match expires_at {
+            Option.Some(ts) => {
+                if !auth_valid_timestamp(ts) {
+                    fail .Validation { message: "expires_at must be an RFC 3339 timestamp" }
+                }
+            },
+            Option.None => (),
+        }
+    }
+    let id: str = auth_new_id("tok")?
+    let token: str = random_token("rdt1_", 32u64)
+    let token_hash: str = sha256_hex(token)
+    let now: str = auth_now_rfc3339()
+    let role_str: str = role.as_str()
+    let _ = try {
+        sql.exec(
+            "INSERT INTO api_token (id, workspace_id, user_id, name, role, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(id), sql.text(ws_id), sql.text(user_id), sql.text(clean_name),
+                sql.text(role_str), sql.text(token_hash), sql.opt_text(expires_at.clone()), sql.text(now),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    ApiTokenCreated {
+        id: id,
+        workspace_id: ws_id.clone(),
+        user_id: user_id.clone(),
+        name: clean_name,
+        role: role,
+        token: token,
+        expires_at: expires_at.clone(),
+        created_at: now,
+    }
+}
+
+pub fn verify_api_token(raw_token: str) -> Option<ApiTokenPrincipal> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    if !raw_token.starts_with("rdt1_") {
+        return Option<ApiTokenPrincipal>.None
+    }
+    let token_hash: str = sha256_hex(raw_token)
+    let row: Option<ApiTokenAuthRow> = try {
+        sql.query_opt<ApiTokenAuthRow>(
+            "SELECT t.id, t.workspace_id, t.user_id, t.name, t.role, u.email, u.name AS user_name, t.expires_at, t.revoked_at, u.disabled_at FROM api_token t INNER JOIN user u ON u.id = t.user_id WHERE t.token_hash = ? LIMIT 1",
+            [sql.text(token_hash)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match row {
+        Option.None => Option<ApiTokenPrincipal>.None,
+        Option.Some(r) => {
+            if r.revoked_at is .Some || r.disabled_at is .Some || auth_opt_expired(r.expires_at.clone()) {
+                return Option<ApiTokenPrincipal>.None
+            }
+            let now: str = auth_now_rfc3339()
+            let _ = try {
+                sql.exec("UPDATE api_token SET last_used_at = ? WHERE id = ?", [sql.text(now), sql.text(r.id)])?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+            let role: WorkspaceRole = auth_parse_role(r.role)?
+            let client_name: str = "API Token: "
+            client_name.push(r.name.clone())
+            Option<ApiTokenPrincipal>.Some(ApiTokenPrincipal {
+                token_id: r.id,
+                workspace_id: r.workspace_id,
+                user_id: r.user_id,
+                token_name: r.name,
+                role: role,
+                email: r.email,
+                user_name: r.user_name,
+                client_name: client_name,
+            })
+        },
+    }
+}
+
+pub fn list_api_tokens(ws_id: str) -> Vec<ApiToken> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let rows: Vec<ApiTokenRow> = try {
+        sql.query_as<ApiTokenRow>(
+            "SELECT id, workspace_id, user_id, name, role, last_used_at, expires_at, revoked_at, created_at FROM api_token WHERE workspace_id = ? ORDER BY created_at DESC, id DESC",
+            [sql.text(ws_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let out: Vec<ApiToken> = []
+    for row in rows {
+        let role: WorkspaceRole = auth_parse_role(row.role)?
+        out.push(ApiToken {
+            id: row.id.clone(),
+            workspace_id: row.workspace_id.clone(),
+            user_id: row.user_id.clone(),
+            name: row.name.clone(),
+            role: role,
+            last_used_at: row.last_used_at.clone(),
+            expires_at: row.expires_at.clone(),
+            revoked_at: row.revoked_at.clone(),
+            created_at: row.created_at.clone(),
+        })
+    }
+    out
+}
+
+pub fn revoke_api_token(ws_id: str, token_id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let now: str = auth_now_rfc3339()
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE api_token SET revoked_at = ? WHERE workspace_id = ? AND id = ? AND revoked_at IS NULL",
+            [sql.text(now), sql.text(ws_id), sql.text(token_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    if changed == 0i64 {
+        fail .NotFound { resource: "api_token" }
+    }
+}
+
+// ── OAuth 2.1 clients and flows ─────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct OAuthClient {
+    pub id: str,
+    pub name: str,
+    pub redirect_uris: Vec<str>,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct OAuthClientRow {
+    id: str,
+    name: str,
+    redirect_uris: str,
+    created_at: str,
+}
+
+@derive(Eq, Show)
+pub struct NewOAuthFlow {
+    pub kind: OAuthFlowKind,
+    pub client_id: Option<str>,
+    pub redirect_uri: Option<str>,
+    pub state: Option<str>,
+    pub code_challenge: Option<str>,
+    pub code_challenge_method: Option<str>,
+    pub scope: Option<str>,
+    pub upstream_verifier: Option<str>,
+    pub upstream_nonce: Option<str>,
+    pub browser_binding_hash: Option<str>,
+    pub return_to: Option<str>,
+    pub ttl_ms: u64,
+}
+
+@derive(Eq, Show)
+pub struct OAuthFlow {
+    pub id: str,
+    pub kind: OAuthFlowKind,
+    pub client_id: Option<str>,
+    pub redirect_uri: Option<str>,
+    pub state: Option<str>,
+    pub code_challenge: Option<str>,
+    pub code_challenge_method: Option<str>,
+    pub scope: Option<str>,
+    pub upstream_verifier: Option<str>,
+    pub upstream_nonce: Option<str>,
+    pub browser_binding_hash: Option<str>,
+    pub return_to: Option<str>,
+    pub approved_user_id: Option<str>,
+    pub expires_at: str,
+    pub consumed_at: Option<str>,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct OAuthFlowRow {
+    id: str,
+    kind: str,
+    client_id: Option<str>,
+    redirect_uri: Option<str>,
+    state: Option<str>,
+    code_challenge: Option<str>,
+    code_challenge_method: Option<str>,
+    scope: Option<str>,
+    upstream_verifier: Option<str>,
+    upstream_nonce: Option<str>,
+    browser_binding_hash: Option<str>,
+    return_to: Option<str>,
+    approved_user_id: Option<str>,
+    expires_at: str,
+    consumed_at: Option<str>,
+    created_at: str,
+}
+
+const FLOW_COLUMNS: str = "id, kind, client_id, redirect_uri, state, code_challenge, code_challenge_method, scope, upstream_verifier, upstream_nonce, browser_binding_hash, return_to, approved_user_id, expires_at, consumed_at, created_at"
+
+priv fn auth_valid_redirect_uri(uri: str) -> bool {
+    if uri.starts_with("https://") {
+        return uri.len() > "https://".len()
+    }
+    if uri.starts_with("http://127.0.0.1") {
+        let n: u64 = "http://127.0.0.1".len()
+        if uri.len() == n { return true }
+        let next: u8 = std.text.byte(uri, n)
+        return next == ':' || next == '/'
+    }
+    if uri.starts_with("http://localhost") {
+        let n: u64 = "http://localhost".len()
+        if uri.len() == n { return true }
+        let next: u8 = std.text.byte(uri, n)
+        return next == ':' || next == '/'
+    }
+    if uri.starts_with("http://[::1]") {
+        let n: u64 = "http://[::1]".len()
+        if uri.len() == n { return true }
+        let next: u8 = std.text.byte(uri, n)
+        return next == ':' || next == '/'
+    }
+    false
+}
+
+pub fn register_oauth_client(name: str, redirect_uris: Vec<str>) -> OAuthClient needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    if redirect_uris.len() == 0u64 {
+        fail .Validation { message: "redirect_uris must be a non-empty array" }
+    }
+    for uri in redirect_uris {
+        if !auth_valid_redirect_uri(uri) {
+            fail .Validation { message: "Invalid redirect_uri: must be https or loopback http" }
+        }
+    }
+    let clean_name: str = std.text.trim(name)
+    let final_name: str = if clean_name.len() == 0u64 { "MCP Client".clone() } else { clean_name }
+    let id: str = auth_new_id("mcp")?
+    let now: str = auth_now_rfc3339()
+    let redirects_json: str = std.json.encode<Vec<str>>(redirect_uris)
+    let _ = try {
+        sql.exec(
+            "INSERT INTO oauth_client (id, name, redirect_uris, created_at) VALUES (?, ?, ?, ?)",
+            [sql.text(id), sql.text(final_name), sql.text(redirects_json), sql.text(now)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    OAuthClient {
+        id: id,
+        name: final_name,
+        redirect_uris: redirect_uris.clone(),
+        created_at: now,
+    }
+}
+
+pub fn get_oauth_client(client_id: str) -> OAuthClient needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let found: Option<OAuthClientRow> = try {
+        sql.query_opt<OAuthClientRow>(
+            "SELECT id, name, redirect_uris, created_at FROM oauth_client WHERE id = ? LIMIT 1",
+            [sql.text(client_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match found {
+        Option.None => fail .NotFound { resource: "oauth_client" },
+        Option.Some(row) => {
+            let uris: Vec<str> = try {
+                std.json.decode<Vec<str>>(row.redirect_uris)?
+            } catch {
+                _e => fail .Internal { message: "Invalid redirect_uris JSON in oauth_client" }
+            }
+            OAuthClient {
+                id: row.id,
+                name: row.name,
+                redirect_uris: uris,
+                created_at: row.created_at,
+            }
+        },
+    }
+}
+
+priv fn auth_flow_from_row(move row: OAuthFlowRow) -> OAuthFlow fails { AppError } {
+    let kind: OAuthFlowKind = match OAuthFlowKind.parse(row.kind) {
+        Option.Some(k) => k,
+        Option.None => fail .Internal { message: "Invalid oauth_flow kind in database" },
+    }
+    OAuthFlow {
+        id: row.id,
+        kind: kind,
+        client_id: row.client_id,
+        redirect_uri: row.redirect_uri,
+        state: row.state,
+        code_challenge: row.code_challenge,
+        code_challenge_method: row.code_challenge_method,
+        scope: row.scope,
+        upstream_verifier: row.upstream_verifier,
+        upstream_nonce: row.upstream_nonce,
+        browser_binding_hash: row.browser_binding_hash,
+        return_to: row.return_to,
+        approved_user_id: row.approved_user_id,
+        expires_at: row.expires_at,
+        consumed_at: row.consumed_at,
+        created_at: row.created_at,
+    }
+}
+
+priv fn auth_get_flow(flow_id: str) -> OAuthFlow needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let sql_text: str = "SELECT "
+    sql_text.push(FLOW_COLUMNS)
+    sql_text.push(" FROM oauth_flow WHERE id = ? LIMIT 1")
+    let found: Option<OAuthFlowRow> = try {
+        sql.query_opt<OAuthFlowRow>(sql_text, [sql.text(flow_id)])?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match found {
+        Option.None => fail .NotFound { resource: "oauth_flow" },
+        Option.Some(row) => auth_flow_from_row(move row)?,
+    }
+}
+
+pub fn create_oauth_flow(input: NewOAuthFlow) -> OAuthFlow needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let id: str = auth_new_id("flw")?
+    let now: str = auth_now_rfc3339()
+    let expires_at: str = auth_expiry_rfc3339(input.ttl_ms)
+    let kind_str: str = input.kind.as_str()
+    let _ = try {
+        sql.exec(
+            "INSERT INTO oauth_flow (id, kind, client_id, redirect_uri, state, code_challenge, code_challenge_method, scope, upstream_verifier, upstream_nonce, browser_binding_hash, return_to, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(id), sql.text(kind_str), sql.opt_text(input.client_id.clone()),
+                sql.opt_text(input.redirect_uri.clone()), sql.opt_text(input.state.clone()),
+                sql.opt_text(input.code_challenge.clone()), sql.opt_text(input.code_challenge_method.clone()),
+                sql.opt_text(input.scope.clone()), sql.opt_text(input.upstream_verifier.clone()),
+                sql.opt_text(input.upstream_nonce.clone()), sql.opt_text(input.browser_binding_hash.clone()),
+                sql.opt_text(input.return_to.clone()), sql.text(expires_at), sql.text(now),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    auth_get_flow(id)?
+}
+
+pub fn consume_oauth_flow(flow_id: str, approved_user_id: Option<str>) -> OAuthFlow needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let flow: OAuthFlow = auth_get_flow(flow_id)?
+    if flow.consumed_at is .Some || auth_is_expired(flow.expires_at) {
+        fail .Unauthorized
+    }
+    let now: str = auth_now_rfc3339()
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE oauth_flow SET consumed_at = ?, approved_user_id = COALESCE(?, approved_user_id) WHERE id = ? AND consumed_at IS NULL",
+            [sql.text(now), sql.opt_text(approved_user_id), sql.text(flow_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    if changed == 0i64 {
+        fail .Unauthorized
+    }
+    auth_get_flow(flow_id)?
+}
+
+// ── OAuth 2.1 authorization codes and grants ────────────────────────────────
+
+@derive(Eq, Show)
+pub struct OAuthTokens {
+    pub grant_id: str,
+    pub access_token: str,
+    pub token_type: str,
+    pub expires_in: u64,
+    pub refresh_token: str,
+    pub scope: str,
+    pub client_id: str,
+}
+
+@derive(Eq, Show)
+pub struct OAuthPrincipal {
+    pub grant_id: str,
+    pub client_id: str,
+    pub client_name: str,
+    pub user_id: str,
+    pub email: str,
+    pub name: Option<str>,
+    pub scope: str,
+}
+
+@derive(sql.Row)
+priv struct OAuthCodeRow {
+    client_id: str,
+    user_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    scope: str,
+    expires_at: str,
+    consumed_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct IdRow {
+    id: str,
+}
+
+@derive(sql.Row)
+priv struct RefreshGrantRow {
+    id: str,
+    client_id: str,
+    user_id: str,
+    scope: str,
+    refresh_expires_at: str,
+    revoked_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct UserDisabledRow {
+    disabled_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct OAuthGrantAuthRow {
+    grant_id: str,
+    client_id: str,
+    client_name: str,
+    user_id: str,
+    scope: str,
+    access_expires_at: str,
+    revoked_at: Option<str>,
+    email: str,
+    user_name: Option<str>,
+    disabled_at: Option<str>,
+}
+
+pub fn create_oauth_code(
+    client_id: str,
+    user_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    scope: str,
+    ttl_ms: u64,
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let raw_code: str = random_token("rdc1_", 24u64)
+    let code_hash: str = sha256_hex(raw_code)
+    let now: str = auth_now_rfc3339()
+    let expires_at: str = auth_expiry_rfc3339(ttl_ms)
+    let _ = try {
+        sql.exec(
+            "INSERT INTO oauth_code (code_hash, client_id, user_id, redirect_uri, code_challenge, scope, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(code_hash), sql.text(client_id), sql.text(user_id),
+                sql.text(redirect_uri), sql.text(code_challenge), sql.text(scope),
+                sql.text(expires_at), sql.text(now),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    raw_code
+}
+
+priv fn auth_mint_grant(
+    client_id: str,
+    client_name: str,
+    user_id: str,
+    scope: str,
+) -> OAuthTokens needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let grant_id: str = auth_new_id("grt")?
+    let access_prefix: str = "rdm1."
+    access_prefix.push(grant_id.clone())
+    access_prefix.push(".")
+    let refresh_prefix: str = "rdr1."
+    refresh_prefix.push(grant_id.clone())
+    refresh_prefix.push(".")
+    let access_token: str = random_token(access_prefix, 24u64)
+    let refresh_token: str = random_token(refresh_prefix, 32u64)
+    let access_hash: str = sha256_hex(access_token)
+    let refresh_hash: str = sha256_hex(refresh_token)
+    let now: str = auth_now_rfc3339()
+    let access_expires_at: str = auth_expiry_rfc3339(3600000u64)
+    let refresh_expires_at: str = auth_expiry_rfc3339(2592000000u64)
+    let _ = try {
+        sql.exec(
+            "INSERT INTO oauth_grant (id, client_id, client_name, user_id, scope, access_token_hash, access_expires_at, refresh_token_hash, refresh_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(grant_id), sql.text(client_id), sql.text(client_name),
+                sql.text(user_id), sql.text(scope), sql.text(access_hash),
+                sql.text(access_expires_at), sql.text(refresh_hash),
+                sql.text(refresh_expires_at), sql.text(now), sql.text(now),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    OAuthTokens {
+        grant_id: grant_id,
+        access_token: access_token,
+        token_type: "Bearer".clone(),
+        expires_in: 3600u64,
+        refresh_token: refresh_token,
+        scope: scope.clone(),
+        client_id: client_id.clone(),
+    }
+}
+
+pub fn exchange_oauth_code(
+    code: str,
+    client_id: str,
+    redirect_uri: str,
+    code_verifier: str,
+) -> OAuthTokens needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let code_hash: str = sha256_hex(code)
+    let row: Option<OAuthCodeRow> = try {
+        sql.query_opt<OAuthCodeRow>(
+            "SELECT client_id, user_id, redirect_uri, code_challenge, scope, expires_at, consumed_at FROM oauth_code WHERE code_hash = ? LIMIT 1",
+            [sql.text(code_hash)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let Some(auth_code) = row else {
+        fail .Unauthorized
+    }
+    if auth_code.consumed_at is .Some || auth_is_expired(auth_code.expires_at) {
+        fail .Unauthorized
+    }
+    if auth_code.client_id != client_id || auth_code.redirect_uri != redirect_uri {
+        fail .Unauthorized
+    }
+    let expected_challenge: str = pkce_s256_challenge(code_verifier)
+    if !ct_eq_str(expected_challenge, auth_code.code_challenge) {
+        fail .Unauthorized
+    }
+    let now: str = auth_now_rfc3339()
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE oauth_code SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL",
+            [sql.text(now), sql.text(code_hash)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    if changed == 0i64 {
+        fail .Unauthorized
+    }
+    let client: OAuthClient = get_oauth_client(client_id)?
+    auth_mint_grant(client.id, client.name, auth_code.user_id, auth_code.scope)?
+}
+
+pub fn verify_oauth_access_token(raw_token: str) -> Option<OAuthPrincipal> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    if !raw_token.starts_with("rdm1.") {
+        return Option<OAuthPrincipal>.None
+    }
+    let token_hash: str = sha256_hex(raw_token)
+    let row: Option<OAuthGrantAuthRow> = try {
+        sql.query_opt<OAuthGrantAuthRow>(
+            "SELECT g.id AS grant_id, g.client_id, g.client_name, g.user_id, g.scope, g.access_expires_at, g.revoked_at, u.email, u.name AS user_name, u.disabled_at FROM oauth_grant g INNER JOIN user u ON u.id = g.user_id WHERE g.access_token_hash = ? LIMIT 1",
+            [sql.text(token_hash)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match row {
+        Option.None => Option<OAuthPrincipal>.None,
+        Option.Some(r) => {
+            if r.revoked_at is .Some || r.disabled_at is .Some || auth_is_expired(r.access_expires_at) {
+                Option<OAuthPrincipal>.None
+            } else {
+                Option<OAuthPrincipal>.Some(OAuthPrincipal {
+                    grant_id: r.grant_id,
+                    client_id: r.client_id,
+                    client_name: r.client_name,
+                    user_id: r.user_id,
+                    email: r.email,
+                    name: r.user_name,
+                    scope: r.scope,
+                })
+            }
+        },
+    }
+}
+
+pub fn refresh_oauth_grant(refresh_token: str, client_id: str) -> OAuthTokens needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let old_hash: str = sha256_hex(refresh_token)
+    let reused: Option<IdRow> = try {
+        sql.query_opt<IdRow>(
+            "SELECT id FROM oauth_grant WHERE previous_refresh_hash = ? LIMIT 1",
+            [sql.text(old_hash)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match reused {
+        Option.Some(r) => {
+            let now: str = auth_now_rfc3339()
+            let _ = try {
+                sql.exec("UPDATE oauth_grant SET revoked_at = ? WHERE id = ?", [sql.text(now), sql.text(r.id)])?
+            } catch {
+                e => fail map_sql_error(e)
+            }
+            fail .Unauthorized
+        },
+        Option.None => (),
+    }
+
+    let grant: Option<RefreshGrantRow> = try {
+        sql.query_opt<RefreshGrantRow>(
+            "SELECT id, client_id, user_id, scope, refresh_expires_at, revoked_at FROM oauth_grant WHERE refresh_token_hash = ? LIMIT 1",
+            [sql.text(old_hash)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let Some(g) = grant else {
+        fail .Unauthorized
+    }
+    if g.revoked_at is .Some || g.client_id != client_id {
+        fail .Unauthorized
+    }
+    if auth_is_expired(g.refresh_expires_at) {
+        fail .Unauthorized
+    }
+    let user: Option<UserDisabledRow> = try {
+        sql.query_opt<UserDisabledRow>(
+            "SELECT disabled_at FROM user WHERE id = ? LIMIT 1",
+            [sql.text(g.user_id)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match user {
+        Option.Some(u) => {
+            if u.disabled_at is .Some {
+                fail .Unauthorized
+            }
+        },
+        Option.None => fail .Unauthorized,
+    }
+
+    let access_prefix: str = "rdm1."
+    access_prefix.push(g.id.clone())
+    access_prefix.push(".")
+    let refresh_prefix: str = "rdr1."
+    refresh_prefix.push(g.id.clone())
+    refresh_prefix.push(".")
+    let next_access: str = random_token(access_prefix, 24u64)
+    let next_refresh: str = random_token(refresh_prefix, 32u64)
+    let next_access_hash: str = sha256_hex(next_access)
+    let next_refresh_hash: str = sha256_hex(next_refresh)
+    let now: str = auth_now_rfc3339()
+    let next_access_exp: str = auth_expiry_rfc3339(3600000u64)
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE oauth_grant SET access_token_hash = ?, access_expires_at = ?, previous_refresh_hash = ?, refresh_token_hash = ?, updated_at = ? WHERE id = ? AND refresh_token_hash = ?",
+            [
+                sql.text(next_access_hash), sql.text(next_access_exp), sql.text(old_hash),
+                sql.text(next_refresh_hash), sql.text(now), sql.text(g.id), sql.text(old_hash),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    if changed == 0i64 {
+        fail .Unauthorized
+    }
+    OAuthTokens {
+        grant_id: g.id.clone(),
+        access_token: next_access,
+        token_type: "Bearer".clone(),
+        expires_in: 3600u64,
+        refresh_token: next_refresh,
+        scope: g.scope.clone(),
+        client_id: g.client_id.clone(),
+    }
+}
+
+pub fn revoke_oauth_grant(raw_token: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let token_hash: str = sha256_hex(raw_token)
+    let now: str = auth_now_rfc3339()
+    let _ = try {
+        sql.exec(
+            "UPDATE oauth_grant SET revoked_at = ? WHERE revoked_at IS NULL AND (access_token_hash = ? OR refresh_token_hash = ? OR previous_refresh_hash = ?)",
+            [sql.text(now), sql.text(token_hash), sql.text(token_hash), sql.text(token_hash)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+}
+
+// ── RFC 8628 device flow ────────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct DeviceCode {
+    pub device_code: str,
+    pub user_code: str,
+    pub client_name: str,
+    pub verification_uri: str,
+    pub verification_uri_complete: str,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+@derive(Eq, Show)
+pub struct DeviceCodeInfo {
+    pub user_code: str,
+    pub client_name: str,
+    pub status: DeviceCodeStatus,
+    pub expires_at: str,
+}
+
+@derive(Eq, Show)
+pub enum DevicePoll {
+    Pending
+    Approved { tokens: OAuthTokens }
+    Denied
+    Expired
+    Invalid
+}
+
+@derive(sql.Row)
+priv struct DeviceLookupRow {
+    user_code: str,
+    client_name: str,
+    status: str,
+    expires_at: str,
+}
+
+@derive(sql.Row)
+priv struct DeviceDecideRow {
+    id: str,
+    status: str,
+    expires_at: str,
+}
+
+@derive(sql.Row)
+priv struct DevicePollRow {
+    id: str,
+    client_name: str,
+    status: str,
+    user_id: Option<str>,
+    expires_at: str,
+}
+
+pub fn create_device_code(client_name: str, origin: str, ttl_ms: u64) -> DeviceCode needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let clean_name: str = std.text.trim(client_name)
+    let final_name: str = if clean_name.len() == 0u64 { "An agent".clone() } else { clean_name }
+    let id: str = auth_new_id("dev")?
+    let raw_device_code: str = random_token("rdd1.", 28u64)
+    let device_hash: str = sha256_hex(raw_device_code)
+    let user_code: str = random_user_code()
+    let now: str = auth_now_rfc3339()
+    let expires_at: str = auth_expiry_rfc3339(ttl_ms)
+    let status: str = DeviceCodeStatus.Pending.as_str()
+    let _ = try {
+        sql.exec(
+            "INSERT INTO device_code (id, device_code_hash, user_code, client_name, status, interval_seconds, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(id), sql.text(device_hash), sql.text(user_code), sql.text(final_name),
+                sql.text(status), sql.int(5i64), sql.text(expires_at), sql.text(now),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let base: str = std.text.trim(origin)
+    while base.len() > 0u64 && base.ends_with("/") {
+        base = base[0u64..base.len() - 1u64].clone()
+    }
+    let verification_uri: str = base.clone()
+    verification_uri.push("/device")
+    let verification_uri_complete: str = verification_uri.clone()
+    verification_uri_complete.push("?code=")
+    verification_uri_complete.push(user_code.clone())
+    DeviceCode {
+        device_code: raw_device_code,
+        user_code: user_code,
+        client_name: final_name,
+        verification_uri: verification_uri,
+        verification_uri_complete: verification_uri_complete,
+        expires_in: ttl_ms / 1000u64,
+        interval: 5u64,
+    }
+}
+
+pub fn lookup_device_code(user_code: str) -> Option<DeviceCodeInfo> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let clean: str = std.text.trim(user_code).upper()
+    if clean.len() == 0u64 {
+        return Option<DeviceCodeInfo>.None
+    }
+    let row: Option<DeviceLookupRow> = try {
+        sql.query_opt<DeviceLookupRow>(
+            "SELECT user_code, client_name, status, expires_at FROM device_code WHERE user_code = ? LIMIT 1",
+            [sql.text(clean)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    match row {
+        Option.None => Option<DeviceCodeInfo>.None,
+        Option.Some(r) => {
+            let status: DeviceCodeStatus = match DeviceCodeStatus.parse(r.status) {
+                Option.Some(s) => s,
+                Option.None => return Option<DeviceCodeInfo>.None,
+            }
+            if status is .Pending && !auth_is_expired(r.expires_at) {
+                Option<DeviceCodeInfo>.Some(DeviceCodeInfo {
+                    user_code: r.user_code,
+                    client_name: r.client_name,
+                    status: status,
+                    expires_at: r.expires_at,
+                })
+            } else {
+                Option<DeviceCodeInfo>.None
+            }
+        },
+    }
+}
+
+priv fn auth_decide_device_code(user_code: str, user_id: str, approve: bool) -> DeviceCodeStatus needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let clean: str = std.text.trim(user_code).upper()
+    let row: Option<DeviceDecideRow> = try {
+        sql.query_opt<DeviceDecideRow>(
+            "SELECT id, status, expires_at FROM device_code WHERE user_code = ? LIMIT 1",
+            [sql.text(clean)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let Some(device) = row else {
+        fail .NotFound { resource: "device_code" }
+    }
+    if device.status != DeviceCodeStatus.Pending.as_str() || auth_is_expired(device.expires_at) {
+        fail .NotFound { resource: "device_code" }
+    }
+    let next_status: DeviceCodeStatus = if approve { .Approved } else { .Denied }
+    let next_str: str = next_status.as_str()
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE device_code SET status = ?, user_id = ? WHERE id = ? AND status = ?",
+            [
+                sql.text(next_str), sql.text(user_id), sql.text(device.id),
+                sql.text(DeviceCodeStatus.Pending.as_str()),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    if changed == 0i64 {
+        fail .NotFound { resource: "device_code" }
+    }
+    next_status
+}
+
+pub fn approve_device_code(user_code: str, user_id: str) -> DeviceCodeStatus needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    auth_decide_device_code(user_code, user_id, true)?
+}
+
+pub fn deny_device_code(user_code: str, user_id: str) -> DeviceCodeStatus needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    auth_decide_device_code(user_code, user_id, false)?
+}
+
+pub fn poll_device_code(raw_device_code: str) -> DevicePoll needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let device_hash: str = sha256_hex(raw_device_code)
+    let row: Option<DevicePollRow> = try {
+        sql.query_opt<DevicePollRow>(
+            "SELECT id, client_name, status, user_id, expires_at FROM device_code WHERE device_code_hash = ? LIMIT 1",
+            [sql.text(device_hash)],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    let Some(device) = row else {
+        return DevicePoll.Invalid
+    }
+    if auth_is_expired(device.expires_at) {
+        return DevicePoll.Expired
+    }
+    if device.status == DeviceCodeStatus.Pending.as_str() {
+        let now: str = auth_now_rfc3339()
+        let _ = try {
+            sql.exec("UPDATE device_code SET last_polled_at = ? WHERE id = ?", [sql.text(now), sql.text(device.id)])?
+        } catch {
+            e => fail map_sql_error(e)
+        }
+        return DevicePoll.Pending
+    }
+    if device.status == DeviceCodeStatus.Denied.as_str() {
+        return DevicePoll.Denied
+    }
+    if device.status != DeviceCodeStatus.Approved.as_str() {
+        return DevicePoll.Invalid
+    }
+    let user_id: str = match device.user_id {
+        Option.Some(id) => id,
+        Option.None => return DevicePoll.Invalid,
+    }
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE device_code SET status = ? WHERE id = ? AND status = ?",
+            [
+                sql.text(DeviceCodeStatus.Consumed.as_str()), sql.text(device.id),
+                sql.text(DeviceCodeStatus.Approved.as_str()),
+            ],
+        )?
+    } catch {
+        e => fail map_sql_error(e)
+    }
+    if changed == 0i64 {
+        return DevicePoll.Invalid
+    }
+    let tokens: OAuthTokens = auth_mint_grant("device_flow", device.client_name, user_id, "radiant")?
+    DevicePoll.Approved { tokens: tokens }
+}

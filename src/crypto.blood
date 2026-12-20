@@ -1,0 +1,161 @@
+/// Pure crypto primitives, PKCE, opaque tokens, and versioned AES-256-GCM envelopes.
+namespace radiant.blood
+
+/// Lowercase SHA-256 hex digest of `input`.
+pub fn sha256_hex(input: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(input)
+    std.enc.hex_32(digest)
+}
+
+/// Constant-time string equality.
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+priv fn crypto_random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(n)? } catch {
+        _e => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+    if raw.len() < n {
+        assert false
+    }
+    raw
+}
+
+/// Random bytes base64url-encoded without padding, prefixed with `prefix`.
+pub fn random_token(prefix: str, bytes: u64) -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = crypto_random_bytes(bytes)
+    let encoded: str = std.enc.base64_str(raw.view_of(), .UrlNoPad)
+    let out: str = prefix.clone()
+    out.push(encoded)
+    out
+}
+
+/// PKCE S256 code challenge: base64url(no pad) of SHA-256(verifier).
+pub fn pkce_s256_challenge(verifier: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(verifier)
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+/// RFC 8628 user code: eight unambiguous characters as XXXX-XXXX.
+pub fn random_user_code() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = crypto_random_bytes(8u64)
+    let alphabet: [u8] = "BCDFGHJKLMNPQRSTVWXZ"
+    let out: str = ""
+    for i in 0u64..8u64 {
+        if i == 4u64 { out.push_byte('-') }
+        let idx: u64 = raw[i].to_u64() % alphabet.len()
+        out.push_byte(alphabet[idx])
+    }
+    out
+}
+
+priv fn crypto_key_bytes(key_b64: str) -> Vec<u8> fails { AppError } {
+    let normalized: str = ""
+    let src: [u8] = key_b64
+    for i in 0u64..src.len() {
+        let c: u8 = src[i]
+        if c == '-' {
+            normalized.push_byte('+')
+        } else if c == '_' {
+            normalized.push_byte('/')
+        } else if c == '=' {
+            // Padding is optional and stripped before strict unpadded decoding.
+        } else {
+            normalized.push_byte(c)
+        }
+    }
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(normalized, .StandardNoPad)?
+    } catch {
+        _e => fail .Crypto { message: "Encryption key is not valid base64" }
+    }
+    if decoded.len() != 32u64 {
+        fail .Crypto { message: "Encryption key must be 32 bytes" }
+    }
+    decoded
+}
+
+priv fn crypto_parse_envelope(envelope: str) -> (str, str, str) fails { AppError } {
+    let first: u64 = try { std.text.find(envelope, ":")? } catch {
+        _e => fail .Crypto { message: "Malformed encrypted secret envelope" }
+    }
+    let version: str = envelope[0u64..first].clone()
+    let rest: str = envelope[first + 1u64..].clone()
+    let second_rel: u64 = try { std.text.find(rest, ":")? } catch {
+        _e => fail .Crypto { message: "Malformed encrypted secret envelope" }
+    }
+    let second: u64 = first + 1u64 + second_rel
+    let iv_b64: str = envelope[first + 1u64..second].clone()
+    let ct_b64: str = envelope[second + 1u64..].clone()
+    if version.len() == 0u64 || iv_b64.len() == 0u64 || ct_b64.len() == 0u64 || ct_b64.contains(":") {
+        fail .Crypto { message: "Malformed encrypted secret envelope" }
+    }
+    (version, iv_b64, ct_b64)
+}
+
+/// Encrypt `plaintext` with AES-256-GCM as `<version>:<iv_b64url>:<ct_b64url>`.
+pub fn encrypt_secret(plaintext: str, key_b64: str, key_version: str) -> str needs { std.sys.Random } fails { AppError } {
+    if key_version.len() == 0u64 {
+        fail .Crypto { message: "Encryption key version is required" }
+    }
+    let key: Vec<u8> = crypto_key_bytes(key_b64)?
+    let iv: Vec<u8> = crypto_random_bytes(12u64)
+    let sealed: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        std.crypto.aes_gcm_seal(key.view_of(), iv.view_of(), b"", plaintext, mut sealed)?
+    } catch {
+        _e => fail .Crypto { message: "Failed to encrypt secret" }
+    }
+    let iv_b64: str = std.enc.base64_str(iv.view_of(), .UrlNoPad)
+    let ct_b64: str = std.enc.base64_str(sealed.view_of(), .UrlNoPad)
+    let envelope: str = key_version.clone()
+    envelope.push(":")
+    envelope.push(iv_b64)
+    envelope.push(":")
+    envelope.push(ct_b64)
+    envelope
+}
+
+/// Decrypt a versioned AES-256-GCM envelope, using `prev_key_b64` for non-current versions.
+pub fn decrypt_secret(
+    envelope: str,
+    key_b64: str,
+    key_version: str,
+    prev_key_b64: Option<str>,
+) -> str fails { AppError } {
+    let (version, iv_b64, ct_b64) = crypto_parse_envelope(envelope)?
+    let chosen_key_b64: str = if version == key_version {
+        key_b64.clone()
+    } else {
+        match prev_key_b64 {
+            Option.Some(prev) => prev.clone(),
+            Option.None => fail .Crypto { message: "Unknown encryption key version" },
+        }
+    }
+    let key: Vec<u8> = crypto_key_bytes(chosen_key_b64)?
+    let iv: Vec<u8> = try {
+        std.enc.base64_decode_vec(iv_b64, .UrlNoPad)?
+    } catch {
+        _e => fail .Crypto { message: "Malformed encrypted secret envelope" }
+    }
+    let ct: Vec<u8> = try {
+        std.enc.base64_decode_vec(ct_b64, .UrlNoPad)?
+    } catch {
+        _e => fail .Crypto { message: "Malformed encrypted secret envelope" }
+    }
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        std.crypto.aes_gcm_open(key.view_of(), iv.view_of(), b"", ct.view_of(), mut plain)?
+    } catch {
+        _e => fail .Crypto { message: "Failed to decrypt secret" }
+    }
+    try {
+        std.bytes.Bytes.into_str(move plain)?
+    } catch {
+        _e => fail .Crypto { message: "Failed to decrypt secret" }
+    }
+}
