@@ -35,10 +35,12 @@ and creates exactly these 12 tables and their indexes:
 - `raw_item` — one row per connection/provider item: institution, status JSON, sync cursor,
   dirty flag, lease timestamp, cursor/error state, and raw JSON.
 - `raw_account` — normalized account records keyed by `(workspace_id, provider,
-  external_account_id)`, with balances and raw JSON.
+  external_account_id)`, with balances and raw JSON. `current_balance` is a signed minor-unit
+  integer: negative for liabilities (`credit`/`loan`) and positive for asset accounts;
+  `available_balance` and `credit_limit` are positive magnitudes.
 - `raw_balance_snapshot` — change-only time-series balance captures per account.
 - `raw_transaction` — normalized transactions keyed by `(workspace_id, provider,
-  external_tx_id)`. `amount_cents` is normalized `+inflow / -outflow` (the native Plaid sign is
+  external_tx_id)`. `amount` is normalized `+inflow / -outflow` (the native Plaid sign is
   preserved in `raw_json`), with typed status JSON (pending/posted/superseded/removed).
 - `sync_run` — audit record for each connection sync: trigger, status, counts, cursor range,
   error, and timestamps.
