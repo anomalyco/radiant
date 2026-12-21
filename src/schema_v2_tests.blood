@@ -1,4 +1,4 @@
-/// Provider-neutral 12-table schema v2 tests over an in-memory SQLite database.
+/// Provider-neutral and ledger schema v2 tests over an in-memory SQLite database.
 namespace radiant.blood
 
 priv fn v2_object_exists(kind: str, name: str) -> bool needs { sql.Db } fails { sql.SqlError } {
@@ -41,19 +41,21 @@ priv fn v2_expect_unique(statement: str, params: [sql.Val]) -> bool needs { sql.
     }
 }
 
-test "init_schema_v2 creates all 12 provider-neutral tables and indexes" {
+test "init_schema_v2 creates all 16 provider-neutral and ledger tables and indexes" {
     provide { std.sys.MemFs } {
         provide { sql_sqlite.MemoryDb } {
             init_schema_v2()?
-            assert v2_count_tables()? == 12
+            assert v2_count_tables()? == 16
 
             for name in [
                 "user", "session", "api_token", "workspace", "workspace_member",
                 "connect_token", "provider_credential", "raw_item", "raw_account",
-                "raw_balance_snapshot", "raw_transaction", "sync_run",
+                "raw_balance_snapshot", "source_transaction", "sync_run",
+                "account", "change", "transaction", "posting",
             ] {
                 assert v2_object_exists("table", name)?
             }
+            assert !v2_object_exists("table", "raw_transaction")?
 
             for name in [
                 "uq_user_issuer_sub", "idx_user_email", "uq_session_token", "idx_session_user",
@@ -61,17 +63,25 @@ test "init_schema_v2 creates all 12 provider-neutral tables and indexes" {
                 "idx_ws_member_user", "idx_connect_token_ws", "uq_provider_cred_ext",
                 "uq_raw_item_ext", "idx_raw_item_sync", "uq_raw_account_ext",
                 "idx_raw_account_dedup", "idx_balance_snap_ws_acc_at", "idx_balance_snap_ws_at",
-                "uq_raw_tx_ext", "idx_raw_tx_ws_acc_date", "idx_sync_run_ws_conn_at",
+                "uq_source_tx_ext", "idx_source_tx_ws_acc_date", "idx_sync_run_ws_conn_at",
+                "uq_account_raw", "uq_account_system", "idx_account_kind",
+                "idx_change_tx", "idx_change_batch", "idx_transaction_date",
+                "idx_transaction_source", "idx_posting_tx", "idx_posting_account_date",
+                "idx_posting_transfer",
             ] {
                 assert v2_object_exists("index", name)?
             }
-            assert v2_count_indexes()? == 19
+            assert v2_count_indexes()? == 29
 
             assert v2_column_exists("provider_credential", "secret_enc")?
             assert v2_column_exists("raw_item", "sync_dirty")?
             assert v2_column_exists("raw_item", "sync_leased_until")?
-            assert v2_column_exists("raw_transaction", "external_tx_id")?
+            assert v2_column_exists("source_transaction", "external_tx_id")?
             assert v2_column_exists("sync_run", "trigger")?
+            assert v2_column_exists("account", "raw_account_id")?
+            assert v2_column_exists("change", "op_json")?
+            assert v2_column_exists("transaction", "source_posting_id")?
+            assert v2_column_exists("posting", "transfer_id")?
         }
     }
 }
@@ -81,10 +91,10 @@ test "init_schema_v2 is idempotent" {
         provide { sql_sqlite.MemoryDb } {
             init_schema_v2()?
             init_schema_v2()?
-            assert v2_count_tables()? == 12
-            assert v2_count_indexes()? == 19
-            assert v2_object_exists("table", "raw_transaction")?
-            assert v2_object_exists("index", "uq_raw_tx_ext")?
+            assert v2_count_tables()? == 16
+            assert v2_count_indexes()? == 29
+            assert v2_object_exists("table", "source_transaction")?
+            assert v2_object_exists("index", "uq_source_tx_ext")?
         }
     }
 }
@@ -141,7 +151,7 @@ test "init_schema_v2 enforces raw mirror external id uniqueness and drops legacy
                 ],
             )
 
-            let insert_tx: str = "INSERT INTO raw_transaction (workspace_id, id, account_id, connection_id, provider, external_tx_id, status_json, amount, currency, date, name, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            let insert_tx: str = "INSERT INTO source_transaction (workspace_id, id, account_id, connection_id, provider, external_tx_id, status_json, amount, currency, date, name, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             let _ = sql.exec(
                 insert_tx,
                 [
@@ -162,7 +172,7 @@ test "init_schema_v2 enforces raw mirror external id uniqueness and drops legacy
             assert !v2_column_exists("api_token", "last_used_at")?
             assert !v2_column_exists("sync_run", "rules_applied_count")?
             assert !v2_column_exists("raw_account", "plaid_account_id")?
-            assert !v2_column_exists("raw_transaction", "plaid_transaction_id")?
+            assert !v2_column_exists("source_transaction", "plaid_transaction_id")?
         }
     }
 }
@@ -179,6 +189,43 @@ test "init_schema_v2 creates none of the dropped OAuth, device, invite, or overl
             ] {
                 assert !v2_object_exists("table", name)?
             }
+        }
+    }
+}
+
+test "init_schema_v2 makes change table insert-only via triggers" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            init_schema_v2()?
+            let insert: str = "INSERT INTO change (workspace_id, transaction_id, batch_id, batch_source, op_json) VALUES (?, ?, ?, ?, ?)"
+            let _ = sql.exec(
+                insert,
+                [
+                    sql.text("ws1"), sql.text("tx1"), sql.text("batch1"),
+                    sql.text("manual"), sql.text("{}"),
+                ],
+            )?
+
+            let update_result: Result<i64, sql.SqlError> = try {
+                sql.exec("UPDATE change SET op_json = ? WHERE workspace_id = ?", [sql.text("{}"), sql.text("ws1")])?
+            }
+            let update_failed: bool = match update_result {
+                .Err(_) => true,
+                .Ok(_) => false,
+            }
+            assert update_failed
+
+            let delete_result: Result<i64, sql.SqlError> = try {
+                sql.exec("DELETE FROM change WHERE workspace_id = ?", [sql.text("ws1")])?
+            }
+            let delete_failed: bool = match delete_result {
+                .Err(_) => true,
+                .Ok(_) => false,
+            }
+            assert delete_failed
+
+            let remaining: i64 = sql.scalar_i64("SELECT count(*) FROM change WHERE workspace_id = ?", [sql.text("ws1")])?
+            assert remaining == 1i64
         }
     }
 }
