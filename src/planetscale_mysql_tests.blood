@@ -1,0 +1,341 @@
+/// Tests for the PlanetScale MySQL adapter: URL parsing, SQL translation, parameter
+/// interpolation, row decoding, HTTP wire protocol, transactions, and error mapping.
+namespace radiant.blood
+
+priv fn ps_test_body(req: view http.ClientRequest) -> str {
+    let body: http.ClientBody = req.body.clone()
+    match body {
+        http.ClientBody.Json { data } => data,
+        _ => "",
+    }
+}
+
+priv fn ps_test_respond(status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/psdb.v1alpha1.Database/Execute", status, body)
+}
+
+test "planetscale config parses mysql and http urls and rejects invalid" {
+    let cfg: PlanetScaleConfig = PlanetScaleConfig.from_url(
+        "mysql://alice:s3cr%40t@db.example.com:3306/app?sslaccept=strict",
+    )?
+    assert cfg.host == "db.example.com"
+    assert cfg.username == "alice"
+    assert cfg.password == "s3cr@t"
+    assert cfg.base_url == "https://db.example.com:3306"
+
+    let local: PlanetScaleConfig = PlanetScaleConfig.from_url(
+        "http://bob:p%40ss%3Aword@127.0.0.1:33061",
+    )?
+    assert local.host == "127.0.0.1"
+    assert local.username == "bob"
+    assert local.password == "p@ss:word"
+    assert local.base_url == "http://127.0.0.1:33061"
+
+    let secure: PlanetScaleConfig = PlanetScaleConfig.from_url("https://u:p@ps.example.com")?
+    assert secure.base_url == "https://ps.example.com"
+
+    let bad_scheme: Option<sql.Error> = try {
+        let _ = PlanetScaleConfig.from_url("postgres://u:p@host/db")?
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+    assert bad_scheme == Option.Some(sql.Error.Usage)
+
+    let bad_host: Option<sql.Error> = try {
+        let _ = PlanetScaleConfig.from_url("mysql://u:p@/db")?
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+    assert bad_host == Option.Some(sql.Error.Usage)
+
+    let bad_creds: Option<sql.Error> = try {
+        let _ = PlanetScaleConfig.from_url("mysql://host/db")?
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+    assert bad_creds == Option.Some(sql.Error.Usage)
+}
+
+test "ps_translate_sql quotes reserved identifiers and normalizes insert or ignore" {
+    assert ps_translate_sql("SELECT \"primary\" FROM \"transaction\"")
+        == "SELECT `primary` FROM `transaction`"
+    assert ps_translate_sql("SELECT 'literal \"transaction\" \"primary\"'")
+        == "SELECT 'literal \"transaction\" \"primary\"'"
+    assert ps_translate_sql(
+        "INSERT OR IGNORE INTO account (id, \"primary\") VALUES (?, 1)",
+    ) == "INSERT IGNORE INTO account (id, `primary`) VALUES (?, 1)"
+    assert ps_translate_sql("  insert or ignore into \"transaction\" (id) VALUES (?)")
+        == "  INSERT IGNORE INTO `transaction` (id) VALUES (?)"
+    assert ps_translate_sql("INSERT INTO t VALUES ('INSERT OR IGNORE INTO')")
+        == "INSERT INTO t VALUES ('INSERT OR IGNORE INTO')"
+}
+
+test "ps_format_sql interpolates values and escapes strings" {
+    assert ps_format_sql(
+        "SELECT ?, ?, ?, ?",
+        [sql.null(), sql.int(-42i64), sql.bool(true), sql.real(3.5)],
+    )? == "SELECT NULL, -42, 1, 3.5"
+    assert ps_format_sql("SELECT ?", [sql.bool(false)])? == "SELECT 0"
+    assert ps_format_sql("SELECT ?", [sql.text("O'Brien")])? == "SELECT 'O\\'Brien'"
+    assert ps_format_sql("SELECT ?", [sql.bytes([1u8, 171u8])])? == "SELECT X'01ab'"
+    assert ps_format_sql("SELECT 'what?', ?", [sql.int(5i64)])? == "SELECT 'what?', 5"
+
+    let raw: str = "a"
+    raw.push_byte(39u8)
+    raw.push_byte(92u8)
+    raw.push_byte(10u8)
+    raw.push_byte(0u8)
+    raw.push_byte(34u8)
+    assert ps_format_sql("?", [sql.text(raw.clone())])? == r#"'a\'\\\n\0\"'"#
+
+    let too_few: Option<sql.Error> = try {
+        let _ = ps_format_sql("SELECT ?, ?", [sql.int(1i64)])?
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+    assert too_few == Option.Some(sql.Error.Usage)
+
+    let too_many: Option<sql.Error> = try {
+        let _ = ps_format_sql("SELECT ?", [sql.int(1i64), sql.int(2i64)])?
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+    assert too_many == Option.Some(sql.Error.Usage)
+}
+
+test "ps_decode_row decodes lengths, nulls, and empty strings" {
+    let lengths: Vec<i64> = [3i64, -1i64, 0i64, 5i64]
+    let cells: Vec<Option<str>> = ps_decode_row(lengths, "YWJjaGVsbG8=")?
+    let want: Vec<Option<str>> = [Option.Some("abc"), Option.None, Option.Some(""), Option.Some("hello")]
+    assert cells == want
+
+    let bad: Option<sql.Error> = try {
+        let _ = ps_decode_row([1i64], "!!!not-base64!!!")?
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+    assert bad == Option.Some(sql.Error.Decode)
+}
+
+test "planetscale mysql query and exec round-trip over http client stub" {
+    let cfg: PlanetScaleConfig = PlanetScaleConfig.from_url(
+        "http://alice:s3cr%40t@127.0.0.1:33061/app?sslaccept=strict",
+    )?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { PlanetScaleMySql(cfg) } {
+            assert sql.Db.dialect() == sql.Dialect.Mysql
+            ps_test_respond(
+                200u16,
+                r#"{"result":{"rowsAffected":"0","fields":[{"name":"id","type":"INT64"},{"name":"name","type":"VARCHAR"},{"name":"note","type":"VARCHAR"},{"name":"score","type":"FLOAT64"}],"rows":[{"lengths":["2","5","-1","3"],"values":"NDJBbGljZTEuNQ=="}]}}"#,
+            )
+            let out: sql.BatchOut = sql.Db.run(
+                sql.TxScope.Auto,
+                sql.BatchKind.Query,
+                "SELECT \"primary\" FROM \"transaction\" WHERE id = ?",
+                [sql.int(7i64)],
+                0u64,
+            )?
+            match out {
+                sql.BatchOut.Rows { rows } => {
+                    assert rows.columns == ["id", "name", "note", "score"]
+                    assert rows.items.len() == 1u64
+                    let vals: Vec<sql.Val> = rows.items[0u64].vals.clone()
+                    assert vals[0u64] == sql.Val.Int(42i64)
+                    assert vals[1u64] == sql.Val.Text("Alice")
+                    assert vals[2u64] == sql.Val.Null
+                    assert vals[3u64] == sql.Val.Real(1.5)
+                },
+                _ => assert false,
+            }
+
+            ps_test_respond(200u16, r#"{"result":{"rowsAffected":"3"}}"#)
+            let out2: sql.BatchOut = sql.Db.run(
+                sql.TxScope.Auto,
+                sql.BatchKind.Exec,
+                "UPDATE \"transaction\" SET \"primary\" = ? WHERE id = ?",
+                [sql.bool(true), sql.int(9i64)],
+                0u64,
+            )?
+            match out2 {
+                sql.BatchOut.Exec { changes } => assert changes == 3i64,
+                _ => assert false,
+            }
+
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 2u64
+            assert sent[0u64].url == "http://127.0.0.1:33061/psdb.v1alpha1.Database/Execute"
+            let auth: str = "Basic ${std.enc.base64_str("alice:s3cr@t", std.enc.Base64.Standard)}"
+            assert sent[0u64].headers.get("Authorization") == Option.Some(auth)
+            assert sent[0u64].headers.get("Content-Type") == Option.Some("application/json")
+            assert ps_test_body(sent[0u64])
+                == r#"{"query":"SELECT `primary` FROM `transaction` WHERE id = 7"}"#
+            assert ps_test_body(sent[1u64])
+                == r#"{"query":"UPDATE `transaction` SET `primary` = 1 WHERE id = 9"}"#
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "planetscale mysql transaction forwards and updates session tokens" {
+    let cfg: PlanetScaleConfig = PlanetScaleConfig.from_url(
+        "http://alice:s3cr%40t@127.0.0.1:33061",
+    )?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { PlanetScaleMySql(cfg) } {
+            ps_test_respond(
+                200u16,
+                r#"{"session":{"id":"sess-1","token":"tok-a"},"result":{"rowsAffected":"0"}}"#,
+            )
+            let tx_id: u64 = sql.Db.begin(sql.TxMode.Deferred)?
+            assert tx_id == 1u64
+
+            ps_test_respond(
+                200u16,
+                r#"{"session":{"id":"sess-1","token":"tok-b"},"result":{"rowsAffected":"1"}}"#,
+            )
+            let out: sql.BatchOut = sql.Db.run(
+                sql.TxScope.In(tx_id),
+                sql.BatchKind.Exec,
+                "UPDATE \"transaction\" SET \"primary\" = ? WHERE id = ?",
+                [sql.bool(true), sql.int(9i64)],
+                0u64,
+            )?
+            match out {
+                sql.BatchOut.Exec { changes } => assert changes == 1i64,
+                _ => assert false,
+            }
+            let sent1: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent1.len() == 2u64
+            assert ps_test_body(sent1[0u64]) == r#"{"query":"BEGIN"}"#
+            assert ps_test_body(sent1[1u64])
+                == r#"{"query":"UPDATE `transaction` SET `primary` = 1 WHERE id = 9","session":{"id":"sess-1","token":"tok-a"}}"#
+
+            ps_test_respond(200u16, r#"{"result":{"rowsAffected":"0"}}"#)
+            sql.Db.commit(tx_id)?
+            let sent2: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent2.len() == 3u64
+            assert ps_test_body(sent2[2u64])
+                == r#"{"query":"COMMIT","session":{"id":"sess-1","token":"tok-b"}}"#
+
+            let gone: Option<sql.Error> = try {
+                sql.Db.commit(tx_id)?
+                Option.None
+            } catch {
+                err => Option.Some(err)
+            }
+            assert gone == Option.Some(sql.Error.Transaction)
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "planetscale mysql rollback forwards session and removes transaction" {
+    let cfg: PlanetScaleConfig = PlanetScaleConfig.from_url(
+        "http://alice:s3cr%40t@127.0.0.1:33061",
+    )?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { PlanetScaleMySql(cfg) } {
+            ps_test_respond(
+                200u16,
+                r#"{"session":{"id":"sess-r","token":"r1"},"result":{"rowsAffected":"0"}}"#,
+            )
+            let tx_id: u64 = sql.Db.begin(sql.TxMode.Deferred)?
+            ps_test_respond(200u16, r#"{"result":{"rowsAffected":"0"}}"#)
+            sql.Db.rollback(tx_id)?
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 2u64
+            assert ps_test_body(sent[0u64]) == r#"{"query":"BEGIN"}"#
+            assert ps_test_body(sent[1u64])
+                == r#"{"query":"ROLLBACK","session":{"id":"sess-r","token":"r1"}}"#
+
+            let gone: Option<sql.Error> = try {
+                sql.Db.rollback(tx_id)?
+                Option.None
+            } catch {
+                err => Option.Some(err)
+            }
+            assert gone == Option.Some(sql.Error.Transaction)
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "planetscale mysql maps duplicate entry errors to unique violation" {
+    let cfg: PlanetScaleConfig = PlanetScaleConfig.from_url(
+        "http://alice:s3cr%40t@127.0.0.1:33061",
+    )?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { PlanetScaleMySql(cfg) } {
+            ps_test_respond(
+                409u16,
+                r#"{"error":{"code":"ALREADY_EXISTS","message":"Duplicate entry 'a' for key 'PRIMARY'"}}"#,
+            )
+            let e1: Option<sql.Error> = try {
+                let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "INSERT INTO t VALUES (?)", [sql.text("a")], 0u64)?
+                Option.None
+            } catch {
+                err => Option.Some(err)
+            }
+            assert e1 == Option.Some(sql.Error.UniqueViolation)
+
+            ps_test_respond(
+                400u16,
+                r#"{"error":{"code":"1062","message":"Duplicate entry 'b' for key 'PRIMARY'"}}"#,
+            )
+            let e2: Option<sql.Error> = try {
+                let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "INSERT INTO t VALUES (?)", [sql.text("b")], 0u64)?
+                Option.None
+            } catch {
+                err => Option.Some(err)
+            }
+            assert e2 == Option.Some(sql.Error.UniqueViolation)
+
+            ps_test_respond(
+                400u16,
+                r#"{"error":{"code":"SYNTAX_ERROR","message":"bad sql"}}"#,
+            )
+            let e3: Option<sql.Error> = try {
+                let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, "SELECT nope", [], 0u64)?
+                Option.None
+            } catch {
+                err => Option.Some(err)
+            }
+            assert e3 == Option.Some(sql.Error.Internal)
+            assert http.ClientStubCtrl.request_count() == 3u64
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "planetscale mysql exec_script splits statements and rejects returning" {
+    let cfg: PlanetScaleConfig = PlanetScaleConfig.from_url(
+        "http://alice:s3cr%40t@127.0.0.1:33061",
+    )?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { PlanetScaleMySql(cfg) } {
+            ps_test_respond(200u16, r#"{"result":{"rowsAffected":"0"}}"#)
+            sql.Db.exec_script("INSERT OR IGNORE INTO a VALUES ('x;y'); ; CREATE TABLE t (v INT)")?
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 2u64
+            assert ps_test_body(sent[0u64]) == r#"{"query":"INSERT IGNORE INTO a VALUES ('x;y')"}"#
+            assert ps_test_body(sent[1u64]) == r#"{"query":"CREATE TABLE t (v INT)"}"#
+
+            let returning: Option<sql.Error> = try {
+                let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Returning, "INSERT INTO t VALUES (?)", [sql.int(1i64)], 0u64)?
+                Option.None
+            } catch {
+                err => Option.Some(err)
+            }
+            assert returning == Option.Some(sql.Error.Usage)
+            assert http.ClientStubCtrl.request_count() == 2u64
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}

@@ -1,0 +1,849 @@
+/// PlanetScale MySQL adapter over the official HTTPS JSON endpoint (`/psdb.v1alpha1.Database/Execute`).
+namespace radiant.blood
+
+/// Parsed PlanetScale MySQL connection settings and resolved HTTP base URL.
+@derive(Eq, Show)
+pub struct PlanetScaleConfig {
+    pub host: str,
+    pub username: str,
+    pub password: str,
+    pub base_url: str,
+}
+
+priv fn ps_find_byte(s: str, from: u64, target: u8) -> Option<u64> {
+    let bs: [u8] = s
+    let i: u64 = from
+    while i < bs.len() {
+        if bs[i] == target { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn ps_all_digits(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() == 0u64 { return false }
+    for i in 0u64..bs.len() {
+        if bs[i] < 48u8 || bs[i] > 57u8 { return false }
+    }
+    true
+}
+
+pub fn PlanetScaleConfig.from_url(url: str) -> PlanetScaleConfig fails { sql.Error } {
+    let base_scheme: str = ""
+    let rest: str = ""
+    if url.starts_with("http://") {
+        base_scheme = "http"
+        rest = url[7u64..url.len()].clone()
+    } else if url.starts_with("https://") {
+        base_scheme = "https"
+        rest = url[8u64..url.len()].clone()
+    } else if url.starts_with("mysql://") {
+        base_scheme = "https"
+        rest = url[8u64..url.len()].clone()
+    } else {
+        fail sql.Error.Usage
+    }
+
+    let at_opt: Option<u64> = ps_find_byte(rest, 0u64, 64u8)
+    let Option.Some(at) = at_opt else { fail sql.Error.Usage }
+    if at == 0u64 { fail sql.Error.Usage }
+    let creds: str = rest[0u64..at]
+    let colon_opt: Option<u64> = ps_find_byte(creds, 0u64, 58u8)
+    let Option.Some(colon) = colon_opt else { fail sql.Error.Usage }
+    let user_raw: str = creds[0u64..colon]
+    let pass_raw: str = creds[colon + 1u64..creds.len()]
+    if user_raw.len() == 0u64 || pass_raw.len() == 0u64 { fail sql.Error.Usage }
+
+    let user: str = ""
+    std.enc.percent_decode_lossy(user_raw, mut user)
+    let pass: str = ""
+    std.enc.percent_decode_lossy(pass_raw, mut pass)
+    if user.len() == 0u64 || pass.len() == 0u64 { fail sql.Error.Usage }
+
+    let host_start: u64 = at + 1u64
+    let slash_opt: Option<u64> = ps_find_byte(rest, host_start, 47u8)
+    let q_opt: Option<u64> = ps_find_byte(rest, host_start, 63u8)
+    let end_auth: u64 = rest.len()
+    let auth_end: u64 = end_auth
+    let auth_end1: u64 = match slash_opt {
+        Option.Some(v) => v,
+        Option.None => rest.len(),
+    }
+    let auth_end2: u64 = match q_opt {
+        Option.Some(v) => if v < auth_end1 { v } else { auth_end1 },
+        Option.None => auth_end1,
+    }
+    if auth_end2 <= host_start { fail sql.Error.Usage }
+    let authority: str = rest[host_start..auth_end2]
+    if authority.len() == 0u64 { fail sql.Error.Usage }
+
+    let port_colon_opt: Option<u64> = ps_find_byte(authority, 0u64, 58u8)
+    let host: str = ""
+    match port_colon_opt {
+        Option.Some(pc) => {
+            if pc == 0u64 { fail sql.Error.Usage }
+            let port: str = authority[pc + 1u64..authority.len()]
+            if !ps_all_digits(port) { fail sql.Error.Usage }
+            host = authority[0u64..pc].clone()
+        }
+        Option.None => {
+            host = authority.clone()
+        }
+    }
+    if host.len() == 0u64 { fail sql.Error.Usage }
+
+    let base_url: str = "${base_scheme}://${authority}"
+    PlanetScaleConfig {
+        host,
+        username: user,
+        password: pass,
+        base_url,
+    }
+}
+
+priv fn ps_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn ps_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ps_match_word(bs: [u8], at: u64, word: str) -> Option<u64> {
+    let wb: [u8] = word
+    if at + wb.len() > bs.len() { return Option.None }
+    for j in 0u64..wb.len() {
+        if ps_ascii_lower_byte(bs[at + j]) != ps_ascii_lower_byte(wb[j]) {
+            return Option.None
+        }
+    }
+    Option.Some(at + wb.len())
+}
+
+priv fn ps_skip_ws(bs: [u8], at: u64) -> u64 {
+    let i: u64 = at
+    while i < bs.len() && ps_is_ws(bs[i]) { i += 1u64 }
+    i
+}
+
+/// Replace MySQL reserved identifiers quoted with double quotes outside string literals, and
+/// normalize leading SQLite `INSERT OR IGNORE INTO` to MySQL `INSERT IGNORE INTO`.
+pub fn ps_translate_sql(query: str) -> str {
+    let bs: [u8] = query
+    let out: str = ""
+    let chunk_start: u64 = 0u64
+    let i: u64 = 0u64
+    let in_quote: bool = false
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if in_quote {
+            if b == 92u8 {
+                if i + 1u64 < bs.len() { i += 2u64 } else { i += 1u64 }
+            } else if b == 39u8 {
+                if i + 1u64 < bs.len() && bs[i + 1u64] == 39u8 {
+                    i += 2u64
+                } else {
+                    in_quote = false
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        } else if b == 39u8 {
+            in_quote = true
+            i += 1u64
+        } else if b == 34u8 && std.text.matches_at(query, i, "\"transaction\"") {
+            out.push(query[chunk_start..i])
+            out.push("`transaction`")
+            i += 13u64
+            chunk_start = i
+        } else if b == 34u8 && std.text.matches_at(query, i, "\"primary\"") {
+            out.push(query[chunk_start..i])
+            out.push("`primary`")
+            i += 9u64
+            chunk_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if chunk_start < bs.len() { out.push(query[chunk_start..bs.len()]) }
+
+    let obs: [u8] = out
+    let lead: u64 = ps_skip_ws(obs, 0u64)
+    let Option.Some(a1) = ps_match_word(obs, lead, "insert") else { return out }
+    let a1w: u64 = ps_skip_ws(obs, a1)
+    if a1w == a1 { return out }
+    let Option.Some(a2) = ps_match_word(obs, a1w, "or") else { return out }
+    let a2w: u64 = ps_skip_ws(obs, a2)
+    if a2w == a2 { return out }
+    let Option.Some(a3) = ps_match_word(obs, a2w, "ignore") else { return out }
+    let a3w: u64 = ps_skip_ws(obs, a3)
+    if a3w == a3 { return out }
+    let Option.Some(a4) = ps_match_word(obs, a3w, "into") else { return out }
+    if a4 < obs.len() && !ps_is_ws(obs[a4]) { return out }
+    let fixed: str = ""
+    if lead > 0u64 { fixed.push(out[0u64..lead]) }
+    fixed.push("INSERT IGNORE INTO")
+    fixed.push(out[a4..obs.len()])
+    fixed
+}
+
+priv fn ps_escape_text(s: str) -> str {
+    let bs: [u8] = s
+    let out: str = "'"
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        let rep: str = ""
+        let has: bool = false
+        if b == 0u8 { rep = "\\0"; has = true }
+        else if b == 8u8 { rep = "\\b"; has = true }
+        else if b == 10u8 { rep = "\\n"; has = true }
+        else if b == 13u8 { rep = "\\r"; has = true }
+        else if b == 9u8 { rep = "\\t"; has = true }
+        else if b == 26u8 { rep = "\\Z"; has = true }
+        else if b == 92u8 { rep = "\\\\"; has = true }
+        else if b == 34u8 { rep = "\\\""; has = true }
+        else if b == 39u8 { rep = "\\'"; has = true }
+        if has {
+            out.push(s[start..i])
+            out.push(rep)
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start < bs.len() { out.push(s[start..bs.len()]) }
+    out.push("'")
+    out
+}
+
+priv fn ps_format_val(v: sql.Val) -> str fails { sql.Error } {
+    match v {
+        sql.Val.Null => "NULL",
+        sql.Val.Bool(b) => if b { "1" } else { "0" },
+        sql.Val.Int(n) => {
+            let s: str = ""
+            s.push_i64(n)
+            s
+        },
+        sql.Val.Real(f) => {
+            let s: str = ""
+            s.push_f64_shortest(f)
+            s
+        },
+        sql.Val.Text(s) => ps_escape_text(s),
+        sql.Val.Bytes(b) => {
+            let hex: str = std.text.to_hex(b)
+            "X'${hex}'"
+        },
+        sql.Val.Ext { dialect: _, tag: _, binary, bytes } => {
+            if !binary { fail sql.Error.Usage }
+            let hex: str = std.text.to_hex(bytes)
+            "X'${hex}'"
+        },
+    }
+}
+
+/// Interpolate `?` parameters outside single-quoted literals matching PlanetScale sanitization.
+pub fn ps_format_sql(query: str, params: [sql.Val]) -> str fails { sql.Error } {
+    let bs: [u8] = query
+    let out: str = ""
+    let chunk_start: u64 = 0u64
+    let i: u64 = 0u64
+    let param_idx: u64 = 0u64
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if b == 39u8 {
+            i += 1u64
+            while i < bs.len() {
+                let c: u8 = bs[i]
+                if c == 92u8 {
+                    if i + 1u64 < bs.len() { i += 2u64 } else { i += 1u64 }
+                } else if c == 39u8 {
+                    if i + 1u64 < bs.len() && bs[i + 1u64] == 39u8 {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+        } else if b == 63u8 {
+            if param_idx >= params.len() { fail sql.Error.Usage }
+            out.push(query[chunk_start..i])
+            let val: sql.Val = params[param_idx].clone()
+            let formatted: str = ps_format_val(val)?
+            out.push(formatted)
+            param_idx += 1u64
+            i += 1u64
+            chunk_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if chunk_start < bs.len() { out.push(query[chunk_start..bs.len()]) }
+    if param_idx != params.len() { fail sql.Error.Usage }
+    out
+}
+
+/// Decode one PlanetScale wire row's base64 `values` using its per-cell `lengths` (-1 = NULL).
+pub fn ps_decode_row(lengths: Vec<i64>, values_b64: str) -> Vec<Option<str>> fails { sql.Error } {
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(values_b64, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail sql.Error.Decode
+    }
+    let raw: [u8] = bytes.view_of()
+    let out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(lengths.len())
+    let off: u64 = 0u64
+    for i in 0u64..lengths.len() {
+        let w: i64 = lengths[i]
+        if w < 0i64 {
+            out.push(Option.None)
+        } else {
+            let wu: u64 = w.to_u64()
+            if off > bytes.len() || wu > bytes.len() - off { fail sql.Error.Decode }
+            let cell: str = try {
+                std.text.from_utf8_slice(raw[off..off + wu])?
+            } catch {
+                std.Malformed { .. } => fail sql.Error.Decode
+            }
+            out.push(Option.Some(cell))
+            off += wu
+        }
+    }
+    out
+}
+
+priv fn ps_is_int_type(ty: str) -> bool {
+    ty == "INT8" || ty == "UINT8" || ty == "INT16" || ty == "UINT16"
+        || ty == "INT24" || ty == "UINT24" || ty == "INT32" || ty == "UINT32"
+        || ty == "INT64" || ty == "UINT64" || ty == "YEAR" || ty == "BIT"
+}
+
+priv fn ps_cell_to_val(cell: Option<str>, ty: str) -> sql.Val fails { sql.Error } {
+    match cell {
+        Option.None => sql.Val.Null,
+        Option.Some(s) => {
+            if ps_is_int_type(ty) {
+                let n: i64 = try {
+                    std.text.parse_i64(s)?
+                } catch {
+                    _e => fail sql.Error.Decode
+                }
+                sql.Val.Int(n)
+            } else if ty == "FLOAT32" || ty == "FLOAT64" {
+                let f: f64 = try {
+                    std.num.parse_f64(s)?
+                } catch {
+                    std.Malformed { .. } => fail sql.Error.Decode
+                }
+                sql.Val.Real(f)
+            } else {
+                sql.Val.Text(s.clone())
+            }
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct PsExecuteRequest {
+    query: str,
+}
+
+@derive(std.Json)
+priv struct PsExecuteRequestWithSession {
+    query: str,
+    @std.Json(raw: true) session: str,
+}
+
+@derive(std.Json)
+priv struct PsWireError {
+    code: Option<str> = Option.None,
+    message: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct PsWireField {
+    name: str = "",
+    @std.Json(rename: "type") ty: str = "",
+}
+
+@derive(std.Json)
+priv struct PsWireRow {
+    lengths: Vec<str> = [],
+    values: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct PsWireResult {
+    @std.Json(rename: "rowsAffected") rows_affected: Option<str> = Option.None,
+    fields: Vec<PsWireField> = [],
+    rows: Vec<PsWireRow> = [],
+}
+
+@derive(std.Json)
+priv struct PsWireResponse {
+    @std.Json(raw: true, omit_empty: true) session: str,
+    error: Option<PsWireError> = Option.None,
+    result: Option<PsWireResult> = Option.None,
+}
+
+priv struct PsOutcome {
+    session: Option<str>,
+    rows_affected: i64,
+    rows: sql.Rows,
+}
+
+priv fn ps_map_error(code: Option<str>, message: Option<str>) -> sql.Error {
+    let c: str = match code {
+        Option.Some(v) => v,
+        Option.None => "",
+    }
+    let m: str = match message {
+        Option.Some(v) => v,
+        Option.None => "",
+    }
+    if c == "1062" || c == "ALREADY_EXISTS" || c.contains("ALREADY_EXISTS")
+        || m.contains("Duplicate entry") || m.contains("1062") {
+        sql.Error.UniqueViolation
+    } else {
+        sql.Error.Internal
+    }
+}
+
+priv fn ps_decode_result(move result: PsWireResult, move session: Option<str>) -> PsOutcome fails { sql.Error } {
+    let PsWireResult { rows_affected, fields, rows } = result
+    let changes: i64 = match rows_affected {
+        Option.Some(raw) => {
+            if raw.len() == 0u64 {
+                0i64
+            } else {
+                try {
+                    std.text.parse_i64(raw)?
+                } catch {
+                    _e => fail sql.Error.Decode
+                }
+            }
+        },
+        Option.None => 0i64,
+    }
+    let columns: Vec<str> = Vec.with_capacity<str>(fields.len())
+    for i in 0u64..fields.len() {
+        columns.push(fields[i].name.clone())
+    }
+    let items: Vec<sql.Record> = Vec.with_capacity<sql.Record>(rows.len())
+    for ri in 0u64..rows.len() {
+        let lengths_wire: Vec<str> = rows[ri].lengths.clone()
+        let values_opt: Option<str> = rows[ri].values.clone()
+        let lengths: Vec<i64> = Vec.with_capacity<i64>(lengths_wire.len())
+        for j in 0u64..lengths_wire.len() {
+            let lraw: str = lengths_wire[j].clone()
+            let lv: i64 = try {
+                std.text.parse_i64(lraw)?
+            } catch {
+                _e => fail sql.Error.Decode
+            }
+            lengths.push(lv)
+        }
+        let values_b64: str = match values_opt {
+            Option.Some(v) => v,
+            Option.None => "",
+        }
+        let cells: Vec<Option<str>> = ps_decode_row(lengths, values_b64)?
+        if cells.len() != columns.len() { fail sql.Error.Decode }
+        let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(cells.len())
+        for ci in 0u64..cells.len() {
+            let cell: Option<str> = cells[ci].clone()
+            let ty: str = fields[ci].ty.clone()
+            vals.push(ps_cell_to_val(cell, ty)?)
+        }
+        items.push(sql.Record { vals })
+    }
+    PsOutcome {
+        session,
+        rows_affected: changes,
+        rows: sql.Rows { columns, items },
+    }
+}
+
+priv fn ps_execute(
+    base_url: str,
+    username: str,
+    password: str,
+    query: str,
+    session: Option<str>,
+) -> PsOutcome needs { http.Client } fails { sql.Error } {
+    let body: str = match session.clone() {
+        Option.Some(sess) => std.json.encode<PsExecuteRequestWithSession>(
+            PsExecuteRequestWithSession { query: query.clone(), session: sess.clone() },
+        ),
+        Option.None => std.json.encode<PsExecuteRequest>(PsExecuteRequest { query: query.clone() }),
+    }
+    let creds: str = "${username}:${password}"
+    let basic: str = std.enc.base64_str(creds, std.enc.Base64.Standard)
+    let auth: str = "Basic ${basic}"
+    let url: str = "${base_url}/psdb.v1alpha1.Database/Execute"
+    let req0: http.ClientRequest = http.ClientRequest.post(url).with_json_body(body)
+    let req1: http.ClientRequest = try {
+        req0.with_header("Content-Type", "application/json")?
+    } catch {
+        _e => fail sql.Error.Connection
+    }
+    let req2: http.ClientRequest = try {
+        req1.with_header("Authorization", auth)?
+    } catch {
+        _e => fail sql.Error.Connection
+    }
+    let response: http.ClientResponse = try {
+        http.Client.execute(req2)?
+    } catch {
+        _e => fail sql.Error.Connection
+    }
+    let status: u16 = response.status
+    let text: str = try {
+        response.text()?
+    } catch {
+        _e => fail sql.Error.Connection
+    }
+    let wire_opt: Option<PsWireResponse> = try {
+        Option.Some(std.json.decode<PsWireResponse>(text)?)
+    } catch {
+        _e => Option.None
+    }
+    let wire: PsWireResponse = match wire_opt {
+        Option.Some(w) => w,
+        Option.None => {
+            if status >= 200u16 && status < 300u16 {
+                fail sql.Error.Decode
+            } else {
+                fail sql.Error.Connection
+            }
+        },
+    }
+    let PsWireResponse { session: raw_session, error, result } = wire
+    match error {
+        Option.Some(err) => {
+            let mapped: sql.Error = ps_map_error(err.code, err.message)
+            fail mapped
+        },
+        Option.None => (),
+    }
+    if status < 200u16 || status >= 300u16 { fail sql.Error.Connection }
+    let session_opt: Option<str> = if raw_session.len() == 0u64 || raw_session == "null" {
+        Option.None
+    } else {
+        Option.Some(raw_session)
+    }
+    match result {
+        Option.Some(res) => ps_decode_result(res, session_opt)?,
+        Option.None => PsOutcome {
+            session: session_opt,
+            rows_affected: 0i64,
+            rows: sql.Rows { columns: [], items: [] },
+        },
+    }
+}
+
+priv struct PsState {
+    next_tx_id: u64,
+    sessions: Vec<(u64, str)>,
+}
+
+priv fn ps_store_new() -> std.sync.Shared<std.sync.Mutex<PsState>> {
+    std.sync.Shared.new_mutex<PsState>(PsState { next_tx_id: 1u64, sessions: [] })
+}
+
+priv fn ps_alloc_tx_id(store: std.sync.Shared<std.sync.Mutex<PsState>>) -> u64 {
+    std.sync.Shared.with_mutex<PsState, u64>(store, |mut st: PsState| -> u64 {
+        let id: u64 = st.next_tx_id
+        st.next_tx_id = st.next_tx_id + 1u64
+        id
+    })
+}
+
+priv fn ps_set_session(store: std.sync.Shared<std.sync.Mutex<PsState>>, tx_id: u64, session: str) {
+    std.sync.Shared.with_mutex<PsState, ()>(store, |mut st: PsState| {
+        let n: u64 = st.sessions.len()
+        let found: bool = false
+        for i in 0u64..n {
+            if st.sessions[i].0 == tx_id {
+                st.sessions[i].1 = session.clone()
+                found = true
+                break
+            }
+        }
+        if !found { st.sessions.push((tx_id, session.clone())) }
+    })
+}
+
+priv fn ps_get_session(store: std.sync.Shared<std.sync.Mutex<PsState>>, tx_id: u64) -> Option<str> {
+    std.sync.Shared.with_mutex<PsState, Option<str>>(store, |mut st: PsState| -> Option<str> {
+        let out: Option<str> = Option.None
+        for i in 0u64..st.sessions.len() {
+            if st.sessions[i].0 == tx_id {
+                out = Option.Some(st.sessions[i].1.clone())
+                break
+            }
+        }
+        out
+    })
+}
+
+priv fn ps_remove_session(store: std.sync.Shared<std.sync.Mutex<PsState>>, tx_id: u64) {
+    std.sync.Shared.with_mutex<PsState, ()>(store, |mut st: PsState| {
+        let kept: Vec<(u64, str)> = []
+        for i in 0u64..st.sessions.len() {
+            let id: u64 = st.sessions[i].0
+            let sess: str = st.sessions[i].1.clone()
+            if id != tx_id { kept.push((id, sess)) }
+        }
+        st.sessions = kept
+    })
+}
+
+priv fn ps_run_one(
+    store: std.sync.Shared<std.sync.Mutex<PsState>>,
+    base_url: str,
+    username: str,
+    password: str,
+    tx: sql.TxScope,
+    kind: sql.BatchKind,
+    s: str,
+    params: [sql.Val],
+) -> sql.BatchOut needs { http.Client } fails { sql.Error } {
+    if kind is sql.BatchKind.Returning { fail sql.Error.Usage }
+    let translated: str = ps_translate_sql(s)
+    let formatted: str = ps_format_sql(translated, params)?
+    match tx {
+        sql.TxScope.Auto => {
+            let outcome: PsOutcome = ps_execute(base_url, username, password, formatted, Option.None)?
+            ps_kind_outcome(kind, outcome)?
+        },
+        sql.TxScope.In(tx_id) => {
+            let session_opt: Option<str> = ps_get_session(store, tx_id)
+            let session: str = match session_opt {
+                Option.Some(v) => v,
+                Option.None => fail sql.Error.Transaction,
+            }
+            let outcome: PsOutcome = ps_execute(
+                base_url,
+                username,
+                password,
+                formatted,
+                Option.Some(session),
+            )?
+            match outcome.session.clone() {
+                Option.Some(new_session) => ps_set_session(store, tx_id, new_session),
+                Option.None => (),
+            }
+            ps_kind_outcome(kind, outcome)?
+        },
+    }
+}
+
+priv fn ps_kind_outcome(kind: sql.BatchKind, move outcome: PsOutcome) -> sql.BatchOut fails { sql.Error } {
+    let PsOutcome { session: _, rows_affected, rows } = move outcome
+    match kind {
+        sql.BatchKind.Exec => sql.BatchOut.Exec { changes: rows_affected },
+        sql.BatchKind.Query => sql.BatchOut.Rows { rows },
+        sql.BatchKind.Returning => fail sql.Error.Usage,
+    }
+}
+
+priv fn ps_run_batch(
+    store: std.sync.Shared<std.sync.Mutex<PsState>>,
+    base_url: str,
+    username: str,
+    password: str,
+    tx: sql.TxScope,
+    ops: [sql.BatchOp],
+) -> Vec<sql.BatchOut> needs { http.Client } fails { sql.Error } {
+    let out: Vec<sql.BatchOut> = Vec.with_capacity<sql.BatchOut>(ops.len())
+    for i in 0u64..ops.len() {
+        let kind: sql.BatchKind = ops[i].kind
+        let sql_text: str = ops[i].sql.clone()
+        let params_view: [sql.Val] = ops[i].params.view_of()
+        out.push(ps_run_one(store, base_url, username, password, tx, kind, sql_text, params_view)?)
+    }
+    out
+}
+
+priv fn ps_split_script(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let in_quote: bool = false
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if in_quote {
+            if b == 92u8 {
+                if i + 1u64 < bs.len() { i += 2u64 } else { i += 1u64 }
+            } else if b == 39u8 {
+                if i + 1u64 < bs.len() && bs[i + 1u64] == 39u8 {
+                    i += 2u64
+                } else {
+                    in_quote = false
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        } else if b == 39u8 {
+            in_quote = true
+            i += 1u64
+        } else if b == 59u8 {
+            let part: str = s[start..i].trim().clone()
+            if part.len() > 0u64 { out.push(part) }
+            start = i + 1u64
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    if start < bs.len() {
+        let part: str = s[start..bs.len()].trim().clone()
+        if part.len() > 0u64 { out.push(part) }
+    }
+    out
+}
+
+priv fn ps_exec_script(
+    base_url: str,
+    username: str,
+    password: str,
+    s: str,
+) -> () needs { http.Client } fails { sql.Error } {
+    let parts: Vec<str> = ps_split_script(s)
+    for i in 0u64..parts.len() {
+        let stmt: str = ps_translate_sql(parts[i])
+        let _ = ps_execute(base_url, username, password, stmt, Option.None)?
+    }
+    ()
+}
+
+priv fn ps_begin(
+    store: std.sync.Shared<std.sync.Mutex<PsState>>,
+    base_url: str,
+    username: str,
+    password: str,
+) -> u64 needs { http.Client } fails { sql.Error } {
+    let tx_id: u64 = ps_alloc_tx_id(store)
+    let outcome: PsOutcome = ps_execute(base_url, username, password, "BEGIN", Option.None)?
+    let session: str = match outcome.session {
+        Option.Some(v) => v,
+        Option.None => fail sql.Error.Transaction,
+    }
+    ps_set_session(store, tx_id, session)
+    tx_id
+}
+
+priv fn ps_finish_tx(
+    store: std.sync.Shared<std.sync.Mutex<PsState>>,
+    base_url: str,
+    username: str,
+    password: str,
+    tx_id: u64,
+    verb: str,
+) -> () needs { http.Client } fails { sql.Error } {
+    let session_opt: Option<str> = ps_get_session(store, tx_id)
+    let session: str = match session_opt {
+        Option.Some(v) => v,
+        Option.None => fail sql.Error.Transaction,
+    }
+    let failure: Option<sql.Error> = try {
+        let _ = ps_execute(base_url, username, password, verb, Option.Some(session))?
+        Option<sql.Error>.None
+    } catch {
+        err => Option.Some(err)
+    }
+    ps_remove_session(store, tx_id)
+    match failure {
+        Option.Some(err) => fail err,
+        Option.None => (),
+    }
+}
+
+/// Live PlanetScale MySQL `sql.Db` over PlanetScale's official HTTPS JSON Execute endpoint.
+pub layer PlanetScaleMySql(config: PlanetScaleConfig): sql.Db needs { http.Client } {
+    let store: std.sync.Shared<std.sync.Mutex<PsState>> = ps_store_new()
+
+    fn dialect() -> sql.Dialect { sql.Dialect.Mysql }
+
+    fn run(
+        tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        ps_run_one(
+            store,
+            config.base_url.clone(),
+            config.username.clone(),
+            config.password.clone(),
+            tx,
+            kind,
+            s,
+            params,
+        )?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        ps_run_batch(
+            store,
+            config.base_url.clone(),
+            config.username.clone(),
+            config.password.clone(),
+            tx,
+            ops,
+        )?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        ps_exec_script(
+            config.base_url.clone(),
+            config.username.clone(),
+            config.password.clone(),
+            s,
+        )?
+    }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        ps_begin(
+            store,
+            config.base_url.clone(),
+            config.username.clone(),
+            config.password.clone(),
+        )?
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        ps_finish_tx(
+            store,
+            config.base_url.clone(),
+            config.username.clone(),
+            config.password.clone(),
+            tx_id,
+            "COMMIT",
+        )?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        ps_finish_tx(
+            store,
+            config.base_url.clone(),
+            config.username.clone(),
+            config.password.clone(),
+            tx_id,
+            "ROLLBACK",
+        )?
+    }
+}

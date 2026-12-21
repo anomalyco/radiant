@@ -1,12 +1,12 @@
 # radiant-blood architecture
 
-`radiant-blood` is a Blood 0.0.13, provider-neutral bank-sync server. It is a lossless raw
+`radiant-blood` is a Blood 0.0.17, provider-neutral bank-sync server. It is a lossless raw
 mirror of provider data (Plaid today) with OIDC sign-in against `account.anoma.ly`, slim
 browser sessions, workspace API tokens, MCP OAuth 2.1 authorization, RFC 8628 Device Flow,
 RBAC, encrypted provider credentials, an atomic lease-based sync engine, typed read queries,
 a double-entry personal-finance ledger, a SolidJS web SPA served by Blood, and thin HTTP/MCP
 surfaces. The database is SQLite; all application code talks to it through `sql.Db`, never to
-`pkg/bsqlite` directly.
+the SQLite adapter or `bsqlite` directly.
 
 Deferred work (downstream incremental feeds, additional providers, production SQL adapter,
 and multi-user workspace invites) lives in [docs/deferred.md](deferred.md).
@@ -217,10 +217,18 @@ Pages cover the landing page, workspace app (Accounts, Activity, Settings), one-
 
 ## Package wiring
 
-Blood 0.0.13 resolves first-party packages as workspace members. The repository vendors the
-non-test sources of the needed Blood v0.0.13 packages under `pkg/` and `workspace.blood` lists
-`[".", "pkg/*"]`; `package.blood` names them as workspace deps (no network fetch, no
-`BLOOD_PKG_ALLOW_LOCAL`, and no `package.lock` needed). `bsqlite` is granted `allow_ffi: true`
-on its direct edge; `sql_sqlite` depends on `sql` and `bsqlite`, `http` depends on `schedule`,
-`tls`, `tlsio`, and `verify`, and `verify` depends on `diff`. The vendored packages are
-`bsqlite`, `diff`, `http`, `schedule`, `sql`, `sql_sqlite`, `tls`, `tlsio`, and `verify`.
+Blood 0.0.17 resolves first-party packages lockstep with the active toolchain via
+`Dep { source: .Blood }` and the official package repository
+(`BLOOD_PKG_OFFICIAL_REPO=https://github.com/anomalyco/blood-private.git`). `workspace.blood`
+lists only `["."]`; there is no vendored `pkg/` directory. `blood pkg lock` pins the exact
+official package trees in `package.lock` and `blood pkg fetch` materializes them under
+`.blood/pkgs/` for `blood check`, `blood test`, and `blood build`.
+
+`sql`, `http`, `tls`, `tls.io`, and test dependency `verify` resolve
+through `.Blood`/`package.lock`; the root grants `http` `.Net` and `sql`/`bsqlite`
+`.Clock`/`.Fs` with `bsqlite` `allow_ffi: true` and its `bsqlite_*` callbacks
+approved; `http` pulls `schedule`, `tls`, and `tls.io` transitively. In this
+toolchain release, the pure-Blood `bsqlite` package's `@export` C-ABI callbacks are entry
+roots only for local workspace members (external callbacks may not wire host layers), so
+`vendor/bsqlite` and `vendor/sql.sqlite` carry local workspace copies of those two
+official v0.0.17 package trees; all other first-party packages come from `.Blood` pins.
