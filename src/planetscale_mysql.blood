@@ -163,6 +163,16 @@ pub fn ps_translate_sql(query: str) -> str {
             out.push("`primary`")
             i += 9u64
             chunk_start = i
+        } else if b == 34u8 && std.text.matches_at(query, i, "\"change\"") {
+            out.push(query[chunk_start..i])
+            out.push("`change`")
+            i += 8u64
+            chunk_start = i
+        } else if b == 34u8 && std.text.matches_at(query, i, "\"trigger\"") {
+            out.push(query[chunk_start..i])
+            out.push("`trigger`")
+            i += 9u64
+            chunk_start = i
         } else {
             i += 1u64
         }
@@ -231,6 +241,7 @@ priv fn ps_format_val(v: sql.Val) -> str fails { sql.Error } {
             s
         },
         sql.Val.Real(f) => {
+            if f.is_nan() || f.is_infinite() { fail sql.Error.Usage }
             let s: str = ""
             s.push_f64_shortest(f)
             s
@@ -345,6 +356,20 @@ priv fn ps_cell_to_val(cell: Option<str>, ty: str) -> sql.Val fails { sql.Error 
                     std.Malformed { .. } => fail sql.Error.Decode
                 }
                 sql.Val.Real(f)
+            } else if ty == "DECIMAL" || ty == "NEWDECIMAL" {
+                if !s.contains(".") {
+                    let parsed: Option<i64> = try {
+                        Option.Some(std.text.parse_i64(s)?)
+                    } catch {
+                        _e => Option.None
+                    }
+                    match parsed {
+                        Option.Some(n) => sql.Val.Int(n),
+                        Option.None => sql.Val.Text(s.clone()),
+                    }
+                } else {
+                    sql.Val.Text(s.clone())
+                }
             } else {
                 sql.Val.Text(s.clone())
             }
@@ -473,13 +498,19 @@ priv fn ps_decode_result(move result: PsWireResult, move session: Option<str>) -
     }
 }
 
-priv fn ps_execute(
+priv struct PsWireOutcome {
+    session: Option<str>,
+    error: Option<sql.Error>,
+    outcome: Option<PsOutcome>,
+}
+
+priv fn ps_execute_raw(
     base_url: str,
     username: str,
     password: str,
     query: str,
     session: Option<str>,
-) -> PsOutcome needs { http.Client } fails { sql.Error } {
+) -> PsWireOutcome needs { http.Client } {
     let body: str = match session.clone() {
         Option.Some(sess) => std.json.encode<PsExecuteRequestWithSession>(
             PsExecuteRequestWithSession { query: query.clone(), session: sess.clone() },
@@ -494,23 +525,23 @@ priv fn ps_execute(
     let req1: http.ClientRequest = try {
         req0.with_header("Content-Type", "application/json")?
     } catch {
-        _e => fail sql.Error.Connection
+        _e => return PsWireOutcome { session: session.clone(), error: Option.Some(sql.Error.Connection), outcome: Option.None }
     }
     let req2: http.ClientRequest = try {
         req1.with_header("Authorization", auth)?
     } catch {
-        _e => fail sql.Error.Connection
+        _e => return PsWireOutcome { session: session.clone(), error: Option.Some(sql.Error.Connection), outcome: Option.None }
     }
     let response: http.ClientResponse = try {
         http.Client.execute(req2)?
     } catch {
-        _e => fail sql.Error.Connection
+        _e => return PsWireOutcome { session: session.clone(), error: Option.Some(sql.Error.Connection), outcome: Option.None }
     }
     let status: u16 = response.status
     let text: str = try {
         response.text()?
     } catch {
-        _e => fail sql.Error.Connection
+        _e => return PsWireOutcome { session: session.clone(), error: Option.Some(sql.Error.Connection), outcome: Option.None }
     }
     let wire_opt: Option<PsWireResponse> = try {
         Option.Some(std.json.decode<PsWireResponse>(text)?)
@@ -520,34 +551,59 @@ priv fn ps_execute(
     let wire: PsWireResponse = match wire_opt {
         Option.Some(w) => w,
         Option.None => {
-            if status >= 200u16 && status < 300u16 {
-                fail sql.Error.Decode
-            } else {
-                fail sql.Error.Connection
-            }
+            let err: sql.Error = if status >= 200u16 && status < 300u16 { sql.Error.Decode } else { sql.Error.Connection }
+            return PsWireOutcome { session: session.clone(), error: Option.Some(err), outcome: Option.None }
         },
     }
     let PsWireResponse { session: raw_session, error, result } = wire
-    match error {
-        Option.Some(err) => {
-            let mapped: sql.Error = ps_map_error(err.code, err.message)
-            fail mapped
-        },
-        Option.None => (),
-    }
-    if status < 200u16 || status >= 300u16 { fail sql.Error.Connection }
     let session_opt: Option<str> = if raw_session.len() == 0u64 || raw_session == "null" {
         Option.None
     } else {
         Option.Some(raw_session)
     }
-    match result {
-        Option.Some(res) => ps_decode_result(res, session_opt)?,
-        Option.None => PsOutcome {
-            session: session_opt,
-            rows_affected: 0i64,
-            rows: sql.Rows { columns: [], items: [] },
+    match error {
+        Option.Some(err) => {
+            let mapped: sql.Error = ps_map_error(err.code, err.message)
+            return PsWireOutcome { session: session_opt.clone(), error: Option.Some(mapped), outcome: Option.None }
         },
+        Option.None => (),
+    }
+    if status < 200u16 || status >= 300u16 {
+        return PsWireOutcome { session: session_opt.clone(), error: Option.Some(sql.Error.Connection), outcome: Option.None }
+    }
+    let decoded: Result<PsOutcome, sql.Error> = try {
+        match result {
+            Option.Some(res) => Result.Ok { value: ps_decode_result(res, session_opt.clone())? },
+            Option.None => Result.Ok { value: PsOutcome {
+                session: session_opt.clone(),
+                rows_affected: 0i64,
+                rows: sql.Rows { columns: [], items: [] },
+            } },
+        }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match decoded {
+        Result.Ok { value } => PsWireOutcome { session: session_opt, error: Option.None, outcome: Option.Some(value) },
+        Result.Err { error } => PsWireOutcome { session: session_opt, error: Option.Some(error), outcome: Option.None },
+    }
+}
+
+priv fn ps_execute(
+    base_url: str,
+    username: str,
+    password: str,
+    query: str,
+    session: Option<str>,
+) -> PsOutcome needs { http.Client } fails { sql.Error } {
+    let raw: PsWireOutcome = ps_execute_raw(base_url, username, password, query, session)
+    match raw.error {
+        Option.Some(e) => fail e,
+        Option.None => (),
+    }
+    match raw.outcome {
+        Option.Some(o) => o,
+        Option.None => fail sql.Error.Internal,
     }
 }
 
@@ -632,16 +688,24 @@ priv fn ps_run_one(
                 Option.Some(v) => v,
                 Option.None => fail sql.Error.Transaction,
             }
-            let outcome: PsOutcome = ps_execute(
+            let raw: PsWireOutcome = ps_execute_raw(
                 base_url,
                 username,
                 password,
                 formatted,
                 Option.Some(session),
-            )?
-            match outcome.session.clone() {
+            )
+            match raw.session.clone() {
                 Option.Some(new_session) => ps_set_session(store, tx_id, new_session),
                 Option.None => (),
+            }
+            match raw.error {
+                Option.Some(e) => fail e,
+                Option.None => (),
+            }
+            let outcome: PsOutcome = match raw.outcome {
+                Option.Some(o) => o,
+                Option.None => fail sql.Error.Internal,
             }
             ps_kind_outcome(kind, outcome)?
         },

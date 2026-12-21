@@ -1382,13 +1382,79 @@ priv fn redirect_302(location: str) -> http.Response {
 priv fn safe_return_to(raw: Option<str>, fallback: str) -> str {
     match raw {
         Option.Some(v) => {
-            if v.starts_with("/") && !v.starts_with("//") {
-                v.clone()
-            } else {
-                fallback.clone()
+            if v.starts_with("/") && !v.starts_with("//") && !v.contains("\\") {
+                let clean: bool = true
+                for i in 0u64..v.len() {
+                    let b: u8 = v.byte(i)
+                    if b <= 31u8 || b == 127u8 {
+                        clean = false
+                        break
+                    }
+                }
+                if clean { return v.clone() }
             }
+            fallback.clone()
         }
         Option.None => fallback.clone(),
+    }
+}
+
+priv fn config_origin(base_url: str) -> str {
+    let start: u64 = if base_url.starts_with("https://") { 8u64 }
+        else if base_url.starts_with("http://") { 7u64 }
+        else { 0u64 }
+    if start == 0u64 { return "".clone() }
+    for i in start..base_url.len() {
+        let b: u8 = base_url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            return base_url[0u64..i].clone()
+        }
+    }
+    base_url.clone()
+}
+
+priv fn oauth_redirect_origin(uri: str) -> Option<str> {
+    let start: u64 = if uri.starts_with("https://") { 8u64 }
+        else if uri.starts_with("http://") { 7u64 }
+        else { return Option.None }
+    if uri.len() <= start { return Option.None }
+    let end: u64 = uri.len()
+    for i in start..uri.len() {
+        let b: u8 = uri.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    if end <= start { return Option.None }
+    Option.Some(uri[0u64..end].clone())
+}
+
+priv fn check_cookie_csrf(config: ServerConfig, headers: Vec<(str, str)>) fails { AppError } {
+    match header_get(headers.clone(), "Authorization") {
+        Option.Some(_) => return (),
+        Option.None => (),
+    }
+    match header_get(headers.clone(), "Cookie") {
+        Option.Some(_) => (),
+        Option.None => return (),
+    }
+    match header_get(headers.clone(), "Origin") {
+        Option.Some(origin) => {
+            if std.text.trim(origin) != config_origin(config.base_url.clone()) {
+                fail .Forbidden
+            }
+        }
+        Option.None => (),
+    }
+    match header_get(headers.clone(), "Sec-Fetch-Site") {
+        Option.Some(site) => {
+            let lowered: str = std.text.lower(std.text.trim(site))
+            if lowered != "same-origin" && lowered != "none" {
+                fail .Forbidden
+            }
+        }
+        Option.None => (),
     }
 }
 
@@ -1974,7 +2040,7 @@ priv fn handle_route_fallible(
         }
         let ttl_ms: u64 = match req.ttl_ms {
             Option.Some(v) => v,
-            Option.None => 600000u64,
+            Option.None => 900000u64,
         }
         let handoff: V2ConnectHandoff = v2_create_connect_handoff(
             ws.clone(), auth.user_id.raw.clone(), provider, mode, conn_id, config.base_url.clone(), ttl_ms,
@@ -2756,9 +2822,22 @@ priv fn handle_route_fallible(
             Option.None => Option<str>.None,
         }
         let iss: Option<str> = query_nonempty(query.clone(), "iss")
-        let completed: OidcCallbackResult = oauth_complete_upstream_oidc(
-            config.oidc.clone(), config.base_url.clone(), state, code, iss, browser_token,
-        )?
+        let completed_res: Result<OidcCallbackResult, AppError> = try {
+            Result<OidcCallbackResult, AppError>.Ok {
+                value: oauth_complete_upstream_oidc(
+                    config.oidc.clone(), config.base_url.clone(), state, code, iss, browser_token,
+                )?
+            }
+        } catch {
+            err => Result<OidcCallbackResult, AppError>.Err { error: err }
+        }
+        let completed: OidcCallbackResult = match completed_res {
+            Result.Ok { value } => value,
+            Result.Err { error } => {
+                let boot: str = boot_notice_json(config.clone(), "Sign-in failed".clone(), AppError.message(error))
+                return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 401u16)
+            }
+        }
         let session_token: str = http_create_session(completed.user.id.clone(), 30u64 * 86400u64 * 1000u64)?
         let dest: str = safe_return_to(Option.Some(completed.return_to.clone()), fallback)
         let secure: bool = is_secure_request(config.clone(), headers.clone())
@@ -2806,7 +2885,8 @@ priv fn handle_route_fallible(
             scope: scope.clone(),
         }
         let boot: str = boot_consent_json(config.clone(), user, client.name.clone(), redirect_uri.clone(), fields)
-        return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 200u16)
+        let form_action: Option<str> = oauth_redirect_origin(redirect_uri.clone())
+        return web_serve_shell_csp(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 200u16, form_action)
     }
     if index == R_OAUTH_AUTHORIZE_POST {
         let user: V2SessionUser = match resolve_browser_session(headers.clone()) {
@@ -2820,6 +2900,9 @@ priv fn handle_route_fallible(
         let state: str = kv_get(form.clone(), "state") ?? "".clone()
         let scope: str = kv_get(form.clone(), "scope") ?? "radiant".clone()
         let decision: str = kv_get(form.clone(), "decision") ?? "deny".clone()
+        if code_challenge.len() == 0u64 {
+            return raw_json_response(400u16, "{\"error\":\"invalid_request\"}".clone())
+        }
         let client: OAuthClient = try {
             oauth_get_client(client_id.clone())?
         } catch {
@@ -2845,14 +2928,34 @@ priv fn handle_route_fallible(
             let client_id: str = kv_get(form.clone(), "client_id") ?? "".clone()
             let redirect_uri: str = kv_get(form.clone(), "redirect_uri") ?? "".clone()
             let code_verifier: str = kv_get(form.clone(), "code_verifier") ?? "".clone()
-            let tokens: OAuthTokenResponse = oauth_exchange_code(code, client_id, redirect_uri, code_verifier)?
+            let tokens: OAuthTokenResponse = try {
+                oauth_exchange_code(code, client_id, redirect_uri, code_verifier)?
+            } catch {
+                AppError.Unauthorized => return raw_json_response(400u16, "{\"error\":\"invalid_grant\"}".clone()),
+                err => fail err,
+            }
             return http.Response.json(200u16, tokens)
         }
         if grant_type == "refresh_token" {
             let refresh_token: str = kv_get(form.clone(), "refresh_token") ?? "".clone()
             let client_id: str = kv_get(form.clone(), "client_id") ?? "".clone()
-            let tokens: OAuthTokenResponse = oauth_refresh_grant(refresh_token, client_id)?
+            let tokens: OAuthTokenResponse = try {
+                oauth_refresh_grant(refresh_token, client_id)?
+            } catch {
+                AppError.Unauthorized => return raw_json_response(400u16, "{\"error\":\"invalid_grant\"}".clone()),
+                err => fail err,
+            }
             return http.Response.json(200u16, tokens)
+        }
+        if grant_type == "urn:ietf:params:oauth:grant-type:device_code" {
+            let device_code: str = kv_get(form.clone(), "device_code") ?? "".clone()
+            let polled: DevicePollResult = device_poll(device_code)?
+            match polled {
+                DevicePollResult.Approved { tokens } => return http.Response.json(200u16, tokens),
+                DevicePollResult.Pending => return raw_json_response(400u16, "{\"error\":\"authorization_pending\"}".clone()),
+                DevicePollResult.Denied => return raw_json_response(400u16, "{\"error\":\"access_denied\"}".clone()),
+                DevicePollResult.Expired => return raw_json_response(400u16, "{\"error\":\"expired_token\"}".clone()),
+            }
         }
         return raw_json_response(400u16, "{\"error\":\"unsupported_grant_type\"}".clone())
     }
@@ -3009,7 +3112,7 @@ priv fn handle_route_fallible(
                 return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 404u16)
             }
         }
-        let role: WorkspaceRole = http_require_role(peek.workspace_id.clone(), user.user_id.clone(), .Admin)?
+        let role: WorkspaceRole = http_require_role(peek.workspace_id.clone(), user.user_id.clone(), .Member)?
         let ws_row: V2Workspace = http_get_workspace(peek.workspace_id.clone())?
         let ws_view: BootWorkspaceView = boot_workspace_from_ws(ws_row, role)
         let boot: str = boot_connect_json(config.clone(), user, ws_view, token.clone(), peek.mode.clone(), peek.connection_id.clone())
@@ -3071,6 +3174,22 @@ pub fn dispatch_with_services(
     let routes: Vec<http.Endpoint> = api_routes()
     let hit: http.Hit = http.Hit { index: 0u64, params: [], query: "" }
     let path: str = strip_base_path(config.clone(), input.path.clone())
+    let unsafe_method: bool = input.method is http.Method.Post
+        || input.method is http.Method.Put
+        || input.method is http.Method.Patch
+        || input.method is http.Method.Delete
+    if unsafe_method {
+        let csrf_err: Option<AppError> = try {
+            check_cookie_csrf(config.clone(), input.headers.clone())?
+            Option.None
+        } catch {
+            e => Option.Some(e)
+        }
+        match csrf_err {
+            Option.Some(e) => return error_response(e),
+            Option.None => (),
+        }
+    }
     match http.resolve(routes, input.method, path, input.query.clone(), mut hit) {
         http.Found.Some { index: _ } => {
             handle_hit(config, hit, input.headers, input.body)
@@ -3114,6 +3233,8 @@ pub layer RbHttpApp(config: ServerConfig): http.App needs { sql.Db, PlaidClient,
         names.push("Content-Type".clone())
         names.push("Accept".clone())
         names.push("X-Forwarded-Proto".clone())
+        names.push("Origin".clone())
+        names.push("Sec-Fetch-Site".clone())
         for name in names {
             match req.header(name.clone()) {
                 Option.Some(v) => headers.push((name.clone(), v)),

@@ -34,9 +34,11 @@ export function Connect(props: Props) {
     setBusy(true)
     setStatus("Opening Plaid Link…")
     try {
-      const { link_token } = await wsApi<{ link_token: string }>(workspace().id, "/connections/start", {
+      const started = await wsApi<{ link_token?: string; PlaidLink?: { link_token: string } }>(workspace().id, "/connections/start", {
         body: { provider: "plaid", mode: update() ? "update" : "new", connection_id: update() ? props.boot.itemId : null },
       })
+      const link_token = started.PlaidLink?.link_token ?? started.link_token
+      if (!link_token) throw new Error("Server did not return a Plaid link token")
       const publicToken = await openPlaid(link_token)
       if (!publicToken) {
         setStatus(linked().length ? "Connect another bank, or go back to your agent." : "Plaid Link closed. Open it again when you're ready.")
