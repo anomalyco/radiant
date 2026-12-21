@@ -49,7 +49,9 @@ and creates exactly these 16 tables and their indexes:
 ### Double-entry ledger (4)
 
 - `account` — unified chart of accounts with kind `asset | liability | income | expense |
-  equity`, optional `raw_account_id`, and optional `system_kind`.
+  equity`, optional `raw_account_id`, optional `system_kind`, `closed`, and `deleted_at`
+  (soft-deleted when referenced by postings/change history, hard-deleted when unused).
+  Categories also keep `closed`.
 - `change` — insert-only per-transaction event log enforced by SQLite triggers, recording
   `transaction_id`, `batch_id`, `batch_source`, and `op_json`.
 - `"transaction"` — rebuildable header projection with `id`, optional
@@ -111,9 +113,9 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   accounts/balances/transactions, and ledger views.
 - `src/http_api.blood` — v2 HTTP routes, bearer/cookie auth, workspace RBAC, Plaid webhook
   intake (which only marks dirty/reauth and never syncs inline), and JSON views.
-- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing provider-neutral bank-sync,
-  raw mirror, and personal-finance ledger tools matching the HTTP surface (accounts,
-  categories, transactions, splits, journal, transfers, undo, balances summary, spending).
+- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 23 clean, unprefixed tools
+  (no `ledger_` prefix, no raw mirror reads): sync (5), accounts (4), categories (4),
+  transactions (6), and transfers/undo/reports (4).
 - `src/main.blood` — native entrypoint wiring `SqlitePool`, `ClientFetch`, `PlaidClientLive`,
   `PlaidWebhookCacheLive`, schema init, and `http.serve_service`.
 
@@ -135,15 +137,28 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - Ergonomic personal-finance API under `/api/v1/workspaces/{ws}/`:
   `/accounts`, `/categories`, `/transactions`, `/transactions/{id}/splits`,
   `/transactions/{id}/journal`, `/transfers/link`, `/batches/{batch_id}/undo`,
-  `/balances/summary`, and `/spending`. Transaction endpoints accept optional
-  `?include=postings`. `GET /transactions` (and MCP `ledger_transactions_list`) accepts
-  `?expand_splits=true` (default `false`) to expand split transactions into one flat row
-  per matching non-primary posting, setting `split_id` on expanded split slices and
-  `splits: null`.
+  `/balances/summary`, and `/spending`. `DELETE /accounts/{id}` and
+  `DELETE /categories/{id}` accept optional `?reassign_to=<id>` (defaulting to
+  `Uncategorized`) and refuse system accounts and reconciled postings.
+  `POST /transactions/batch` applies an atomic multi-transaction patch under one undoable
+  `batch_id`. Transaction endpoints accept optional `?include=postings`.
+  `GET /transactions` (and MCP `transactions_list`) accepts `?expand_splits=true`
+  (default `false`) to expand split transactions into one flat row per matching non-primary
+  posting, setting `split_id` on expanded split slices and `splits: null`.
 - Raw mirror reads under `/api/v1/workspaces/{ws}/raw/`: `GET /raw/accounts`,
   `GET /raw/balances/summary`, `GET /raw/balances/history`, `GET /raw/transactions`,
   and `GET /raw/transactions/{tx_id}`.
-- `POST /mcp`.
+- `POST /mcp` — exposes 23 clean, unprefixed tools:
+  - Sync (5): `workspaces_list`, `connections_list`, `connection_create_handoff`,
+    `connection_sync`, `sync_runs_list`.
+  - Accounts (4): `accounts_list`, `account_create`, `account_update`, `account_delete`.
+  - Categories (4): `categories_list`, `category_create`, `category_update`,
+    `category_delete`.
+  - Transactions (6): `transactions_list` (with `expand_splits`, default `false`),
+    `transaction_get`, `transaction_create`, `transaction_update`, `transaction_split`,
+    `transactions_batch_update`.
+  - Transfers, Undo & Reports (4): `transfer_link`, `batch_undo`, `balances_summary`,
+    `spending`.
 
 ## Package wiring
 

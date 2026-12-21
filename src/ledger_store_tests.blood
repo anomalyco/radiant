@@ -1577,3 +1577,753 @@ test "ledger_store expand_splits returns split slices and handles balance sheet 
         }
     }
 }
+
+
+test "ledger_store delete unused account and category hard deletes and clears children" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                ls_init()
+                let ws: Id<WorkspaceTag> = ls_ws("ws_del_hard")
+                let parent: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Parent", .Asset, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let child: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Child", .Asset, Option.Some(parent.id.clone()), Option.None, Option.None, Option.None,
+                )?
+                let res: DeleteAccountResult = ledger_delete_account(ws.clone(), parent.id.clone(), Option.None)?
+                assert res.deleted
+                assert res.hard_deleted
+                assert res.batch_id == Option.None
+                assert res.reassigned_postings == 0u64
+                let parent_rows: i64 = sql.scalar_i64(
+                    "SELECT COUNT(*) FROM account WHERE workspace_id = ? AND id = ?",
+                    [sql.text("ws_del_hard"), sql.text(parent.id.raw.clone())],
+                )?
+                assert parent_rows == 0i64
+                let accounts: Vec<LedgerAccountRow> = ledger_list_accounts(ws.clone(), false, true)?
+                let child_row: LedgerAccountRow = ls_find_account(accounts, child.id.raw.clone())?
+                assert child_row.parent_id == Option.None
+
+                let cat: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "OldCat", .Expense, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let cat_res: DeleteAccountResult = ledger_delete_account(ws.clone(), cat.id.clone(), Option.None)?
+                assert cat_res.deleted
+                assert cat_res.hard_deleted
+                assert cat_res.batch_id == Option.None
+                assert cat_res.reassigned_postings == 0u64
+                let cat_rows: i64 = sql.scalar_i64(
+                    "SELECT COUNT(*) FROM account WHERE workspace_id = ? AND id = ?",
+                    [sql.text("ws_del_hard"), sql.text(cat.id.raw.clone())],
+                )?
+                assert cat_rows == 0i64
+            }
+        }
+    }
+}
+
+test "ledger_store delete used category reassigns to uncategorized and undo restores" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                ls_init()
+                let ws: Id<WorkspaceTag> = ls_ws("ws_del_default")
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let checking: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Checking", .Asset, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let food: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Food", .Expense, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let child_cat: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "FoodChild", .Expense, Option.Some(food.id.clone()), Option.None, Option.None, Option.None,
+                )?
+                let created: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-03-01"),
+                    -2500i64, Option.Some("Lunch"), Option.Some(food.id.clone()), Option.Some("team"),
+                )?
+                let tx_id: Id<TransactionTag> = created.transaction.id.clone()
+                let res: DeleteAccountResult = ledger_delete_account(ws.clone(), food.id.clone(), Option.None)?
+                assert res.deleted
+                assert !res.hard_deleted
+                assert res.reassigned_postings > 0u64
+                let batch_id: Id<BatchTag> = match res.batch_id.clone() {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected batch id" },
+                }
+                let moved: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_id.clone(), false)?
+                assert moved.category_id == Option.Some(sys.uncategorized.clone())
+
+                let cats: Vec<LedgerAccountRow> = ledger_list_categories(ws.clone(), true, true)?
+                let mut food_found: bool = false
+                for i in 0u64..cats.len() {
+                    if cats[i].id.raw == food.id.raw {
+                        food_found = true
+                    }
+                }
+                assert !food_found
+                let child_row: LedgerAccountRow = ls_find_account(cats, child_cat.id.raw.clone())?
+                assert child_row.parent_id == Option.None
+
+                let rebuilt: u64 = rebuild_workspace_ledger(ws.clone())?
+                assert rebuilt == 1u64
+                let undo: UndoBatchResult = ledger_undo_batch(ws.clone(), batch_id.clone())?
+                assert undo.transactions.len() == 1u64
+                let restored: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_id.clone(), false)?
+                assert restored.category_id == Option.Some(food.id.clone())
+            }
+        }
+    }
+}
+
+test "ledger_store delete used category with explicit reassign_to moves postings" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                ls_init()
+                let ws: Id<WorkspaceTag> = ls_ws("ws_del_explicit")
+                let checking: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Checking", .Asset, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let food: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Food", .Expense, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let rent: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Rent", .Expense, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let created: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-03-02"),
+                    -3300i64, Option.Some("Dinner"), Option.Some(food.id.clone()), Option.None,
+                )?
+                let tx_id: Id<TransactionTag> = created.transaction.id.clone()
+                let res: DeleteAccountResult = ledger_delete_account(ws.clone(), food.id.clone(), Option.Some(rent.id.clone()))?
+                assert res.deleted
+                assert !res.hard_deleted
+                assert res.reassigned_postings == 1u64
+                assert res.batch_id != Option.None
+                let moved: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_id.clone(), false)?
+                assert moved.category_id == Option.Some(rent.id.clone())
+                let cats: Vec<LedgerAccountRow> = ledger_list_categories(ws.clone(), true, true)?
+                let mut food_found: bool = false
+                for i in 0u64..cats.len() {
+                    if cats[i].id.raw == food.id.raw {
+                        food_found = true
+                    }
+                }
+                assert !food_found
+            }
+        }
+    }
+}
+
+test "ledger_store delete account or category with reconciled postings fails conflict" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                ls_init()
+                let ws: Id<WorkspaceTag> = ls_ws("ws_del_rec")
+                let checking: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Checking", .Asset, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let food: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Food", .Expense, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let created: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-03-03"),
+                    -1000i64, Option.Some("Reconciled"), Option.Some(food.id.clone()), Option.None,
+                )?
+                let tx_id: Id<TransactionTag> = created.transaction.id.clone()
+                let _ = ledger_patch_transaction(
+                    ws.clone(), tx_id.clone(), Option.None, false, Option.None,
+                    false, Option.None, Option.None,
+                    Option.Some(PostingStatus.Reconciled), Option.None, Option.None,
+                )?
+                let food_conflict: bool = try {
+                    let _ = ledger_delete_account(ws.clone(), food.id.clone(), Option.None)?
+                    false
+                } catch {
+                    AppError.Conflict { .. } => true,
+                    _ => false,
+                }
+                assert food_conflict
+                let account_conflict: bool = try {
+                    let _ = ledger_delete_account(ws.clone(), checking.id.clone(), Option.None)?
+                    false
+                } catch {
+                    AppError.Conflict { .. } => true,
+                    _ => false,
+                }
+                assert account_conflict
+                let cats: Vec<LedgerAccountRow> = ledger_list_categories(ws.clone(), true, true)?
+                let food_row: LedgerAccountRow = ls_find_account(cats, food.id.raw.clone())?
+                assert !food_row.closed
+                let accounts: Vec<LedgerAccountRow> = ledger_list_accounts(ws.clone(), false, true)?
+                let checking_row: LedgerAccountRow = ls_find_account(accounts, checking.id.raw.clone())?
+                assert !checking_row.closed
+                let view: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_id.clone(), true)?
+                let posts: Vec<Posting> = match view.postings.clone() {
+                    Option.Some(p) => p,
+                    Option.None => fail AppError.Internal { message: "expected postings" },
+                }
+                assert posts.len() == 2u64
+                assert posts[0u64].status == PostingStatus.Reconciled
+                assert posts[1u64].status == PostingStatus.Reconciled
+                assert posts[0u64].account_id == checking.id
+                assert posts[1u64].account_id == food.id
+            }
+        }
+    }
+}
+
+test "ledger_store delete system account fails bad request" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                ls_init()
+                let ws: Id<WorkspaceTag> = ls_ws("ws_del_sys")
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let rejected: bool = try {
+                    let _ = ledger_delete_account(ws.clone(), sys.uncategorized.clone(), Option.None)?
+                    false
+                } catch {
+                    AppError.BadRequest { .. } => true,
+                    _ => false,
+                }
+                assert rejected
+                let cats: Vec<LedgerAccountRow> = ledger_list_categories(ws.clone(), true, true)?
+                let uncat: LedgerAccountRow = ls_find_account(cats, sys.uncategorized.raw.clone())?
+                assert uncat.system_kind == Option.Some(SystemAccountKind.Uncategorized)
+            }
+        }
+    }
+}
+
+test "ledger_store batch patch updates multiple transactions and undo restores them" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                ls_init()
+                let ws: Id<WorkspaceTag> = ls_ws("ws_batch_patch")
+                let checking: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Checking", .Asset, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let food: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Food", .Expense, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let t1: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-04-01"),
+                    -100i64, Option.Some("P1"), Option.Some(food.id.clone()), Option.Some("N1"),
+                )?
+                let t2: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-04-02"),
+                    -200i64, Option.Some("P2"), Option.Some(food.id.clone()), Option.Some("N2"),
+                )?
+                let t3: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-04-03"),
+                    -300i64, Option.Some("P3"), Option.Some(food.id.clone()), Option.Some("N3"),
+                )?
+                let id1: Id<TransactionTag> = t1.transaction.id.clone()
+                let id2: Id<TransactionTag> = t2.transaction.id.clone()
+                let id3: Id<TransactionTag> = t3.transaction.id.clone()
+                let batch: BatchWriteResult = ledger_batch_patch_transactions(
+                    ws.clone(),
+                    [id1.clone(), id2.clone(), id1.clone(), id3.clone()],
+                    Option.Some(ls_iso("2026-04-05")),
+                    true,
+                    Option.Some("Batch Payee"),
+                    true,
+                    Option.None,
+                    Option.None,
+                    Option.None,
+                    Option.None,
+                    Option.None,
+                )?
+                assert batch.batch_id.raw.len() > 0u64
+                assert batch.transactions.len() == 3u64
+                for i in 0u64..batch.transactions.len() {
+                    assert batch.transactions[i].payee == Option.Some("Batch Payee")
+                    assert batch.transactions[i].notes == Option.None
+                    assert batch.transactions[i].date.raw == "2026-04-05"
+                }
+                let batch_tx_count: i64 = sql.scalar_i64(
+                    "SELECT COUNT(DISTINCT transaction_id) FROM change WHERE workspace_id = ? AND batch_id = ?",
+                    [sql.text("ws_batch_patch"), sql.text(batch.batch_id.raw.clone())],
+                )?
+                assert batch_tx_count == 3i64
+                let undo: UndoBatchResult = ledger_undo_batch(ws.clone(), batch.batch_id.clone())?
+                assert undo.transactions.len() == 3u64
+                let r1: LedgerTransactionView = ledger_get_transaction(ws.clone(), id1.clone(), false)?
+                let r2: LedgerTransactionView = ledger_get_transaction(ws.clone(), id2.clone(), false)?
+                let r3: LedgerTransactionView = ledger_get_transaction(ws.clone(), id3.clone(), false)?
+                assert r1.payee == Option.Some("P1")
+                assert r1.notes == Option.Some("N1")
+                assert r1.date.raw == "2026-04-01"
+                assert r2.payee == Option.Some("P2")
+                assert r2.notes == Option.Some("N2")
+                assert r2.date.raw == "2026-04-02"
+                assert r3.payee == Option.Some("P3")
+                assert r3.notes == Option.Some("N3")
+                assert r3.date.raw == "2026-04-03"
+            }
+        }
+    }
+}
+
+test "ledger_store batch patch is atomic when one transaction is reconciled" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                ls_init()
+                let ws: Id<WorkspaceTag> = ls_ws("ws_batch_atomic")
+                let checking: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Checking", .Asset, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let food: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Food", .Expense, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let t1: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-04-10"),
+                    -100i64, Option.Some("A"), Option.Some(food.id.clone()), Option.None,
+                )?
+                let t2: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-04-11"),
+                    -200i64, Option.Some("B"), Option.Some(food.id.clone()), Option.None,
+                )?
+                let t3: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-04-12"),
+                    -300i64, Option.Some("C"), Option.Some(food.id.clone()), Option.None,
+                )?
+                let id1: Id<TransactionTag> = t1.transaction.id.clone()
+                let id2: Id<TransactionTag> = t2.transaction.id.clone()
+                let id3: Id<TransactionTag> = t3.transaction.id.clone()
+                let t2_with: LedgerTransactionView = ledger_get_transaction(ws.clone(), id2.clone(), true)?
+                let t2_posts: Vec<Posting> = match t2_with.postings.clone() {
+                    Option.Some(p) => p,
+                    Option.None => fail AppError.Internal { message: "expected postings" },
+                }
+                let _ = ledger_patch_transaction(
+                    ws.clone(), id2.clone(), Option.None, false, Option.None,
+                    false, Option.None, Option.None,
+                    Option.Some(PostingStatus.Reconciled),
+                    Option.Some(t2_posts[0u64].id.clone()),
+                    Option.None,
+                )?
+                let before_changes: i64 = sql.scalar_i64(
+                    "SELECT COUNT(*) FROM change WHERE workspace_id = ?",
+                    [sql.text("ws_batch_atomic")],
+                )?
+                let rejected: bool = try {
+                    let _ = ledger_batch_patch_transactions(
+                        ws.clone(),
+                        [id1.clone(), id2.clone(), id3.clone()],
+                        Option.None,
+                        false,
+                        Option.None,
+                        false,
+                        Option.None,
+                        Option.None,
+                        Option.None,
+                        Option.None,
+                        Option.Some(true),
+                    )?
+                    false
+                } catch {
+                    AppError.Conflict { .. } => true,
+                    _ => false,
+                }
+                assert rejected
+                let after_changes: i64 = sql.scalar_i64(
+                    "SELECT COUNT(*) FROM change WHERE workspace_id = ?",
+                    [sql.text("ws_batch_atomic")],
+                )?
+                assert after_changes == before_changes
+                let v1: LedgerTransactionView = ledger_get_transaction(ws.clone(), id1.clone(), false)?
+                let v2: LedgerTransactionView = ledger_get_transaction(ws.clone(), id2.clone(), false)?
+                let v3: LedgerTransactionView = ledger_get_transaction(ws.clone(), id3.clone(), false)?
+                assert !v1.voided
+                assert !v2.voided
+                assert !v3.voided
+            }
+        }
+    }
+}
+
+
+test "ledger_store H-1 undo delete restores category and unvoid deleted account conflicts" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                ls_init()
+                let ws: Id<WorkspaceTag> = ls_ws("ws_h1_reg")
+                let checking: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Checking", .Asset, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let food: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Food", .Expense, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let created: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-05-01"),
+                    -2500i64, Option.Some("Groceries"), Option.Some(food.id.clone()), Option.None,
+                )?
+                let tx_id: Id<TransactionTag> = created.transaction.id.clone()
+                let spending_before: Vec<CategorySpendingRow> = ledger_spending(ws.clone(), Option.None, Option.None)?
+                let mut before_amount: i64 = 0i64
+                for i in 0u64..spending_before.len() {
+                    if spending_before[i].account_id.raw == food.id.raw {
+                        before_amount = spending_before[i].amount
+                    }
+                }
+                assert before_amount == 2500i64
+
+                let del: DeleteAccountResult = ledger_delete_account(ws.clone(), food.id.clone(), Option.None)?
+                assert del.deleted
+                assert !del.hard_deleted
+                let batch_id: Id<BatchTag> = match del.batch_id.clone() {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected delete batch" },
+                }
+                let undo: UndoBatchResult = ledger_undo_batch(ws.clone(), batch_id.clone())?
+                assert undo.transactions.len() == 1u64
+                let restored_count: i64 = sql.scalar_i64(
+                    "SELECT COUNT(*) FROM account WHERE workspace_id = ? AND id = ? AND deleted_at IS NULL",
+                    [sql.text("ws_h1_reg"), sql.text(food.id.raw.clone())],
+                )?
+                assert restored_count == 1i64
+                let cats: Vec<LedgerAccountRow> = ledger_list_categories(ws.clone(), false, true)?
+                let restored_cat: LedgerAccountRow = ls_find_account(cats, food.id.raw.clone())?
+                assert !restored_cat.closed
+                let restored_view: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_id.clone(), false)?
+                assert restored_view.category_id == Option.Some(food.id.clone())
+                let spending_after: Vec<CategorySpendingRow> = ledger_spending(ws.clone(), Option.None, Option.None)?
+                let mut after_amount: i64 = 0i64
+                for i in 0u64..spending_after.len() {
+                    if spending_after[i].account_id.raw == food.id.raw {
+                        after_amount = spending_after[i].amount
+                    }
+                }
+                assert after_amount == before_amount
+
+                let created2: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-05-02"),
+                    -1000i64, Option.Some("VoidMe"), Option.Some(food.id.clone()), Option.None,
+                )?
+                let tx2_id: Id<TransactionTag> = created2.transaction.id.clone()
+                let _ = ledger_patch_transaction(
+                    ws.clone(), tx2_id.clone(), Option.None, false, Option.None,
+                    false, Option.None, Option.None, Option.None, Option.None, Option.Some(true),
+                )?
+                let del2: DeleteAccountResult = ledger_delete_account(ws.clone(), food.id.clone(), Option.None)?
+                assert del2.deleted
+                assert !del2.hard_deleted
+                let conflict: bool = try {
+                    let _ = ledger_patch_transaction(
+                        ws.clone(), tx2_id.clone(), Option.None, false, Option.None,
+                        false, Option.None, Option.None, Option.None, Option.None, Option.Some(false),
+                    )?
+                    false
+                } catch {
+                    AppError.Conflict { message } => message == "cannot unvoid transaction referencing deleted account",
+                    _ => false,
+                }
+                assert conflict
+            }
+        }
+    }
+}
+
+test "ledger_store H-2 deleting bank synced account stays deleted across sync" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                ls_init()
+                let _ = ensure_system_accounts(ls_ws("ws_h2_bank"))?
+                let _ = sql.exec(
+                    "INSERT INTO raw_account (workspace_id, id, connection_id, provider, external_account_id, institution_id, institution_name, name, type, currency, current_balance, raw_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        sql.text("ws_h2_bank"), sql.text("raw_h2"), sql.text("conn_h2"),
+                        sql.text("plaid"), sql.text("ext_h2"), sql.text("ins_h2"),
+                        sql.text("Bank"), sql.text("Checking"), sql.text("depository"),
+                        sql.text("USD"), sql.int(1000i64), sql.text("{}"),
+                        sql.text("2026-01-01T00:00:00Z"), sql.text("2026-01-01T00:00:00Z"),
+                    ],
+                )?
+                let ws: Id<WorkspaceTag> = ls_ws("ws_h2_bank")
+                let first_sync: u64 = sync_source_to_ledger(ws.clone())?
+                assert first_sync == 0u64
+                let linked_id: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("acc_raw_raw_h2")
+                let accounts_before: Vec<LedgerAccountRow> = ledger_list_accounts(ws.clone(), false, false)?
+                let linked: LedgerAccountRow = ls_find_account(accounts_before, linked_id.raw.clone())?
+                assert linked.raw_account_id == Option.Some(Id.new<AccountTag>("raw_h2"))
+                let del: DeleteAccountResult = ledger_delete_account(ws.clone(), linked_id.clone(), Option.None)?
+                assert del.deleted
+                assert !del.hard_deleted
+                let deleted_count: i64 = sql.scalar_i64(
+                    "SELECT COUNT(*) FROM account WHERE workspace_id = ? AND id = ? AND deleted_at IS NOT NULL AND raw_account_id IS NULL AND closed = 1",
+                    [sql.text("ws_h2_bank"), sql.text(linked_id.raw.clone())],
+                )?
+                assert deleted_count == 1i64
+                let status_json: str = std.json.encode<TxStatus>(TxStatus.Posted { replaces_pending_ext_id: Option<str>.None })
+                let _ = sql.exec(
+                    "INSERT INTO source_transaction (workspace_id, id, account_id, connection_id, provider, external_tx_id, status_json, amount, currency, date, authorized_date, name, merchant_name, raw_category, raw_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?)",
+                    [
+                        sql.text("ws_h2_bank"), sql.text("src_h2"), sql.text("raw_h2"),
+                        sql.text("conn_h2"), sql.text("plaid"), sql.text("ext_h2"),
+                        sql.text(status_json), sql.int(-1500i64), sql.text("USD"),
+                        sql.text("2026-01-02"), sql.text("Coffee"), sql.text("{}"),
+                        sql.text("2026-01-01T00:00:00Z"), sql.text("2026-01-01T00:00:00Z"),
+                    ],
+                )?
+                let second_sync: u64 = sync_source_to_ledger(ws.clone())?
+                assert second_sync == 0u64
+                let still_deleted: i64 = sql.scalar_i64(
+                    "SELECT COUNT(*) FROM account WHERE workspace_id = ? AND id = ? AND deleted_at IS NOT NULL AND raw_account_id IS NULL",
+                    [sql.text("ws_h2_bank"), sql.text(linked_id.raw.clone())],
+                )?
+                assert still_deleted == 1i64
+                let posting_count: i64 = sql.scalar_i64(
+                    "SELECT COUNT(*) FROM posting WHERE workspace_id = ? AND account_id = ?",
+                    [sql.text("ws_h2_bank"), sql.text(linked_id.raw.clone())],
+                )?
+                assert posting_count == 0i64
+                let txs: Vec<LedgerTransactionView> = ledger_list_transactions(
+                    ws.clone(),
+                    LedgerTransactionFilter {
+                        account_id: Option.None,
+                        category_id: Option.None,
+                        uncategorized: false,
+                        date_from: Option.None,
+                        date_to: Option.None,
+                        pending: Option.None,
+                        include_voided: true,
+                        include_postings: false,
+                        expand_splits: false,
+                        limit: 100u64,
+                        offset: 0u64,
+                    },
+                )?
+                assert txs.len() == 0u64
+            }
+        }
+    }
+}
+
+test "ledger_store H-4 journal with zero primaries promotes first and expands cleanly" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                ls_init()
+                let ws: Id<WorkspaceTag> = ls_ws("ws_h4_journal")
+                let checking: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Checking", .Asset, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let food: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Food", .Expense, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let created: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-06-01"),
+                    -4200i64, Option.Some("Journal"), Option.Some(food.id.clone()), Option.None,
+                )?
+                let tx_id: Id<TransactionTag> = created.transaction.id.clone()
+                let target_posts: Vec<Posting> = [
+                    Posting {
+                        id: Id.new<PostingTag>("p_h4_new1"),
+                        account_id: checking.id.clone(),
+                        amount: -4200i64,
+                        status: PostingStatus.Uncleared,
+                        transfer_id: Option.None,
+                        primary: false,
+                    },
+                    Posting {
+                        id: Id.new<PostingTag>("p_h4_new2"),
+                        account_id: food.id.clone(),
+                        amount: 4200i64,
+                        status: PostingStatus.Uncleared,
+                        transfer_id: Option.None,
+                        primary: false,
+                    },
+                ]
+                let _ = ledger_set_journal(ws.clone(), tx_id.clone(), target_posts)?
+                let tx_view: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_id.clone(), true)?
+                let posts: Vec<Posting> = match tx_view.postings.clone() {
+                    Option.Some(p) => p,
+                    Option.None => fail AppError.Internal { message: "expected postings" },
+                }
+                assert posts.len() == 2u64
+                assert posts[0u64].id.raw == "p_h4_new1"
+                assert posts[0u64].primary
+                assert posts[1u64].id.raw == "p_h4_new2"
+                assert !posts[1u64].primary
+                let expanded: Vec<LedgerTransactionView> = ledger_list_transactions(
+                    ws.clone(),
+                    LedgerTransactionFilter {
+                        account_id: Option.None,
+                        category_id: Option.None,
+                        uncategorized: false,
+                        date_from: Option.None,
+                        date_to: Option.None,
+                        pending: Option.None,
+                        include_voided: false,
+                        include_postings: false,
+                        expand_splits: true,
+                        limit: 100u64,
+                        offset: 0u64,
+                    },
+                )?
+                assert expanded.len() == 1u64
+                assert expanded[0u64].id == tx_id
+                assert expanded[0u64].payee == Option.Some("Journal")
+                assert expanded[0u64].account_id == Option.Some(checking.id.clone())
+                assert expanded[0u64].category_id == Option.Some(food.id.clone())
+                assert expanded[0u64].amount == -4200i64
+                assert expanded[0u64].split_id == Option.None
+                assert expanded[0u64].splits == Option.None
+            }
+        }
+    }
+}
+
+test "ledger_store H-5 expand_splits include_voided returns voided transactions" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                ls_init()
+                let ws: Id<WorkspaceTag> = ls_ws("ws_h5_void")
+                let checking: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Checking", .Asset, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let food: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Food", .Expense, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let active: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-07-01"),
+                    -1000i64, Option.Some("Active"), Option.Some(food.id.clone()), Option.None,
+                )?
+                let voided: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-07-02"),
+                    -2000i64, Option.Some("Voided"), Option.Some(food.id.clone()), Option.None,
+                )?
+                let voided_id: Id<TransactionTag> = voided.transaction.id.clone()
+                let _ = ledger_patch_transaction(
+                    ws.clone(), voided_id.clone(), Option.None, false, Option.None,
+                    false, Option.None, Option.None, Option.None, Option.None, Option.Some(true),
+                )?
+                let flat: Vec<LedgerTransactionView> = ledger_list_transactions(
+                    ws.clone(),
+                    LedgerTransactionFilter {
+                        account_id: Option.None,
+                        category_id: Option.None,
+                        uncategorized: false,
+                        date_from: Option.None,
+                        date_to: Option.None,
+                        pending: Option.None,
+                        include_voided: true,
+                        include_postings: false,
+                        expand_splits: false,
+                        limit: 100u64,
+                        offset: 0u64,
+                    },
+                )?
+                assert flat.len() == 2u64
+                let expanded: Vec<LedgerTransactionView> = ledger_list_transactions(
+                    ws.clone(),
+                    LedgerTransactionFilter {
+                        account_id: Option.None,
+                        category_id: Option.None,
+                        uncategorized: false,
+                        date_from: Option.None,
+                        date_to: Option.None,
+                        pending: Option.None,
+                        include_voided: true,
+                        include_postings: false,
+                        expand_splits: true,
+                        limit: 100u64,
+                        offset: 0u64,
+                    },
+                )?
+                assert expanded.len() == 2u64
+                let active_row: LedgerTransactionView = ls_find_view_by_payee(expanded.clone(), "Active")?
+                assert !active_row.voided
+                assert active_row.amount == -1000i64
+                assert active_row.account_id == Option.Some(checking.id.clone())
+                assert active_row.category_id == Option.Some(food.id.clone())
+                let voided_row: LedgerTransactionView = ls_find_view_by_payee(expanded.clone(), "Voided")?
+                assert voided_row.id == voided_id
+                assert voided_row.voided
+                assert voided_row.amount == 0i64
+                assert voided_row.account_id == Option.None
+                assert voided_row.category_id == Option.None
+                assert voided_row.split_id == Option.None
+                assert voided_row.splits == Option.None
+                assert voided_row.status == Option.None
+                assert voided_row.transfer == Option.None
+                assert voided_row.postings == Option.None
+                let filtered: Vec<LedgerTransactionView> = ledger_list_transactions(
+                    ws.clone(),
+                    LedgerTransactionFilter {
+                        account_id: Option.None,
+                        category_id: Option.None,
+                        uncategorized: false,
+                        date_from: Option.None,
+                        date_to: Option.None,
+                        pending: Option.None,
+                        include_voided: false,
+                        include_postings: false,
+                        expand_splits: true,
+                        limit: 100u64,
+                        offset: 0u64,
+                    },
+                )?
+                assert filtered.len() == 1u64
+                assert !filtered[0u64].voided
+            }
+        }
+    }
+}
+
+test "ledger_store M-9 unvoid with category and status succeeds" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                ls_init()
+                let ws: Id<WorkspaceTag> = ls_ws("ws_m9_unvoid")
+                let checking: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Checking", .Asset, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let food: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Food", .Expense, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let rent: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Rent", .Expense, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let created: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), checking.id.clone(), ls_iso("2026-08-01"),
+                    -3000i64, Option.Some("UnvoidMe"), Option.Some(food.id.clone()), Option.None,
+                )?
+                let tx_id: Id<TransactionTag> = created.transaction.id.clone()
+                let _ = ledger_patch_transaction(
+                    ws.clone(), tx_id.clone(), Option.None, false, Option.None,
+                    false, Option.None, Option.None, Option.None, Option.None, Option.Some(true),
+                )?
+                let patched: LedgerWriteResult = ledger_patch_transaction(
+                    ws.clone(), tx_id.clone(), Option.None, false, Option.None,
+                    false, Option.None, Option.Some(rent.id.clone()),
+                    Option.Some(PostingStatus.Cleared), Option.None, Option.Some(false),
+                )?
+                assert !patched.transaction.voided
+                assert patched.transaction.category_id == Option.Some(rent.id.clone())
+                assert patched.transaction.status == Option.Some(PostingStatus.Cleared)
+                let full: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_id.clone(), true)?
+                let posts: Vec<Posting> = match full.postings.clone() {
+                    Option.Some(p) => p,
+                    Option.None => fail AppError.Internal { message: "expected postings" },
+                }
+                assert posts.len() == 2u64
+                assert posts[0u64].status == PostingStatus.Cleared
+                assert posts[1u64].status == PostingStatus.Cleared
+                assert posts[1u64].account_id == rent.id
+            }
+        }
+    }
+}
+

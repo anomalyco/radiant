@@ -1386,3 +1386,350 @@ test "M-10 accounts and categories enforce account kind boundaries" {
     }
 }
 
+test "DELETE /accounts hard deletes unused account and enforces kind, system, viewer guards" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session)
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Delete Accounts", "delete-accounts", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "viewer", .Viewer, Option<str>.None)?
+                        let viewer: Vec<(str, str)> = api_auth(tok.token)
+
+                        let acc_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Unused","kind":"asset"}"#),
+                        )
+                        assert acc_resp.status == 201u16
+                        let unused: LedgerAccountRow = std.json.decode<LedgerAccountRow>(acc_resp.body)?
+
+                        let cat_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Food","kind":"expense"}"#),
+                        )
+                        assert cat_resp.status == 201u16
+                        let food: LedgerAccountRow = std.json.decode<LedgerAccountRow>(cat_resp.body)?
+
+                        let del_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/accounts/${unused.id.raw}", cookie.clone(), ""),
+                        )
+                        assert del_resp.status == 200u16
+                        let del: DeleteAccountResult = std.json.decode<DeleteAccountResult>(del_resp.body)?
+                        assert del.deleted
+                        assert del.hard_deleted
+                        assert del.batch_id == Option.None
+                        assert del.reassigned_postings == 0u64
+
+                        let cat_as_acc: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/accounts/${food.id.raw}", cookie.clone(), ""),
+                        )
+                        assert cat_as_acc.status == 400u16
+
+                        let sys: SystemAccounts = ensure_system_accounts(Id.new<WorkspaceTag>(ws.id.raw.clone()))?
+                        let sys_del: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/accounts/${sys.in_transit.raw}", cookie.clone(), ""),
+                        )
+                        assert sys_del.status == 400u16
+
+                        let viewer_del: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/accounts/${unused.id.raw}", viewer, ""),
+                        )
+                        assert viewer_del.status == 403u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "DELETE /categories soft deletes, reassigns postings, and guards kind and reconciliation" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session)
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Delete Categories", "delete-categories", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+                        let sys: SystemAccounts = ensure_system_accounts(Id.new<WorkspaceTag>(ws.id.raw.clone()))?
+
+                        let checking_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Checking","kind":"asset"}"#),
+                        )
+                        assert checking_resp.status == 201u16
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(checking_resp.body)?
+
+                        let food_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Food","kind":"expense"}"#),
+                        )
+                        assert food_resp.status == 201u16
+                        let food: LedgerAccountRow = std.json.decode<LedgerAccountRow>(food_resp.body)?
+
+                        let rent_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Rent","kind":"expense"}"#),
+                        )
+                        assert rent_resp.status == 201u16
+                        let rent: LedgerAccountRow = std.json.decode<LedgerAccountRow>(rent_resp.body)?
+
+                        let travel_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Travel","kind":"expense"}"#),
+                        )
+                        assert travel_resp.status == 201u16
+                        let travel: LedgerAccountRow = std.json.decode<LedgerAccountRow>(travel_resp.body)?
+
+                        let recon_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Recon","kind":"expense"}"#),
+                        )
+                        assert recon_resp.status == 201u16
+                        let recon: LedgerAccountRow = std.json.decode<LedgerAccountRow>(recon_resp.body)?
+
+                        let tx1_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-05-01\",\"amount\":-100,\"payee\":\"Lunch\",\"category_id\":\"${food.id.raw}\"}"),
+                        )
+                        assert tx1_resp.status == 201u16
+                        let tx1: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx1_resp.body)?
+
+                        let food_del_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/categories/${food.id.raw}", cookie.clone(), ""),
+                        )
+                        assert food_del_resp.status == 200u16
+                        let food_del: DeleteAccountResult = std.json.decode<DeleteAccountResult>(food_del_resp.body)?
+                        assert food_del.deleted
+                        assert !food_del.hard_deleted
+                        assert food_del.reassigned_postings == 1u64
+                        assert food_del.batch_id != Option.None
+
+                        let tx1_get: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx1.transaction.id.raw}", cookie.clone(), ""),
+                        )
+                        assert tx1_get.status == 200u16
+                        let tx1_view: LedgerTransactionView = std.json.decode<LedgerTransactionView>(tx1_get.body)?
+                        assert tx1_view.category_id == Option.Some(sys.uncategorized.clone())
+
+                        let tx2_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-05-02\",\"amount\":-200,\"payee\":\"Flight\",\"category_id\":\"${travel.id.raw}\"}"),
+                        )
+                        assert tx2_resp.status == 201u16
+                        let tx2: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx2_resp.body)?
+
+                        let reassign_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/categories/${travel.id.raw}?reassign_to=${rent.id.raw}", cookie.clone(), ""),
+                        )
+                        assert reassign_resp.status == 200u16
+                        let reassign: DeleteAccountResult = std.json.decode<DeleteAccountResult>(reassign_resp.body)?
+                        assert reassign.deleted
+                        assert !reassign.hard_deleted
+                        assert reassign.reassigned_postings == 1u64
+                        assert reassign.batch_id != Option.None
+
+                        let tx2_get: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx2.transaction.id.raw}", cookie.clone(), ""),
+                        )
+                        assert tx2_get.status == 200u16
+                        let tx2_view: LedgerTransactionView = std.json.decode<LedgerTransactionView>(tx2_get.body)?
+                        assert tx2_view.category_id == Option.Some(rent.id.clone())
+
+                        let acc_as_cat: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/categories/${checking.id.raw}", cookie.clone(), ""),
+                        )
+                        assert acc_as_cat.status == 400u16
+
+                        let tx3_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-05-03\",\"amount\":-300,\"payee\":\"Reconciled\",\"category_id\":\"${recon.id.raw}\"}"),
+                        )
+                        assert tx3_resp.status == 201u16
+                        let tx3: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx3_resp.body)?
+
+                        let rec_patch: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/transactions/${tx3.transaction.id.raw}", cookie.clone(), r#"{"status":"reconciled"}"#),
+                        )
+                        assert rec_patch.status == 200u16
+
+                        let recon_del: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/categories/${recon.id.raw}", cookie.clone(), ""),
+                        )
+                        assert recon_del.status == 409u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "POST /transactions/batch updates, undoes, rolls back atomically, and validates RBAC and input" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session)
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Batch Patch", "batch-patch", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "viewer", .Viewer, Option<str>.None)?
+                        let viewer: Vec<(str, str)> = api_auth(tok.token)
+                        let sys: SystemAccounts = ensure_system_accounts(Id.new<WorkspaceTag>(ws.id.raw.clone()))?
+
+                        let checking_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Checking","kind":"asset"}"#),
+                        )
+                        assert checking_resp.status == 201u16
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(checking_resp.body)?
+
+                        let food_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Food","kind":"expense"}"#),
+                        )
+                        assert food_resp.status == 201u16
+                        let food: LedgerAccountRow = std.json.decode<LedgerAccountRow>(food_resp.body)?
+
+                        let tx1_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-06-01\",\"amount\":-100,\"payee\":\"P1\",\"notes\":\"N1\"}"),
+                        )
+                        assert tx1_resp.status == 201u16
+                        let tx1: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx1_resp.body)?
+                        let tx2_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-06-02\",\"amount\":-200,\"payee\":\"P2\",\"notes\":\"N2\"}"),
+                        )
+                        assert tx2_resp.status == 201u16
+                        let tx2: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx2_resp.body)?
+                        let tx3_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-06-03\",\"amount\":-300,\"payee\":\"P3\",\"notes\":\"N3\"}"),
+                        )
+                        assert tx3_resp.status == 201u16
+                        let tx3: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx3_resp.body)?
+                        let tx4_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-06-04\",\"amount\":-400,\"payee\":\"P4\",\"notes\":\"N4\"}"),
+                        )
+                        assert tx4_resp.status == 201u16
+                        let tx4: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx4_resp.body)?
+
+                        let batch_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions/batch", cookie.clone(), "{\"transaction_ids\":[\"${tx1.transaction.id.raw}\",\"${tx2.transaction.id.raw}\"],\"patch\":{\"payee\":\"Batch Payee\",\"notes\":null,\"category_id\":\"${food.id.raw}\"}}"),
+                        )
+                        assert batch_resp.status == 200u16
+                        let batch: BatchWriteResult = std.json.decode<BatchWriteResult>(batch_resp.body)?
+                        assert batch.batch_id.raw.len() > 0u64
+                        assert batch.transactions.len() == 2u64
+                        for i in 0u64..batch.transactions.len() {
+                            assert batch.transactions[i].payee == Option.Some("Batch Payee")
+                            assert batch.transactions[i].notes == Option.None
+                            assert batch.transactions[i].category_id == Option.Some(food.id.clone())
+                        }
+
+                        let undo_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/batches/${batch.batch_id.raw}/undo", cookie.clone(), ""),
+                        )
+                        assert undo_resp.status == 200u16
+                        let undone: UndoBatchResult = std.json.decode<UndoBatchResult>(undo_resp.body)?
+                        assert undone.transactions.len() == 2u64
+
+                        let restored1_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx1.transaction.id.raw}", cookie.clone(), ""),
+                        )
+                        assert restored1_resp.status == 200u16
+                        let restored1: LedgerTransactionView = std.json.decode<LedgerTransactionView>(restored1_resp.body)?
+                        assert restored1.payee == Option.Some("P1")
+                        assert restored1.notes == Option.Some("N1")
+                        assert restored1.category_id == Option.Some(sys.uncategorized.clone())
+
+                        let restored2_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx2.transaction.id.raw}", cookie.clone(), ""),
+                        )
+                        assert restored2_resp.status == 200u16
+                        let restored2: LedgerTransactionView = std.json.decode<LedgerTransactionView>(restored2_resp.body)?
+                        assert restored2.payee == Option.Some("P2")
+                        assert restored2.notes == Option.Some("N2")
+                        assert restored2.category_id == Option.Some(sys.uncategorized.clone())
+
+                        let rec_patch: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/transactions/${tx4.transaction.id.raw}", cookie.clone(), r#"{"status":"reconciled"}"#),
+                        )
+                        assert rec_patch.status == 200u16
+
+                        let atomic_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions/batch", cookie.clone(), "{\"transaction_ids\":[\"${tx3.transaction.id.raw}\",\"${tx4.transaction.id.raw}\"],\"patch\":{\"payee\":\"Should Not Apply\",\"voided\":true}}"),
+                        )
+                        assert atomic_resp.status == 409u16
+
+                        let after3_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx3.transaction.id.raw}", cookie.clone(), ""),
+                        )
+                        assert after3_resp.status == 200u16
+                        let after3: LedgerTransactionView = std.json.decode<LedgerTransactionView>(after3_resp.body)?
+                        assert after3.payee == Option.Some("P3")
+                        assert after3.notes == Option.Some("N3")
+                        assert !after3.voided
+
+                        let after4_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx4.transaction.id.raw}", cookie.clone(), ""),
+                        )
+                        assert after4_resp.status == 200u16
+                        let after4: LedgerTransactionView = std.json.decode<LedgerTransactionView>(after4_resp.body)?
+                        assert after4.payee == Option.Some("P4")
+                        assert after4.notes == Option.Some("N4")
+                        assert !after4.voided
+
+                        let viewer_batch: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions/batch", viewer, "{\"transaction_ids\":[\"${tx3.transaction.id.raw}\"],\"patch\":{\"payee\":\"Nope\"}}"),
+                        )
+                        assert viewer_batch.status == 403u16
+
+                        let empty_batch: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions/batch", cookie.clone(), r#"{"transaction_ids":[],"patch":{}}"#),
+                        )
+                        assert empty_batch.status == 400u16
+                    }
+                }
+            }
+        }
+    }
+}
+
