@@ -111,7 +111,7 @@ export function App(props: Props) {
           {(current) => (
             <Switch>
               <Match when={tab() === "accounts"}>
-                <Accounts workspace={current()} />
+                <Accounts workspace={current()} devMode={props.boot.devMode ?? false} />
               </Match>
               <Match when={tab() === "activity"}>
                 <Activity workspace={current()} />

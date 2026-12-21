@@ -24,7 +24,7 @@ interface BootBase {
 export type Boot = BootBase &
   (
     | { readonly page: "landing" }
-    | { readonly page: "app"; readonly user: BootUser; readonly workspaces: ReadonlyArray<BootWorkspace>; readonly flash: string | null }
+    | { readonly page: "app"; readonly user: BootUser; readonly workspaces: ReadonlyArray<BootWorkspace>; readonly flash: string | null; readonly devMode?: boolean }
     | {
         readonly page: "connect"
         readonly user: BootUser
