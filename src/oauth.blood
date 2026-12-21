@@ -1,0 +1,1417 @@
+/// OIDC upstream login, OAuth 2.1 authorization server (PKCE S256 + DCR), and RFC 8628 device flow.
+namespace radiant.blood
+
+// ── Shared helpers ──────────────────────────────────────────────────────────
+
+priv fn oauth_add_ms(t: std.time.Timestamp, ms: u64) -> std.time.Timestamp {
+    let capped_ms: i64 = if ms > 9000000000000u64 { 9000000000000i64 } else { ms.to_i64() }
+    let delta: i64 = capped_ms * 1000000i64
+    let base: i64 = t.ns
+    let ns: i64 = if base > std.i64.MAX - delta { std.i64.MAX } else { base + delta }
+    std.time.Timestamp { ns: ns }
+}
+
+priv fn oauth_now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn oauth_expiry_rfc3339(ttl_ms: u64) -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(oauth_add_ms(std.sys.Clock.wall(), ttl_ms))
+}
+
+priv fn oauth_is_expired(ts: str) -> bool needs { std.sys.Clock } {
+    let parsed: std.time.Timestamp = try {
+        std.time.parse_rfc3339(ts)?
+    } catch {
+        _e => return true
+    }
+    parsed.ns <= std.sys.Clock.wall().ns
+}
+
+priv fn oauth_now_secs() -> i64 needs { std.sys.Clock } {
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    if wall_ns != 0 {
+        return wall_ns / 1_000_000_000
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    if now_ns >= 1_000_000_000_000u64 {
+        (now_ns / 1_000_000_000u64).to_i64()
+    } else {
+        now_ns.to_i64()
+    }
+}
+
+priv fn oauth_new_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } fails { AppError } {
+    try {
+        new_id(prefix)?
+    } catch {
+        _e => fail AppError.Internal { message: "Failed to generate id" }
+    }
+}
+
+priv fn oauth_pkce_s256(verifier: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(verifier))
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+priv fn oauth_trim_slashes(base_in: str) -> str {
+    let base: str = std.text.trim(base_in).clone()
+    while base.len() > 0u64 && base.ends_with("/") {
+        base = base[0u64..base.len() - 1u64].clone()
+    }
+    base
+}
+
+priv fn oauth_hex_digit(nibble: u8) -> u8 {
+    if nibble < 10u8 {
+        ('0' - 0u8) + nibble
+    } else {
+        ('A' - 10u8) + nibble
+    }
+}
+
+priv fn oauth_url_encode(value: str) -> str {
+    let bytes: [u8] = value
+    let out: str = ""
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        let unreserved: bool = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(oauth_hex_digit((b >> 4u8) & 0x0fu8))
+            out.push_byte(oauth_hex_digit(b & 0x0fu8))
+        }
+    }
+    out
+}
+
+priv fn oauth_b64url(segment: str) -> Option<Vec<u8>> {
+    try {
+        Option.Some(std.enc.base64_decode_vec(std.bytes.of_str(segment), .UrlNoPad)?)
+    } catch {
+        _e => Option.None
+    }
+}
+
+priv fn oauth_b64url_text(segment: str) -> Option<str> {
+    match oauth_b64url(segment) {
+        Option.Some(bytes) => Option.Some(std.bytes.to_str(bytes) ?? ""),
+        Option.None => Option.None,
+    }
+}
+
+priv fn oauth_valid_redirect_uri(uri: str) -> bool {
+    if uri.starts_with("https://") {
+        return uri.len() > "https://".len()
+    }
+    if uri.starts_with("http://127.0.0.1") {
+        let n: u64 = "http://127.0.0.1".len()
+        if uri.len() == n { return true }
+        let next: u8 = std.text.byte(uri, n)
+        return next == ':' || next == '/'
+    }
+    if uri.starts_with("http://localhost") {
+        let n: u64 = "http://localhost".len()
+        if uri.len() == n { return true }
+        let next: u8 = std.text.byte(uri, n)
+        return next == ':' || next == '/'
+    }
+    if uri.starts_with("http://[::1]") {
+        let n: u64 = "http://[::1]".len()
+        if uri.len() == n { return true }
+        let next: u8 = std.text.byte(uri, n)
+        return next == ':' || next == '/'
+    }
+    false
+}
+
+// ── Public types ────────────────────────────────────────────────────────────
+
+@derive(Eq, Show, std.Json)
+pub struct OidcConfig {
+    pub issuer: str,
+    pub client_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OidcDiscovery {
+    pub issuer: str,
+    pub authorization_endpoint: str,
+    pub token_endpoint: str,
+    pub jwks_uri: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthClient {
+    pub id: str,
+    pub name: str,
+    pub redirect_uris: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthRegisteredClient {
+    pub client_id: str,
+    pub client_name: str,
+    pub redirect_uris: Vec<str>,
+    pub grant_types: Vec<str>,
+    pub response_types: Vec<str>,
+    pub token_endpoint_auth_method: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OidcStart {
+    pub authorize_url: str,
+    pub browser_token: str,
+}
+
+@derive(Eq, Show)
+pub struct OidcCallbackResult {
+    pub user: V2User,
+    pub return_to: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthTokenResponse {
+    pub access_token: str,
+    pub token_type: str,
+    pub expires_in: u64,
+    pub refresh_token: str,
+    pub scope: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthPrincipal {
+    pub user_id: Id<UserTag>,
+    pub email: str,
+    pub name: Option<str>,
+    pub scope: str,
+    pub client_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeviceStartResponse {
+    pub device_code: str,
+    pub user_code: str,
+    pub verification_uri: str,
+    pub verification_uri_complete: str,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeviceCodeInfo {
+    pub user_code: str,
+    pub client_name: str,
+    pub status: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeviceDecision {
+    pub user_code: str,
+    pub status: str,
+}
+
+@derive(Eq, Show)
+pub enum DevicePollResult {
+    Pending
+    Denied
+    Expired
+    Approved { tokens: OAuthTokenResponse }
+}
+
+// ── Upstream OIDC client ────────────────────────────────────────────────────
+
+pub service OidcClient {
+    fn discover(issuer: str) -> OidcDiscovery fails { AppError };
+    fn exchange_code(token_endpoint: str, client_id: str, redirect_uri: str, code: str, code_verifier: str) -> str fails { AppError };
+    fn fetch_jwks(jwks_uri: str) -> str fails { AppError };
+}
+
+@derive(std.Json)
+priv struct OidcTokenWire {
+    id_token: Option<str> = Option.None,
+}
+
+priv fn oauth_http_error(err: http.ClientError) -> AppError {
+    let detail: str = http.ClientError.describe(err)
+    AppError.Upstream { message: detail }
+}
+
+priv fn oauth_http_get(url: str) -> str needs { http.Client } fails { AppError } {
+    let request: http.ClientRequest = http.ClientRequest.get(url)
+    let response: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        err => fail oauth_http_error(err)
+    }
+    let ok_response: http.ClientResponse = try {
+        response.filter_status_ok()?
+    } catch {
+        err => fail oauth_http_error(err)
+    }
+    try {
+        ok_response.text()?
+    } catch {
+        err => fail oauth_http_error(err)
+    }
+}
+
+priv fn oauth_http_post_form(url: str, body: str) -> str needs { http.Client } fails { AppError } {
+    let with_header: http.ClientRequest = try {
+        http.ClientRequest.post(url).with_header("content-type", "application/x-www-form-urlencoded")?
+    } catch {
+        _e => fail AppError.Upstream { message: "Failed to build OIDC token request headers" }
+    }
+    let request: http.ClientRequest = with_header.with_text_body(body)
+    let response: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        err => fail oauth_http_error(err)
+    }
+    let ok_response: http.ClientResponse = try {
+        response.filter_status_ok()?
+    } catch {
+        err => fail oauth_http_error(err)
+    }
+    try {
+        ok_response.text()?
+    } catch {
+        err => fail oauth_http_error(err)
+    }
+}
+
+pub layer OidcClientLive: OidcClient needs { http.Client } {
+    fn discover(issuer: str) -> OidcDiscovery fails { AppError } {
+        let base: str = oauth_trim_slashes(issuer)
+        let url: str = "${base}/.well-known/openid-configuration"
+        let text: str = oauth_http_get(url)?
+        try {
+            std.json.decode<OidcDiscovery>(text)?
+        } catch {
+            _e => fail AppError.Upstream { message: "Invalid OIDC discovery document" }
+        }
+    }
+
+    fn exchange_code(
+        token_endpoint: str,
+        client_id: str,
+        redirect_uri: str,
+        code: str,
+        code_verifier: str,
+    ) -> str fails { AppError } {
+        let body: str = "grant_type=authorization_code&client_id=${oauth_url_encode(client_id)}&redirect_uri=${oauth_url_encode(redirect_uri)}&code=${oauth_url_encode(code)}&code_verifier=${oauth_url_encode(code_verifier)}"
+        let text: str = oauth_http_post_form(token_endpoint, body)?
+        let wire: OidcTokenWire = try {
+            std.json.decode<OidcTokenWire>(text)?
+        } catch {
+            _e => fail AppError.Upstream { message: "Invalid OIDC token response" }
+        }
+        match wire.id_token {
+            Option.Some(token) => {
+                if token.len() == 0u64 {
+                    fail AppError.Upstream { message: "OIDC token response is missing id_token" }
+                }
+                token
+            }
+            Option.None => fail AppError.Upstream { message: "OIDC token response is missing id_token" },
+        }
+    }
+
+    fn fetch_jwks(jwks_uri: str) -> str fails { AppError } {
+        oauth_http_get(jwks_uri)?
+    }
+}
+
+pub layer OidcClientStub(discovery: OidcDiscovery, id_token: str, jwks_json: str): OidcClient {
+    fn discover(_issuer: str) -> OidcDiscovery fails { AppError } {
+        discovery.clone()
+    }
+
+    fn exchange_code(
+        _token_endpoint: str,
+        _client_id: str,
+        _redirect_uri: str,
+        _code: str,
+        _code_verifier: str,
+    ) -> str fails { AppError } {
+        id_token.clone()
+    }
+
+    fn fetch_jwks(_jwks_uri: str) -> str fails { AppError } {
+        jwks_json.clone()
+    }
+}
+
+// ── DCR clients ─────────────────────────────────────────────────────────────
+
+@derive(sql.Row)
+priv struct OAuthClientRow {
+    id: str,
+    name: str,
+    redirect_uris: str,
+}
+
+pub fn oauth_register_client(
+    name: Option<str>,
+    redirect_uris: Vec<str>,
+) -> OAuthRegisteredClient needs { sql.Db, std.sys.Random } fails { AppError } {
+    if redirect_uris.len() == 0u64 {
+        fail AppError.Validation { message: "redirect_uris must be a non-empty array" }
+    }
+    for uri in redirect_uris {
+        if !oauth_valid_redirect_uri(uri) {
+            fail AppError.Validation { message: "Invalid redirect_uri: must be https or loopback http" }
+        }
+    }
+    let clean_name: str = match name {
+        Option.Some(value) => std.text.trim(value),
+        Option.None => "".clone(),
+    }
+    let final_name: str = if clean_name.len() == 0u64 { "MCP Client".clone() } else { clean_name }
+    let id: str = random_token("mcp_", 16u64)?
+    let redirects_json: str = std.json.encode<Vec<str>>(redirect_uris.clone())
+    try {
+        let _ = sql.exec(
+            "INSERT INTO oauth_client (id, name, redirect_uris) VALUES (?, ?, ?)",
+            [sql.text(id.clone()), sql.text(final_name.clone()), sql.text(redirects_json)],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to register OAuth client" }
+    }
+    OAuthRegisteredClient {
+        client_id: id,
+        client_name: final_name,
+        redirect_uris: redirect_uris.clone(),
+        grant_types: ["authorization_code".clone(), "refresh_token".clone()],
+        response_types: ["code".clone()],
+        token_endpoint_auth_method: "none".clone(),
+    }
+}
+
+pub fn oauth_get_client(client_id: str) -> OAuthClient needs { sql.Db } fails { AppError } {
+    let found: Option<OAuthClientRow> = try {
+        sql.query_opt<OAuthClientRow>(
+            "SELECT id, name, redirect_uris FROM oauth_client WHERE id = ? LIMIT 1",
+            [sql.text(client_id)],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to load OAuth client" }
+    }
+    match found {
+        Option.None => fail AppError.NotFound { resource: "oauth_client" },
+        Option.Some(row) => {
+            let uris: Vec<str> = try {
+                std.json.decode<Vec<str>>(row.redirect_uris.clone())?
+            } catch {
+                _e => fail AppError.Internal { message: "Invalid redirect_uris JSON in oauth_client" }
+            }
+            OAuthClient {
+                id: row.id,
+                name: row.name,
+                redirect_uris: uris,
+            }
+        }
+    }
+}
+
+// ── Upstream OIDC flow ──────────────────────────────────────────────────────
+
+@derive(sql.Row)
+priv struct OAuthFlowRow {
+    id: str,
+    kind: str,
+    client_id: Option<str>,
+    redirect_uri: Option<str>,
+    state: Option<str>,
+    code_challenge: Option<str>,
+    code_challenge_method: Option<str>,
+    scope: Option<str>,
+    upstream_verifier: Option<str>,
+    upstream_nonce: Option<str>,
+    browser_binding_hash: Option<str>,
+    return_to: Option<str>,
+    approved_user_id: Option<str>,
+    expires_at: str,
+    consumed_at: Option<str>,
+    created_at: str,
+}
+
+const OAUTH_FLOW_COLUMNS: str = "id, kind, client_id, redirect_uri, state, code_challenge, code_challenge_method, scope, upstream_verifier, upstream_nonce, browser_binding_hash, return_to, approved_user_id, expires_at, consumed_at, created_at"
+
+pub fn oauth_start_upstream_oidc(
+    cfg: OidcConfig,
+    origin: str,
+    return_to: str,
+) -> OidcStart needs { sql.Db, OidcClient, std.sys.Clock, std.sys.Random } fails { AppError } {
+    if cfg.client_id.len() == 0u64 {
+        fail AppError.Config { message: "OIDC client_id is required" }
+    }
+    if cfg.issuer.len() == 0u64 {
+        fail AppError.Config { message: "OIDC issuer is required" }
+    }
+    let discovery: OidcDiscovery = OidcClient.discover(cfg.issuer.clone())?
+    let code_verifier: str = random_token("", 32u64)?
+    let code_challenge: str = oauth_pkce_s256(code_verifier.clone())
+    let state: str = random_token("", 24u64)?
+    let nonce: str = random_token("", 24u64)?
+    let browser_token: str = random_token("", 32u64)?
+    let browser_binding_hash: str = sha256_hex(browser_token.clone())
+    let id: str = oauth_new_id("flw")?
+    let now: str = oauth_now_rfc3339()
+    let expires_at: str = oauth_expiry_rfc3339(600000u64)
+    let origin_base: str = oauth_trim_slashes(origin)
+    let redirect_uri: str = "${origin_base}/oauth/callback"
+    try {
+        let _ = sql.exec(
+            "INSERT INTO oauth_flow (id, kind, redirect_uri, state, upstream_verifier, upstream_nonce, browser_binding_hash, return_to, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(id.clone()), sql.text("oidc"), sql.text(redirect_uri.clone()),
+                sql.text(state.clone()), sql.text(code_verifier.clone()),
+                sql.text(nonce.clone()), sql.text(browser_binding_hash.clone()),
+                sql.text(return_to.clone()), sql.text(expires_at.clone()), sql.text(now.clone()),
+            ],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to save OIDC login flow" }
+    }
+    let authorize_url: str = discovery.authorization_endpoint.clone()
+    if authorize_url.contains("?") {
+        authorize_url.push("&")
+    } else {
+        authorize_url.push("?")
+    }
+    authorize_url.push("response_type=code&client_id=")
+    authorize_url.push(oauth_url_encode(cfg.client_id.clone()))
+    authorize_url.push("&redirect_uri=")
+    authorize_url.push(oauth_url_encode(redirect_uri.clone()))
+    authorize_url.push("&scope=")
+    authorize_url.push(oauth_url_encode("openid email profile"))
+    authorize_url.push("&state=")
+    authorize_url.push(oauth_url_encode(state.clone()))
+    authorize_url.push("&nonce=")
+    authorize_url.push(oauth_url_encode(nonce.clone()))
+    authorize_url.push("&code_challenge=")
+    authorize_url.push(oauth_url_encode(code_challenge))
+    authorize_url.push("&code_challenge_method=S256")
+    OidcStart { authorize_url: authorize_url, browser_token: browser_token }
+}
+
+@derive(std.Json)
+priv struct OidcJwtHeader {
+    alg: Option<str> = Option.None,
+    kid: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct OidcJwkRow {
+    kty: Option<str> = Option.None,
+    crv: Option<str> = Option.None,
+    x: Option<str> = Option.None,
+    y: Option<str> = Option.None,
+    kid: Option<str> = Option.None,
+    alg: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct OidcJwksDocument {
+    keys: Vec<OidcJwkRow> = [],
+}
+
+priv fn oauth_der_int(value: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    while at < value.len() - 1u64 && value[at] == 0u8 {
+        at += 1u64
+    }
+    let trimmed: [u8] = value[at..]
+    let needs_sign_byte: bool = (trimmed[0] & 0x80u8) != 0u8
+    let body_len: u64 = trimmed.len() + if needs_sign_byte { 1u64 } else { 0u64 }
+    let out: Vec<u8> = []
+    out.push(0x02u8)
+    out.push(body_len.to_u8())
+    if needs_sign_byte {
+        out.push(0u8)
+    }
+    out.push_bytes(trimmed)
+    out
+}
+
+priv fn oauth_raw_sig_to_der(raw: Vec<u8>) -> Vec<u8> {
+    let bytes: [u8] = raw.view_of()
+    let r_der: Vec<u8> = oauth_der_int(bytes[0..32])
+    let s_der: Vec<u8> = oauth_der_int(bytes[32..64])
+    let out: Vec<u8> = []
+    out.push(0x30u8)
+    out.push((r_der.len() + s_der.len()).to_u8())
+    out.push_bytes(r_der.view_of())
+    out.push_bytes(s_der.view_of())
+    out
+}
+
+priv fn oauth_find_jwk(keys: Vec<OidcJwkRow>, kid: str) -> Option<OidcJwkRow> {
+    for key in keys {
+        match key.kid.clone() {
+            Option.Some(value) => {
+                if value == kid {
+                    return Option.Some(key.clone())
+                }
+            }
+            Option.None => (),
+        }
+    }
+    Option<OidcJwkRow>.None
+}
+
+priv fn oauth_verify_es256(
+    token_parts: Vec<str>,
+    kid: str,
+    jwks_json: str,
+) -> () fails { AppError } {
+    let jwks: OidcJwksDocument = try {
+        std.json.decode<OidcJwksDocument>(jwks_json)?
+    } catch {
+        _e => fail AppError.Unauthorized
+    }
+    let key: OidcJwkRow = match oauth_find_jwk(jwks.keys.clone(), kid.clone()) {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    let kty: str = match key.kty.clone() {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    let crv: str = match key.crv.clone() {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    if kty != "EC" || crv != "P-256" {
+        fail AppError.Unauthorized
+    }
+    let x_b64: str = match key.x.clone() {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    let y_b64: str = match key.y.clone() {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    let x_bytes: Vec<u8> = match oauth_b64url(x_b64) {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    let y_bytes: Vec<u8> = match oauth_b64url(y_b64) {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    if x_bytes.len() != 32u64 || y_bytes.len() != 32u64 {
+        fail AppError.Unauthorized
+    }
+    let point: [u8; 65] = [0; 65]
+    point[0] = 0x04u8
+    for i in 0u64..32u64 {
+        point[1u64 + i] = x_bytes[i]
+        point[33u64 + i] = y_bytes[i]
+    }
+    let raw_sig: Vec<u8> = match oauth_b64url(token_parts[2u64].clone()) {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    if raw_sig.len() != 64u64 {
+        fail AppError.Unauthorized
+    }
+    let der_sig: Vec<u8> = oauth_raw_sig_to_der(raw_sig)
+    let signing_input: str = "${token_parts[0u64]}.${token_parts[1u64]}"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(signing_input))
+    let signature_valid: bool = try {
+        tls.ecdsa_verify(tls.Curve.P256, point, digest, der_sig)?
+        true
+    } catch {
+        _e => false
+    }
+    if !signature_valid {
+        fail AppError.Unauthorized
+    }
+    ()
+}
+
+pub fn oauth_complete_upstream_oidc(
+    cfg: OidcConfig,
+    origin: str,
+    state: str,
+    code: str,
+    iss: Option<str>,
+    browser_token: Option<str>,
+) -> OidcCallbackResult needs { sql.Db, OidcClient, std.sys.Clock, std.sys.Random } fails { AppError } {
+    match iss.clone() {
+        Option.Some(value) => {
+            if value != cfg.issuer {
+                fail AppError.Unauthorized
+            }
+        }
+        Option.None => (),
+    }
+    let now: str = oauth_now_rfc3339()
+    let select_flow: str = "SELECT ${OAUTH_FLOW_COLUMNS} FROM oauth_flow WHERE state = ? AND consumed_at IS NULL AND expires_at > ? LIMIT 1"
+    let found: Option<OAuthFlowRow> = try {
+        sql.query_opt<OAuthFlowRow>(select_flow, [sql.text(state.clone()), sql.text(now.clone())])?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to load OIDC flow" }
+    }
+    let flow: OAuthFlowRow = match found {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    if flow.kind != "oidc" {
+        fail AppError.Unauthorized
+    }
+    let binding_hash: str = match flow.browser_binding_hash.clone() {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    let browser_value: str = match browser_token {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    let computed_binding: str = sha256_hex(browser_value)
+    if !ct_eq_str(computed_binding, binding_hash) {
+        fail AppError.Unauthorized
+    }
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE oauth_flow SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL AND expires_at > ?",
+            [sql.text(now.clone()), sql.text(flow.id.clone()), sql.text(now.clone())],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to consume OIDC flow" }
+    }
+    if changed == 0i64 {
+        fail AppError.Unauthorized
+    }
+    let verifier: str = match flow.upstream_verifier.clone() {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    let expected_nonce: str = match flow.upstream_nonce.clone() {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    let origin_base: str = oauth_trim_slashes(origin)
+    let fallback_redirect: str = "${origin_base}/oauth/callback"
+    let redirect_uri: str = flow.redirect_uri.clone() ?? fallback_redirect
+    let discovery: OidcDiscovery = OidcClient.discover(cfg.issuer.clone())?
+    let id_token: str = OidcClient.exchange_code(
+        discovery.token_endpoint.clone(),
+        cfg.client_id.clone(),
+        redirect_uri.clone(),
+        code,
+        verifier,
+    )?
+    let parts: Vec<str> = std.text.split(id_token, ".")
+    if parts.len() != 3u64 || parts[0u64].len() == 0u64 || parts[1u64].len() == 0u64 || parts[2u64].len() == 0u64 {
+        fail AppError.Unauthorized
+    }
+    let header_text: str = match oauth_b64url_text(parts[0u64].clone()) {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    let header: OidcJwtHeader = try {
+        std.json.decode<OidcJwtHeader>(header_text)?
+    } catch {
+        _e => fail AppError.Unauthorized
+    }
+    let alg: str = match header.alg.clone() {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    if alg != "ES256" {
+        fail AppError.Unauthorized
+    }
+    let kid: str = match header.kid.clone() {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    if kid.len() == 0u64 {
+        fail AppError.Unauthorized
+    }
+    let payload_text: str = match oauth_b64url_text(parts[1u64].clone()) {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    let payload: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(payload_text.clone()))
+    let token_iss: str = try {
+        match payload.opt_str("iss")? {
+            Option.Some(value) => value,
+            Option.None => fail AppError.Unauthorized,
+        }
+    } catch {
+        _e => fail AppError.Unauthorized
+    }
+    if token_iss != cfg.issuer {
+        fail AppError.Unauthorized
+    }
+    let aud_cursor: std.json.Cursor = try {
+        payload.field("aud")?
+    } catch {
+        _e => fail AppError.Unauthorized
+    }
+    let aud_kind: std.json.Kind = try {
+        aud_cursor.kind()?
+    } catch {
+        _e => fail AppError.Unauthorized
+    }
+    if aud_kind is .Str {
+        let aud_value: str = try {
+            aud_cursor.decode<str>()?
+        } catch {
+            _e => fail AppError.Unauthorized
+        }
+        if aud_value != cfg.client_id {
+            fail AppError.Unauthorized
+        }
+    } else if aud_kind is .Array {
+        let aud_values: Vec<str> = try {
+            aud_cursor.decode<Vec<str>>()?
+        } catch {
+            _e => fail AppError.Unauthorized
+        }
+        if !aud_values.contains(cfg.client_id.clone()) {
+            fail AppError.Unauthorized
+        }
+    } else {
+        fail AppError.Unauthorized
+    }
+    let token_nonce: str = try {
+        match payload.opt_str("nonce")? {
+            Option.Some(value) => value,
+            Option.None => fail AppError.Unauthorized,
+        }
+    } catch {
+        _e => fail AppError.Unauthorized
+    }
+    if token_nonce != expected_nonce {
+        fail AppError.Unauthorized
+    }
+    let exp_opt: Option<i64> = try {
+        payload.opt_i64("exp")?
+    } catch {
+        _e => fail AppError.Unauthorized
+    }
+    let exp_secs: i64 = match exp_opt {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    if exp_secs <= oauth_now_secs() {
+        fail AppError.Unauthorized
+    }
+    let sub: str = try {
+        match payload.opt_str("sub")? {
+            Option.Some(value) => value,
+            Option.None => fail AppError.Unauthorized,
+        }
+    } catch {
+        _e => fail AppError.Unauthorized
+    }
+    if sub.len() == 0u64 {
+        fail AppError.Unauthorized
+    }
+    let email_opt: Option<str> = try {
+        payload.opt_str("email")?
+    } catch {
+        _e => fail AppError.Unauthorized
+    }
+    let email: str = match email_opt {
+        Option.Some(value) => {
+            if value.len() == 0u64 { "${sub}@account.anoma.ly" } else { value }
+        }
+        Option.None => "${sub}@account.anoma.ly",
+    }
+    let name_opt: Option<str> = try {
+        payload.opt_str("name")?
+    } catch {
+        _e => fail AppError.Unauthorized
+    }
+    let jwks_json: str = OidcClient.fetch_jwks(discovery.jwks_uri.clone())?
+    oauth_verify_es256(parts.clone(), kid, jwks_json)?
+    let user: V2User = try {
+        v2_upsert_user(cfg.issuer.clone(), sub.clone(), email.clone(), name_opt.clone())?
+    } catch {
+        AuthError.Forbidden => fail AppError.Forbidden,
+        AuthError.NotFound => fail AppError.NotFound { resource: "user" },
+        AuthError.Unauthorized => fail AppError.Unauthorized,
+        AuthError.Conflict { message } => fail AppError.Conflict { message: message },
+        DomainError.Validation { message } => fail AppError.Validation { message: message },
+        DomainError.InvalidCurrency => fail AppError.Validation { message: "Invalid currency" },
+        _e => fail AppError.Internal { message: "Failed to upsert OIDC user" },
+    }
+    let workspaces: Vec<V2WorkspaceListing> = try {
+        v2_list_workspaces(user.id.clone())?
+    } catch {
+        AuthError.NotFound => fail AppError.NotFound { resource: "workspace" },
+        AuthError.Forbidden => fail AppError.Forbidden,
+        _e => fail AppError.Internal { message: "Failed to list workspaces" },
+    }
+    if workspaces.len() == 0u64 {
+        let suffix: str = std.text.lower(random_token("", 6u64)?)
+        let slug: str = "personal-${suffix}"
+        let currency: Currency = try {
+            Currency.parse("USD")?
+        } catch {
+            _e => fail AppError.Internal { message: "Failed to parse default currency" }
+        }
+        try {
+            let _ = v2_create_workspace(user.id.clone(), "Personal", slug, currency)?
+        } catch {
+            AuthError.Conflict { message } => fail AppError.Conflict { message: message },
+            AuthError.NotFound => fail AppError.NotFound { resource: "workspace" },
+            AuthError.Forbidden => fail AppError.Forbidden,
+            DomainError.Validation { message } => fail AppError.Validation { message: message },
+            DomainError.InvalidCurrency => fail AppError.Validation { message: "Invalid currency" },
+            _e => fail AppError.Internal { message: "Failed to create personal workspace" },
+        }
+    }
+    let return_to: str = flow.return_to.clone() ?? "/"
+    OidcCallbackResult { user: user, return_to: return_to }
+}
+
+// ── OAuth 2.1 authorization codes and grants ────────────────────────────────
+
+@derive(sql.Row)
+priv struct OAuthCodeRow {
+    client_id: str,
+    user_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    scope: str,
+    expires_at: str,
+    consumed_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct OAuthIdRow {
+    id: str,
+}
+
+@derive(sql.Row)
+priv struct OAuthRefreshGrantRow {
+    id: str,
+    client_id: str,
+    user_id: str,
+    scope: str,
+    refresh_expires_at: str,
+    revoked_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct OAuthUserDisabledRow {
+    disabled_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct OAuthGrantAuthRow {
+    client_id: str,
+    user_id: str,
+    scope: str,
+    access_expires_at: str,
+    revoked_at: Option<str>,
+    email: str,
+    user_name: Option<str>,
+    disabled_at: Option<str>,
+}
+
+pub fn oauth_issue_code(
+    client_id: str,
+    user_id: Id<UserTag>,
+    redirect_uri: str,
+    code_challenge: str,
+    scope: str,
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    if client_id.len() == 0u64 || redirect_uri.len() == 0u64 || code_challenge.len() == 0u64 {
+        fail AppError.Validation { message: "client_id, redirect_uri, and code_challenge are required" }
+    }
+    let raw_code: str = random_token("rdc1_", 24u64)?
+    let code_hash: str = sha256_hex(raw_code.clone())
+    let now: str = oauth_now_rfc3339()
+    let expires_at: str = oauth_expiry_rfc3339(600000u64)
+    try {
+        let _ = sql.exec(
+            "INSERT INTO oauth_code (code_hash, client_id, user_id, redirect_uri, code_challenge, scope, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(code_hash), sql.text(client_id), sql.text(user_id.raw.clone()),
+                sql.text(redirect_uri), sql.text(code_challenge), sql.text(scope),
+                sql.text(expires_at), sql.text(now),
+            ],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to issue OAuth code" }
+    }
+    raw_code
+}
+
+priv fn oauth_mint_grant(
+    client_id: str,
+    client_name: str,
+    user_id: str,
+    scope: str,
+) -> OAuthTokenResponse needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let grant_id: str = oauth_new_id("grt")?
+    let access_prefix: str = "rdm1.${grant_id}."
+    let refresh_prefix: str = "rdr1.${grant_id}."
+    let access_token: str = random_token(access_prefix, 24u64)?
+    let refresh_token: str = random_token(refresh_prefix, 32u64)?
+    let access_hash: str = sha256_hex(access_token.clone())
+    let refresh_hash: str = sha256_hex(refresh_token.clone())
+    let now: str = oauth_now_rfc3339()
+    let access_expires_at: str = oauth_expiry_rfc3339(3600000u64)
+    let refresh_expires_at: str = oauth_expiry_rfc3339(2592000000u64)
+    try {
+        let _ = sql.exec(
+            "INSERT INTO oauth_grant (id, client_id, client_name, user_id, scope, access_token_hash, access_expires_at, refresh_token_hash, refresh_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(grant_id), sql.text(client_id), sql.text(client_name),
+                sql.text(user_id), sql.text(scope.clone()), sql.text(access_hash),
+                sql.text(access_expires_at), sql.text(refresh_hash),
+                sql.text(refresh_expires_at), sql.text(now.clone()), sql.text(now),
+            ],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to store OAuth grant" }
+    }
+    OAuthTokenResponse {
+        access_token: access_token,
+        token_type: "Bearer".clone(),
+        expires_in: 3600u64,
+        refresh_token: refresh_token,
+        scope: scope.clone(),
+    }
+}
+
+pub fn oauth_exchange_code(
+    code: str,
+    client_id: str,
+    redirect_uri: str,
+    code_verifier: str,
+) -> OAuthTokenResponse needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let code_hash: str = sha256_hex(code)
+    let row: Option<OAuthCodeRow> = try {
+        sql.query_opt<OAuthCodeRow>(
+            "SELECT client_id, user_id, redirect_uri, code_challenge, scope, expires_at, consumed_at FROM oauth_code WHERE code_hash = ? LIMIT 1",
+            [sql.text(code_hash.clone())],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to load OAuth code" }
+    }
+    let auth_code: OAuthCodeRow = match row {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    if auth_code.consumed_at is .Some || oauth_is_expired(auth_code.expires_at.clone()) {
+        fail AppError.Unauthorized
+    }
+    if auth_code.client_id != client_id || auth_code.redirect_uri != redirect_uri {
+        fail AppError.Unauthorized
+    }
+    let expected_challenge: str = oauth_pkce_s256(code_verifier)
+    if !ct_eq_str(expected_challenge, auth_code.code_challenge.clone()) {
+        fail AppError.Unauthorized
+    }
+    let now: str = oauth_now_rfc3339()
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE oauth_code SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?",
+            [sql.text(now.clone()), sql.text(code_hash.clone()), sql.text(now)],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to consume OAuth code" }
+    }
+    if changed == 0i64 {
+        fail AppError.Unauthorized
+    }
+    let client: OAuthClient = oauth_get_client(client_id.clone())?
+    oauth_mint_grant(client.id, client.name, auth_code.user_id, auth_code.scope)?
+}
+
+pub fn oauth_refresh_grant(
+    refresh_token: str,
+    client_id: str,
+) -> OAuthTokenResponse needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let old_hash: str = sha256_hex(refresh_token)
+    let reused: Option<OAuthIdRow> = try {
+        sql.query_opt<OAuthIdRow>(
+            "SELECT id FROM oauth_grant WHERE previous_refresh_hash = ? LIMIT 1",
+            [sql.text(old_hash.clone())],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to check refresh token reuse" }
+    }
+    match reused {
+        Option.Some(r) => {
+            let now: str = oauth_now_rfc3339()
+            try {
+                let _ = sql.exec(
+                    "UPDATE oauth_grant SET revoked_at = ? WHERE id = ?",
+                    [sql.text(now), sql.text(r.id)],
+                )?
+            } catch {
+                _e => fail AppError.Database { message: "Failed to revoke reused grant" }
+            }
+            fail AppError.Unauthorized
+        }
+        Option.None => (),
+    }
+    let grant_opt: Option<OAuthRefreshGrantRow> = try {
+        sql.query_opt<OAuthRefreshGrantRow>(
+            "SELECT id, client_id, user_id, scope, refresh_expires_at, revoked_at FROM oauth_grant WHERE refresh_token_hash = ? LIMIT 1",
+            [sql.text(old_hash.clone())],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to load OAuth grant" }
+    }
+    let grant: OAuthRefreshGrantRow = match grant_opt {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    if grant.revoked_at is .Some || grant.client_id != client_id {
+        fail AppError.Unauthorized
+    }
+    if oauth_is_expired(grant.refresh_expires_at.clone()) {
+        fail AppError.Unauthorized
+    }
+    let user_opt: Option<OAuthUserDisabledRow> = try {
+        sql.query_opt<OAuthUserDisabledRow>(
+            "SELECT disabled_at FROM user WHERE id = ? LIMIT 1",
+            [sql.text(grant.user_id.clone())],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to load grant user" }
+    }
+    match user_opt {
+        Option.Some(u) => {
+            if u.disabled_at is .Some {
+                fail AppError.Unauthorized
+            }
+        }
+        Option.None => fail AppError.Unauthorized,
+    }
+    let access_prefix: str = "rdm1.${grant.id}."
+    let refresh_prefix: str = "rdr1.${grant.id}."
+    let next_access: str = random_token(access_prefix, 24u64)?
+    let next_refresh: str = random_token(refresh_prefix, 32u64)?
+    let next_access_hash: str = sha256_hex(next_access.clone())
+    let next_refresh_hash: str = sha256_hex(next_refresh.clone())
+    let now: str = oauth_now_rfc3339()
+    let next_access_exp: str = oauth_expiry_rfc3339(3600000u64)
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE oauth_grant SET access_token_hash = ?, access_expires_at = ?, previous_refresh_hash = ?, refresh_token_hash = ?, updated_at = ? WHERE id = ? AND refresh_token_hash = ? AND revoked_at IS NULL",
+            [
+                sql.text(next_access_hash), sql.text(next_access_exp), sql.text(old_hash.clone()),
+                sql.text(next_refresh_hash), sql.text(now), sql.text(grant.id.clone()),
+                sql.text(old_hash),
+            ],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to rotate OAuth grant" }
+    }
+    if changed == 0i64 {
+        fail AppError.Unauthorized
+    }
+    OAuthTokenResponse {
+        access_token: next_access,
+        token_type: "Bearer".clone(),
+        expires_in: 3600u64,
+        refresh_token: next_refresh,
+        scope: grant.scope,
+    }
+}
+
+pub fn oauth_revoke_token(token: str) -> () needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let token_hash: str = sha256_hex(token)
+    let now: str = oauth_now_rfc3339()
+    try {
+        let _ = sql.exec(
+            "UPDATE oauth_grant SET revoked_at = ? WHERE revoked_at IS NULL AND (access_token_hash = ? OR refresh_token_hash = ? OR previous_refresh_hash = ?)",
+            [
+                sql.text(now), sql.text(token_hash.clone()), sql.text(token_hash.clone()),
+                sql.text(token_hash),
+            ],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to revoke OAuth token" }
+    }
+}
+
+pub fn oauth_verify_access_token(
+    token: str,
+) -> Option<OAuthPrincipal> needs { sql.Db, std.sys.Clock } fails { AppError } {
+    if !token.starts_with("rdm1.") {
+        return Option<OAuthPrincipal>.None
+    }
+    let token_hash: str = sha256_hex(token)
+    let row: Option<OAuthGrantAuthRow> = try {
+        sql.query_opt<OAuthGrantAuthRow>(
+            "SELECT g.client_id, g.user_id, g.scope, g.access_expires_at, g.revoked_at, u.email, u.name AS user_name, u.disabled_at FROM oauth_grant g INNER JOIN user u ON u.id = g.user_id WHERE g.access_token_hash = ? LIMIT 1",
+            [sql.text(token_hash)],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to verify access token" }
+    }
+    match row {
+        Option.None => Option<OAuthPrincipal>.None,
+        Option.Some(r) => {
+            if r.revoked_at is .Some || r.disabled_at is .Some || oauth_is_expired(r.access_expires_at.clone()) {
+                Option<OAuthPrincipal>.None
+            } else {
+                Option<OAuthPrincipal>.Some(OAuthPrincipal {
+                    user_id: Id.new<UserTag>(r.user_id),
+                    email: r.email,
+                    name: r.user_name,
+                    scope: r.scope,
+                    client_id: r.client_id,
+                })
+            }
+        }
+    }
+}
+
+// ── RFC 8628 device flow ────────────────────────────────────────────────────
+
+@derive(sql.Row)
+priv struct DeviceLookupRow {
+    user_code: str,
+    client_name: str,
+    status: str,
+    expires_at: str,
+}
+
+@derive(sql.Row)
+priv struct DeviceDecideRow {
+    id: str,
+    status: str,
+    expires_at: str,
+}
+
+@derive(sql.Row)
+priv struct DevicePollRow {
+    id: str,
+    client_name: str,
+    status: str,
+    user_id: Option<str>,
+    expires_at: str,
+}
+
+priv fn oauth_generate_user_code() -> str needs { std.sys.Random } fails { AppError } {
+    let alphabet: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        _e => fail AppError.Internal { message: "Failed to generate user code" }
+    }
+    if raw.len() < 8u64 {
+        fail AppError.Internal { message: "Failed to generate user code" }
+    }
+    let out: str = ""
+    for i in 0u64..8u64 {
+        if i == 4u64 {
+            out.push("-")
+        }
+        let idx: u64 = (raw[i] % 32u8).to_u64()
+        out.push_byte(std.text.byte(alphabet, idx))
+    }
+    out
+}
+
+priv fn oauth_normalize_user_code(raw: str) -> str {
+    let upper: str = std.text.trim(raw).upper()
+    let bytes: [u8] = upper
+    let clean: str = ""
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        let is_alnum: bool = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            clean.push_byte(b)
+        }
+    }
+    if clean.len() == 8u64 {
+        let out: str = clean[0u64..4u64].clone()
+        out.push("-")
+        out.push(clean[4u64..8u64].clone())
+        out
+    } else {
+        clean
+    }
+}
+
+pub fn device_start(
+    client_name: str,
+    base_url: str,
+) -> DeviceStartResponse needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let clean_name: str = std.text.trim(client_name)
+    let final_name: str = if clean_name.len() == 0u64 { "An agent".clone() } else { clean_name }
+    let id: str = oauth_new_id("dev")?
+    let raw_device_code: str = random_token("rdd1.", 28u64)?
+    let device_hash: str = sha256_hex(raw_device_code.clone())
+    let user_code: str = oauth_generate_user_code()?
+    let now: str = oauth_now_rfc3339()
+    let expires_at: str = oauth_expiry_rfc3339(900000u64)
+    try {
+        let _ = sql.exec(
+            "INSERT INTO device_code (id, device_code_hash, user_code, client_name, status, interval_seconds, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(id), sql.text(device_hash), sql.text(user_code.clone()),
+                sql.text(final_name.clone()), sql.text("pending"), sql.int(5i64),
+                sql.text(expires_at), sql.text(now),
+            ],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to start device flow" }
+    }
+    let base: str = oauth_trim_slashes(base_url)
+    let verification_uri: str = "${base}/device"
+    let verification_uri_complete: str = "${verification_uri}?code=${user_code}"
+    DeviceStartResponse {
+        device_code: raw_device_code,
+        user_code: user_code,
+        verification_uri: verification_uri,
+        verification_uri_complete: verification_uri_complete,
+        expires_in: 900u64,
+        interval: 5u64,
+    }
+}
+
+pub fn device_lookup(user_code: str) -> Option<DeviceCodeInfo> needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let clean: str = oauth_normalize_user_code(user_code)
+    if clean.len() == 0u64 {
+        return Option<DeviceCodeInfo>.None
+    }
+    let row: Option<DeviceLookupRow> = try {
+        sql.query_opt<DeviceLookupRow>(
+            "SELECT user_code, client_name, status, expires_at FROM device_code WHERE user_code = ? LIMIT 1",
+            [sql.text(clean)],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to look up device code" }
+    }
+    match row {
+        Option.None => Option<DeviceCodeInfo>.None,
+        Option.Some(r) => {
+            if r.status == "pending" && !oauth_is_expired(r.expires_at.clone()) {
+                Option<DeviceCodeInfo>.Some(DeviceCodeInfo {
+                    user_code: r.user_code,
+                    client_name: r.client_name,
+                    status: r.status,
+                })
+            } else {
+                Option<DeviceCodeInfo>.None
+            }
+        }
+    }
+}
+
+pub fn device_decide(
+    user_code: str,
+    user_id: Id<UserTag>,
+    approve: bool,
+) -> DeviceDecision needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let clean: str = oauth_normalize_user_code(user_code)
+    let row: Option<DeviceDecideRow> = try {
+        sql.query_opt<DeviceDecideRow>(
+            "SELECT id, status, expires_at FROM device_code WHERE user_code = ? LIMIT 1",
+            [sql.text(clean.clone())],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to load device code" }
+    }
+    let device: DeviceDecideRow = match row {
+        Option.Some(value) => value,
+        Option.None => fail AppError.NotFound { resource: "device_code" },
+    }
+    if device.status != "pending" || oauth_is_expired(device.expires_at.clone()) {
+        fail AppError.NotFound { resource: "device_code" }
+    }
+    let next_status: str = if approve { "approved".clone() } else { "denied".clone() }
+    let now: str = oauth_now_rfc3339()
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE device_code SET status = ?, user_id = ? WHERE id = ? AND status = ? AND expires_at > ?",
+            [
+                sql.text(next_status.clone()), sql.text(user_id.raw), sql.text(device.id.clone()),
+                sql.text("pending"), sql.text(now),
+            ],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to decide device code" }
+    }
+    if changed == 0i64 {
+        fail AppError.NotFound { resource: "device_code" }
+    }
+    DeviceDecision { user_code: clean, status: next_status }
+}
+
+pub fn device_poll(
+    device_code: str,
+) -> DevicePollResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let device_hash: str = sha256_hex(device_code)
+    let row: Option<DevicePollRow> = try {
+        sql.query_opt<DevicePollRow>(
+            "SELECT id, client_name, status, user_id, expires_at FROM device_code WHERE device_code_hash = ? LIMIT 1",
+            [sql.text(device_hash)],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to poll device code" }
+    }
+    let device: DevicePollRow = match row {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    if oauth_is_expired(device.expires_at.clone()) {
+        return DevicePollResult.Expired
+    }
+    if device.status == "pending" {
+        let now: str = oauth_now_rfc3339()
+        try {
+            let _ = sql.exec(
+                "UPDATE device_code SET last_polled_at = ? WHERE id = ?",
+                [sql.text(now), sql.text(device.id.clone())],
+            )?
+        } catch {
+            _e => fail AppError.Database { message: "Failed to record device poll" }
+        }
+        return DevicePollResult.Pending
+    }
+    if device.status == "denied" {
+        return DevicePollResult.Denied
+    }
+    if device.status != "approved" {
+        fail AppError.Unauthorized
+    }
+    let user_id: str = match device.user_id.clone() {
+        Option.Some(value) => value,
+        Option.None => fail AppError.Unauthorized,
+    }
+    let now: str = oauth_now_rfc3339()
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE device_code SET status = ? WHERE id = ? AND status = ? AND expires_at > ?",
+            [
+                sql.text("consumed"), sql.text(device.id.clone()), sql.text("approved"),
+                sql.text(now),
+            ],
+        )?
+    } catch {
+        _e => fail AppError.Database { message: "Failed to consume device code" }
+    }
+    if changed == 0i64 {
+        fail AppError.Unauthorized
+    }
+    let tokens: OAuthTokenResponse = oauth_mint_grant(
+        "device_flow",
+        device.client_name.clone(),
+        user_id,
+        "radiant",
+    )?
+    DevicePollResult.Approved { tokens: tokens }
+}

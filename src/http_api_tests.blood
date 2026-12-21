@@ -1733,3 +1733,780 @@ test "POST /transactions/batch updates, undoes, rolls back atomically, and valid
     }
 }
 
+
+// ── OAuth, OIDC, device flow, and web shell integration tests ───────────────
+
+priv fn api_discovery() -> OidcDiscovery {
+    OidcDiscovery {
+        issuer: "https://id.example".clone(),
+        authorization_endpoint: "https://id.example/authorize".clone(),
+        token_endpoint: "https://id.example/token".clone(),
+        jwks_uri: "https://id.example/jwks".clone(),
+    }
+}
+
+priv fn api_config_with_oidc(issuer: str, client_id: str) -> ServerConfig fails { AppError } {
+    let base: ServerConfig = api_test_config()?
+    ServerConfig {
+        port: base.port,
+        db_path: base.db_path,
+        base_url: base.base_url,
+        plaid: base.plaid,
+        crypto: base.crypto,
+        oidc: OidcConfig { issuer: issuer.clone(), client_id: client_id.clone() },
+    }
+}
+
+priv fn api_config_with_dist(dist: str) -> ServerConfig fails { AppError } {
+    let base: ServerConfig = api_test_config()?
+    ServerConfig {
+        port: base.port,
+        db_path: base.db_path,
+        base_url: base.base_url,
+        plaid: base.plaid,
+        crypto: base.crypto,
+        web_dist_dir: dist.clone(),
+    }
+}
+
+priv fn api_hex_digit(nibble: u8) -> u8 {
+    if nibble < 10u8 {
+        ('0' - 0u8) + nibble
+    } else {
+        ('A' - 10u8) + nibble
+    }
+}
+
+priv fn api_url_encode(value: str) -> str {
+    let bytes: [u8] = value
+    let out: str = ""
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        let unreserved: bool = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(api_hex_digit((b >> 4u8) & 0x0fu8))
+            out.push_byte(api_hex_digit(b & 0x0fu8))
+        }
+    }
+    out
+}
+
+priv fn api_query_param(url: str, key: str) -> str {
+    let q_pos: Option<u64> = try {
+        Option.Some(std.text.find(url, "?")?)
+    } catch {
+        _e => Option.None
+    }
+    let query: str = match q_pos {
+        Option.Some(pos) => url[pos + 1u64..url.len()].clone(),
+        Option.None => url.clone(),
+    }
+    try {
+        std.url.query_param(query, key)?
+    } catch {
+        _e => "".clone()
+    }
+}
+
+priv fn api_header_value(headers: str, name: str) -> str {
+    let prefix: str = "${name}: "
+    for line in std.text.split(headers, "\r\n") {
+        if line.starts_with(prefix) {
+            return line[prefix.len()..line.len()].clone()
+        }
+    }
+    "".clone()
+}
+
+priv fn api_cookie_from_headers(headers: str, cookie_name: str) -> str {
+    let prefix: str = "Set-Cookie: ${cookie_name}="
+    for line in std.text.split(headers, "\r\n") {
+        if line.starts_with(prefix) {
+            let rest: str = line[prefix.len()..line.len()].clone()
+            let semi: u64 = try {
+                std.text.find(rest.clone(), ";")?
+            } catch {
+                _e => rest.len()
+            }
+            return rest[0u64..semi].clone()
+        }
+    }
+    "".clone()
+}
+
+priv fn api_pkce_s256(verifier: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(verifier))
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+priv fn api_p256_public(priv_scalar: [u8; 32]) -> [u8; 65] {
+    assert tls.p256_scalar_valid(priv_scalar)
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(priv_scalar, mut point)
+    point
+}
+
+priv fn api_oidc_sign_jwt(priv_scalar: [u8; 32], header_json: str, payload_json: str) -> str {
+    let h: str = wh_b64u(std.bytes.of_str(header_json))
+    let p: str = wh_b64u(std.bytes.of_str(payload_json))
+    let signing_input: str = "${h}.${p}"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(signing_input))
+    let der: Vec<u8> = tls.ecdsa_p256_sign(priv_scalar, digest)
+    let raw_sig: [u8; 64] = wh_der_sig_to_raw(der)
+    let sig: str = wh_b64u(raw_sig)
+    "${signing_input}.${sig}"
+}
+
+priv fn api_oidc_jwks(kid: str, priv_scalar: [u8; 32]) -> str {
+    let point: [u8; 65] = api_p256_public(priv_scalar)
+    let x: str = wh_b64u(point[1..33])
+    let y: str = wh_b64u(point[33..65])
+    "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"${kid}\",\"use\":\"sig\",\"alg\":\"ES256\",\"x\":\"${x}\",\"y\":\"${y}\"}]}"
+}
+
+priv fn api_oidc_payload(
+    iss: str,
+    sub: str,
+    aud_json: str,
+    nonce: str,
+    exp: i64,
+    email: str,
+    name: str,
+) -> str {
+    "{\"iss\":\"${iss}\",\"sub\":\"${sub}\",\"aud\":${aud_json},\"exp\":${exp},\"nonce\":\"${nonce}\",\"email\":\"${email}\",\"name\":\"${name}\"}"
+}
+
+test "OAuth discovery metadata advertises protected resource and authorization server endpoints" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let protected_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/.well-known/oauth-protected-resource", [], ""))
+                        assert protected_resp.status == 200u16
+                        let protected_val: std.json.Value = std.json.decode<std.json.Value>(protected_resp.body)?
+                        assert protected_val.get("resource")?.as_str() == Option.Some("http://localhost:8080/mcp")
+                        let servers: std.json.Value = protected_val.get("authorization_servers")?
+                        assert servers.at(0u64)?.as_str() == Option.Some("http://localhost:8080")
+                        let bearer_methods: std.json.Value = protected_val.get("bearer_methods_supported")?
+                        assert bearer_methods.at(0u64)?.as_str() == Option.Some("header")
+                        let scopes: std.json.Value = protected_val.get("scopes_supported")?
+                        assert scopes.at(0u64)?.as_str() == Option.Some("radiant")
+
+                        let mcp_meta: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/.well-known/oauth-protected-resource/mcp", [], ""))
+                        assert mcp_meta.status == 200u16
+                        assert mcp_meta.body.contains("http://localhost:8080/mcp")
+
+                        let auth_meta: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/.well-known/oauth-authorization-server", [], ""))
+                        assert auth_meta.status == 200u16
+                        let meta_val: std.json.Value = std.json.decode<std.json.Value>(auth_meta.body)?
+                        assert meta_val.get("issuer")?.as_str() == Option.Some("http://localhost:8080")
+                        assert meta_val.get("authorization_endpoint")?.as_str() == Option.Some("http://localhost:8080/oauth/authorize")
+                        assert meta_val.get("token_endpoint")?.as_str() == Option.Some("http://localhost:8080/oauth/token")
+                        assert meta_val.get("registration_endpoint")?.as_str() == Option.Some("http://localhost:8080/oauth/register")
+                        assert meta_val.get("revocation_endpoint")?.as_str() == Option.Some("http://localhost:8080/oauth/revoke")
+                        assert meta_val.get("device_authorization_endpoint")?.as_str() == Option.Some("http://localhost:8080/api/v1/auth/device")
+                        let grants: std.json.Value = meta_val.get("grant_types_supported")?
+                        assert grants.len() == 3u64
+                        assert grants.at(0u64)?.as_str() == Option.Some("authorization_code")
+                        assert grants.at(1u64)?.as_str() == Option.Some("refresh_token")
+                        assert grants.at(2u64)?.as_str() == Option.Some("urn:ietf:params:oauth:grant-type:device_code")
+                        let pkce_methods: std.json.Value = meta_val.get("code_challenge_methods_supported")?
+                        assert pkce_methods.at(0u64)?.as_str() == Option.Some("S256")
+                        let auth_methods: std.json.Value = meta_val.get("token_endpoint_auth_methods_supported")?
+                        assert auth_methods.at(0u64)?.as_str() == Option.Some("none")
+                        let response_types: std.json.Value = meta_val.get("response_types_supported")?
+                        assert response_types.at(0u64)?.as_str() == Option.Some("code")
+                        let meta_scopes: std.json.Value = meta_val.get("scopes_supported")?
+                        assert meta_scopes.at(0u64)?.as_str() == Option.Some("radiant")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "OAuth 2.1 PKCE HTTP flow authorizes MCP, refreshes, and revokes tokens and cannot mint static API tokens" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.Some("Owner"))?
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "OAuth WS", "oauth-ws", Currency.parse("USD")?)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+
+                        let json_headers: Vec<(str, str)> = []
+                        json_headers.push(("Content-Type", "application/json".clone()))
+                        let reg_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/oauth/register", json_headers, r#"{"client_name":"HTTP Test Client","redirect_uris":["https://client.example/cb"]}"#),
+                        )
+                        assert reg_resp.status == 201u16
+                        let reg: OAuthRegisteredClient = std.json.decode<OAuthRegisteredClient>(reg_resp.body)?
+                        assert reg.client_id.starts_with("mcp_")
+                        assert reg.client_name == "HTTP Test Client"
+                        assert reg.redirect_uris.len() == 1u64
+                        assert reg.grant_types.len() == 2u64
+                        assert reg.token_endpoint_auth_method == "none"
+
+                        let redirect_uri: str = "https://client.example/cb".clone()
+                        let verifier: str = "http-oauth-verifier-0123456789-abcdefghijklmnopqrstuvwxyz".clone()
+                        let challenge: str = api_pkce_s256(verifier.clone())
+                        let auth_query: str = "client_id=${api_url_encode(reg.client_id.clone())}&redirect_uri=${api_url_encode(redirect_uri.clone())}&code_challenge=${api_url_encode(challenge.clone())}&code_challenge_method=S256&state=st-oauth&scope=radiant"
+                        let auth_path: str = "/oauth/authorize?${auth_query}"
+
+                        let anon_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, auth_path.clone(), [], ""))
+                        assert anon_resp.status == 302u16
+                        let anon_loc: str = api_header_value(anon_resp.headers.clone(), "Location".clone())
+                        assert anon_loc.starts_with("/auth/login?return_to=")
+                        assert anon_loc.contains("oauth%2Fauthorize")
+
+                        let bad_pkce_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Get, "/oauth/authorize?client_id=${api_url_encode(reg.client_id.clone())}&redirect_uri=${api_url_encode(redirect_uri.clone())}&code_challenge=${api_url_encode(challenge.clone())}&code_challenge_method=plain", api_cookie(session.clone()), ""),
+                        )
+                        assert bad_pkce_resp.status == 400u16
+                        assert bad_pkce_resp.body.contains("invalid_request")
+
+                        let consent_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, auth_path.clone(), api_cookie(session.clone()), ""))
+                        assert consent_resp.status == 200u16
+                        assert consent_resp.content_type == "text/html; charset=utf-8"
+                        assert consent_resp.body.contains("\"page\":\"consent\"")
+                        assert consent_resp.body.contains("HTTP Test Client")
+                        assert consent_resp.body.contains("client_id")
+
+                        let form_headers: Vec<(str, str)> = api_cookie(session.clone())
+                        form_headers.push(("Content-Type", "application/x-www-form-urlencoded".clone()))
+                        let form_body: str = "client_id=${api_url_encode(reg.client_id.clone())}&redirect_uri=${api_url_encode(redirect_uri.clone())}&code_challenge=${api_url_encode(challenge.clone())}&state=st-oauth&scope=radiant&decision=approve"
+                        let approve_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/oauth/authorize", form_headers.clone(), form_body.clone()),
+                        )
+                        assert approve_resp.status == 302u16
+                        let approved_loc: str = api_header_value(approve_resp.headers.clone(), "Location".clone())
+                        assert approved_loc.starts_with("https://client.example/cb?")
+                        let code: str = api_query_param(approved_loc.clone(), "code".clone())
+                        assert code.starts_with("rdc1_")
+                        assert api_query_param(approved_loc.clone(), "state".clone()) == "st-oauth"
+
+                        let deny_body: str = "client_id=${api_url_encode(reg.client_id.clone())}&redirect_uri=${api_url_encode(redirect_uri.clone())}&code_challenge=${api_url_encode(challenge.clone())}&state=st-deny&scope=radiant&decision=deny"
+                        let deny_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/oauth/authorize", form_headers.clone(), deny_body),
+                        )
+                        assert deny_resp.status == 302u16
+                        let denied_loc: str = api_header_value(deny_resp.headers.clone(), "Location".clone())
+                        assert denied_loc.contains("error=access_denied")
+                        assert api_query_param(denied_loc.clone(), "state".clone()) == "st-deny"
+
+                        let token_headers: Vec<(str, str)> = []
+                        token_headers.push(("Content-Type", "application/x-www-form-urlencoded".clone()))
+                        let token_body: str = "grant_type=authorization_code&code=${api_url_encode(code.clone())}&client_id=${api_url_encode(reg.client_id.clone())}&redirect_uri=${api_url_encode(redirect_uri.clone())}&code_verifier=${api_url_encode(verifier.clone())}"
+                        let token_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/oauth/token", token_headers.clone(), token_body),
+                        )
+                        assert token_resp.status == 200u16
+                        let tokens: OAuthTokenResponse = std.json.decode<OAuthTokenResponse>(token_resp.body)?
+                        assert tokens.access_token.starts_with("rdm1.")
+                        assert tokens.refresh_token.starts_with("rdr1.")
+                        assert tokens.token_type == "Bearer"
+                        assert tokens.expires_in == 3600u64
+                        assert tokens.scope == "radiant"
+
+                        let mcp_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/mcp", api_auth(tokens.access_token.clone()), r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#),
+                        )
+                        assert mcp_resp.status == 200u16
+                        let mcp_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(mcp_resp.body))
+                        assert mcp_root.get_field("result")? is Option.Some { .. }
+
+                        let mint_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/tokens", api_auth(tokens.access_token.clone()), r#"{"name":"nope"}"#),
+                        )
+                        assert mint_resp.status == 403u16
+
+                        let refresh_body: str = "grant_type=refresh_token&refresh_token=${api_url_encode(tokens.refresh_token.clone())}&client_id=${api_url_encode(reg.client_id.clone())}"
+                        let refresh_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/oauth/token", token_headers, refresh_body),
+                        )
+                        assert refresh_resp.status == 200u16
+                        let refreshed: OAuthTokenResponse = std.json.decode<OAuthTokenResponse>(refresh_resp.body)?
+                        assert refreshed.access_token.starts_with("rdm1.")
+                        assert refreshed.access_token != tokens.access_token
+                        assert refreshed.refresh_token != tokens.refresh_token
+
+                        let refreshed_mcp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/mcp", api_auth(refreshed.access_token.clone()), r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#),
+                        )
+                        assert refreshed_mcp.status == 200u16
+
+                        let bad_grant_headers: Vec<(str, str)> = []
+                        bad_grant_headers.push(("Content-Type", "application/x-www-form-urlencoded".clone()))
+                        let bad_grant: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/oauth/token", bad_grant_headers, "grant_type=password"),
+                        )
+                        assert bad_grant.status == 400u16
+                        assert bad_grant.body.contains("unsupported_grant_type")
+
+                        let revoke_headers: Vec<(str, str)> = []
+                        revoke_headers.push(("Content-Type", "application/json".clone()))
+                        let revoke_body: str = "{\"token\":\"${refreshed.access_token}\"}"
+                        let revoke_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/oauth/revoke", revoke_headers, revoke_body),
+                        )
+                        assert revoke_resp.status == 200u16
+                        assert revoke_resp.body.contains("\"revoked\":true")
+
+                        let after_revoke: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/mcp", api_auth(refreshed.access_token.clone()), r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#),
+                        )
+                        assert after_revoke.status == 401u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "unauthenticated POST /mcp returns 401 with WWW-Authenticate resource metadata" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let anon: http.Response = dispatch(cfg.clone(), api_request(http.Method.Post, "/mcp", [], "{}"))
+                        assert anon.status == 401u16
+                        assert anon.headers.contains("WWW-Authenticate: Bearer resource_metadata=\"http://localhost:8080/.well-known/oauth-protected-resource/mcp\"")
+                        let bad: http.Response = dispatch(cfg.clone(), api_request(http.Method.Post, "/mcp", api_auth("rdt1_bogus".clone()), "{}"))
+                        assert bad.status == 401u16
+                        assert bad.headers.contains("WWW-Authenticate: Bearer resource_metadata=\"http://localhost:8080/.well-known/oauth-protected-resource/mcp\"")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "OIDC login callback creates session and personal workspace, and logout revokes it" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_config_with_oidc("https://id.example".clone(), "client-123".clone())?
+                        let discovery: OidcDiscovery = api_discovery()
+
+                        let login_headers: Vec<(str, str)> = []
+                        login_headers.push(("X-Forwarded-Proto", "https".clone()))
+                        let login_resp: http.Response = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                            dispatch_with_services(
+                                cfg.clone(),
+                                api_request(http.Method.Get, "/auth/login?return_to=%2Fw%2Fpersonal", login_headers, ""),
+                            )
+                        }
+                        assert login_resp.status == 302u16
+                        let login_loc: str = api_header_value(login_resp.headers.clone(), "Location".clone())
+                        assert login_loc.starts_with("https://id.example/authorize?")
+                        let state: str = api_query_param(login_loc.clone(), "state".clone())
+                        let nonce: str = api_query_param(login_loc.clone(), "nonce".clone())
+                        assert state.len() > 0u64
+                        assert nonce.len() > 0u64
+                        let browser_token: str = api_cookie_from_headers(login_resp.headers.clone(), "radiant_oidc_flow".clone())
+                        assert browser_token.len() > 0u64
+                        assert login_resp.headers.contains("Set-Cookie: radiant_oidc_flow=${browser_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600; Secure")
+
+                        let priv_scalar: [u8; 32] = [0x42; 32]
+                        let header_json: str = "{\"alg\":\"ES256\",\"kid\":\"kid-1\",\"typ\":\"JWT\"}"
+                        let payload_json: str = api_oidc_payload(
+                            cfg.oidc.issuer.clone(),
+                            "sub-http-1".clone(),
+                            "\"client-123\"".clone(),
+                            nonce.clone(),
+                            4102444800i64,
+                            "alice@example.com".clone(),
+                            "Alice".clone(),
+                        )
+                        let id_token: str = api_oidc_sign_jwt(priv_scalar, header_json, payload_json)
+                        let jwks: str = api_oidc_jwks("kid-1".clone(), priv_scalar)
+
+                        let cb_headers: Vec<(str, str)> = []
+                        cb_headers.push(("Cookie", "radiant_oidc_flow=${browser_token}"))
+                        cb_headers.push(("X-Forwarded-Proto", "https".clone()))
+                        let cb_resp: http.Response = provide { OidcClientStub(discovery.clone(), id_token.clone(), jwks.clone()) } {
+                            dispatch_with_services(
+                                cfg.clone(),
+                                api_request(http.Method.Get, "/oauth/callback?code=upstream-code&state=${api_url_encode(state.clone())}&iss=${api_url_encode(cfg.oidc.issuer.clone())}", cb_headers, ""),
+                            )
+                        }
+                        assert cb_resp.status == 302u16
+                        assert api_header_value(cb_resp.headers.clone(), "Location".clone()) == "/w/personal"
+                        let session_token: str = api_cookie_from_headers(cb_resp.headers.clone(), "radiant_session".clone())
+                        assert session_token.starts_with("rds1_")
+                        assert cb_resp.headers.contains("Set-Cookie: radiant_session=${session_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000; Secure")
+                        assert cb_resp.headers.contains("Set-Cookie: radiant_oidc_flow=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure")
+
+                        let me_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/api/v1/me", api_cookie(session_token.clone()), ""))
+                        assert me_resp.status == 200u16
+                        let me_val: std.json.Value = std.json.decode<std.json.Value>(me_resp.body)?
+                        let workspaces_val: std.json.Value = me_val.get("workspaces")?
+                        assert workspaces_val.len() == 1u64
+                        let ws0: std.json.Value = workspaces_val.at(0u64)?
+                        assert ws0.get("name")?.as_str() == Option.Some("Personal")
+                        assert ws0.get("currency")?.as_str() == Option.Some("USD")
+                        assert ws0.get("role")?.as_str() == Option.Some("owner")
+                        let slug: str = ws0.get("slug")?.as_str() ?? ""
+                        assert slug.starts_with("personal-")
+
+                        let page_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/w/${slug}", api_cookie(session_token.clone()), ""))
+                        assert page_resp.status == 200u16
+                        assert page_resp.body.contains("\"page\":\"app\"")
+                        assert page_resp.body.contains("alice@example.com")
+
+                        let missing_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/oauth/callback?state=only-state", [], ""))
+                        assert missing_resp.status == 400u16
+                        assert missing_resp.body.contains("\"page\":\"notice\"")
+                        let error_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/oauth/callback?error=access_denied&error_description=Nope", [], ""))
+                        assert error_resp.status == 400u16
+                        assert error_resp.body.contains("Nope")
+
+                        let logout_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Post, "/auth/logout", api_cookie(session_token.clone()), ""))
+                        assert logout_resp.status == 302u16
+                        assert api_header_value(logout_resp.headers.clone(), "Location".clone()) == "/"
+                        assert logout_resp.headers.contains("Set-Cookie: radiant_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+
+                        let after_logout: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/api/v1/me", api_cookie(session_token.clone()), ""))
+                        assert after_logout.status == 401u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "device flow HTTP starts, polls pending, approves, mints tokens, and reaches /api/v1/me" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.Some("Owner"))?
+                        let _ws: V2Workspace = v2_create_workspace(owner.id, "Device WS", "device-ws", Currency.parse("USD")?)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+
+                        let form_headers: Vec<(str, str)> = []
+                        form_headers.push(("Content-Type", "application/x-www-form-urlencoded".clone()))
+                        let start_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/api/v1/auth/device", form_headers.clone(), "client_name=CLI"),
+                        )
+                        assert start_resp.status == 200u16
+                        let started: DeviceStartResponse = std.json.decode<DeviceStartResponse>(start_resp.body)?
+                        assert started.device_code.starts_with("rdd1.")
+                        assert started.user_code.len() == 9u64
+                        assert started.verification_uri == "http://localhost:8080/device"
+                        assert started.verification_uri_complete.contains(started.user_code.clone())
+                        assert started.expires_in == 900u64
+                        assert started.interval == 5u64
+
+                        let poll_body: str = "device_code=${api_url_encode(started.device_code.clone())}"
+                        let pending_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/api/v1/auth/token", form_headers.clone(), poll_body),
+                        )
+                        assert pending_resp.status == 400u16
+                        let pending_val: std.json.Value = std.json.decode<std.json.Value>(pending_resp.body)?
+                        assert pending_val.get("error")?.as_str() == Option.Some("authorization_pending")
+
+                        let device_anon: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Get, "/device?code=${api_url_encode(started.user_code.clone())}", [], ""),
+                        )
+                        assert device_anon.status == 302u16
+                        let device_login_loc: str = api_header_value(device_anon.headers.clone(), "Location".clone())
+                        assert device_login_loc.starts_with("/auth/login?return_to=")
+
+                        let device_get: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Get, "/device?code=${api_url_encode(started.user_code.clone())}", api_cookie(session.clone()), ""),
+                        )
+                        assert device_get.status == 200u16
+                        assert device_get.body.contains("\"page\":\"device\"")
+                        assert device_get.body.contains("\"clientName\":\"CLI\"")
+                        assert device_get.body.contains("\"result\":null")
+
+                        let json_headers: Vec<(str, str)> = api_cookie(session.clone())
+                        json_headers.push(("Content-Type", "application/json".clone()))
+                        let approve_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/device", json_headers, "{\"code\":\"${started.user_code}\",\"decision\":\"approve\"}"),
+                        )
+                        assert approve_resp.status == 200u16
+                        assert approve_resp.body.contains("\"result\":\"approved\"")
+
+                        let token_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/api/v1/auth/token", form_headers.clone(), poll_body),
+                        )
+                        assert token_resp.status == 200u16
+                        let tokens: OAuthTokenResponse = std.json.decode<OAuthTokenResponse>(token_resp.body)?
+                        assert tokens.access_token.starts_with("rdm1.")
+                        assert tokens.refresh_token.starts_with("rdr1.")
+
+                        let me_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Get, "/api/v1/me", api_auth(tokens.access_token.clone()), ""),
+                        )
+                        assert me_resp.status == 200u16
+                        let me_val: std.json.Value = std.json.decode<std.json.Value>(me_resp.body)?
+                        let workspaces_val: std.json.Value = me_val.get("workspaces")?
+                        assert workspaces_val.len() == 1u64
+
+                        let deny_start: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/api/v1/auth/device", form_headers.clone(), "client_name=Other CLI"),
+                        )
+                        let deny_code: DeviceStartResponse = std.json.decode<DeviceStartResponse>(deny_start.body)?
+                        let deny_headers: Vec<(str, str)> = api_cookie(session.clone())
+                        deny_headers.push(("Content-Type", "application/json".clone()))
+                        let deny_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/device", deny_headers, "{\"code\":\"${deny_code.user_code}\",\"decision\":\"deny\"}"),
+                        )
+                        assert deny_resp.status == 200u16
+                        assert deny_resp.body.contains("\"result\":\"denied\"")
+                        let denied_poll: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/api/v1/auth/token", form_headers, "device_code=${api_url_encode(deny_code.device_code.clone())}"),
+                        )
+                        assert denied_poll.status == 400u16
+                        let denied_val: std.json.Value = std.json.decode<std.json.Value>(denied_poll.body)?
+                        assert denied_val.get("error")?.as_str() == Option.Some("access_denied")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "web API /api/v1/me, workspace rename, batches, and shells and static assets" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.Some("Owner"))?
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Home", "personal", Currency.parse("USD")?)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let viewer_tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "web", .Viewer, Option<str>.None)?
+
+                        let date: IsoDate = IsoDate.parse("2026-09-01")?
+                        let checking: LedgerAccountRow = ledger_create_account(
+                            ws.id.clone(), "Checking".clone(), .Asset, Option<Id<LedgerAccountTag>>.None, Option<str>.None, Option<i64>.None, Option<IsoDate>.None,
+                        )?
+                        let created_tx: LedgerWriteResult = ledger_create_manual_transaction(
+                            ws.id.clone(), checking.id.clone(), date, -1200i64, Option.Some("Cafe".clone()), Option<Id<LedgerAccountTag>>.None, Option<str>.None,
+                        )?
+
+                        let me_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/api/v1/me", api_cookie(session.clone()), ""))
+                        assert me_resp.status == 200u16
+                        let me_val: std.json.Value = std.json.decode<std.json.Value>(me_resp.body)?
+                        let workspaces_val: std.json.Value = me_val.get("workspaces")?
+                        assert workspaces_val.len() == 1u64
+                        let ws0: std.json.Value = workspaces_val.at(0u64)?
+                        assert ws0.get("id")?.as_str() == Option.Some(ws.id.raw.clone())
+                        assert ws0.get("slug")?.as_str() == Option.Some("personal")
+                        assert ws0.get("name")?.as_str() == Option.Some("Home")
+                        assert ws0.get("currency")?.as_str() == Option.Some("USD")
+                        assert ws0.get("role")?.as_str() == Option.Some("owner")
+
+                        let token_me: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/api/v1/me", api_auth(viewer_tok.token.clone()), ""))
+                        assert token_me.status == 200u16
+                        let token_me_val: std.json.Value = std.json.decode<std.json.Value>(token_me.body)?
+                        assert token_me_val.get("workspaces")?.len() == 1u64
+                        assert token_me_val.get("workspaces")?.at(0u64)?.get("id")?.as_str() == Option.Some(ws.id.raw.clone())
+
+                        let json_headers: Vec<(str, str)> = api_cookie(session.clone())
+                        json_headers.push(("Content-Type", "application/json".clone()))
+                        let rename_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Patch, "/api/v1/workspaces/${ws.id.raw}", json_headers, r#"{"name":"Renamed Home"}"#),
+                        )
+                        assert rename_resp.status == 200u16
+                        let renamed: WorkspaceView = std.json.decode<WorkspaceView>(rename_resp.body)?
+                        assert renamed.name == "Renamed Home"
+                        assert renamed.slug == "personal"
+                        assert renamed.currency == "USD"
+
+                        let renamed_me: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/api/v1/me", api_cookie(session.clone()), ""))
+                        let renamed_val: std.json.Value = std.json.decode<std.json.Value>(renamed_me.body)?
+                        assert renamed_val.get("workspaces")?.at(0u64)?.get("name")?.as_str() == Option.Some("Renamed Home")
+
+                        let batches_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/batches?limit=10", api_cookie(session.clone()), ""),
+                        )
+                        assert batches_resp.status == 200u16
+                        let batches: LedgerBatchList = std.json.decode<LedgerBatchList>(batches_resp.body)?
+                        assert batches.batches.len() >= 1u64
+                        assert batches.batches[0u64].id.raw == created_tx.batch_id.raw
+                        assert batches.batches[0u64].source.as_str() == "user"
+
+                        let viewer_batches: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/batches", api_auth(viewer_tok.token.clone()), ""),
+                        )
+                        assert viewer_batches.status == 200u16
+
+                        let html_headers: Vec<(str, str)> = []
+                        html_headers.push(("Accept", "text/html".clone()))
+                        let landing: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/", html_headers, ""))
+                        assert landing.status == 200u16
+                        assert landing.content_type == "text/html; charset=utf-8"
+                        assert landing.body.contains("\"page\":\"landing\"")
+                        assert landing.body.contains("<div id=\"root\"></div>")
+                        assert landing.headers.contains("Vary: Accept")
+
+                        let md_headers: Vec<(str, str)> = []
+                        md_headers.push(("Accept", "text/markdown".clone()))
+                        let markdown_home: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/", md_headers, ""))
+                        assert markdown_home.status == 200u16
+                        assert markdown_home.content_type == "text/markdown; charset=utf-8"
+                        assert markdown_home.body.contains("# Radiant API quickstart")
+                        assert markdown_home.body.contains("http://localhost:8080/mcp")
+
+                        let index_md: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/index.md", [], ""))
+                        assert index_md.status == 200u16
+                        assert index_md.content_type == "text/markdown; charset=utf-8"
+                        assert index_md.body.contains("workspaces_list")
+                        let llms_txt: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/llms.txt", [], ""))
+                        assert llms_txt.status == 200u16
+                        assert llms_txt.body.contains("POST http://localhost:8080/api/v1/auth/device")
+
+                        let logged_in_home: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/", api_cookie(session.clone()), ""))
+                        assert logged_in_home.status == 302u16
+                        assert api_header_value(logged_in_home.headers.clone(), "Location".clone()) == "http://localhost:8080/w/personal"
+
+                        let page_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/w/personal?flash=Welcome", api_cookie(session.clone()), ""))
+                        assert page_resp.status == 200u16
+                        assert page_resp.body.contains("\"page\":\"app\"")
+                        assert page_resp.body.contains("\"email\":\"owner@example.com\"")
+                        assert page_resp.body.contains("\"flash\":\"Welcome\"")
+                        assert page_resp.body.contains("\"slug\":\"personal\"")
+                        let tab_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/w/personal/activity", api_cookie(session.clone()), ""))
+                        assert tab_resp.status == 200u16
+                        assert tab_resp.body.contains("\"page\":\"app\"")
+
+                        let page_anon: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/w/personal", [], ""))
+                        assert page_anon.status == 302u16
+                        let page_login_loc: str = api_header_value(page_anon.headers.clone(), "Location".clone())
+                        assert page_login_loc.starts_with("/auth/login?return_to=")
+
+                        let handoff_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/handoff", json_headers.clone(), r#"{"provider":"plaid","mode":"new"}"#),
+                        )
+                        assert handoff_resp.status == 200u16
+                        let handoff: ConnectHandoffView = std.json.decode<ConnectHandoffView>(handoff_resp.body)?
+                        assert handoff.token.starts_with("rdc2_")
+                        assert handoff.url == "http://localhost:8080/connect/${handoff.token}"
+
+                        let connect_anon: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/connect/${handoff.token}", [], ""))
+                        assert connect_anon.status == 302u16
+                        let connect_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/connect/${handoff.token}", api_cookie(session.clone()), ""))
+                        assert connect_resp.status == 200u16
+                        assert connect_resp.body.contains("\"page\":\"connect\"")
+                        assert connect_resp.body.contains("\"connectToken\":\"${handoff.token}\"")
+                        assert connect_resp.body.contains("\"mode\":\"new\"")
+                        assert connect_resp.body.contains("\"itemId\":null")
+                        assert connect_resp.body.contains("\"slug\":\"personal\"")
+                        let missing_connect: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "/connect/rdc2_missing", api_cookie(session.clone()), ""))
+                        assert missing_connect.status == 404u16
+                        assert missing_connect.body.contains("\"page\":\"notice\"")
+
+                        std.sys.Fs.make_dir_all("/radiant-web-test/assets")?
+                        std.sys.write_text("/radiant-web-test/index.html", "<!doctype html><html><head><title>Radiant</title></head><body><div id=\"root\"></div></body></html>")?
+                        std.sys.write_text("/radiant-web-test/assets/app-123.js", "console.log('ok');\n")?
+                        std.sys.write_text("/radiant-web-test/scheme.js", "export const scheme = 1;\n")?
+                        std.sys.write_text("/radiant-web-test/favicon.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")?
+                        let cfg_dist: ServerConfig = api_config_with_dist("/radiant-web-test".clone())?
+                        let asset_resp: http.Response = provide { OidcClientStub(api_discovery(), "".clone(), "{}".clone()) } {
+                            dispatch_with_services(cfg_dist.clone(), api_request(http.Method.Get, "/assets/app-123.js", [], ""))
+                        }
+                        assert asset_resp.status == 200u16
+                        assert asset_resp.content_type == "text/javascript; charset=utf-8"
+                        match asset_resp.raw_body {
+                            Option.Some(bytes) => {
+                                let asset_text: str = std.bytes.to_str(bytes.view_of()) ?? ""
+                                assert asset_text.contains("console.log('ok');")
+                            }
+                            Option.None => assert false,
+                        }
+                        assert asset_resp.headers.contains("Cache-Control: public, max-age=31536000, immutable")
+                        assert asset_resp.headers.contains("X-Content-Type-Options: nosniff")
+
+                        let scheme_resp: http.Response = provide { OidcClientStub(api_discovery(), "".clone(), "{}".clone()) } {
+                            dispatch_with_services(cfg_dist.clone(), api_request(http.Method.Get, "/scheme.js", [], ""))
+                        }
+                        assert scheme_resp.status == 200u16
+                        assert scheme_resp.content_type == "text/javascript; charset=utf-8"
+                        match scheme_resp.raw_body {
+                            Option.Some(bytes) => {
+                                let scheme_text: str = std.bytes.to_str(bytes.view_of()) ?? ""
+                                assert scheme_text.contains("export const scheme = 1;")
+                            }
+                            Option.None => assert false,
+                        }
+
+                        let favicon_resp: http.Response = provide { OidcClientStub(api_discovery(), "".clone(), "{}".clone()) } {
+                            dispatch_with_services(cfg_dist.clone(), api_request(http.Method.Get, "/favicon.svg", [], ""))
+                        }
+                        assert favicon_resp.status == 200u16
+                        assert favicon_resp.content_type == "image/svg+xml"
+                        match favicon_resp.raw_body {
+                            Option.Some(bytes) => {
+                                let favicon_text: str = std.bytes.to_str(bytes.view_of()) ?? ""
+                                assert favicon_text.contains("<svg")
+                            }
+                            Option.None => assert false,
+                        }
+
+                        let traversal_resp: http.Response = provide { OidcClientStub(api_discovery(), "".clone(), "{}".clone()) } {
+                            dispatch_with_services(cfg_dist.clone(), api_request(http.Method.Get, "/assets/../scheme.js", [], ""))
+                        }
+                        assert traversal_resp.status == 404u16
+                        let traversal_encoded: http.Response = provide { OidcClientStub(api_discovery(), "".clone(), "{}".clone()) } {
+                            dispatch_with_services(cfg_dist.clone(), api_request(http.Method.Get, "/assets/..%2Fscheme.js", [], ""))
+                        }
+                        assert traversal_encoded.status == 404u16
+                    }
+                }
+            }
+        }
+    }
+}

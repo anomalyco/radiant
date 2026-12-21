@@ -4,7 +4,7 @@ Items deliberately postponed so the core bank-syncing server stays small and cle
 
 ## 1. Downstream client syncing (`seq` + `/raw-feed`)
 - **Status:** Deferred (design later).
-- **What it covers:** A monotonic workspace sequence counter (`seq`) across `raw_item`, `raw_account`, and `raw_transaction` plus a cursor-based `GET /raw-feed?since_seq=N` endpoint so downstream apps (Cost, local SQLite mirrors) can incrementally mirror changes without timestamp ties or missed rows.
+- **What it covers:** A monotonic workspace sequence counter (`seq`) across `raw_item`, `raw_account`, and `source_transaction` plus a cursor-based `GET /raw-feed?since_seq=N` endpoint so downstream apps (Cost, local SQLite mirrors) can incrementally mirror changes without timestamp ties or missed rows.
 - **Why deferred:** Keep the initial `radiant-blood` server focused on bank connections, Plaid syncing, and direct read queries; design the downstream client-sync protocol separately once the core is settled.
 
 ## 2. Additional bank providers (MX, SimpleFIN, Teller)
@@ -15,6 +15,6 @@ Items deliberately postponed so the core bank-syncing server stays small and cle
 - **Status:** Deferred until prod deploy.
 - **What's prepared now:** All queries go through Blood's `sql.Db` service with standard `?` placeholders (SQLite locally/tests; swap the `sql.Db` layer in `main.blood` for PlanetScale Postgres via `pkg/sql_pg` or PlanetScale MySQL over HTTP).
 
-## 4. Full OAuth 2.1 / Device Flow / Multi-user invites
+## 4. Multi-user workspace invites
 - **Status:** Deferred.
-- **What's kept now:** Simple `user`, `session`, workspace `api_token` (`rdt1_*`), and one-time `connect_token` handoffs.
+- **What's kept now:** Workspace membership exists with role-based access, but inviting a user into an existing workspace is not yet implemented. OAuth 2.1 (PKCE S256 + DCR + `rdm1.` tokens) and Device Flow are now implemented.
