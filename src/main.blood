@@ -1,6 +1,48 @@
 /// Native entrypoint for the radiant-blood HTTP and MCP server.
 namespace radiant.blood
 
+priv fn serve_with_db(config: ServerConfig) -> u8 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    provide { PlaidClientLive(config.plaid.clone()) } {
+        let schema_ok: bool = try {
+            init_schema_v2()?
+            true
+        } catch {
+            _e => {
+                std.sys.Stdio.eprintln("error: failed to initialize schema")
+                false
+            }
+        }
+        if schema_ok {
+            provide { OidcClientLive } {
+                provide { PlaidWebhookCacheLive() } {
+                    provide { RbHttpApp(config.clone()) } {
+                        // Webhook intake only marks connections dirty; a host background
+                        // loop can call drain_dirty_connections_background(100, 60000, config.crypto)
+                        // off the request path without blocking http.serve_service.
+                        let _ = try {
+                            std.sys.Stdio.write_out("radiant-blood listening on http://127.0.0.1:${config.port}\n")?
+                        } catch {
+                            _e => ()
+                        }
+                        let serve_ok: bool = try {
+                            http.serve(config.port)?
+                            true
+                        } catch {
+                            _e => {
+                                std.sys.Stdio.eprintln("error: failed to serve HTTP on port ${config.port}")
+                                false
+                            }
+                        }
+                        if serve_ok { 0 } else { 1 }
+                    }
+                }
+            }
+        } else {
+            1
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let config_res: Result<ServerConfig, AppError> = try {
@@ -15,45 +57,42 @@ pub fn main() -> u8 {
                 return 1
             }
         }
-        let result: Result<u8, sql.SqlError> = try {
-            let code: u8 = provide { sql_sqlite.SqlitePool(config.db_path.clone(), 4u64), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
-                provide { PlaidClientLive(config.plaid.clone()) } {
-                    let schema_ok: bool = try {
-                        init_schema_v2()?
-                        true
-                    } catch {
-                        _e => {
-                            std.sys.Stdio.eprintln("error: failed to initialize schema")
-                            false
-                        }
-                    }
-                    if schema_ok {
-                        provide { PlaidWebhookCacheLive() } {
-                            provide { RbHttpApp(config.clone()) } {
-                                // Webhook intake only marks connections dirty; a host background
-                                // loop can call drain_dirty_connections_background(100, 60000, config.crypto)
-                                // off the request path without blocking http.serve_service.
-                                let routes: Vec<http.Endpoint> = api_routes()
-                                let serve_ok: bool = try {
-                                    http.serve_service(config.port, routes)?
-                                    true
-                                } catch {
-                                    _e => {
-                                        std.sys.Stdio.eprintln("error: failed to serve HTTP on port ${config.port}")
-                                        false
+        let result: Result<u8, sql.Error> = try {
+            let code: u8 = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                match config.database_url.clone() {
+                    Option.Some(url) => {
+                        if url.starts_with("mysql://") || url.starts_with("https://") || url.starts_with("http://") {
+                            let ps_cfg_res: Result<PlanetScaleConfig, sql.Error> = try {
+                                Result<PlanetScaleConfig, sql.Error>.Ok { value: PlanetScaleConfig.from_url(url)? }
+                            } catch {
+                                err => Result<PlanetScaleConfig, sql.Error>.Err { error: err }
+                            }
+                            match ps_cfg_res {
+                                Result.Ok { value: ps_cfg } => {
+                                    provide { PlanetScaleMySql(ps_cfg) } {
+                                        serve_with_db(config.clone())
                                     }
                                 }
-                                if serve_ok { 0 } else { 1 }
+                                Result.Err { error: _ } => {
+                                    std.sys.Stdio.eprintln("error: invalid DATABASE_URL")
+                                    1
+                                }
                             }
+                        } else {
+                            std.sys.Stdio.eprintln("error: DATABASE_URL must use mysql://, https://, or http://")
+                            1
                         }
-                    } else {
-                        1
+                    }
+                    Option.None => {
+                        provide { sql.sqlite.Open(config.db_path.clone(), sql.sqlite.OpenOptions { readers: 4u64 }) } {
+                            serve_with_db(config.clone())
+                        }
                     }
                 }
             }
-            Result<u8, sql.SqlError>.Ok { value: code }
+            Result<u8, sql.Error>.Ok { value: code }
         } catch {
-            _e => Result<u8, sql.SqlError>.Err { error: sql.SqlError.Internal }
+            _e => Result<u8, sql.Error>.Err { error: sql.Error.Internal }
         }
         match result {
             Result.Ok { value } => value,

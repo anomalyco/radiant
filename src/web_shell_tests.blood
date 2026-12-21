@@ -1,0 +1,142 @@
+/// Tests for web shell helpers and binary response support.
+namespace radiant.blood
+
+test "web_is_safe_asset_name accepts safe names and rejects traversal" {
+    assert web_is_safe_asset_name("app-abc123_2.js")
+    assert web_is_safe_asset_name("favicon.svg")
+    assert web_is_safe_asset_name("A_Z.9")
+    assert web_is_safe_asset_name("bundle.1a2b3c.css")
+    assert !web_is_safe_asset_name("")
+    assert !web_is_safe_asset_name(".env")
+    assert !web_is_safe_asset_name("..")
+    assert !web_is_safe_asset_name("a..b")
+    assert !web_is_safe_asset_name("assets/x.js")
+    assert !web_is_safe_asset_name("a/b")
+    assert !web_is_safe_asset_name("foo bar.js")
+}
+
+test "web_content_type maps known extensions" {
+    assert web_content_type("app.js") == "text/javascript; charset=utf-8"
+    assert web_content_type("app.css") == "text/css; charset=utf-8"
+    assert web_content_type("favicon.svg") == "image/svg+xml"
+    assert web_content_type("font.woff2") == "font/woff2"
+    assert web_content_type("logo.png") == "image/png"
+    assert web_content_type("favicon.ico") == "image/x-icon"
+    assert web_content_type("data.json") == "application/json"
+    assert web_content_type("blob.bin") == "application/octet-stream"
+}
+
+test "web_escape_script_json escapes script breakout characters" {
+    let escaped: str = web_escape_script_json("{\"html\":\"</script><x>&\"}")
+    assert escaped.contains("\\u003c/script\\u003e")
+    assert escaped.contains("\\u003cx\\u003e")
+    assert escaped.contains("\\u0026")
+    assert !escaped.contains("<")
+    assert !escaped.contains(">")
+    assert !escaped.contains("&")
+}
+
+test "web_serve_static serves binary bytes intact and rejects traversal" {
+    provide { std.sys.Host } {
+    let t: std.test.TempDir = std.test.TempDir.with_prefix("radiant-web-static-")?
+    defer t.close() ?? ()
+    let root: str = t.path()
+    std.sys.Fs.make_dir_all("${root}/assets")?
+    let payload: Vec<u8> = [255u8, 0u8, 254u8]
+    std.sys.Fs.write("${root}/assets/binary.png", payload)?
+    std.sys.write_text("${root}/scheme.js", "export default 1;\n")?
+
+    let resp: http.Response = web_serve_static(root, "assets/binary.png")
+    assert resp.status == 200u16
+    assert resp.content_type == "image/png"
+    assert resp.headers.contains("X-Content-Type-Options: nosniff")
+    assert resp.headers.contains("Cache-Control: public, max-age=31536000, immutable")
+    match resp.body {
+        http.Body.Bytes(bytes) => {
+            assert bytes.len() == 3u64
+            assert bytes[0u64] == 255u8
+            assert bytes[1u64] == 0u8
+            assert bytes[2u64] == 254u8
+        }
+        _ => assert false,
+    }
+
+    let wire_resp: http.Response = web_serve_static(root, "assets/binary.png")
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let date: [u8] = "Date: Mon, 21 Dec 2026 00:00:00 GMT\r\n"
+    http.write_response(mut tx, wire_resp, date, false, http.BodyMode.Full)
+    let wire: [u8] = tx.view_of()
+    let wn: u64 = wire.len()
+    assert wn >= 3u64
+    assert wire[wn - 3u64] == 255u8
+    assert wire[wn - 2u64] == 0u8
+    assert wire[wn - 1u64] == 254u8
+
+    let js: http.Response = web_serve_static(root, "scheme.js")
+    assert js.status == 200u16
+    assert js.content_type == "text/javascript; charset=utf-8"
+    assert js.headers.contains("Cache-Control: public, max-age=300")
+
+    assert web_serve_static(root, "assets/../scheme.js").status == 404u16
+    assert web_serve_static(root, "assets/sub/binary.png").status == 404u16
+    assert web_serve_static(root, "index.html").status == 404u16
+    assert web_serve_static(root, "assets/missing.png").status == 404u16
+    }
+}
+
+test "web_serve_shell rewrites base path, injects boot JSON, and sets CSP" {
+    provide { std.sys.Host } {
+    let t: std.test.TempDir = std.test.TempDir.with_prefix("radiant-web-shell-")?
+    defer t.close() ?? ()
+    let root: str = t.path()
+    std.sys.write_text(
+        "${root}/index.html",
+        "<!doctype html><html><head><title>Radiant</title><script src=\"/__RADIANT_BASE__/assets/app.js\"></script></head><body><div id=\"root\"></div></body></html>",
+    )?
+
+    let rel: http.Response = web_serve_shell(root, "https://radiant.example", "/radiant-blood", "{\"token\":\"</script>\"}", true, 200u16)
+    assert rel.status == 200u16
+    assert rel.content_type == "text/html; charset=utf-8"
+    assert rb_body_text(rel).contains("/radiant-blood/assets/app.js")
+    assert !rb_body_text(rel).contains("__RADIANT_BASE__")
+    assert rb_body_text(rel).contains("<script id=\"radiant-boot\" type=\"application/json\">{\"token\":\"\\u003c/script\\u003e\"}</script>")
+    assert rb_body_text(rel).contains("<link rel=\"alternate\" type=\"text/markdown\" href=\"https://radiant.example/index.md\" />")
+    assert rel.headers.contains("Cache-Control: no-store")
+    assert rel.headers.contains("X-Frame-Options: DENY")
+    assert rel.headers.contains("X-Content-Type-Options: nosniff")
+    assert rel.headers.contains("Referrer-Policy: same-origin")
+    assert rel.headers.contains("Content-Security-Policy: default-src 'self'; script-src 'self' https://cdn.plaid.com; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://*.plaid.com; frame-src https://cdn.plaid.com https://*.plaid.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+
+    let root_base: http.Response = web_serve_shell(root, "https://radiant.example", "", "{}", false, 200u16)
+    assert rb_body_text(root_base).contains("/assets/app.js")
+    assert !rb_body_text(root_base).contains("__RADIANT_BASE__")
+    assert !rb_body_text(root_base).contains("rel=\"alternate\"")
+
+    let fallback: http.Response = web_serve_shell("${root}/missing", "https://radiant.example", "", "{\"ok\":true}", false, 200u16)
+    assert fallback.status == 200u16
+    assert rb_body_text(fallback).contains("<!doctype html>")
+    assert rb_body_text(fallback).contains("<div id=\"root\"></div>")
+    assert rb_body_text(fallback).contains("<script id=\"radiant-boot\" type=\"application/json\">{\"ok\":true}</script>")
+    }
+}
+
+test "web_prefers_markdown detects markdown accept" {
+    assert web_prefers_markdown(Option.Some("text/markdown"))
+    assert web_prefers_markdown(Option.Some("text/markdown, text/html;q=0.9"))
+    assert !web_prefers_markdown(Option.Some("text/html"))
+    assert !web_prefers_markdown(Option.None)
+}
+
+test "web_render_agent_markdown lists MCP, device flow, connect link, and REST base" {
+    let md: str = web_render_agent_markdown("https://radiant.example")
+    assert md.contains("https://radiant.example/mcp")
+    assert md.contains("OAuth 2.1")
+    assert md.contains("workspaces_list")
+    assert md.contains("spending")
+    assert md.contains("POST https://radiant.example/api/v1/auth/device")
+    assert md.contains("https://radiant.example/connect/rdl1_...")
+    assert md.contains("https://radiant.example/api/v1/*")
+    let resp: http.Response = web_markdown_response(md)
+    assert resp.status == 200u16
+    assert resp.content_type == "text/markdown; charset=utf-8"
+}

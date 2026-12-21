@@ -1,0 +1,848 @@
+/// Tests for OIDC upstream login, OAuth 2.1 authorization server, and RFC 8628 device flow.
+namespace radiant.blood
+
+priv fn oauth_test_pkce(verifier: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(verifier))
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+priv fn oauth_test_query_param(url: str, key: str) -> str {
+    let q_pos: Option<u64> = try {
+        Option.Some(std.text.find(url, "?")?)
+    } catch {
+        _e => Option.None
+    }
+    let query: str = match q_pos {
+        Option.Some(pos) => url[pos + 1u64..url.len()].clone(),
+        Option.None => return "".clone(),
+    }
+    for pair in std.text.split(query, "&") {
+        let parts: Vec<str> = std.text.split(pair, "=")
+        if parts.len() >= 1u64 && parts[0u64] == key {
+            if parts.len() >= 2u64 {
+                return parts[1u64].clone()
+            }
+            return "".clone()
+        }
+    }
+    "".clone()
+}
+
+priv fn oauth_test_b64u(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+priv fn oauth_test_p256_public(priv_scalar: [u8; 32]) -> [u8; 65] {
+    assert tls.p256_scalar_valid(priv_scalar)
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(priv_scalar, mut point)
+    point
+}
+
+priv fn oauth_test_der_sig_to_raw(der: Vec<u8>) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    let at: u64 = 0
+    assert der.len() >= 8u64 && der[0] == 0x30
+    at = 1
+    let seq_len: u8 = der[at]
+    assert (seq_len & 0x80) == 0
+    at += 1
+    assert der[at] == 0x02
+    at += 1
+    let rlen: u64 = der[at].to_u64()
+    at += 1
+    let rsrc_len: u64 = if rlen > 32u64 { rlen - 1u64 } else { rlen }
+    let rsrc_at: u64 = at + (rlen - rsrc_len)
+    for i in 0..rsrc_len {
+        out[32u64 - rsrc_len + i] = der[rsrc_at + i]
+    }
+    at += rlen
+    assert der[at] == 0x02
+    at += 1
+    let slen: u64 = der[at].to_u64()
+    at += 1
+    let ssrc_len: u64 = if slen > 32u64 { slen - 1u64 } else { slen }
+    let ssrc_at: u64 = at + (slen - ssrc_len)
+    for i in 0..ssrc_len {
+        out[64u64 - ssrc_len + i] = der[ssrc_at + i]
+    }
+    out
+}
+
+priv fn oauth_test_sign_jwt(priv_scalar: [u8; 32], header_json: str, payload_json: str) -> str {
+    let h: str = oauth_test_b64u(std.bytes.of_str(header_json))
+    let p: str = oauth_test_b64u(std.bytes.of_str(payload_json))
+    let signing_input: str = "${h}.${p}"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(signing_input))
+    let der: Vec<u8> = tls.ecdsa_p256_sign(priv_scalar, digest)
+    let raw_sig: [u8; 64] = oauth_test_der_sig_to_raw(der)
+    let sig: str = oauth_test_b64u(raw_sig)
+    "${signing_input}.${sig}"
+}
+
+priv fn oauth_test_jwks(kid: str, priv_scalar: [u8; 32]) -> str {
+    let point: [u8; 65] = oauth_test_p256_public(priv_scalar)
+    let x: str = oauth_test_b64u(point[1..33])
+    let y: str = oauth_test_b64u(point[33..65])
+    "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"${kid}\",\"use\":\"sig\",\"alg\":\"ES256\",\"x\":\"${x}\",\"y\":\"${y}\"}]}"
+}
+
+priv fn oauth_test_payload(
+    iss: str,
+    sub: str,
+    aud_json: str,
+    nonce: str,
+    exp: i64,
+    email: str,
+    name: str,
+) -> str {
+    "{\"iss\":\"${iss}\",\"sub\":\"${sub}\",\"aud\":${aud_json},\"exp\":${exp},\"nonce\":\"${nonce}\",\"email\":\"${email}\",\"name\":\"${name}\"}"
+}
+
+priv fn oauth_test_discovery() -> OidcDiscovery {
+    OidcDiscovery {
+        issuer: "https://id.example".clone(),
+        authorization_endpoint: "https://id.example/authorize".clone(),
+        token_endpoint: "https://id.example/token".clone(),
+        jwks_uri: "https://id.example/jwks".clone(),
+    }
+}
+
+priv fn oauth_test_cfg() -> OidcConfig {
+    OidcConfig { issuer: "https://id.example".clone(), client_id: "client-123".clone() }
+}
+
+priv fn oauth_test_expect_unauthorized_code(code: str, client_id: str, verifier: str, redirect_uri: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        let _ = oauth_exchange_code(code, client_id, redirect_uri, verifier)?
+        false
+    } catch {
+        AppError.Unauthorized => true,
+        _e => false,
+    }
+}
+
+test "oauth dcr registers clients and validates redirect uris" {
+    provide { std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let uris: Vec<str> = []
+                uris.push("https://app.example/cb".clone())
+                uris.push("http://localhost:8080/cb".clone())
+                uris.push("http://127.0.0.1:3000/cb".clone())
+                uris.push("http://[::1]:4000/cb".clone())
+                let reg: OAuthRegisteredClient = oauth_register_client(Option<str>.None, uris)?
+                assert reg.client_id.starts_with("mcp_")
+                assert reg.client_name == "MCP Client"
+                assert reg.redirect_uris.len() == 4u64
+                assert reg.grant_types.len() == 2u64
+                assert reg.grant_types.contains("authorization_code".clone())
+                assert reg.grant_types.contains("refresh_token".clone())
+                assert reg.response_types == ["code".clone()]
+                assert reg.token_endpoint_auth_method == "none"
+
+                let got: OAuthClient = oauth_get_client(reg.client_id.clone())?
+                assert got.id == reg.client_id
+                assert got.name == "MCP Client"
+                assert got.redirect_uris.len() == 4u64
+                assert got.redirect_uris.contains("http://localhost:8080/cb".clone())
+
+                let named_uris: Vec<str> = []
+                named_uris.push("https://app.example/cb".clone())
+                let named: OAuthRegisteredClient = oauth_register_client(.Some("  My App  "), named_uris)?
+                assert named.client_name == "My App"
+                assert named.client_id != reg.client_id
+
+                let missing: bool = try {
+                    let _ = oauth_get_client("mcp_missing")?
+                    false
+                } catch {
+                    AppError.NotFound { .. } => true,
+                    _e => false,
+                }
+                assert missing
+
+                let empty_uris: Vec<str> = []
+                let empty_rejected: bool = try {
+                    let _ = oauth_register_client(.Some("x"), empty_uris)?
+                    false
+                } catch {
+                    AppError.Validation { .. } => true,
+                    _e => false,
+                }
+                assert empty_rejected
+
+                let invalid_uris: Vec<str> = [
+                    "http://evil.example/cb".clone(),
+                    "https://".clone(),
+                    "http://localhost.evil/cb".clone(),
+                    "http://127.0.0.1.evil/cb".clone(),
+                    "http://[::1].evil/cb".clone(),
+                    "ftp://app.example/cb".clone(),
+                ]
+                for uri in invalid_uris {
+                    let one: Vec<str> = []
+                    one.push(uri.clone())
+                    let rejected: bool = try {
+                        let _ = oauth_register_client(.Some("x"), one)?
+                        false
+                    } catch {
+                        AppError.Validation { .. } => true,
+                        _e => false,
+                    }
+                    assert rejected
+                }
+            }
+        }
+    }
+}
+
+test "oauth oidc start and callback verify ES256, upsert user, and create personal workspace" {
+    provide { std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let cfg: OidcConfig = oauth_test_cfg()
+                let discovery: OidcDiscovery = oauth_test_discovery()
+                let start: OidcStart = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    oauth_start_upstream_oidc(cfg.clone(), "https://app.example/", "/settings")?
+                }
+                assert start.browser_token.len() > 0u64
+                assert start.authorize_url.starts_with("https://id.example/authorize?")
+                assert oauth_test_query_param(start.authorize_url.clone(), "response_type") == "code"
+                assert oauth_test_query_param(start.authorize_url.clone(), "client_id") == "client-123"
+                assert oauth_test_query_param(start.authorize_url.clone(), "redirect_uri") == "https%3A%2F%2Fapp.example%2Foauth%2Fcallback"
+                assert oauth_test_query_param(start.authorize_url.clone(), "scope") == "openid%20email%20profile"
+                assert oauth_test_query_param(start.authorize_url.clone(), "code_challenge_method") == "S256"
+                let state: str = oauth_test_query_param(start.authorize_url.clone(), "state")
+                let nonce: str = oauth_test_query_param(start.authorize_url.clone(), "nonce")
+                let challenge: str = oauth_test_query_param(start.authorize_url.clone(), "code_challenge")
+                assert state.len() > 0u64 && nonce.len() > 0u64 && challenge.len() > 0u64
+
+                let stored_binding: str = sql.scalar<str>(
+                    "SELECT browser_binding_hash FROM oauth_flow WHERE state = ?",
+                    [sql.text(state.clone())],
+                )?
+                assert stored_binding == sha256_hex(start.browser_token.clone())
+                assert stored_binding != start.browser_token
+
+                let priv_scalar: [u8; 32] = [0x42; 32]
+                let header: str = "{\"alg\":\"ES256\",\"kid\":\"kid-1\",\"typ\":\"JWT\"}"
+                let payload: str = oauth_test_payload(
+                    cfg.issuer.clone(),
+                    "sub-1",
+                    "\"client-123\"".clone(),
+                    nonce.clone(),
+                    4102444800i64,
+                    "alice@example.com".clone(),
+                    "Alice".clone(),
+                )
+                let token: str = oauth_test_sign_jwt(priv_scalar, header, payload)
+                let jwks: str = oauth_test_jwks("kid-1", priv_scalar)
+                let result: OidcCallbackResult = provide { OidcClientStub(discovery.clone(), token.clone(), jwks.clone()) } {
+                    oauth_complete_upstream_oidc(
+                        cfg.clone(),
+                        "https://app.example",
+                        state.clone(),
+                        "upstream-code".clone(),
+                        .Some(cfg.issuer.clone()),
+                        .Some(start.browser_token.clone()),
+                    )?
+                }
+                assert result.user.issuer == cfg.issuer
+                assert result.user.sub == "sub-1"
+                assert result.user.email == "alice@example.com"
+                assert (result.user.name ?? "") == "Alice"
+                assert result.return_to == "/settings"
+                let workspaces: Vec<V2WorkspaceListing> = v2_list_workspaces(result.user.id.clone())?
+                assert workspaces.len() == 1u64
+                assert workspaces[0u64].name == "Personal"
+                assert workspaces[0u64].currency.code == "USD"
+                assert workspaces[0u64].role is .Owner
+                let consumed: i64 = sql.scalar<i64>(
+                    "SELECT count(*) FROM oauth_flow WHERE state = ? AND consumed_at IS NOT NULL",
+                    [sql.text(state.clone())],
+                )?
+                assert consumed == 1i64
+
+                let replay_rejected: bool = provide { OidcClientStub(discovery.clone(), token.clone(), jwks.clone()) } {
+                    try {
+                        let _ = oauth_complete_upstream_oidc(
+                            cfg.clone(),
+                            "https://app.example",
+                            state.clone(),
+                            "upstream-code".clone(),
+                            .Some(cfg.issuer.clone()),
+                            .Some(start.browser_token.clone()),
+                        )?
+                        false
+                    } catch {
+                        AppError.Unauthorized => true,
+                        _e => false,
+                    }
+                }
+                assert replay_rejected
+            }
+        }
+    }
+}
+
+test "oauth oidc rejects wrong state, issuer, browser binding, and nonce" {
+    provide { std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let cfg: OidcConfig = oauth_test_cfg()
+                let discovery: OidcDiscovery = oauth_test_discovery()
+                let start1: OidcStart = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    oauth_start_upstream_oidc(cfg.clone(), "https://app.example", "/")?
+                }
+                let start2: OidcStart = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    oauth_start_upstream_oidc(cfg.clone(), "https://app.example", "/")?
+                }
+                let start3: OidcStart = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    oauth_start_upstream_oidc(cfg.clone(), "https://app.example", "/")?
+                }
+                let state1: str = oauth_test_query_param(start1.authorize_url.clone(), "state")
+                let state2: str = oauth_test_query_param(start2.authorize_url.clone(), "state")
+                let state3: str = oauth_test_query_param(start3.authorize_url.clone(), "state")
+
+                let wrong_state_rejected: bool = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    try {
+                        let _ = oauth_complete_upstream_oidc(
+                            cfg.clone(), "https://app.example", "wrong-state".clone(),
+                            "code".clone(), .Some(cfg.issuer.clone()),
+                            .Some(start1.browser_token.clone()),
+                        )?
+                        false
+                    } catch {
+                        AppError.Unauthorized => true,
+                        _e => false,
+                    }
+                }
+                assert wrong_state_rejected
+
+                let wrong_param_iss: bool = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    try {
+                        let _ = oauth_complete_upstream_oidc(
+                            cfg.clone(), "https://app.example", state1.clone(),
+                            "code".clone(), .Some("https://evil.example".clone()),
+                            .Some(start1.browser_token.clone()),
+                        )?
+                        false
+                    } catch {
+                        AppError.Unauthorized => true,
+                        _e => false,
+                    }
+                }
+                assert wrong_param_iss
+
+                let missing_cookie: bool = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    try {
+                        let _ = oauth_complete_upstream_oidc(
+                            cfg.clone(), "https://app.example", state1.clone(),
+                            "code".clone(), .Some(cfg.issuer.clone()), Option<str>.None,
+                        )?
+                        false
+                    } catch {
+                        AppError.Unauthorized => true,
+                        _e => false,
+                    }
+                }
+                assert missing_cookie
+
+                let wrong_cookie: bool = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    try {
+                        let _ = oauth_complete_upstream_oidc(
+                            cfg.clone(), "https://app.example", state2.clone(),
+                            "code".clone(), .Some(cfg.issuer.clone()),
+                            .Some("wrong-browser-token".clone()),
+                        )?
+                        false
+                    } catch {
+                        AppError.Unauthorized => true,
+                        _e => false,
+                    }
+                }
+                assert wrong_cookie
+
+                let priv_scalar: [u8; 32] = [0x43; 32]
+                let header: str = "{\"alg\":\"ES256\",\"kid\":\"kid-1\"}"
+                let bad_nonce: str = "wrong-nonce".clone()
+                let payload: str = oauth_test_payload(
+                    cfg.issuer.clone(), "sub-1", "\"client-123\"".clone(),
+                    bad_nonce, 4102444800i64, "a@example.com".clone(), "A".clone(),
+                )
+                let token: str = oauth_test_sign_jwt(priv_scalar, header, payload)
+                let jwks: str = oauth_test_jwks("kid-1", priv_scalar)
+                let wrong_nonce: bool = provide { OidcClientStub(discovery.clone(), token.clone(), jwks.clone()) } {
+                    try {
+                        let _ = oauth_complete_upstream_oidc(
+                            cfg.clone(), "https://app.example", state3.clone(),
+                            "code".clone(), .Some(cfg.issuer.clone()),
+                            .Some(start3.browser_token.clone()),
+                        )?
+                        false
+                    } catch {
+                        AppError.Unauthorized => true,
+                        _e => false,
+                    }
+                }
+                assert wrong_nonce
+            }
+        }
+    }
+}
+
+test "oauth oidc validates audience array, token issuer, expiry, and signature" {
+    provide { std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let cfg: OidcConfig = oauth_test_cfg()
+                let discovery: OidcDiscovery = oauth_test_discovery()
+                let priv_scalar: [u8; 32] = [0x44; 32]
+                let header: str = "{\"alg\":\"ES256\",\"kid\":\"kid-1\"}"
+                let jwks: str = oauth_test_jwks("kid-1", priv_scalar)
+
+                let start: OidcStart = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    oauth_start_upstream_oidc(cfg.clone(), "https://app.example", "/")?
+                }
+                let state: str = oauth_test_query_param(start.authorize_url.clone(), "state")
+                let nonce: str = oauth_test_query_param(start.authorize_url.clone(), "nonce")
+                let good_payload: str = oauth_test_payload(
+                    cfg.issuer.clone(), "sub-1", "[\"other\",\"client-123\"]".clone(),
+                    nonce.clone(), 4102444800i64, "a@example.com".clone(), "A".clone(),
+                )
+                let token: str = oauth_test_sign_jwt(priv_scalar, header.clone(), good_payload)
+                let ok_result: OidcCallbackResult = provide { OidcClientStub(discovery.clone(), token.clone(), jwks.clone()) } {
+                    oauth_complete_upstream_oidc(
+                        cfg.clone(), "https://app.example", state.clone(), "code".clone(),
+                        .Some(cfg.issuer.clone()), .Some(start.browser_token.clone()),
+                    )?
+                }
+                assert ok_result.user.sub == "sub-1"
+
+                let start_aud: OidcStart = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    oauth_start_upstream_oidc(cfg.clone(), "https://app.example", "/")?
+                }
+                let state_aud: str = oauth_test_query_param(start_aud.authorize_url.clone(), "state")
+                let nonce_aud: str = oauth_test_query_param(start_aud.authorize_url.clone(), "nonce")
+                let bad_aud_payload: str = oauth_test_payload(
+                    cfg.issuer.clone(), "sub-1", "\"other-client\"".clone(),
+                    nonce_aud, 4102444800i64, "a@example.com".clone(), "A".clone(),
+                )
+                let bad_aud_token: str = oauth_test_sign_jwt(priv_scalar, header.clone(), bad_aud_payload)
+                let aud_rejected: bool = provide { OidcClientStub(discovery.clone(), bad_aud_token.clone(), jwks.clone()) } {
+                    try {
+                        let _ = oauth_complete_upstream_oidc(
+                            cfg.clone(), "https://app.example", state_aud.clone(), "code".clone(),
+                            .Some(cfg.issuer.clone()), .Some(start_aud.browser_token.clone()),
+                        )?
+                        false
+                    } catch {
+                        AppError.Unauthorized => true,
+                        _e => false,
+                    }
+                }
+                assert aud_rejected
+
+                let start_iss: OidcStart = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    oauth_start_upstream_oidc(cfg.clone(), "https://app.example", "/")?
+                }
+                let state_iss: str = oauth_test_query_param(start_iss.authorize_url.clone(), "state")
+                let nonce_iss: str = oauth_test_query_param(start_iss.authorize_url.clone(), "nonce")
+                let bad_iss_payload: str = oauth_test_payload(
+                    "https://other-id.example".clone(), "sub-1", "\"client-123\"".clone(),
+                    nonce_iss, 4102444800i64, "a@example.com".clone(), "A".clone(),
+                )
+                let bad_iss_token: str = oauth_test_sign_jwt(priv_scalar, header.clone(), bad_iss_payload)
+                let iss_rejected: bool = provide { OidcClientStub(discovery.clone(), bad_iss_token.clone(), jwks.clone()) } {
+                    try {
+                        let _ = oauth_complete_upstream_oidc(
+                            cfg.clone(), "https://app.example", state_iss.clone(), "code".clone(),
+                            .Some(cfg.issuer.clone()), .Some(start_iss.browser_token.clone()),
+                        )?
+                        false
+                    } catch {
+                        AppError.Unauthorized => true,
+                        _e => false,
+                    }
+                }
+                assert iss_rejected
+
+                let start_exp: OidcStart = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    oauth_start_upstream_oidc(cfg.clone(), "https://app.example", "/")?
+                }
+                let state_exp: str = oauth_test_query_param(start_exp.authorize_url.clone(), "state")
+                let nonce_exp: str = oauth_test_query_param(start_exp.authorize_url.clone(), "nonce")
+                let expired_payload: str = oauth_test_payload(
+                    cfg.issuer.clone(), "sub-1", "\"client-123\"".clone(),
+                    nonce_exp, 0i64, "a@example.com".clone(), "A".clone(),
+                )
+                let expired_token: str = oauth_test_sign_jwt(priv_scalar, header.clone(), expired_payload)
+                let exp_rejected: bool = provide { OidcClientStub(discovery.clone(), expired_token.clone(), jwks.clone()) } {
+                    try {
+                        let _ = oauth_complete_upstream_oidc(
+                            cfg.clone(), "https://app.example", state_exp.clone(), "code".clone(),
+                            .Some(cfg.issuer.clone()), .Some(start_exp.browser_token.clone()),
+                        )?
+                        false
+                    } catch {
+                        AppError.Unauthorized => true,
+                        _e => false,
+                    }
+                }
+                assert exp_rejected
+
+                let start_sig: OidcStart = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    oauth_start_upstream_oidc(cfg.clone(), "https://app.example", "/")?
+                }
+                let state_sig: str = oauth_test_query_param(start_sig.authorize_url.clone(), "state")
+                let nonce_sig: str = oauth_test_query_param(start_sig.authorize_url.clone(), "nonce")
+                let sig_payload: str = oauth_test_payload(
+                    cfg.issuer.clone(), "sub-1", "\"client-123\"".clone(),
+                    nonce_sig, 4102444800i64, "a@example.com".clone(), "A".clone(),
+                )
+                let wrong_key: [u8; 32] = [0x45; 32]
+                let wrong_sig_token: str = oauth_test_sign_jwt(wrong_key, header.clone(), sig_payload)
+                let sig_rejected: bool = provide { OidcClientStub(discovery.clone(), wrong_sig_token.clone(), jwks.clone()) } {
+                    try {
+                        let _ = oauth_complete_upstream_oidc(
+                            cfg.clone(), "https://app.example", state_sig.clone(), "code".clone(),
+                            .Some(cfg.issuer.clone()), .Some(start_sig.browser_token.clone()),
+                        )?
+                        false
+                    } catch {
+                        AppError.Unauthorized => true,
+                        _e => false,
+                    }
+                }
+                assert sig_rejected
+            }
+        }
+    }
+}
+
+test "oauth oidc start requires non-empty client id" {
+    provide { std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let discovery: OidcDiscovery = oauth_test_discovery()
+                let cfg: OidcConfig = OidcConfig { issuer: "https://id.example".clone(), client_id: "".clone() }
+                let rejected: bool = provide { OidcClientStub(discovery.clone(), "".clone(), "{}".clone()) } {
+                    try {
+                        let _ = oauth_start_upstream_oidc(cfg.clone(), "https://app.example", "/")?
+                        false
+                    } catch {
+                        AppError.Config { .. } => true,
+                        _e => false,
+                    }
+                }
+                assert rejected
+            }
+        }
+    }
+}
+
+test "oauth authorization code flow enforces PKCE S256, identity binding, and single use" {
+    provide { std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let uris: Vec<str> = []
+                uris.push("https://app.example/cb".clone())
+                let client: OAuthRegisteredClient = oauth_register_client(.Some("Test Client"), uris)?
+                let user: V2User = v2_upsert_user("iss", "alice", "alice@example.com", .Some("Alice"))?
+                let verifier: str = "oauth-test-verifier-abcdefghijklmnopqrstuvwxyz-0123"
+                let challenge: str = oauth_test_pkce(verifier)
+                let redirect_uri: str = "https://app.example/cb".clone()
+                let code: str = oauth_issue_code(client.client_id.clone(), user.id.clone(), redirect_uri.clone(), challenge.clone(), "radiant")?
+                let stored_hash: str = sql.scalar<str>("SELECT code_hash FROM oauth_code LIMIT 1", [])?
+                assert stored_hash == sha256_hex(code.clone())
+                assert stored_hash != code
+
+                assert oauth_test_expect_unauthorized_code(code.clone(), "wrong-client".clone(), verifier, redirect_uri.clone())
+                assert oauth_test_expect_unauthorized_code(code.clone(), client.client_id.clone(), verifier, "https://app.example/other".clone())
+                assert oauth_test_expect_unauthorized_code(code.clone(), client.client_id.clone(), "wrong-verifier".clone(), redirect_uri.clone())
+
+                let tokens: OAuthTokenResponse = oauth_exchange_code(code.clone(), client.client_id.clone(), redirect_uri.clone(), verifier)?
+                assert tokens.access_token.starts_with("rdm1.")
+                assert tokens.refresh_token.starts_with("rdr1.")
+                assert tokens.token_type == "Bearer"
+                assert tokens.expires_in == 3600u64
+                assert tokens.scope == "radiant"
+                let access_hash: str = sql.scalar<str>("SELECT access_token_hash FROM oauth_grant LIMIT 1", [])?
+                let refresh_hash: str = sql.scalar<str>("SELECT refresh_token_hash FROM oauth_grant LIMIT 1", [])?
+                assert access_hash == sha256_hex(tokens.access_token.clone())
+                assert refresh_hash == sha256_hex(tokens.refresh_token.clone())
+                assert access_hash != tokens.access_token
+                assert refresh_hash != tokens.refresh_token
+
+                let principal: OAuthPrincipal = match oauth_verify_access_token(tokens.access_token.clone())? {
+                    Option.Some(value) => value,
+                    Option.None => {
+                        assert false
+                        OAuthPrincipal {
+                            user_id: user.id.clone(),
+                            email: "".clone(),
+                            name: Option<str>.None,
+                            scope: "".clone(),
+                            client_id: "".clone(),
+                        }
+                    }
+                }
+                assert principal.user_id.raw == user.id.raw
+                assert principal.email == "alice@example.com"
+                assert (principal.name ?? "") == "Alice"
+                assert principal.scope == "radiant"
+                assert principal.client_id == client.client_id
+                assert oauth_verify_access_token("rdm1_wrong")? is .None
+                assert oauth_verify_access_token("not-a-token")? is .None
+
+                assert oauth_test_expect_unauthorized_code(code.clone(), client.client_id.clone(), verifier, redirect_uri.clone())
+
+                let code2: str = oauth_issue_code(client.client_id.clone(), user.id.clone(), redirect_uri.clone(), challenge.clone(), "radiant")?
+                RbTestClockControl.advance(std.time.millis(610000i64))
+                assert oauth_test_expect_unauthorized_code(code2, client.client_id.clone(), verifier, redirect_uri.clone())
+            }
+        }
+    }
+}
+
+test "oauth refresh rotates tokens and revokes grants on refresh reuse" {
+    provide { std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let uris: Vec<str> = []
+                uris.push("https://app.example/cb".clone())
+                let client: OAuthRegisteredClient = oauth_register_client(.Some("Test Client"), uris)?
+                let user: V2User = v2_upsert_user("iss", "alice", "alice@example.com", .Some("Alice"))?
+                let verifier: str = "oauth-test-verifier-abcdefghijklmnopqrstuvwxyz-0123"
+                let challenge: str = oauth_test_pkce(verifier)
+                let redirect_uri: str = "https://app.example/cb".clone()
+
+                let code: str = oauth_issue_code(client.client_id.clone(), user.id.clone(), redirect_uri.clone(), challenge.clone(), "radiant")?
+                let tokens: OAuthTokenResponse = oauth_exchange_code(code, client.client_id.clone(), redirect_uri.clone(), verifier)?
+
+                let wrong_client_refresh: bool = try {
+                    let _ = oauth_refresh_grant(tokens.refresh_token.clone(), "wrong-client".clone())?
+                    false
+                } catch {
+                    AppError.Unauthorized => true,
+                    _e => false,
+                }
+                assert wrong_client_refresh
+                assert oauth_verify_access_token(tokens.access_token.clone())? is .Some
+
+                let rotated: OAuthTokenResponse = oauth_refresh_grant(tokens.refresh_token.clone(), client.client_id.clone())?
+                assert rotated.access_token != tokens.access_token
+                assert rotated.refresh_token != tokens.refresh_token
+                assert rotated.access_token.starts_with("rdm1.")
+                assert rotated.refresh_token.starts_with("rdr1.")
+                assert rotated.scope == "radiant"
+                assert oauth_verify_access_token(tokens.access_token.clone())? is .None
+                assert oauth_verify_access_token(rotated.access_token.clone())? is .Some
+
+                let reuse_rejected: bool = try {
+                    let _ = oauth_refresh_grant(tokens.refresh_token.clone(), client.client_id.clone())?
+                    false
+                } catch {
+                    AppError.Unauthorized => true,
+                    _e => false,
+                }
+                assert reuse_rejected
+                assert oauth_verify_access_token(rotated.access_token.clone())? is .None
+                let rotated_refresh_rejected: bool = try {
+                    let _ = oauth_refresh_grant(rotated.refresh_token.clone(), client.client_id.clone())?
+                    false
+                } catch {
+                    AppError.Unauthorized => true,
+                    _e => false,
+                }
+                assert rotated_refresh_rejected
+
+                let code2: str = oauth_issue_code(client.client_id.clone(), user.id.clone(), redirect_uri.clone(), challenge.clone(), "radiant")?
+                let tokens2: OAuthTokenResponse = oauth_exchange_code(code2, client.client_id.clone(), redirect_uri.clone(), verifier)?
+                oauth_revoke_token(tokens2.access_token.clone())?
+                assert oauth_verify_access_token(tokens2.access_token.clone())? is .None
+                let revoked_refresh_rejected: bool = try {
+                    let _ = oauth_refresh_grant(tokens2.refresh_token.clone(), client.client_id.clone())?
+                    false
+                } catch {
+                    AppError.Unauthorized => true,
+                    _e => false,
+                }
+                assert revoked_refresh_rejected
+
+                let code3: str = oauth_issue_code(client.client_id.clone(), user.id.clone(), redirect_uri.clone(), challenge.clone(), "radiant")?
+                let tokens3: OAuthTokenResponse = oauth_exchange_code(code3, client.client_id.clone(), redirect_uri.clone(), verifier)?
+                oauth_revoke_token(tokens3.refresh_token.clone())?
+                assert oauth_verify_access_token(tokens3.access_token.clone())? is .None
+            }
+        }
+    }
+}
+
+test "oauth access token expiry and refresh expiry are enforced" {
+    provide { std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let uris: Vec<str> = []
+                uris.push("https://app.example/cb".clone())
+                let client: OAuthRegisteredClient = oauth_register_client(.Some("Test Client"), uris)?
+                let user: V2User = v2_upsert_user("iss", "alice", "alice@example.com", .Some("Alice"))?
+                let verifier: str = "oauth-test-verifier-abcdefghijklmnopqrstuvwxyz-0123"
+                let challenge: str = oauth_test_pkce(verifier)
+                let redirect_uri: str = "https://app.example/cb".clone()
+                let code: str = oauth_issue_code(client.client_id.clone(), user.id.clone(), redirect_uri.clone(), challenge.clone(), "radiant")?
+                let tokens: OAuthTokenResponse = oauth_exchange_code(code, client.client_id.clone(), redirect_uri.clone(), verifier)?
+                assert oauth_verify_access_token(tokens.access_token.clone())? is .Some
+                RbTestClockControl.advance(std.time.millis(3601000i64))
+                assert oauth_verify_access_token(tokens.access_token.clone())? is .None
+                let refreshed: OAuthTokenResponse = oauth_refresh_grant(tokens.refresh_token.clone(), client.client_id.clone())?
+                assert oauth_verify_access_token(refreshed.access_token.clone())? is .Some
+                RbTestClockControl.advance(std.time.millis(2592000000i64))
+                assert oauth_verify_access_token(refreshed.access_token.clone())? is .None
+                let refresh_expired: bool = try {
+                    let _ = oauth_refresh_grant(refreshed.refresh_token.clone(), client.client_id.clone())?
+                    false
+                } catch {
+                    AppError.Unauthorized => true,
+                    _e => false,
+                }
+                assert refresh_expired
+            }
+        }
+    }
+}
+
+test "oauth device flow starts, polls pending, approves, mints tokens, and rejects replay" {
+    provide { std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let user: V2User = v2_upsert_user("iss", "alice", "alice@example.com", .Some("Alice"))?
+                let started: DeviceStartResponse = device_start("An agent", "https://app.example/")?
+                assert started.device_code.starts_with("rdd1.")
+                assert started.user_code.len() == 9u64
+                assert std.text.byte(started.user_code, 4u64) == '-'
+                let code_bytes: [u8] = started.user_code
+                for i in 0u64..code_bytes.len() {
+                    let b: u8 = code_bytes[i]
+                    if i != 4u64 {
+                        assert b != '0' && b != 'O' && b != '1' && b != 'I'
+                    }
+                }
+                assert started.verification_uri == "https://app.example/device"
+                assert started.verification_uri_complete == "https://app.example/device?code=${started.user_code}"
+                assert started.expires_in == 900u64
+                assert started.interval == 5u64
+                let stored_hash: str = sql.scalar<str>("SELECT device_code_hash FROM device_code LIMIT 1", [])?
+                assert stored_hash == sha256_hex(started.device_code.clone())
+
+                let lower: str = std.text.lower(started.user_code.clone())
+                let no_hyphen: str = std.text.replace(lower.clone(), "-", "")
+                match device_lookup(no_hyphen.clone())? {
+                    Option.Some(info) => {
+                        assert info.user_code == started.user_code
+                        assert info.client_name == "An agent"
+                        assert info.status == "pending"
+                    }
+                    Option.None => assert false,
+                }
+                assert device_poll(started.device_code.clone())? is .Pending
+                let decision: DeviceDecision = device_decide(no_hyphen.clone(), user.id.clone(), true)?
+                assert decision.user_code == started.user_code
+                assert decision.status == "approved"
+                assert device_lookup(started.user_code.clone())? is .None
+
+                let tokens: OAuthTokenResponse = match device_poll(started.device_code.clone())? {
+                    DevicePollResult.Approved { tokens } => tokens,
+                    DevicePollResult.Pending => {
+                        assert false
+                        OAuthTokenResponse { access_token: "".clone(), token_type: "".clone(), expires_in: 0u64, refresh_token: "".clone(), scope: "".clone() }
+                    }
+                    DevicePollResult.Denied => {
+                        assert false
+                        OAuthTokenResponse { access_token: "".clone(), token_type: "".clone(), expires_in: 0u64, refresh_token: "".clone(), scope: "".clone() }
+                    }
+                    DevicePollResult.Expired => {
+                        assert false
+                        OAuthTokenResponse { access_token: "".clone(), token_type: "".clone(), expires_in: 0u64, refresh_token: "".clone(), scope: "".clone() }
+                    }
+                }
+                assert tokens.access_token.starts_with("rdm1.")
+                assert tokens.refresh_token.starts_with("rdr1.")
+                assert tokens.scope == "radiant"
+                match oauth_verify_access_token(tokens.access_token.clone())? {
+                    Option.Some(principal) => {
+                        assert principal.user_id.raw == user.id.raw
+                        assert principal.email == "alice@example.com"
+                        assert principal.client_id == "device_flow"
+                    }
+                    Option.None => assert false,
+                }
+                let replay_failed: bool = try {
+                    let _ = device_poll(started.device_code.clone())?
+                    false
+                } catch {
+                    AppError.Unauthorized => true,
+                    _e => false,
+                }
+                assert replay_failed
+            }
+        }
+    }
+}
+
+test "oauth device flow handles deny, expiry, and bad decisions" {
+    provide { std.sys.MemFs } {
+        provide { sql.sqlite.Memory } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let user: V2User = v2_upsert_user("iss", "alice", "alice@example.com", .Some("Alice"))?
+                let denied: DeviceStartResponse = device_start("CLI", "https://app.example")?
+                let denied_decision: DeviceDecision = device_decide(denied.user_code.clone(), user.id.clone(), false)?
+                assert denied_decision.status == "denied"
+                assert device_lookup(denied.user_code.clone())? is .None
+                assert device_poll(denied.device_code.clone())? is .Denied
+
+                let expiring: DeviceStartResponse = device_start("CLI", "https://app.example")?
+                RbTestClockControl.advance(std.time.millis(910000i64))
+                assert device_lookup(expiring.user_code.clone())? is .None
+                assert device_poll(expiring.device_code.clone())? is .Expired
+                let decide_expired: bool = try {
+                    let _ = device_decide(expiring.user_code.clone(), user.id.clone(), true)?
+                    false
+                } catch {
+                    AppError.NotFound { .. } => true,
+                    _e => false,
+                }
+                assert decide_expired
+
+                let missing: bool = try {
+                    let _ = device_poll("rdd1_missing".clone())?
+                    false
+                } catch {
+                    AppError.Unauthorized => true,
+                    _e => false,
+                }
+                assert missing
+
+                let missing_decide: bool = try {
+                    let _ = device_decide("ZZZZ-ZZZZ".clone(), user.id.clone(), true)?
+                    false
+                } catch {
+                    AppError.NotFound { .. } => true,
+                    _e => false,
+                }
+                assert missing_decide
+            }
+        }
+    }
+}

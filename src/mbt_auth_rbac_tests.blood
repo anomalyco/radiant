@@ -16,10 +16,10 @@
 ///
 /// The Sut drives REAL auth_v2.blood and http_api.blood handlers (dispatch, v2_*,
 /// authenticate_headers, authorize_workspace, v2_verify_api_token, ...). Pure Blood
-/// traits are strictly capability-free in Blood v0.0.13, so the Sut provides a
+/// traits are strictly capability-free in Blood v0.0.17, so the Sut provides a
 /// deterministic, pure in-memory sql.Db/Clock/Random layer that mirrors the exact SQL
 /// surface used by the auth/workspace paths; a companion test drives the same setup and
-/// action helpers against sql_sqlite.MemoryDb in the test root to prove equivalence on
+/// action helpers against sql.sqlite.Memory in the test root to prove equivalence on
 /// the real SQLite implementation (including the real BEFORE UPDATE trigger).
 namespace radiant.blood
 
@@ -218,7 +218,7 @@ priv fn mbt_member_role_str(w: MbtWorld, ws: str, user: str) -> Option<str> {
 
 // SQL dispatcher inside the pure layer. It mirrors only the SQL used by auth_v2,
 // http_api auth/workspace routes and sync handoff. Unknown SQL fails loudly.
-priv fn mbt_query_world(w: MbtWorld, s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+priv fn mbt_query_world(w: MbtWorld, s: str, params: [sql.Val]) -> sql.Rows fails { sql.Error } {
     if s.contains("FROM user WHERE issuer = ? AND external_sub = ?") {
         let issuer: str = mbt_p_str(params, 0u64)
         let sub: str = mbt_p_str(params, 1u64)
@@ -380,10 +380,10 @@ priv fn mbt_query_world(w: MbtWorld, s: str, params: [sql.Val]) -> sql.Rows fail
         }
         return mbt_rows(["role".clone()], items)
     }
-    fail sql.SqlError.Usage
+    fail sql.Error.Usage
 }
 
-priv fn mbt_exec_world(mut w: MbtWorld, s: str, params: [sql.Val]) -> i64 fails { sql.SqlError } {
+priv fn mbt_exec_world(mut w: MbtWorld, s: str, params: [sql.Val]) -> i64 fails { sql.Error } {
     if s.contains("INSERT INTO user (") {
         w.users.push(MbtUserRowV {
             id: mbt_p_str(params, 0u64), sub: mbt_p_str(params, 1u64), issuer: mbt_p_str(params, 2u64),
@@ -451,7 +451,7 @@ priv fn mbt_exec_world(mut w: MbtWorld, s: str, params: [sql.Val]) -> i64 fails 
                     let ok_revoke: bool = old.revoked_at is Option.None
                         && s.contains("SET revoked_at = ? WHERE workspace_id = ? AND id = ? AND revoked_at IS NULL")
                         && params.len() == 3u64
-                    if !ok_revoke { fail sql.SqlError.Constraint }
+                    if !ok_revoke { fail sql.Error.Constraint }
                 }
                 w.tokens[i].revoked_at = Option.Some(now.clone())
                 w.api_token_updates = w.api_token_updates + 1u64
@@ -461,7 +461,7 @@ priv fn mbt_exec_world(mut w: MbtWorld, s: str, params: [sql.Val]) -> i64 fails 
         }
     }
     if s.contains("UPDATE api_token") {
-        if w.api_token_trigger { fail sql.SqlError.Constraint }
+        if w.api_token_trigger { fail sql.Error.Constraint }
         return 0i64
     }
     if s.contains("INSERT INTO workspace (") {
@@ -508,7 +508,7 @@ priv fn mbt_exec_world(mut w: MbtWorld, s: str, params: [sql.Val]) -> i64 fails 
     if s.contains("INSERT INTO connect_token (") {
         return 1i64
     }
-    fail sql.SqlError.Usage
+    fail sql.Error.Usage
 }
 
 // ---------------------------------------------------------------------------
@@ -522,38 +522,42 @@ service MbtAuthCtl {
     fn set_trigger(on: bool);
 }
 
-layer MbtAuthLayer(st: view std.sync.Shared<std.sync.Mutex<MbtWorld>>): sql.Db, std.sys.Clock, std.sys.Random, MbtAuthCtl, PlaidClient, PlaidWebhookCache {
+layer MbtAuthLayer(st: std.sync.Shared<std.sync.Mutex<MbtWorld>>): sql.Db, std.sys.Clock, std.sys.Random, MbtAuthCtl, PlaidClient, PlaidWebhookCache {
     fn dialect() -> sql.Dialect { sql.Dialect.Sqlite }
 
-    fn query(s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
-        let res: Result<sql.Rows, sql.SqlError> = std.sync.Shared.with_mutex<MbtWorld, Result<sql.Rows, sql.SqlError>>(st, |mut w: MbtWorld| -> Result<sql.Rows, sql.SqlError> {
-            try {
-                Result.Ok(mbt_query_world(w.clone(), s.clone(), params)?)
-            } catch {
-                e => Result.Err(e)
-            }
-        })
-        match res {
-            Result.Ok(value) => value,
-            Result.Err(error) => fail error,
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        match kind {
+            sql.BatchKind.Exec => {
+                let res: Result<i64, sql.Error> = std.sync.Shared.with_mutex<MbtWorld, Result<i64, sql.Error>>(st, |mut w: MbtWorld| -> Result<i64, sql.Error> {
+                    try {
+                        Result.Ok(mbt_exec_world(mut w, s.clone(), params)?)
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                })
+                match res {
+                    Result.Ok(value) => sql.BatchOut.Exec { changes: value },
+                    Result.Err(error) => fail error,
+                }
+            },
+            sql.BatchKind.Query => {
+                let res: Result<sql.Rows, sql.Error> = std.sync.Shared.with_mutex<MbtWorld, Result<sql.Rows, sql.Error>>(st, |mut w: MbtWorld| -> Result<sql.Rows, sql.Error> {
+                    try {
+                        Result.Ok(mbt_query_world(w.clone(), s.clone(), params)?)
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                })
+                match res {
+                    Result.Ok(value) => sql.BatchOut.Rows { rows: value },
+                    Result.Err(error) => fail error,
+                }
+            },
+            sql.BatchKind.Returning => fail sql.Error.Usage,
         }
     }
 
-    fn exec(s: str, params: [sql.Val]) -> i64 fails { sql.SqlError } {
-        let res: Result<i64, sql.SqlError> = std.sync.Shared.with_mutex<MbtWorld, Result<i64, sql.SqlError>>(st, |mut w: MbtWorld| -> Result<i64, sql.SqlError> {
-            try {
-                Result.Ok(mbt_exec_world(mut w, s.clone(), params)?)
-            } catch {
-                e => Result.Err(e)
-            }
-        })
-        match res {
-            Result.Ok(value) => value,
-            Result.Err(error) => fail error,
-        }
-    }
-
-    fn exec_script(s: str) fails { sql.SqlError } {
+    fn exec_script(s: str) fails { sql.Error } {
         std.sync.Shared.with_mutex<MbtWorld, ()>(st, |mut w: MbtWorld| -> () {
             if s.contains("CREATE TRIGGER") {
                 w.api_token_trigger = true
@@ -564,56 +568,13 @@ layer MbtAuthLayer(st: view std.sync.Shared<std.sync.Mutex<MbtWorld>>): sql.Db, 
         })
     }
 
-    fn returning(s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
-        let _ = s
-        let _ = params
-        fail sql.SqlError.Usage
-    }
-
-    fn begin(mode: sql.TxMode) -> u64 fails { sql.SqlError } {
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
         let _ = mode
         1u64
     }
 
-    fn commit(tx_id: u64) fails { sql.SqlError } { let _ = tx_id }
-    fn rollback(tx_id: u64) fails { sql.SqlError } { let _ = tx_id }
-
-    fn tx_query(tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
-        let _ = tx_id
-        let res: Result<sql.Rows, sql.SqlError> = std.sync.Shared.with_mutex<MbtWorld, Result<sql.Rows, sql.SqlError>>(st, |mut w: MbtWorld| -> Result<sql.Rows, sql.SqlError> {
-            try {
-                Result.Ok(mbt_query_world(w.clone(), s.clone(), params)?)
-            } catch {
-                e => Result.Err(e)
-            }
-        })
-        match res {
-            Result.Ok(value) => value,
-            Result.Err(error) => fail error,
-        }
-    }
-
-    fn tx_exec(tx_id: u64, s: str, params: [sql.Val]) -> i64 fails { sql.SqlError } {
-        let _ = tx_id
-        let res: Result<i64, sql.SqlError> = std.sync.Shared.with_mutex<MbtWorld, Result<i64, sql.SqlError>>(st, |mut w: MbtWorld| -> Result<i64, sql.SqlError> {
-            try {
-                Result.Ok(mbt_exec_world(mut w, s.clone(), params)?)
-            } catch {
-                e => Result.Err(e)
-            }
-        })
-        match res {
-            Result.Ok(value) => value,
-            Result.Err(error) => fail error,
-        }
-    }
-
-    fn tx_returning(tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
-        let _ = tx_id
-        let _ = s
-        let _ = params
-        fail sql.SqlError.Usage
-    }
+    fn commit(tx_id: u64) fails { sql.Error } { let _ = tx_id }
+    fn rollback(tx_id: u64) fails { sql.Error } { let _ = tx_id }
 
     fn now() -> u64 {
         std.sync.Shared.with_mutex<MbtWorld, u64>(st, |mut w: MbtWorld| -> u64 {
@@ -1117,7 +1078,7 @@ priv fn mbt_mint(setup: MbtSetup, role: str) -> MbtActionResult needs { sql.Db, 
         api_request(http.Method.Post, "/api/v1/workspaces/${setup.ws1_id}/tokens", mbt_cookie_headers(setup.session_token.clone()), body),
     )
     if resp.status == 201u16 {
-        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(resp.body.clone()))
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(rb_body_text(resp).clone()))
         let raw: str = try { root.opt_str("token")? ?? "" } catch { _ => "" }
         let id: str = try { root.opt_str("id")? ?? "" } catch { _ => "" }
         if raw.len() > 0u64 && id.len() > 0u64 {
@@ -1221,7 +1182,7 @@ priv fn mbt_do_action(
                 mbt_status_to_obs(2u8, resp.status)
             } else {
                 let vals: Vec<std.json.Value> = try {
-                    std.json.decode<Vec<std.json.Value>>(resp.body.clone())?
+                    std.json.decode<Vec<std.json.Value>>(rb_body_text(resp).clone())?
                 } catch { _ => fail verify.Refused {} }
                 let leaked: bool = false
                 for i in 0u64..vals.len() {
@@ -1327,7 +1288,7 @@ priv fn mbt_apply_with_world(
     (r, w)
 }
 
-impl verify.Sut<MbtState, MbtAct, u16> for MbtAuthSut {
+impl verify.Sut<MbtState, MbtAct> for MbtAuthSut {
     fn reset(mut sut: Self) {
         let st: std.sync.Shared<std.sync.Mutex<MbtWorld>> =
             std.sync.Shared.new_mutex<MbtWorld>(mbt_empty_world())
@@ -1356,7 +1317,7 @@ impl verify.Sut<MbtState, MbtAct, u16> for MbtAuthSut {
         sut.last_obs = MbtObs.None
     }
 
-    fn apply(mut sut: Self, a: MbtAct) -> u16 fails { verify.Refused } {
+    fn apply(mut sut: Self, a: MbtAct) fails { verify.Refused } {
         let st: std.sync.Shared<std.sync.Mutex<MbtWorld>> =
             std.sync.Shared.new_mutex<MbtWorld>(sut.world.clone())
         let res: Result<(MbtActionResult, MbtWorld), verify.Refused> = provide { MbtAuthLayer(st) } {
@@ -1380,7 +1341,7 @@ impl verify.Sut<MbtState, MbtAct, u16> for MbtAuthSut {
                     },
                     Option.None => (),
                 }
-                0u16
+                ()
             },
             Result.Err(e) => fail e,
         }
@@ -1422,13 +1383,9 @@ priv fn mbt_real_reset() -> MbtSetup needs { sql.Db, std.sys.Clock, std.sys.Rand
 // ---------------------------------------------------------------------------
 
 test "mbt auth/rbac model: exhaustive safety proof" {
-    let found: verify.Found<MbtState, MbtAct> = verify.explore<MbtModel, MbtState, MbtAct>(
-        "mbt_auth_rbac",
-        MbtModel { mutant: false },
-        verify.ExploreCfg.all(),
-    )
+    let found = verify.spec<MbtModel, MbtState, MbtAct>(MbtModel { mutant: false }).try_explore(.{ name: "mbt_auth_rbac" })
     match found.verdict {
-        verify.Proof.Proved { states, edges, depth, .. } => {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => {
             let _ = dbg("mbt_auth_rbac explore: Proved states=${states} edges=${edges} depth=${depth}")
             assert states > 0u64 && edges > 0u64
         },
@@ -1445,21 +1402,13 @@ test "mbt auth/rbac model: exhaustive safety proof" {
 }
 
 test "mbt auth/rbac mutation gate: allowing last-owner removal is caught" {
-    let mutant: verify.Found<MbtState, MbtAct> = verify.explore<MbtModel, MbtState, MbtAct>(
-        "mbt_auth_rbac",
-        MbtModel { mutant: true },
-        verify.ExploreCfg.all(),
-    )
+    let mutant = verify.spec<MbtModel, MbtState, MbtAct>(MbtModel { mutant: true }).try_explore(.{ name: "mbt_auth_rbac" })
     let proof: verify.Proof<MbtAct> = mutant.verdict
-    verify.assert_breaks("last_owner_removal_allowed", proof)
-    let mutant2: verify.Found<MbtState, MbtAct> = verify.explore<MbtModel, MbtState, MbtAct>(
-        "mbt_auth_rbac",
-        MbtModel { mutant: true },
-        verify.ExploreCfg.all(),
-    )
+    rb_assert_breaks("last_owner_removal_allowed", proof)
+    let mutant2 = verify.spec<MbtModel, MbtState, MbtAct>(MbtModel { mutant: true }).try_explore(.{ name: "mbt_auth_rbac" })
     let proof2: verify.Proof<MbtAct> = mutant2.verdict
     let want_kind: Option<verify.FailureKind> = Option.Some(verify.FailureKind.Custom("no-owner".clone()))
-    verify.assert_breaks_id(
+    rb_assert_breaks_id(
         "last_owner_removal_allowed",
         "owner".clone(),
         want_kind,
@@ -1469,11 +1418,7 @@ test "mbt auth/rbac mutation gate: allowing last-owner removal is caught" {
 
 test "mbt auth/rbac model: conform_edges drives real auth_v2 + http_api handlers" {
     let model: MbtModel = MbtModel { mutant: false }
-    let found: verify.Found<MbtState, MbtAct> = verify.explore<MbtModel, MbtState, MbtAct>(
-        "mbt_auth_rbac",
-        model,
-        verify.ExploreCfg.all(),
-    )
+    let found = verify.spec<MbtModel, MbtState, MbtAct>(model).try_explore(.{ name: "mbt_auth_rbac" })
     let sut: MbtAuthSut = MbtAuthSut {
         world: mbt_empty_world(),
         setup: mbt_empty_setup(),
@@ -1481,15 +1426,13 @@ test "mbt auth/rbac model: conform_edges drives real auth_v2 + http_api handlers
         token_id: "".clone(),
         last_obs: MbtObs.None,
     }
-    let proof: verify.Proof<MbtAct> = verify.conform_edges<MbtModel, MbtAuthSut, MbtState, MbtAct, u16>(
-        "mbt_auth_rbac",
-        model,
+    let proof: verify.Proof<MbtAct> = verify.spec<MbtModel, MbtState, MbtAct>(model).try_conform(
         found.space,
         mut sut,
-        verify.SweepMode.FirstFailure,
+        verify.ConformOptions { name: "mbt_auth_rbac", mode: verify.SweepMode.FirstFailure },
     )
     match proof {
-        verify.Proof.Proved { states, edges, .. } => {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } => {
             let _ = dbg("mbt_auth_rbac conform_edges: Proved states=${states} edges=${edges}")
             assert edges > 0u64
         },
@@ -1502,13 +1445,13 @@ test "mbt auth/rbac model: conform_edges drives real auth_v2 + http_api handlers
 }
 
 // ---------------------------------------------------------------------------
-// Companion test: same setup/actions on REAL sql_sqlite.MemoryDb + real trigger
+// Companion test: same setup/actions on REAL sql.sqlite.Memory + real trigger
 // ---------------------------------------------------------------------------
 
 test "mbt auth/rbac real MemoryDb: token scoping, RBAC, last-owner, expiry, and read-only verify trigger" {
     provide { std.sys.MemFs } {
         provide { RbTestEnv } {
-            provide { sql_sqlite.MemoryDb } {
+            provide { sql.sqlite.Memory } {
                 provide { PlaidClientStub(PlaidStubConfig.empty()) } {
                     provide { PlaidWebhookCacheLive() } {
                         provide { MbtRealCtl } {
@@ -1537,11 +1480,11 @@ test "mbt auth/rbac real MemoryDb: token scoping, RBAC, last-owner, expiry, and 
                             assert r_create.obs is MbtObs.Create403
 
                             // verify_api_token must not update api_token; trigger aborts rogue UPDATEs.
-                            let before: i64 = sql.scalar_i64("SELECT COUNT(*) FROM api_token WHERE id = ? AND revoked_at IS NULL", [sql.text(token_id.clone())])?
+                            let before: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM api_token WHERE id = ? AND revoked_at IS NULL", [sql.text(token_id.clone())])?
                             assert before == 1i64
                             let principal: Option<V2ApiTokenPrincipal> = v2_verify_api_token(token_raw.clone())?
                             assert principal is Option.Some
-                            let after: i64 = sql.scalar_i64("SELECT COUNT(*) FROM api_token WHERE id = ? AND revoked_at IS NULL", [sql.text(token_id.clone())])?
+                            let after: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM api_token WHERE id = ? AND revoked_at IS NULL", [sql.text(token_id.clone())])?
                             assert after == 1i64
                             let rogue_aborted: bool = try {
                                 let _ = sql.exec("UPDATE api_token SET name = 'rogue' WHERE id = ?", [sql.text(token_id.clone())])?
@@ -1762,7 +1705,7 @@ priv fn mbt_draw_action(mut t: std.Tape) -> MbtAct {
 test "mbt auth/rbac real MemoryDb: seeded random-walk conformance against the model" {
     provide { std.sys.MemFs } {
         provide { RbTestEnv } {
-            provide { sql_sqlite.MemoryDb } {
+            provide { sql.sqlite.Memory } {
                 provide { PlaidClientStub(PlaidStubConfig.empty()) } {
                     provide { PlaidWebhookCacheLive() } {
                         provide { MbtRealCtl } {
@@ -1774,11 +1717,11 @@ test "mbt auth/rbac real MemoryDb: seeded random-walk conformance against the mo
                                 let id: str = ""
                                 let cur0: MbtState = mbt_real_observe(setup.clone(), id.clone(), MbtObs.None)?
                                 assert cur0 == MbtState { u1_present: true, u2_role: MbtRole.None, session: MbtSession.Active, token: MbtToken.None, obs: MbtObs.None }
-                                let mut cur: MbtState = cur0
-                                let mut token_raw: str = raw
-                                let mut token_id: str = id
+                                let cur: MbtState = cur0
+                                let token_raw: str = raw
+                                let token_id: str = id
                                 let tape: std.Tape = std.tape.fresh(7000u64 + trial)
-                                let mut t: std.Tape = tape
+                                let t: std.Tape = tape
                                 for _step in 0u64..18u64 {
                                     let a: MbtAct = mbt_draw_action(mut t)
                                     match verify.Model.step(model, cur, a) {
@@ -1856,18 +1799,13 @@ impl verify.Temporal<MbtState, MbtAct, MbtPred, MbtLaw> for MbtModel {
 
 test "mbt auth/rbac liveness: weak fairness of revoke keeps []<>(token not active)" {
     let model: MbtModel = MbtModel { mutant: false }
-    let found: verify.Found<MbtState, MbtAct> = verify.explore<MbtModel, MbtState, MbtAct>(
-        "mbt_auth_rbac",
-        model,
-        verify.ExploreCfg.all(),
-    )
-    let live: verify.Proof<MbtAct> = verify.verify_temporal<MbtModel, MbtState, MbtAct, MbtPred, MbtLaw>(
-        "mbt_auth_rbac",
-        model,
+    let found = verify.spec<MbtModel, MbtState, MbtAct>(model).try_explore(.{ name: "mbt_auth_rbac" })
+    let live: verify.Proof<MbtAct> = verify.spec<MbtModel, MbtState, MbtAct>(model).try_liveness(
         found.space,
+        verify.LivenessOptions { name: "mbt_auth_rbac" },
     )
     match live {
-        verify.Proof.Proved { states, sccs, fair, .. } => {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, sccs, fair, .. } } => {
             let _ = dbg("mbt_auth_rbac liveness: Proved states=${states} sccs=${sccs} fair=${fair}")
             assert states > 0u64
         },

@@ -4,9 +4,13 @@ namespace radiant.blood
 pub struct ServerConfig {
     pub port: u16,
     pub db_path: str,
+    pub database_url: Option<str> = Option.None,
     pub base_url: str,
     pub plaid: PlaidConfig,
     pub crypto: CryptoKeys,
+    pub base_path: str = "",
+    pub web_dist_dir: str = "web/dist",
+    pub oidc: OidcConfig = OidcConfig { issuer: "https://account.anoma.ly", client_id: "" },
 }
 
 priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
@@ -20,6 +24,14 @@ priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
         }
         Option.None => Option.None,
     }
+}
+
+priv fn trim_trailing_slashes(raw: str) -> str {
+    let out: str = raw.clone()
+    while out.len() > 0u64 && out.ends_with("/") {
+        out = out[0u64..out.len() - 1u64].clone()
+    }
+    out
 }
 
 pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } fails { AppError } {
@@ -37,9 +49,27 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } fails { App
         Option.Some(v) => v,
         Option.None => "radiant-blood.db".clone(),
     }
-    let base_url: str = match env_nonempty("BASE_URL") {
+    let database_url: Option<str> = env_nonempty("DATABASE_URL")
+    let base_url_raw: str = match env_nonempty("BASE_URL") {
         Option.Some(v) => v,
         Option.None => "http://127.0.0.1:${port}",
+    }
+    let base_url: str = trim_trailing_slashes(base_url_raw)
+    let base_path: str = match env_nonempty("BASE_PATH") {
+        Option.Some(v) => trim_trailing_slashes(v),
+        Option.None => "".clone(),
+    }
+    let web_dist_dir: str = match env_nonempty("WEB_DIST_DIR") {
+        Option.Some(v) => v,
+        Option.None => "web/dist".clone(),
+    }
+    let account_issuer: str = match env_nonempty("ACCOUNT_ISSUER") {
+        Option.Some(v) => v,
+        Option.None => "https://account.anoma.ly".clone(),
+    }
+    let account_client_id: str = match env_nonempty("ACCOUNT_CLIENT_ID") {
+        Option.Some(v) => v,
+        Option.None => "".clone(),
     }
     let plaid_env: str = match env_nonempty("PLAID_ENV") {
         Option.Some(v) => v,
@@ -71,9 +101,13 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } fails { App
     ServerConfig {
         port: port,
         db_path: db_path,
+        database_url: database_url,
         base_url: base_url,
         plaid: PlaidConfig.new(plaid_env, client_id, secret),
         crypto: crypto,
+        base_path: base_path,
+        web_dist_dir: web_dist_dir,
+        oidc: OidcConfig { issuer: account_issuer, client_id: account_client_id },
     }
 }
 
@@ -304,6 +338,48 @@ pub struct TransactionView {
     pub updated_at: str,
 }
 
+// ── Web shell boot views ────────────────────────────────────────────────────
+
+@derive(std.Json)
+priv struct BootUserView {
+    email: str,
+    name: Option<str>,
+}
+
+@derive(std.Json)
+priv struct BootWorkspaceView {
+    id: str,
+    slug: str,
+    name: str,
+    currency: str,
+    role: str,
+}
+
+@derive(std.Json)
+priv struct ConsentFieldsView {
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    state: str,
+    scope: str,
+}
+
+@derive(std.Json)
+priv struct MeView {
+    workspaces: Vec<BootWorkspaceView>,
+}
+
+@derive(std.Json)
+priv struct RenameWorkspaceReq {
+    name: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct OAuthRegisterReq {
+    client_name: Option<str> = Option.None,
+    redirect_uris: Vec<str> = [],
+}
+
 // ── Request payloads ────────────────────────────────────────────────────────
 
 @derive(std.Json)
@@ -451,6 +527,7 @@ priv struct LedgerTransferLinkReq {
 pub enum AuthKind {
     Session
     ApiToken
+    OAuth
 }
 
 @derive(Eq, Show)
@@ -489,6 +566,46 @@ priv fn bearer_from_header(raw: str) -> str fails { AppError } {
     token
 }
 
+priv fn authenticate_bearer_token(
+    token: str,
+) -> AuthContext needs { sql.Db, std.sys.Clock } fails { AppError } {
+    if token.starts_with("rdm1.") {
+        let principal_opt: Option<OAuthPrincipal> = try {
+            oauth_verify_access_token(token)?
+        } catch {
+            _ => fail .Internal { message: "Failed to verify OAuth access token" },
+        }
+        match principal_opt {
+            Option.None => fail .Unauthorized,
+            Option.Some(p) => AuthContext {
+                kind: .OAuth,
+                user_id: p.user_id.clone(),
+                workspace_id: Option<Id<WorkspaceTag>>.None,
+                token_role: Option<WorkspaceRole>.None,
+                email: p.email.clone(),
+                name: p.name.clone(),
+            },
+        }
+    } else {
+        let principal_opt: Option<V2ApiTokenPrincipal> = try {
+            v2_verify_api_token(token)?
+        } catch {
+            _ => fail .Internal { message: "Failed to verify API token" },
+        }
+        match principal_opt {
+            Option.None => fail .Unauthorized,
+            Option.Some(p) => AuthContext {
+                kind: .ApiToken,
+                user_id: p.user_id.clone(),
+                workspace_id: Option.Some(p.workspace_id.clone()),
+                token_role: Option.Some(p.role),
+                email: p.email.clone(),
+                name: p.user_name.clone(),
+            },
+        }
+    }
+}
+
 pub fn authenticate_bearer_header(
     authorization: Option<str>,
 ) -> AuthContext needs { sql.Db, std.sys.Clock } fails { AppError } {
@@ -497,22 +614,7 @@ pub fn authenticate_bearer_header(
         Option.None => fail .Unauthorized,
     }
     let token: str = bearer_from_header(raw)?
-    let principal_opt: Option<V2ApiTokenPrincipal> = try {
-        v2_verify_api_token(token.clone())?
-    } catch {
-        _ => fail .Internal { message: "Failed to verify API token" },
-    }
-    match principal_opt {
-        Option.None => fail .Unauthorized,
-        Option.Some(p) => AuthContext {
-            kind: .ApiToken,
-            user_id: p.user_id.clone(),
-            workspace_id: Option.Some(p.workspace_id.clone()),
-            token_role: Option.Some(p.role),
-            email: p.email.clone(),
-            name: p.user_name.clone(),
-        },
-    }
+    authenticate_bearer_token(token)?
 }
 
 pub fn authenticate_headers(
@@ -521,22 +623,7 @@ pub fn authenticate_headers(
     match header_get(headers.clone(), "Authorization") {
         Option.Some(raw) => {
             let token: str = bearer_from_header(raw)?
-            let principal_opt: Option<V2ApiTokenPrincipal> = try {
-                v2_verify_api_token(token)?
-            } catch {
-                _ => fail .Internal { message: "Failed to verify API token" },
-            }
-            match principal_opt {
-                Option.None => fail .Unauthorized,
-                Option.Some(p) => AuthContext {
-                    kind: .ApiToken,
-                    user_id: p.user_id.clone(),
-                    workspace_id: Option.Some(p.workspace_id.clone()),
-                    token_role: Option.Some(p.role),
-                    email: p.email.clone(),
-                    name: p.user_name.clone(),
-                },
-            }
+            authenticate_bearer_token(token)?
         }
         Option.None => {
             match header_get(headers.clone(), "Cookie") {
@@ -622,6 +709,7 @@ pub fn http_list_workspaces_for_auth(
     let all: Vec<V2WorkspaceListing> = http_list_workspaces(auth.user_id.clone())?
     match auth.kind {
         .Session => all,
+        .OAuth => all,
         .ApiToken => {
             let token_ws: Id<WorkspaceTag> = match auth.workspace_id {
                 Option.Some(v) => v,
@@ -903,6 +991,33 @@ const R_LEDGER_ACCOUNT_DELETE: u64 = 36u64
 const R_LEDGER_CATEGORY_DELETE: u64 = 37u64
 const R_LEDGER_TX_BATCH: u64 = 38u64
 const R_MCP: u64 = 39u64
+const R_WELLKNOWN_PROTECTED: u64 = 40u64
+const R_WELLKNOWN_PROTECTED_MCP: u64 = 41u64
+const R_WELLKNOWN_AUTH_SERVER: u64 = 42u64
+const R_AUTH_LOGIN: u64 = 43u64
+const R_AUTH_LOGOUT: u64 = 44u64
+const R_OAUTH_CALLBACK: u64 = 45u64
+const R_OAUTH_REGISTER: u64 = 46u64
+const R_OAUTH_AUTHORIZE_GET: u64 = 47u64
+const R_OAUTH_AUTHORIZE_POST: u64 = 48u64
+const R_OAUTH_TOKEN: u64 = 49u64
+const R_OAUTH_REVOKE: u64 = 50u64
+const R_AUTH_DEVICE: u64 = 51u64
+const R_AUTH_TOKEN: u64 = 52u64
+const R_DEVICE_GET: u64 = 53u64
+const R_DEVICE_POST: u64 = 54u64
+const R_ME: u64 = 55u64
+const R_WORKSPACE_PATCH: u64 = 56u64
+const R_WORKSPACE_BATCHES: u64 = 57u64
+const R_ASSET: u64 = 58u64
+const R_SCHEME_JS: u64 = 59u64
+const R_FAVICON: u64 = 60u64
+const R_INDEX_MD: u64 = 61u64
+const R_LLMS_TXT: u64 = 62u64
+const R_HOME: u64 = 63u64
+const R_WORKSPACE_PAGE: u64 = 64u64
+const R_WORKSPACE_TAB_PAGE: u64 = 65u64
+const R_CONNECT_PAGE: u64 = 66u64
 
 pub fn api_routes() -> Vec<http.Endpoint> {
     let routes: Vec<http.Endpoint> = []
@@ -946,6 +1061,33 @@ pub fn api_routes() -> Vec<http.Endpoint> {
     routes.push(http.delete_route("/api/v1/workspaces/{ws}/categories/{id}"))
     routes.push(http.post_route("/api/v1/workspaces/{ws}/transactions/batch"))
     routes.push(http.post_route("/mcp"))
+    routes.push(http.get_route("/.well-known/oauth-protected-resource"))
+    routes.push(http.get_route("/.well-known/oauth-protected-resource/mcp"))
+    routes.push(http.get_route("/.well-known/oauth-authorization-server"))
+    routes.push(http.get_route("/auth/login"))
+    routes.push(http.post_route("/auth/logout"))
+    routes.push(http.get_route("/oauth/callback"))
+    routes.push(http.post_route("/oauth/register"))
+    routes.push(http.get_route("/oauth/authorize"))
+    routes.push(http.post_route("/oauth/authorize"))
+    routes.push(http.post_route("/oauth/token"))
+    routes.push(http.post_route("/oauth/revoke"))
+    routes.push(http.post_route("/api/v1/auth/device"))
+    routes.push(http.post_route("/api/v1/auth/token"))
+    routes.push(http.get_route("/device"))
+    routes.push(http.post_route("/device"))
+    routes.push(http.get_route("/api/v1/me"))
+    routes.push(http.patch_route("/api/v1/workspaces/{ws}"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/batches"))
+    routes.push(http.get_route("/assets/{file}"))
+    routes.push(http.get_route("/scheme.js"))
+    routes.push(http.get_route("/favicon.svg"))
+    routes.push(http.get_route("/index.md"))
+    routes.push(http.get_route("/llms.txt"))
+    routes.push(http.get_route("/"))
+    routes.push(http.get_route("/w/{slug}"))
+    routes.push(http.get_route("/w/{slug}/{tab}"))
+    routes.push(http.get_route("/connect/{token}"))
     routes
 }
 
@@ -1079,7 +1221,7 @@ priv fn param_of(hit: http.Hit, name: str) -> str {
 }
 
 pub fn raw_json_response(status: u16, body: str) -> http.Response {
-    http.Response { status: status, content_type: "application/json".clone(), headers: "".clone(), body: body.clone() }
+    http.Response { status: status, content_type: "application/json".clone(), headers: "".clone(), body: http.Body.Text(body.clone()) }
 }
 
 pub fn error_response(err: AppError) -> http.Response {
@@ -1087,6 +1229,360 @@ pub fn error_response(err: AppError) -> http.Response {
         AppError.http_status(err),
         ApiErrorBody { error: AppError.code(err), message: AppError.message(err) },
     )
+}
+
+// ── OAuth, browser session, and web shell helpers ───────────────────────────
+
+priv fn http_hex_digit(nibble: u8) -> u8 {
+    if nibble < 10u8 {
+        ('0' - 0u8) + nibble
+    } else {
+        ('A' - 10u8) + nibble
+    }
+}
+
+priv fn http_url_encode(value: str) -> str {
+    let bytes: [u8] = value
+    let out: str = ""
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        let unreserved: bool = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(http_hex_digit((b >> 4u8) & 0x0fu8))
+            out.push_byte(http_hex_digit(b & 0x0fu8))
+        }
+    }
+    out
+}
+
+priv fn append_query_param(url: str, key: str, value: str) -> str {
+    let sep: str = if url.contains("?") { "&".clone() } else { "?".clone() }
+    let out: str = url.clone()
+    out.push(sep)
+    out.push(key)
+    out.push("=")
+    out.push(http_url_encode(value))
+    out
+}
+
+priv fn kv_get(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    for pair in pairs {
+        let (k, v) = pair
+        if k == key {
+            return Option.Some(v.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn read_form_or_json(headers: Vec<(str, str)>, body: str) -> Vec<(str, str)> {
+    let content_type: str = match header_get(headers, "Content-Type") {
+        Option.Some(v) => std.text.lower(v),
+        Option.None => "".clone(),
+    }
+    if content_type.contains("application/json") {
+        let out: Vec<(str, str)> = []
+        let trimmed: str = std.text.trim(body)
+        if trimmed.len() == 0u64 {
+            return out
+        }
+        let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(trimmed.clone()))
+        let done: bool = false
+        while !done {
+            let next_res: Result<Option<std.json.Field>, std.json.Bad> = try {
+                Result.Ok { value: cur.next_field()? }
+            } catch {
+                err => Result.Err { error: err }
+            }
+            match next_res {
+                Result.Ok { value } => {
+                    match value {
+                        Option.Some(field) => {
+                            let key: str = std.bytes.to_str(field.key_raw) ?? ""
+                            let sval: Option<str> = try {
+                                Option.Some(field.value.as_str()?)
+                            } catch {
+                                _e => Option.None
+                            }
+                            match sval {
+                                Option.Some(v) => out.push((key, v)),
+                                Option.None => (),
+                            }
+                        }
+                        Option.None => done = true,
+                    }
+                }
+                Result.Err { error: _ } => done = true,
+            }
+        }
+        out
+    } else {
+        http.form_parse(body)
+    }
+}
+
+priv fn is_secure_request(config: ServerConfig, headers: Vec<(str, str)>) -> bool {
+    if config.base_url.starts_with("https://") {
+        return true
+    }
+    match header_get(headers, "X-Forwarded-Proto") {
+        Option.Some(v) => std.text.lower(std.text.trim(v)) == "https",
+        Option.None => false,
+    }
+}
+
+priv fn format_cookie(name: str, value: str, max_age: u64, path: str, secure: bool) -> str {
+    let secure_part: str = if secure { "; Secure".clone() } else { "".clone() }
+    "${name}=${value}; Path=${path}; HttpOnly; SameSite=Lax; Max-Age=${max_age}${secure_part}"
+}
+
+priv fn cookie_path_for(config: ServerConfig) -> str {
+    if config.base_path.len() == 0u64 {
+        "/".clone()
+    } else {
+        config.base_path.clone()
+    }
+}
+
+priv fn resolve_browser_session(headers: Vec<(str, str)>) -> Option<V2SessionUser> needs { sql.Db, std.sys.Clock } {
+    match header_get(headers, "Cookie") {
+        Option.Some(cookie_header) => {
+            match http.cookie_get(cookie_header, "radiant_session") {
+                Option.Some(token) => {
+                    let verified: Option<V2SessionUser> = try {
+                        v2_verify_session(token)?
+                    } catch {
+                        _e => Option<V2SessionUser>.None
+                    }
+                    verified
+                }
+                Option.None => Option<V2SessionUser>.None,
+            }
+        }
+        Option.None => Option<V2SessionUser>.None,
+    }
+}
+
+priv fn redirect_302(location: str) -> http.Response {
+    let ans: http.Response = http.Response {
+        status: 302u16,
+        content_type: "text/html; charset=utf-8".clone(),
+        headers: "".clone(),
+        body: http.Body.Text("".clone()),
+    }
+    ans.with_header("Location", location)
+}
+
+priv fn safe_return_to(raw: Option<str>, fallback: str) -> str {
+    match raw {
+        Option.Some(v) => {
+            if v.starts_with("/") && !v.starts_with("//") {
+                v.clone()
+            } else {
+                fallback.clone()
+            }
+        }
+        Option.None => fallback.clone(),
+    }
+}
+
+priv fn json_quote(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn json_opt_or_null(value: Option<str>) -> str {
+    match value {
+        Option.Some(v) => std.json.encode<str>(v),
+        Option.None => "null".clone(),
+    }
+}
+
+priv fn boot_user_view(user: V2SessionUser) -> BootUserView {
+    BootUserView { email: user.email.clone(), name: user.name.clone() }
+}
+
+priv fn boot_workspace_view(w: V2WorkspaceListing) -> BootWorkspaceView {
+    BootWorkspaceView {
+        id: w.id.raw.clone(),
+        slug: w.slug.clone(),
+        name: w.name.clone(),
+        currency: w.currency.code.clone(),
+        role: w.role.as_str().clone(),
+    }
+}
+
+priv fn boot_workspace_from_ws(w: V2Workspace, role: WorkspaceRole) -> BootWorkspaceView {
+    BootWorkspaceView {
+        id: w.id.raw.clone(),
+        slug: w.slug.clone(),
+        name: w.name.clone(),
+        currency: w.currency.code.clone(),
+        role: role.as_str().clone(),
+    }
+}
+
+priv fn boot_workspaces(rows: Vec<V2WorkspaceListing>) -> Vec<BootWorkspaceView> {
+    let out: Vec<BootWorkspaceView> = []
+    for row in rows {
+        out.push(boot_workspace_view(row))
+    }
+    out
+}
+
+priv fn boot_prefix(config: ServerConfig, page: str) -> str {
+    let out: str = "{\"page\":"
+    out.push(json_quote(page))
+    out.push(",\"baseUrl\":")
+    out.push(json_quote(config.base_url.clone()))
+    out.push(",\"basePath\":")
+    out.push(json_quote(config.base_path.clone()))
+    out
+}
+
+priv fn boot_landing_json(config: ServerConfig) -> str {
+    let out: str = boot_prefix(config, "landing".clone())
+    out.push("}")
+    out
+}
+
+priv fn boot_app_json(
+    config: ServerConfig,
+    user: V2SessionUser,
+    workspaces: Vec<V2WorkspaceListing>,
+    flash: Option<str>,
+) -> str {
+    let out: str = boot_prefix(config, "app".clone())
+    out.push(",\"user\":")
+    out.push(std.json.encode<BootUserView>(boot_user_view(user)))
+    out.push(",\"workspaces\":")
+    out.push(std.json.encode<Vec<BootWorkspaceView>>(boot_workspaces(workspaces)))
+    out.push(",\"flash\":")
+    out.push(json_opt_or_null(flash))
+    out.push("}")
+    out
+}
+
+priv fn boot_notice_json(config: ServerConfig, title: str, message: str) -> str {
+    let out: str = boot_prefix(config, "notice".clone())
+    out.push(",\"title\":")
+    out.push(json_quote(title))
+    out.push(",\"message\":")
+    out.push(json_quote(message))
+    out.push("}")
+    out
+}
+
+priv fn boot_consent_json(
+    config: ServerConfig,
+    user: V2SessionUser,
+    client_name: str,
+    redirect_uri: str,
+    fields: ConsentFieldsView,
+) -> str {
+    let out: str = boot_prefix(config, "consent".clone())
+    out.push(",\"user\":")
+    out.push(std.json.encode<BootUserView>(boot_user_view(user)))
+    out.push(",\"clientName\":")
+    out.push(json_quote(client_name))
+    out.push(",\"redirectUri\":")
+    out.push(json_quote(redirect_uri))
+    out.push(",\"fields\":")
+    out.push(std.json.encode<ConsentFieldsView>(fields))
+    out.push("}")
+    out
+}
+
+priv fn boot_device_json(
+    config: ServerConfig,
+    user: V2SessionUser,
+    code: str,
+    client_name: Option<str>,
+    result: Option<str>,
+) -> str {
+    let out: str = boot_prefix(config, "device".clone())
+    out.push(",\"user\":")
+    out.push(std.json.encode<BootUserView>(boot_user_view(user)))
+    out.push(",\"code\":")
+    out.push(json_quote(code))
+    out.push(",\"clientName\":")
+    out.push(json_opt_or_null(client_name))
+    out.push(",\"result\":")
+    out.push(json_opt_or_null(result))
+    out.push("}")
+    out
+}
+
+priv fn boot_connect_json(
+    config: ServerConfig,
+    user: V2SessionUser,
+    workspace: BootWorkspaceView,
+    connect_token: str,
+    mode: str,
+    item_id: Option<str>,
+) -> str {
+    let out: str = boot_prefix(config, "connect".clone())
+    out.push(",\"user\":")
+    out.push(std.json.encode<BootUserView>(boot_user_view(user)))
+    out.push(",\"workspace\":")
+    out.push(std.json.encode<BootWorkspaceView>(workspace))
+    out.push(",\"connectToken\":")
+    out.push(json_quote(connect_token))
+    out.push(",\"mode\":")
+    out.push(json_quote(mode))
+    out.push(",\"itemId\":")
+    out.push(json_opt_or_null(item_id))
+    out.push("}")
+    out
+}
+
+priv fn http_require_role(
+    ws_id: Id<WorkspaceTag>,
+    user_id: Id<UserTag>,
+    min_role: WorkspaceRole,
+) -> WorkspaceRole needs { sql.Db } fails { AppError } {
+    try {
+        v2_require_role(ws_id, user_id, min_role)?
+    } catch {
+        AuthError.NotFound => fail .NotFound { resource: "workspace" },
+        AuthError.Forbidden => fail .Forbidden,
+        AuthError.Unauthorized => fail .Unauthorized,
+        AuthError.Conflict { message } => fail .Conflict { message: message },
+        DomainError.Validation { message } => fail .Validation { message: message },
+        _ => fail .Internal { message: "workspace authorization failed" },
+    }
+}
+
+priv fn http_get_workspace(ws_id: Id<WorkspaceTag>) -> V2Workspace needs { sql.Db } fails { AppError } {
+    try {
+        v2_get_workspace(ws_id)?
+    } catch {
+        AuthError.NotFound => fail .NotFound { resource: "workspace" },
+        AuthError.Forbidden => fail .Forbidden,
+        AuthError.Unauthorized => fail .Unauthorized,
+        AuthError.Conflict { message } => fail .Conflict { message: message },
+        DomainError.Validation { message } => fail .Validation { message: message },
+        _ => fail .Internal { message: "Failed to load workspace" },
+    }
+}
+
+priv fn http_create_session(user_id: Id<UserTag>, ttl_ms: u64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    try {
+        v2_create_session(user_id, ttl_ms)?
+    } catch {
+        AuthError.NotFound => fail .NotFound { resource: "user" },
+        AuthError.Forbidden => fail .Forbidden,
+        AuthError.Unauthorized => fail .Unauthorized,
+        AuthError.Conflict { message } => fail .Conflict { message: message },
+        DomainError.Validation { message } => fail .Validation { message: message },
+        DomainError.InvalidCurrency => fail .Validation { message: "Invalid currency" },
+        _ => fail .Internal { message: "Failed to create session" },
+    }
 }
 
 // ── View conversions ────────────────────────────────────────────────────────
@@ -1304,12 +1800,16 @@ priv fn handle_route(
     id: str,
     tx_id: str,
     batch_id: str,
+    slug: str,
+    tab: str,
+    token: str,
+    file: str,
     query: str,
     headers: Vec<(str, str)>,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } {
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } {
     try {
-        handle_route_fallible(config, index, ws, id, tx_id, batch_id, query, headers, body)?
+        handle_route_fallible(config, index, ws, id, tx_id, batch_id, slug, tab, token, file, query, headers, body)?
     } catch {
         err => error_response(err)
     }
@@ -1322,10 +1822,14 @@ priv fn handle_route_fallible(
     id: str,
     tx_id: str,
     batch_id: str,
+    slug: str,
+    tab: str,
+    token: str,
+    file: str,
     query: str,
     headers: Vec<(str, str)>,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } fails { AppError } {
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
     if index == R_HEALTH {
         return http.Response.json(200u16, HealthView { ok: true, service: "radiant-blood".clone() })
     }
@@ -1434,8 +1938,9 @@ priv fn handle_route_fallible(
     }
     if index == R_TOKENS_POST {
         let auth: AuthContext = authenticate_headers(headers)?
-        if auth.kind is .ApiToken {
-            fail .Forbidden
+        match auth.kind {
+            .Session => (),
+            _ => fail .Forbidden,
         }
         let caller_role: WorkspaceRole = authorize_workspace(auth.clone(), ws.clone(), .Admin)?
         let req: CreateTokenReq = decode_json_body(body)?
@@ -1999,7 +2504,7 @@ priv fn handle_route_fallible(
             let primary: bool = match item.primary.clone() {
                 Option.Some(v) => v,
                 Option.None => {
-                    let mut inherited: bool = false
+                    let inherited: bool = false
                     for j in 0u64..existing_postings.len() {
                         if existing_postings[j].id.raw == pid {
                             inherited = existing_postings[j].primary
@@ -2177,6 +2682,339 @@ priv fn handle_route_fallible(
         )?
         return http.Response.json(200u16, res)
     }
+    if index == R_WELLKNOWN_PROTECTED || index == R_WELLKNOWN_PROTECTED_MCP {
+        let base: str = config.base_url.clone()
+        let resource_q: str = json_quote("${base}/mcp")
+        let base_q: str = json_quote(base.clone())
+        let body_json: str = "{\"resource\":${resource_q},\"authorization_servers\":[${base_q}],\"bearer_methods_supported\":[\"header\"],\"scopes_supported\":[\"radiant\"]}"
+        return raw_json_response(200u16, body_json)
+    }
+    if index == R_WELLKNOWN_AUTH_SERVER {
+        let base: str = config.base_url.clone()
+        let body_json: str = "{\"issuer\":${json_quote(base.clone())},\"authorization_endpoint\":${json_quote("${base}/oauth/authorize")},\"token_endpoint\":${json_quote("${base}/oauth/token")},\"registration_endpoint\":${json_quote("${base}/oauth/register")},\"revocation_endpoint\":${json_quote("${base}/oauth/revoke")},\"device_authorization_endpoint\":${json_quote("${base}/api/v1/auth/device")},\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\",\"urn:ietf:params:oauth:grant-type:device_code\"],\"code_challenge_methods_supported\":[\"S256\"],\"token_endpoint_auth_methods_supported\":[\"none\"],\"scopes_supported\":[\"radiant\"]}"
+        return raw_json_response(200u16, body_json)
+    }
+    if index == R_AUTH_LOGIN {
+        let fallback: str = if config.base_path.len() == 0u64 { "/".clone() } else { config.base_path.clone() }
+        let return_to: str = safe_return_to(query_opt(query.clone(), "return_to"), fallback)
+        let start: OidcStart = oauth_start_upstream_oidc(config.oidc.clone(), config.base_url.clone(), return_to)?
+        let secure: bool = is_secure_request(config.clone(), headers.clone())
+        let resp0: http.Response = redirect_302(start.authorize_url.clone())
+        return resp0.with_header("Set-Cookie", format_cookie("radiant_oidc_flow", start.browser_token.clone(), 600u64, cookie_path_for(config.clone()), secure))
+    }
+    if index == R_AUTH_LOGOUT {
+        match header_get(headers.clone(), "Cookie") {
+            Option.Some(cookie_header) => {
+                match http.cookie_get(cookie_header, "radiant_session") {
+                    Option.Some(session_token) => {
+                        let _ = try {
+                            v2_revoke_session(session_token)?
+                            true
+                        } catch {
+                            _e => false
+                        }
+                    }
+                    Option.None => (),
+                }
+            }
+            Option.None => (),
+        }
+        let fallback: str = if config.base_path.len() == 0u64 { "/".clone() } else { config.base_path.clone() }
+        let secure: bool = is_secure_request(config.clone(), headers.clone())
+        let resp: http.Response = redirect_302(fallback)
+        return resp.with_header("Set-Cookie", format_cookie("radiant_session", "".clone(), 0u64, cookie_path_for(config.clone()), secure))
+    }
+    if index == R_OAUTH_CALLBACK {
+        let fallback: str = if config.base_path.len() == 0u64 { "/".clone() } else { config.base_path.clone() }
+        match query_nonempty(query.clone(), "error") {
+            Option.Some(err_code) => {
+                let message: str = match query_nonempty(query.clone(), "error_description") {
+                    Option.Some(v) => v,
+                    Option.None => err_code.clone(),
+                }
+                let boot: str = boot_notice_json(config.clone(), "Sign-in failed".clone(), message)
+                return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 400u16)
+            }
+            Option.None => (),
+        }
+        let code: str = match query_nonempty(query.clone(), "code") {
+            Option.Some(v) => v,
+            Option.None => {
+                let boot: str = boot_notice_json(config.clone(), "Sign-in failed".clone(), "The sign-in response was missing its code or state. Try again.".clone())
+                return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 400u16)
+            }
+        }
+        let state: str = match query_nonempty(query.clone(), "state") {
+            Option.Some(v) => v,
+            Option.None => {
+                let boot: str = boot_notice_json(config.clone(), "Sign-in failed".clone(), "The sign-in response was missing its code or state. Try again.".clone())
+                return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 400u16)
+            }
+        }
+        let browser_token: Option<str> = match header_get(headers.clone(), "Cookie") {
+            Option.Some(cookie_header) => http.cookie_get(cookie_header, "radiant_oidc_flow"),
+            Option.None => Option<str>.None,
+        }
+        let iss: Option<str> = query_nonempty(query.clone(), "iss")
+        let completed: OidcCallbackResult = oauth_complete_upstream_oidc(
+            config.oidc.clone(), config.base_url.clone(), state, code, iss, browser_token,
+        )?
+        let session_token: str = http_create_session(completed.user.id.clone(), 30u64 * 86400u64 * 1000u64)?
+        let dest: str = safe_return_to(Option.Some(completed.return_to.clone()), fallback)
+        let secure: bool = is_secure_request(config.clone(), headers.clone())
+        let cookie_path: str = cookie_path_for(config.clone())
+        let resp0: http.Response = redirect_302(dest)
+        let resp1: http.Response = resp0.with_header("Set-Cookie", format_cookie("radiant_session", session_token, 30u64 * 86400u64, cookie_path.clone(), secure))
+        return resp1.with_added_header("Set-Cookie", format_cookie("radiant_oidc_flow", "".clone(), 0u64, cookie_path, secure))
+    }
+    if index == R_OAUTH_REGISTER {
+        let req: OAuthRegisterReq = decode_json_body(body)?
+        let registered: OAuthRegisteredClient = oauth_register_client(req.client_name.clone(), req.redirect_uris.clone())?
+        return http.Response.json(201u16, registered)
+    }
+    if index == R_OAUTH_AUTHORIZE_GET {
+        let client_id: str = query_nonempty(query.clone(), "client_id") ?? "".clone()
+        let redirect_uri: str = query_nonempty(query.clone(), "redirect_uri") ?? "".clone()
+        let code_challenge: str = query_nonempty(query.clone(), "code_challenge") ?? "".clone()
+        let method: str = query_nonempty(query.clone(), "code_challenge_method") ?? "".clone()
+        let state: str = query_nonempty(query.clone(), "state") ?? "".clone()
+        let scope: str = query_nonempty(query.clone(), "scope") ?? "radiant".clone()
+        if client_id.len() == 0u64 || redirect_uri.len() == 0u64 || code_challenge.len() == 0u64 || method != "S256" {
+            return raw_json_response(400u16, "{\"error\":\"invalid_request\",\"error_description\":\"Missing PKCE S256 or client parameters\"}".clone())
+        }
+        let client: OAuthClient = try {
+            oauth_get_client(client_id.clone())?
+        } catch {
+            _e => return raw_json_response(400u16, "{\"error\":\"invalid_request\",\"error_description\":\"redirect_uri not registered\"}".clone())
+        }
+        if !client.redirect_uris.contains(redirect_uri.clone()) {
+            return raw_json_response(400u16, "{\"error\":\"invalid_request\",\"error_description\":\"redirect_uri not registered\"}".clone())
+        }
+        let user: V2SessionUser = match resolve_browser_session(headers.clone()) {
+            Option.Some(u) => u,
+            Option.None => {
+                let base_path: str = config.base_path.clone()
+                let full_return: str = if query.len() == 0u64 { "${base_path}/oauth/authorize" } else { "${base_path}/oauth/authorize?${query}" }
+                return redirect_302("${base_path}/auth/login?return_to=${http_url_encode(full_return)}")
+            }
+        }
+        let fields: ConsentFieldsView = ConsentFieldsView {
+            client_id: client_id.clone(),
+            redirect_uri: redirect_uri.clone(),
+            code_challenge: code_challenge.clone(),
+            state: state.clone(),
+            scope: scope.clone(),
+        }
+        let boot: str = boot_consent_json(config.clone(), user, client.name.clone(), redirect_uri.clone(), fields)
+        return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 200u16)
+    }
+    if index == R_OAUTH_AUTHORIZE_POST {
+        let user: V2SessionUser = match resolve_browser_session(headers.clone()) {
+            Option.Some(u) => u,
+            Option.None => return raw_json_response(401u16, "{\"error\":\"unauthorized\"}".clone()),
+        }
+        let form: Vec<(str, str)> = read_form_or_json(headers.clone(), body.clone())
+        let client_id: str = kv_get(form.clone(), "client_id") ?? "".clone()
+        let redirect_uri: str = kv_get(form.clone(), "redirect_uri") ?? "".clone()
+        let code_challenge: str = kv_get(form.clone(), "code_challenge") ?? "".clone()
+        let state: str = kv_get(form.clone(), "state") ?? "".clone()
+        let scope: str = kv_get(form.clone(), "scope") ?? "radiant".clone()
+        let decision: str = kv_get(form.clone(), "decision") ?? "deny".clone()
+        let client: OAuthClient = try {
+            oauth_get_client(client_id.clone())?
+        } catch {
+            _e => return raw_json_response(400u16, "{\"error\":\"invalid_request\"}".clone())
+        }
+        if !client.redirect_uris.contains(redirect_uri.clone()) {
+            return raw_json_response(400u16, "{\"error\":\"invalid_request\"}".clone())
+        }
+        let target_with_state: str = if state.len() > 0u64 { append_query_param(redirect_uri.clone(), "state", state) } else { redirect_uri.clone() }
+        if decision != "approve" {
+            let denied: str = append_query_param(target_with_state, "error", "access_denied".clone())
+            return redirect_302(denied)
+        }
+        let code: str = oauth_issue_code(client.id.clone(), user.user_id.clone(), redirect_uri.clone(), code_challenge.clone(), scope)?
+        let approved: str = append_query_param(target_with_state, "code", code)
+        return redirect_302(approved)
+    }
+    if index == R_OAUTH_TOKEN {
+        let form: Vec<(str, str)> = read_form_or_json(headers.clone(), body.clone())
+        let grant_type: str = kv_get(form.clone(), "grant_type") ?? "".clone()
+        if grant_type == "authorization_code" {
+            let code: str = kv_get(form.clone(), "code") ?? "".clone()
+            let client_id: str = kv_get(form.clone(), "client_id") ?? "".clone()
+            let redirect_uri: str = kv_get(form.clone(), "redirect_uri") ?? "".clone()
+            let code_verifier: str = kv_get(form.clone(), "code_verifier") ?? "".clone()
+            let tokens: OAuthTokenResponse = oauth_exchange_code(code, client_id, redirect_uri, code_verifier)?
+            return http.Response.json(200u16, tokens)
+        }
+        if grant_type == "refresh_token" {
+            let refresh_token: str = kv_get(form.clone(), "refresh_token") ?? "".clone()
+            let client_id: str = kv_get(form.clone(), "client_id") ?? "".clone()
+            let tokens: OAuthTokenResponse = oauth_refresh_grant(refresh_token, client_id)?
+            return http.Response.json(200u16, tokens)
+        }
+        return raw_json_response(400u16, "{\"error\":\"unsupported_grant_type\"}".clone())
+    }
+    if index == R_OAUTH_REVOKE {
+        let form: Vec<(str, str)> = read_form_or_json(headers.clone(), body.clone())
+        match kv_get(form, "token") {
+            Option.Some(t) => {
+                if t.len() > 0u64 {
+                    oauth_revoke_token(t)?
+                }
+            }
+            Option.None => (),
+        }
+        return raw_json_response(200u16, "{\"revoked\":true}".clone())
+    }
+    if index == R_AUTH_DEVICE {
+        let form: Vec<(str, str)> = read_form_or_json(headers.clone(), body.clone())
+        let client_name: str = match kv_get(form, "client_name") {
+            Option.Some(v) => if v.len() > 0u64 { v } else { "An agent".clone() },
+            Option.None => "An agent".clone(),
+        }
+        let started: DeviceStartResponse = device_start(client_name, config.base_url.clone())?
+        return http.Response.json(200u16, started)
+    }
+    if index == R_AUTH_TOKEN {
+        let form: Vec<(str, str)> = read_form_or_json(headers.clone(), body.clone())
+        let device_code: str = kv_get(form, "device_code") ?? "".clone()
+        let polled: DevicePollResult = device_poll(device_code)?
+        match polled {
+            DevicePollResult.Approved { tokens } => return http.Response.json(200u16, tokens),
+            DevicePollResult.Pending => return raw_json_response(400u16, "{\"error\":\"authorization_pending\"}".clone()),
+            DevicePollResult.Denied => return raw_json_response(400u16, "{\"error\":\"access_denied\"}".clone()),
+            DevicePollResult.Expired => return raw_json_response(400u16, "{\"error\":\"expired_token\"}".clone()),
+        }
+    }
+    if index == R_DEVICE_GET {
+        let user: V2SessionUser = match resolve_browser_session(headers.clone()) {
+            Option.Some(u) => u,
+            Option.None => {
+                let base_path: str = config.base_path.clone()
+                let return_to: str = if query.len() == 0u64 { "${base_path}/device" } else { "${base_path}/device?${query}" }
+                return redirect_302("${base_path}/auth/login?return_to=${http_url_encode(return_to)}")
+            }
+        }
+        let code: str = query_nonempty(query.clone(), "code") ?? "".clone()
+        let client_name: Option<str> = if code.len() > 0u64 {
+            match device_lookup(code.clone())? {
+                Option.Some(info) => Option.Some(info.client_name.clone()),
+                Option.None => Option<str>.None,
+            }
+        } else {
+            Option<str>.None
+        }
+        let boot: str = boot_device_json(config.clone(), user, code, client_name, Option<str>.None)
+        return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 200u16)
+    }
+    if index == R_DEVICE_POST {
+        let user: V2SessionUser = match resolve_browser_session(headers.clone()) {
+            Option.Some(u) => u,
+            Option.None => return raw_json_response(401u16, "{\"error\":\"unauthorized\"}".clone()),
+        }
+        let form: Vec<(str, str)> = read_form_or_json(headers.clone(), body.clone())
+        let code: str = kv_get(form.clone(), "code") ?? "".clone()
+        let decision: str = kv_get(form.clone(), "decision") ?? "deny".clone()
+        let decided: DeviceDecision = device_decide(code, user.user_id.clone(), decision == "approve")?
+        let result_text: str = if decided.status == "approved" { "approved".clone() } else { "denied".clone() }
+        let boot: str = boot_device_json(config.clone(), user, decided.user_code.clone(), Option<str>.None, Option.Some(result_text))
+        return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 200u16)
+    }
+    if index == R_ME {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let rows: Vec<V2WorkspaceListing> = http_list_workspaces_for_auth(auth)?
+        let view: MeView = MeView { workspaces: boot_workspaces(rows) }
+        return http.Response.json(200u16, view)
+    }
+    if index == R_WORKSPACE_PATCH {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Admin)?
+        let req: RenameWorkspaceReq = decode_json_body(body)?
+        let name: str = require_field(req.name.clone(), "name")?
+        let updated: V2Workspace = v2_update_workspace_name(Id.new<WorkspaceTag>(ws.clone()), name)?
+        return http.Response.json(200u16, workspace_view(updated))
+    }
+    if index == R_WORKSPACE_BATCHES {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let limit: u64 = query_u64_or(query.clone(), "limit", 50u64)?
+        let listed: LedgerBatchList = ledger_list_batches(Id.new<WorkspaceTag>(ws.clone()), limit)?
+        return http.Response.json(200u16, listed)
+    }
+    if index == R_ASSET {
+        return web_serve_static(config.web_dist_dir.clone(), "assets/${file}")
+    }
+    if index == R_SCHEME_JS {
+        return web_serve_static(config.web_dist_dir.clone(), "scheme.js".clone())
+    }
+    if index == R_FAVICON {
+        return web_serve_static(config.web_dist_dir.clone(), "favicon.svg".clone())
+    }
+    if index == R_INDEX_MD || index == R_LLMS_TXT {
+        return web_markdown_response(web_render_agent_markdown(config.base_url.clone()))
+    }
+    if index == R_HOME {
+        let accept: Option<str> = header_get(headers.clone(), "Accept")
+        if web_prefers_markdown(accept) {
+            return web_markdown_response(web_render_agent_markdown(config.base_url.clone()))
+        }
+        match resolve_browser_session(headers.clone()) {
+            Option.None => {
+                let boot: str = boot_landing_json(config.clone())
+                let resp: http.Response = web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, true, 200u16)
+                return resp.with_header("Vary", "Accept")
+            }
+            Option.Some(user) => {
+                let rows: Vec<V2WorkspaceListing> = http_list_workspaces(user.user_id.clone())?
+                if rows.len() == 0u64 {
+                    let boot: str = boot_app_json(config.clone(), user, rows, Option<str>.None)
+                    let resp: http.Response = web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 200u16)
+                    return resp.with_header("Vary", "Accept")
+                }
+                let dest: str = "${config.base_url}/w/${rows[0u64].slug}"
+                return redirect_302(dest)
+            }
+        }
+    }
+    if index == R_WORKSPACE_PAGE || index == R_WORKSPACE_TAB_PAGE {
+        let user: V2SessionUser = match resolve_browser_session(headers.clone()) {
+            Option.Some(u) => u,
+            Option.None => {
+                let base_path: str = config.base_path.clone()
+                let path_part: str = if index == R_WORKSPACE_PAGE { "/w/${slug}" } else { "/w/${slug}/${tab}" }
+                let return_to: str = "${base_path}${path_part}"
+                return redirect_302("${base_path}/auth/login?return_to=${http_url_encode(return_to)}")
+            }
+        }
+        let rows: Vec<V2WorkspaceListing> = http_list_workspaces(user.user_id.clone())?
+        let flash: Option<str> = query_opt(query.clone(), "flash")
+        let boot: str = boot_app_json(config.clone(), user, rows, flash)
+        return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 200u16)
+    }
+    if index == R_CONNECT_PAGE {
+        let user: V2SessionUser = match resolve_browser_session(headers.clone()) {
+            Option.Some(u) => u,
+            Option.None => {
+                let base_path: str = config.base_path.clone()
+                let return_to: str = "${base_path}/connect/${token}"
+                return redirect_302("${base_path}/auth/login?return_to=${http_url_encode(return_to)}")
+            }
+        }
+        let peek: V2ConnectTokenPeek = match v2_peek_connect_token(token.clone())? {
+            Option.Some(v) => v,
+            Option.None => {
+                let boot: str = boot_notice_json(config.clone(), "Connect link unavailable".clone(), "This connect link is invalid or has expired. Ask your agent for a new link.".clone())
+                return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 404u16)
+            }
+        }
+        let role: WorkspaceRole = http_require_role(peek.workspace_id.clone(), user.user_id.clone(), .Admin)?
+        let ws_row: V2Workspace = http_get_workspace(peek.workspace_id.clone())?
+        let ws_view: BootWorkspaceView = boot_workspace_from_ws(ws_row, role)
+        let boot: str = boot_connect_json(config.clone(), user, ws_view, token.clone(), peek.mode.clone(), peek.connection_id.clone())
+        return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 200u16)
+    }
     if index == R_MCP {
         let auth_header: Option<str> = header_get(headers.clone(), "Authorization")
         return handle_mcp(config.clone(), auth_header, body.clone())
@@ -2189,23 +3027,51 @@ priv fn handle_hit(
     hit: http.Hit,
     headers: Vec<(str, str)>,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } {
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } {
     let index: u64 = hit.index
     let ws: str = param_of(hit, "ws")
     let id: str = param_of(hit, "id")
     let tx_id: str = param_of(hit, "tx_id")
     let batch_id: str = param_of(hit, "batch_id")
+    let slug: str = param_of(hit, "slug")
+    let tab: str = param_of(hit, "tab")
+    let token: str = param_of(hit, "token")
+    let file: str = param_of(hit, "file")
     let query: str = hit.query.clone()
-    handle_route(config, index, ws, id, tx_id, batch_id, query, headers, body)
+    handle_route(config, index, ws, id, tx_id, batch_id, slug, tab, token, file, query, headers, body)
 }
 
-pub fn dispatch(
+priv fn strip_base_path(config: ServerConfig, path: str) -> str {
+    let base: str = config.base_path.clone()
+    if base.len() == 0u64 { return path.clone() }
+    let resource_prefix: str = "/.well-known/oauth-protected-resource"
+    let resource_subpath: str = "${resource_prefix}${base}"
+    if path.starts_with(resource_subpath) {
+        let tail: str = path[resource_subpath.len()..path.len()].clone()
+        return "${resource_prefix}${tail}"
+    }
+    let auth_server_subpath: str = "/.well-known/oauth-authorization-server${base}"
+    if path == auth_server_subpath {
+        return "/.well-known/oauth-authorization-server".clone()
+    }
+    if path == base {
+        return "/".clone()
+    }
+    let base_slash: str = "${base}/"
+    if path.starts_with(base_slash) {
+        return path[base.len()..path.len()].clone()
+    }
+    path.clone()
+}
+
+pub fn dispatch_with_services(
     config: ServerConfig,
     input: ApiRequest,
-) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } {
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } {
     let routes: Vec<http.Endpoint> = api_routes()
     let hit: http.Hit = http.Hit { index: 0u64, params: [], query: "" }
-    match http.resolve(routes, input.method, input.path.clone(), input.query.clone(), mut hit) {
+    let path: str = strip_base_path(config.clone(), input.path.clone())
+    match http.resolve(routes, input.method, path, input.query.clone(), mut hit) {
         http.Found.Some { index: _ } => {
             handle_hit(config, hit, input.headers, input.body)
         }
@@ -2214,27 +3080,56 @@ pub fn dispatch(
     }
 }
 
-pub layer RbHttpApp(config: ServerConfig): http.HttpApp needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } {
-    fn answer(hit: http.Hit, req: http.Request, rx: [u8]) -> http.Response {
+pub fn dispatch(
+    config: ServerConfig,
+    input: ApiRequest,
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } {
+    let discovery: OidcDiscovery = OidcDiscovery {
+        issuer: config.oidc.issuer.clone(),
+        authorization_endpoint: "https://account.anoma.ly/authorize".clone(),
+        token_endpoint: "https://account.anoma.ly/token".clone(),
+        jwks_uri: "https://account.anoma.ly/jwks".clone(),
+    }
+    provide { OidcClientStub(discovery, "".clone(), "{}".clone()) } {
+        provide { std.sys.MemFs } {
+            dispatch_with_services(config, input)
+        }
+    }
+}
+
+pub layer RbHttpApp(config: ServerConfig): http.App needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let routes: Vec<http.Endpoint> = api_routes()
+        for i in 0u64..routes.len() {
+            b.add(routes[i].method, routes[i].path.clone(), i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
         let headers: Vec<(str, str)> = []
         let names: Vec<str> = []
         names.push("Authorization".clone())
         names.push("Cookie".clone())
         names.push("Plaid-Verification".clone())
         names.push("Content-Type".clone())
+        names.push("Accept".clone())
+        names.push("X-Forwarded-Proto".clone())
         for name in names {
-            match http.request_header(req, rx, name.clone()) {
+            match req.header(name.clone()) {
                 Option.Some(v) => headers.push((name.clone(), v)),
                 Option.None => (),
             }
         }
-        let body_off: u64 = req.body.off.to_u64()
-        let body_end: u64 = body_off + req.body.len.to_u64()
-        let body: str = if body_end <= rx.len {
-            std.bytes.to_str(rx[body_off..body_end]) ?? ""
-        } else {
-            "".clone()
+        let path: str = std.bytes.to_str(req.path()) ?? ""
+        let query: str = std.bytes.to_str(req.query()) ?? ""
+        let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+        let input: ApiRequest = ApiRequest {
+            method: req.method(),
+            path: path,
+            query: query,
+            headers: headers,
+            body: body,
         }
-        handle_hit(config, hit, headers, body)
+        dispatch_with_services(config, input)
     }
 }

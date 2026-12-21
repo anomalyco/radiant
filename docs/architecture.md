@@ -1,18 +1,20 @@
 # radiant-blood architecture
 
-`radiant-blood` is a Blood 0.0.13, provider-neutral bank-sync server. It is a lossless raw
-mirror of provider data (Plaid today) with slim sessions, read-only workspace API tokens,
+`radiant-blood` is a Blood 0.0.17, provider-neutral bank-sync server. It is a lossless raw
+mirror of provider data (Plaid today) with OIDC sign-in against `account.anoma.ly`, slim
+browser sessions, workspace API tokens, MCP OAuth 2.1 authorization, RFC 8628 Device Flow,
 RBAC, encrypted provider credentials, an atomic lease-based sync engine, typed read queries,
-a double-entry personal-finance ledger, and thin HTTP/MCP surfaces. The database is SQLite;
-all application code talks to it through `sql.Db`, never to `pkg/bsqlite` directly.
+a double-entry personal-finance ledger, a SolidJS web SPA served by Blood, and thin HTTP/MCP
+surfaces. The database is SQLite; all application code talks to it through `sql.Db`, never to
+the SQLite adapter or `bsqlite` directly.
 
 Deferred work (downstream incremental feeds, additional providers, production SQL adapter,
-and richer OAuth/invites) lives in [docs/deferred.md](deferred.md).
+and multi-user workspace invites) lives in [docs/deferred.md](deferred.md).
 
-## Database: 16 provider-neutral tables
+## Database: 21 provider-neutral tables
 
 All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
-and creates exactly these 16 tables and their indexes:
+and creates exactly these 21 tables and their indexes:
 
 ### Identity and access (5)
 
@@ -22,6 +24,18 @@ and creates exactly these 16 tables and their indexes:
   Verification is strictly read-only.
 - `workspace` — tenant boundary with unique slug, display name, base currency, and soft delete.
 - `workspace_member` — `(workspace_id, user_id)` membership and `WorkspaceRole`.
+
+### OAuth and device flow (5)
+
+- `oauth_client` — dynamically registered MCP OAuth clients with name and redirect URIs.
+- `oauth_flow` — short-lived upstream OIDC login and authorization flows keyed by state, with
+  PKCE verifier, nonce, browser-binding hash, return path, approval, and expiry.
+- `oauth_code` — one-time hashed authorization codes bound to client, user, redirect URI,
+  PKCE S256 challenge, scope, and expiry.
+- `oauth_grant` — rotating hashed `rdm1.` access/refresh tokens per client, user, and scope,
+  with expiry, revocation, and `previous_refresh_hash` for refresh-replay detection.
+- `device_code` — RFC 8628 device authorizations keyed by hashed device code and unique user
+  code, with `pending | approved | denied | consumed` status, poll interval, and expiry.
 
 ### Connect and credentials (2)
 
@@ -65,9 +79,10 @@ and creates exactly these 16 tables and their indexes:
 Each workspace has four system accounts: `Uncategorized`, `Transfers in transit`,
 `Opening balances`, and `Reconciliation differences`.
 
-The legacy eight-table overlay/rule/materialized layer and the OAuth/device/invite tables are
-dropped. There are no v1 `schema.blood`, `query.blood`, `plaid_sync.blood`, `auth.blood`,
-`workspaces.blood`, or `workspace.blood` modules; the v2 modules are the only implementation.
+The legacy eight-table overlay/rule/materialized layer is dropped, and there is no invite
+table (multi-user workspace invites remain deferred). There are no v1 `schema.blood`,
+`query.blood`, `plaid_sync.blood`, `auth.blood`, `workspaces.blood`, or `workspace.blood`
+modules; the v2 modules are the only implementation.
 
 ## Typed domain and effect boundaries
 
@@ -83,13 +98,15 @@ Business logic depends only on injected services declared in `needs { ... }`:
 - `sql.Db` — the sole database seam. Production wires `sql_sqlite.SqlitePool(path, 4)`; tests
   use `sql_sqlite.MemoryDb` with `std.sys.MemFs`. Parameterized `sql.*` helpers and
   `sql.tx`/`sql.tx_write` keep sync writes atomic.
-- `http.Client` — outbound HTTP for Plaid. Production wires `PlaidClientLive` over
-  `http.ClientFetch`; tests use `PlaidClientStub`.
+- `http.Client` — outbound HTTP for Plaid and upstream OIDC discovery/token/JWKS calls.
+  Production wires `PlaidClientLive` and `OidcClientLive` over `http.ClientFetch`; tests use
+  `PlaidClientStub` and `OidcClientStub`.
 - `std.sys.Clock` — timestamps, expiry checks, and UUIDv7 time bits.
 - `std.sys.Random` — UUIDv7 entropy, opaque tokens, and encryption IVs.
 - `PlaidWebhookCache` — shared in-memory JWK cache (`PlaidWebhookCacheLive`) used by
   `verify_plaid_webhook_cached`; verification occurs before parsing webhook JSON.
-- `std.sys.Fs` — only the SQLite layer/root needs filesystem authority.
+- `std.sys.Fs` — the SQLite layer/root and the web shell (`web/dist` static assets) need
+  filesystem authority.
 
 Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret envelopes,
 `CryptoKeys` key rotation) are pure apart from `std.sys.Random` for IVs.
@@ -99,10 +116,13 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/types.blood` — shared `WorkspaceRole`, `SyncTrigger`, `SyncRunStatus`, `ConnectMode`,
   `AppError`, and prefixed UUIDv7 `new_id`.
 - `src/domain.blood` — typed provider-neutral domain core and normalized sync records.
-- `src/schema_v2.blood` — 16-table idempotent SQLite DDL (`init_schema_v2`).
+- `src/schema_v2.blood` — 21-table idempotent SQLite DDL (`init_schema_v2`).
 - `src/crypto.blood` — hashing, AES-256-GCM sealing/opening, and versioned `CryptoKeys`.
-- `src/auth_v2.blood` — users, sessions, read-only API token verification, workspaces,
-  members, and RBAC.
+- `src/auth_v2.blood` — users, sessions, read-only API token verification, workspaces
+  (including rename), members, connect-token peek, and RBAC.
+- `src/oauth.blood` — OIDC login against `account.anoma.ly` (discovery, PKCE, ES256 ID-token
+  and JWKS verification, user provisioning), MCP OAuth 2.1 authorization server (DCR, PKCE
+  S256 codes, rotating `rdm1.` access/refresh tokens, revocation), and RFC 8628 Device Flow.
 - `src/plaid_client.blood` / `src/provider_plaid.blood` — typed Plaid HTTP client and the
   provider boundary: typed connect start/finish, normalized sync pull, and disconnect.
 - `src/plaid_webhook.blood` — ES256 Plaid webhook verification and shared JWK cache service.
@@ -111,21 +131,28 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   dirty helpers, `run_sync`, and `drain_dirty_connections`.
 - `src/queries.blood` — typed v2 read queries for connections, sync runs, raw mirror
   accounts/balances/transactions, and ledger views.
-- `src/http_api.blood` — v2 HTTP routes, bearer/cookie auth, workspace RBAC, Plaid webhook
-  intake (which only marks dirty/reauth and never syncs inline), and JSON views.
+- `src/http_api.blood` — v2 HTTP routes, bearer/cookie/OAuth token auth, workspace RBAC,
+  OIDC login, OAuth consent/device pages, Plaid webhook intake (which only marks dirty/reauth
+  and never syncs inline), web shell routes, and JSON views.
+- `src/web_shell.blood` — static assets from `web/dist`, HTML shell boot injection
+  (`radiant-boot`), `/__RADIANT_BASE__` rewriting, Markdown negotiation/agent quickstart
+  (`/index.md`), and security headers.
 - `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 23 clean, unprefixed tools
   (no `ledger_` prefix, no raw mirror reads): sync (5), accounts (4), categories (4),
   transactions (6), and transfers/undo/reports (4).
 - `src/main.blood` — native entrypoint wiring `SqlitePool`, `ClientFetch`, `PlaidClientLive`,
-  `PlaidWebhookCacheLive`, schema init, and `http.serve_service`.
+  OIDC client, `PlaidWebhookCacheLive`, schema init, and `http.serve_service` serving both
+  the API and the built web shell.
 
 ## HTTP surface
 
 - `GET /health` — `{"ok":true,"service":"radiant-blood"}`.
 - `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
   returns `200 {"ok":true}` immediately (no inline sync).
-- `GET/POST /api/v1/workspaces`, `GET /api/v1/workspaces/{ws}/members`,
-  `GET/POST /api/v1/workspaces/{ws}/tokens`, `DELETE /api/v1/workspaces/{ws}/tokens/{id}`.
+- `GET /api/v1/me` — current session user and workspace memberships/roles.
+- `GET/POST /api/v1/workspaces`, `PATCH /api/v1/workspaces/{ws}` (rename),
+  `GET /api/v1/workspaces/{ws}/members`, `GET/POST /api/v1/workspaces/{ws}/tokens`,
+  `DELETE /api/v1/workspaces/{ws}/tokens/{id}`.
 - Provider-neutral connections:
   `POST /api/v1/workspaces/{ws}/connections/handoff`,
   `POST /api/v1/workspaces/{ws}/connections/start`,
@@ -136,8 +163,9 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `GET /api/v1/workspaces/{ws}/sync-runs`.
 - Ergonomic personal-finance API under `/api/v1/workspaces/{ws}/`:
   `/accounts`, `/categories`, `/transactions`, `/transactions/{id}/splits`,
-  `/transactions/{id}/journal`, `/transfers/link`, `/batches/{batch_id}/undo`,
-  `/balances/summary`, and `/spending`. `DELETE /accounts/{id}` and
+  `/transactions/{id}/journal`, `/transfers/link`, `/batches` (undoable batch history),
+  `/batches/{batch_id}/undo`, `/balances/summary`, and `/spending`.
+  `DELETE /accounts/{id}` and
   `DELETE /categories/{id}` accept optional `?reassign_to=<id>` (defaulting to
   `Uncategorized`) and refuse system accounts and reconciled postings.
   `POST /transactions/batch` applies an atomic multi-transaction patch under one undoable
@@ -148,6 +176,20 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - Raw mirror reads under `/api/v1/workspaces/{ws}/raw/`: `GET /raw/accounts`,
   `GET /raw/balances/summary`, `GET /raw/balances/history`, `GET /raw/transactions`,
   and `GET /raw/transactions/{tx_id}`.
+- Auth and OAuth:
+  - OIDC sign-in with `account.anoma.ly` (discovery, state/nonce/browser binding, ES256
+    verification, user upsert and personal workspace provisioning).
+  - MCP OAuth 2.1 authorization server: dynamic client registration (DCR), PKCE S256
+    authorization codes, rotating `rdm1.` access/refresh tokens, revocation, and consent UI
+    at `/oauth/authorize`.
+  - RFC 8628 Device Flow: `POST /api/v1/auth/device` starts a device authorization, `/device`
+    approves or denies the user code, and token polling issues `rdm1.` tokens.
+- Web SPA and agent docs served by Blood from `web/dist`:
+  - `/` HTML shell with `/__RADIANT_BASE__` rewritten to the configured base path and boot
+    state injected as `<script id="radiant-boot" type="application/json">`.
+  - Static assets (`scheme.js`, `favicon.svg`, `/assets/*`), one-click Plaid connect at
+    `/connect/{token}`, and agent quickstart Markdown at `/index.md` (also returned when
+    `Accept` prefers `text/markdown`).
 - `POST /mcp` — exposes 23 clean, unprefixed tools:
   - Sync (5): `workspaces_list`, `connections_list`, `connection_create_handoff`,
     `connection_sync`, `sync_runs_list`.
@@ -160,12 +202,33 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   - Transfers, Undo & Reports (4): `transfer_link`, `batch_undo`, `balances_summary`,
     `spending`.
 
+## Web SPA (monorepo `web/`)
+
+The repository is a monorepo: `web/` holds the SolidJS + Vite SPA (`@opencode/ui` components)
+and its committed build output in `web/dist`. Blood serves `web/dist` directly through
+`src/web_shell.blood`: it rewrites `/__RADIANT_BASE__` in `index.html` to the base path,
+injects `<script id="radiant-boot" type="application/json">` with the page/user/workspace
+boot payload before `</head>`, serves hashed assets with immutable caching, and sets
+hardened HTML headers (CSP, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy`).
+
+Pages cover the landing page, workspace app (Accounts, Activity, Settings), one-click
+`/connect/{token}` handoff, OAuth consent (`/oauth/authorize`), Device Flow approval
+(`/device`), and notices. `/index.md` serves the agent Markdown quickstart.
+
 ## Package wiring
 
-Blood 0.0.13 resolves first-party packages as workspace members. The repository vendors the
-non-test sources of the needed Blood v0.0.13 packages under `pkg/` and `workspace.blood` lists
-`[".", "pkg/*"]`; `package.blood` names them as workspace deps (no network fetch, no
-`BLOOD_PKG_ALLOW_LOCAL`, and no `package.lock` needed). `bsqlite` is granted `allow_ffi: true`
-on its direct edge; `sql_sqlite` depends on `sql` and `bsqlite`, `http` depends on `schedule`,
-`tls`, `tlsio`, and `verify`, and `verify` depends on `diff`. The vendored packages are
-`bsqlite`, `diff`, `http`, `schedule`, `sql`, `sql_sqlite`, `tls`, `tlsio`, and `verify`.
+Blood 0.0.17 resolves first-party packages lockstep with the active toolchain via
+`Dep { source: .Blood }` and the official package repository
+(`BLOOD_PKG_OFFICIAL_REPO=https://github.com/anomalyco/blood-private.git`). `workspace.blood`
+lists only `["."]`; there is no vendored `pkg/` directory. `blood pkg lock` pins the exact
+official package trees in `package.lock` and `blood pkg fetch` materializes them under
+`.blood/pkgs/` for `blood check`, `blood test`, and `blood build`.
+
+`sql`, `http`, `tls`, `tls.io`, and test dependency `verify` resolve
+through `.Blood`/`package.lock`; the root grants `http` `.Net` and `sql`/`bsqlite`
+`.Clock`/`.Fs` with `bsqlite` `allow_ffi: true` and its `bsqlite_*` callbacks
+approved; `http` pulls `schedule`, `tls`, and `tls.io` transitively. In this
+toolchain release, the pure-Blood `bsqlite` package's `@export` C-ABI callbacks are entry
+roots only for local workspace members (external callbacks may not wire host layers), so
+`vendor/bsqlite` and `vendor/sql.sqlite` carry local workspace copies of those two
+official v0.0.17 package trees; all other first-party packages come from `.Blood` pins.
