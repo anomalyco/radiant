@@ -9,7 +9,7 @@ import type { Account, Connection } from "../types"
 import { attempt, toastSuccess } from "../ui/feedback"
 import { openPlaid } from "../ui/plaid"
 
-type Props = { workspace: BootWorkspace }
+type Props = { workspace: BootWorkspace; devMode?: boolean }
 
 interface RawAccountRef {
   readonly id: string
@@ -193,6 +193,22 @@ export function Accounts(props: Props) {
     }
   }
 
+  const resetWorkspace = async () => {
+    if (!confirm("Reset this workspace? All bank connections, accounts, and transactions will be wiped (dev mode only).")) return
+    setBusy("reset")
+    setStatusMessage("Resetting workspace…")
+    try {
+      const ok = await attempt(() => wsApi(ws(), "/dev/reset", { method: "POST", body: {} }), "Workspace reset")
+      if (ok) {
+        setStatusMessage("Refreshing accounts…")
+        await refresh()
+      }
+    } finally {
+      setStatusMessage(null)
+      setBusy(null)
+    }
+  }
+
   const toggle = async (account: Account, included: boolean) => {
     const ok = await attempt(
       () =>
@@ -222,6 +238,16 @@ export function Accounts(props: Props) {
           </div>
           <Show when={admin()}>
             <div class="actions">
+              <Show when={props.devMode}>
+                <Button
+                  variant={busy() === "reset" ? "loading" : "ghost-danger"}
+                  size="small"
+                  disabled={busy() !== null}
+                  onClick={() => void resetWorkspace()}
+                >
+                  Reset
+                </Button>
+              </Show>
               <Button
                 variant={busy() === "sync" ? "loading" : "neutral"}
                 size="small"
