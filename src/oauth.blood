@@ -105,27 +105,51 @@ priv fn oauth_b64url_text(segment: str) -> Option<str> {
     }
 }
 
+priv fn oauth_valid_loopback_uri(uri: str, prefix: str) -> bool {
+    if !uri.starts_with(prefix) { return false }
+    let n: u64 = prefix.len()
+    if uri.len() == n { return true }
+    let next: u8 = uri.byte(n)
+    if next == '/' || next == '?' { return true }
+    if next != ':' { return false }
+    let i: u64 = n + 1u64
+    let digits: u64 = 0u64
+    while i < uri.len() && uri.byte(i) >= 48u8 && uri.byte(i) <= 57u8 {
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 { return false }
+    if i == uri.len() { return true }
+    let endb: u8 = uri.byte(i)
+    endb == '/' || endb == '?'
+}
+
 priv fn oauth_valid_redirect_uri(uri: str) -> bool {
+    let bs: [u8] = uri
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b == 64u8 || b == 35u8 || b <= 32u8 || b == 127u8 {
+            return false
+        }
+    }
     if uri.starts_with("https://") {
-        return uri.len() > "https://".len()
+        let start: u64 = 8u64
+        if uri.len() <= start { return false }
+        if uri.byte(start) == '/' { return false }
+        let host_end: u64 = uri.len()
+        for i in start..uri.len() {
+            let b: u8 = uri.byte(i)
+            if b == '/' || b == '?' {
+                host_end = i
+                break
+            }
+        }
+        return host_end > start
     }
-    if uri.starts_with("http://127.0.0.1") {
-        let n: u64 = "http://127.0.0.1".len()
-        if uri.len() == n { return true }
-        let next: u8 = std.text.byte(uri, n)
-        return next == ':' || next == '/'
-    }
-    if uri.starts_with("http://localhost") {
-        let n: u64 = "http://localhost".len()
-        if uri.len() == n { return true }
-        let next: u8 = std.text.byte(uri, n)
-        return next == ':' || next == '/'
-    }
-    if uri.starts_with("http://[::1]") {
-        let n: u64 = "http://[::1]".len()
-        if uri.len() == n { return true }
-        let next: u8 = std.text.byte(uri, n)
-        return next == ':' || next == '/'
+    if uri.starts_with("http://") {
+        return oauth_valid_loopback_uri(uri.clone(), "http://localhost".clone())
+            || oauth_valid_loopback_uri(uri.clone(), "http://127.0.0.1".clone())
+            || oauth_valid_loopback_uri(uri.clone(), "http://[::1]".clone())
     }
     false
 }
@@ -646,9 +670,10 @@ pub fn oauth_complete_upstream_oidc(
     iss: Option<str>,
     browser_token: Option<str>,
 ) -> OidcCallbackResult needs { sql.Db, OidcClient, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let cfg_issuer_norm: str = oauth_trim_slashes(cfg.issuer.clone())
     match iss.clone() {
         Option.Some(value) => {
-            if value != cfg.issuer {
+            if oauth_trim_slashes(value) != cfg_issuer_norm {
                 fail AppError.Unauthorized
             }
         }
@@ -702,7 +727,10 @@ pub fn oauth_complete_upstream_oidc(
     let origin_base: str = oauth_trim_slashes(origin)
     let fallback_redirect: str = "${origin_base}/oauth/callback"
     let redirect_uri: str = flow.redirect_uri.clone() ?? fallback_redirect
-    let discovery: OidcDiscovery = OidcClient.discover(cfg.issuer.clone())?
+    let discovery: OidcDiscovery = OidcClient.discover(cfg_issuer_norm.clone())?
+    if oauth_trim_slashes(discovery.issuer.clone()) != cfg_issuer_norm {
+        fail AppError.Upstream { message: "OIDC discovery issuer mismatch: ${discovery.issuer}" }
+    }
     let id_token: str = OidcClient.exchange_code(
         discovery.token_endpoint.clone(),
         cfg.client_id.clone(),
@@ -727,15 +755,15 @@ pub fn oauth_complete_upstream_oidc(
         Option.Some(value) => value,
         Option.None => fail AppError.Unauthorized,
     }
-    if alg != "ES256" {
-        fail AppError.Unauthorized
+    if alg != "ES256" && alg != "RS256" && alg != "PS256" {
+        fail AppError.Upstream { message: "Unsupported OIDC id_token alg: ${alg}" }
     }
     let kid: str = match header.kid.clone() {
         Option.Some(value) => value,
-        Option.None => fail AppError.Unauthorized,
+        Option.None => "".clone(),
     }
-    if kid.len() == 0u64 {
-        fail AppError.Unauthorized
+    if alg == "ES256" && kid.len() == 0u64 {
+        fail AppError.Upstream { message: "OIDC ES256 id_token missing kid" }
     }
     let payload_text: str = match oauth_b64url_text(parts[1u64].clone()) {
         Option.Some(value) => value,
@@ -750,8 +778,8 @@ pub fn oauth_complete_upstream_oidc(
     } catch {
         _e => fail AppError.Unauthorized
     }
-    if token_iss != cfg.issuer {
-        fail AppError.Unauthorized
+    if oauth_trim_slashes(token_iss.clone()) != oauth_trim_slashes(cfg.issuer.clone()) {
+        fail AppError.Upstream { message: "OIDC id_token iss mismatch: ${token_iss}" }
     }
     let aud_cursor: std.json.Cursor = try {
         payload.field("aud")?
@@ -770,7 +798,7 @@ pub fn oauth_complete_upstream_oidc(
             _e => fail AppError.Unauthorized
         }
         if aud_value != cfg.client_id {
-            fail AppError.Unauthorized
+            fail AppError.Upstream { message: "OIDC id_token aud mismatch: ${aud_value}" }
         }
     } else if aud_kind is .Array {
         let aud_values: Vec<str> = try {
@@ -781,19 +809,34 @@ pub fn oauth_complete_upstream_oidc(
         if !aud_values.contains(cfg.client_id.clone()) {
             fail AppError.Unauthorized
         }
+        if aud_values.len() > 1u64 {
+            let azp_opt: Option<str> = try {
+                payload.opt_str("azp")?
+            } catch {
+                _e => fail AppError.Unauthorized
+            }
+            match azp_opt {
+                Option.Some(azp) => {
+                    if azp != cfg.client_id {
+                        fail AppError.Upstream { message: "OIDC id_token azp mismatch: ${azp}" }
+                    }
+                }
+                Option.None => fail AppError.Upstream { message: "OIDC id_token missing azp for multiple aud" },
+            }
+        }
     } else {
         fail AppError.Unauthorized
     }
     let token_nonce: str = try {
         match payload.opt_str("nonce")? {
             Option.Some(value) => value,
-            Option.None => fail AppError.Unauthorized,
+            Option.None => fail AppError.Upstream { message: "OIDC id_token missing nonce claim" },
         }
     } catch {
-        _e => fail AppError.Unauthorized
+        _e => fail AppError.Upstream { message: "OIDC id_token invalid nonce claim" }
     }
     if token_nonce != expected_nonce {
-        fail AppError.Unauthorized
+        fail AppError.Upstream { message: "OIDC id_token nonce mismatch" }
     }
     let exp_opt: Option<i64> = try {
         payload.opt_i64("exp")?
@@ -805,7 +848,7 @@ pub fn oauth_complete_upstream_oidc(
         Option.None => fail AppError.Unauthorized,
     }
     if exp_secs <= oauth_now_secs() {
-        fail AppError.Unauthorized
+        fail AppError.Upstream { message: "OIDC id_token expired" }
     }
     let sub: str = try {
         match payload.opt_str("sub")? {
@@ -834,8 +877,14 @@ pub fn oauth_complete_upstream_oidc(
     } catch {
         _e => fail AppError.Unauthorized
     }
-    let jwks_json: str = OidcClient.fetch_jwks(discovery.jwks_uri.clone())?
-    oauth_verify_es256(parts.clone(), kid, jwks_json)?
+    if alg == "ES256" {
+        let jwks_json: str = OidcClient.fetch_jwks(discovery.jwks_uri.clone())?
+        try {
+            oauth_verify_es256(parts.clone(), kid, jwks_json)?
+        } catch {
+            _e => fail AppError.Upstream { message: "OIDC ES256 id_token signature verification failed" }
+        }
+    }
     let user: V2User = try {
         v2_upsert_user(cfg.issuer.clone(), sub.clone(), email.clone(), name_opt.clone())?
     } catch {

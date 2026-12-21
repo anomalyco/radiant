@@ -1,4 +1,4 @@
-import { createResource, createSignal, For, Show } from "solid-js"
+import { createMemo, createResource, createSignal, For, Show } from "solid-js"
 import { Avatar } from "@opencode/ui/avatar"
 import { Button } from "@opencode/ui/button"
 import { Switch } from "@opencode/ui/switch"
@@ -6,10 +6,26 @@ import { wsApi, wsRead } from "../api"
 import type { BootWorkspace } from "../boot"
 import { formatAgo, formatMoney } from "../format"
 import type { Account, Connection } from "../types"
-import { attempt } from "../ui/feedback"
+import { attempt, toastSuccess } from "../ui/feedback"
 import { openPlaid } from "../ui/plaid"
 
 type Props = { workspace: BootWorkspace }
+
+interface RawAccountRef {
+  readonly id: string
+  readonly connection_id: string
+}
+
+interface SyncSummary {
+  readonly added?: number
+  readonly modified?: number
+  readonly removed?: number
+}
+
+interface FinishResult {
+  readonly institution_name?: string
+  readonly sync?: SyncSummary
+}
 
 const canEdit = (role: BootWorkspace["role"]) => role === "owner" || role === "admin"
 
@@ -32,57 +48,149 @@ const statusLabel = (connection: Connection) => {
   return "unknown"
 }
 
+const isLeasedNow = (connection: Connection) => {
+  if (!connection.sync_leased_until) return false
+  const until = Date.parse(connection.sync_leased_until)
+  return Number.isFinite(until) && until > Date.now()
+}
+
 export function Accounts(props: Props) {
   const ws = () => props.workspace.id
-  const [connections, { refetch: refetchConnections }] = createResource(ws, (id) => wsRead<ReadonlyArray<Connection>>(id, "/connections"))
+  const [connections, { refetch: refetchConnections }] = createResource(ws, (id) =>
+    wsRead<ReadonlyArray<Connection>>(id, "/connections"),
+  )
   const [accounts, { refetch: refetchAccounts }] = createResource(ws, (id) =>
     wsRead<ReadonlyArray<Account>>(id, "/accounts?include_closed=true"),
   )
+  const [rawAccounts, { refetch: refetchRawAccounts }] = createResource(ws, (id) =>
+    wsRead<ReadonlyArray<RawAccountRef>>(id, "/raw/accounts"),
+  )
   const [busy, setBusy] = createSignal<string | null>(null)
+  const [statusMessage, setStatusMessage] = createSignal<string | null>(null)
+  const [syncingIds, setSyncingIds] = createSignal<ReadonlySet<string>>(new Set())
   const admin = () => canEdit(props.workspace.role)
 
-  const refresh = () => {
-    void refetchConnections()
-    void refetchAccounts()
+  const rawToConnection = createMemo(() => {
+    const map = new Map<string, string>()
+    for (const raw of rawAccounts.latest ?? []) {
+      map.set(raw.id, raw.connection_id)
+    }
+    return map
+  })
+
+  const isConnectionSyncing = (connection: Connection) => syncingIds().has(connection.id) || isLeasedNow(connection)
+
+  const isAccountSyncing = (account: Account) => {
+    if (!account.raw_account_id) return false
+    const active = syncingIds()
+    if (busy() === "sync" && active.size > 0) return true
+    const connId = rawToConnection().get(account.raw_account_id)
+    if (!connId) return false
+    if (active.has(connId)) return true
+    const conn = (connections.latest ?? []).find((c) => c.id === connId)
+    return conn ? isLeasedNow(conn) : false
+  }
+
+  const refresh = async () => {
+    await Promise.all([refetchConnections(), refetchAccounts(), refetchRawAccounts()])
   }
 
   const connect = async (mode: "new" | "update", connectionId?: string) => {
     setBusy(connectionId ?? "connect")
-    await attempt(async () => {
-      const { link_token } = await wsApi<{ link_token: string }>(ws(), "/connections/start", {
-        body: { provider: "plaid", mode, connection_id: connectionId ?? null },
+    setStatusMessage(mode === "update" ? "Opening Plaid Link to reconnect…" : "Opening Plaid Link…")
+    try {
+      let finished: FinishResult | undefined
+      const ok = await attempt(async () => {
+        const started = await wsApi<{ link_token?: string; PlaidLink?: { link_token: string } }>(ws(), "/connections/start", {
+          body: { provider: "plaid", mode, connection_id: connectionId ?? null },
+        })
+        const link_token = started.PlaidLink?.link_token ?? started.link_token
+        if (!link_token) throw new Error("Server did not return a Plaid link token")
+        const publicToken = await openPlaid(link_token)
+        if (!publicToken) return
+        if (connectionId) setSyncingIds(new Set([connectionId]))
+        setStatusMessage("Connecting bank and syncing initial accounts & transactions…")
+        finished = await wsApi<FinishResult>(ws(), "/connections/finish", {
+          body: { provider: "plaid", public_token: publicToken, connection_id: connectionId ?? null },
+        })
+        setStatusMessage("Refreshing accounts…")
+        await refresh()
       })
-      const publicToken = await openPlaid(link_token)
-      if (!publicToken) return
-      await wsApi(ws(), "/connections/finish", {
-        body: { provider: "plaid", public_token: publicToken, connection_id: connectionId ?? null },
-      })
-      refresh()
-    })
-    setBusy(null)
+      if (ok && finished) {
+        const name = finished.institution_name ?? "Bank"
+        const added = finished.sync?.added ?? 0
+        toastSuccess(added > 0 ? `Connected ${name} (${added} transactions synced)` : `Connected ${name}`)
+      }
+    } finally {
+      setSyncingIds(new Set<string>())
+      setStatusMessage(null)
+      setBusy(null)
+    }
   }
 
   const sync = async (connectionId?: string) => {
+    const activeConns = (connections.latest ?? []).filter((connection) => !connection.disconnected_at)
+    const targets = connectionId ? activeConns.filter((c) => c.id === connectionId) : activeConns
+    if (targets.length === 0) {
+      toastSuccess("No active bank connections to sync")
+      return
+    }
     setBusy(connectionId ?? "sync")
-    const ok = await attempt(async () => {
-      const ids = connectionId ? [connectionId] : (connections.latest ?? []).filter((connection) => !connection.disconnected_at).map((connection) => connection.id)
-      for (const id of ids) {
-        await wsApi(ws(), `/connections/${encodeURIComponent(id)}/sync`, { method: "POST", body: {} })
+    const remaining = new Set(targets.map((c) => c.id))
+    setSyncingIds(new Set(remaining))
+    let totalAdded = 0
+    let totalModified = 0
+    let totalRemoved = 0
+    try {
+      const ok = await attempt(async () => {
+        for (let i = 0; i < targets.length; i++) {
+          const conn = targets[i]!
+          setStatusMessage(
+            targets.length > 1
+              ? `Syncing ${conn.institution_name} (${i + 1}/${targets.length})…`
+              : `Syncing ${conn.institution_name}…`,
+          )
+          const res = await wsApi<SyncSummary>(ws(), `/connections/${encodeURIComponent(conn.id)}/sync`, {
+            method: "POST",
+            body: {},
+          })
+          totalAdded += res?.added ?? 0
+          totalModified += res?.modified ?? 0
+          totalRemoved += res?.removed ?? 0
+          remaining.delete(conn.id)
+          setSyncingIds(new Set(remaining))
+        }
+        setStatusMessage("Refreshing accounts…")
+        await refresh()
+      })
+      if (ok) {
+        const parts: string[] = []
+        if (totalAdded > 0) parts.push(`${totalAdded} added`)
+        if (totalModified > 0) parts.push(`${totalModified} updated`)
+        if (totalRemoved > 0) parts.push(`${totalRemoved} removed`)
+        toastSuccess(parts.length > 0 ? `Synced — ${parts.join(", ")}` : "Synced — already up to date")
       }
-    }, "Synced")
-    setBusy(null)
-    if (ok) refresh()
+    } finally {
+      setSyncingIds(new Set<string>())
+      setStatusMessage(null)
+      setBusy(null)
+    }
   }
 
   const disconnect = async (connection: Connection) => {
     if (!confirm(`Disconnect ${connection.institution_name}? Its accounts stop syncing; history stays.`)) return
     setBusy(connection.id)
-    const ok = await attempt(
-      () => wsApi(ws(), `/connections/${encodeURIComponent(connection.id)}`, { method: "DELETE" }),
-      "Disconnected",
-    )
-    setBusy(null)
-    if (ok) refresh()
+    setStatusMessage(`Disconnecting ${connection.institution_name}…`)
+    try {
+      const ok = await attempt(
+        () => wsApi(ws(), `/connections/${encodeURIComponent(connection.id)}`, { method: "DELETE" }),
+        "Disconnected",
+      )
+      if (ok) await refresh()
+    } finally {
+      setStatusMessage(null)
+      setBusy(null)
+    }
   }
 
   const toggle = async (account: Account, included: boolean) => {
@@ -94,26 +202,48 @@ export function Accounts(props: Props) {
         }),
       included ? "Account reopened" : "Account closed",
     )
-    if (ok) void refetchAccounts()
+    if (ok) await refetchAccounts()
   }
 
   return (
     <main class="shell fade-in">
       <section class="section">
         <div class="section-heading">
-          <h1 class="page-title">Accounts</h1>
+          <div class="heading-inline">
+            <h1 class="page-title">Accounts</h1>
+            <Show when={statusMessage()}>
+              {(message) => (
+                <span class="activity-status" role="status" aria-live="polite">
+                  <span class="spinner" aria-hidden="true" />
+                  <span>{message()}</span>
+                </span>
+              )}
+            </Show>
+          </div>
           <Show when={admin()}>
             <div class="actions">
-              <Button variant={busy() === "sync" ? "loading" : "neutral"} size="small" icon="refresh" disabled={busy() !== null} onClick={() => void sync()}>
+              <Button
+                variant={busy() === "sync" ? "loading" : "neutral"}
+                size="small"
+                icon="refresh"
+                disabled={busy() !== null}
+                onClick={() => void sync()}
+              >
                 Sync all
               </Button>
-              <Button variant={busy() === "connect" ? "loading" : "contrast"} size="small" icon="plus" disabled={busy() !== null} onClick={() => void connect("new")}>
+              <Button
+                variant={busy() === "connect" ? "loading" : "contrast"}
+                size="small"
+                icon="plus"
+                disabled={busy() !== null}
+                onClick={() => void connect("new")}
+              >
                 Connect bank
               </Button>
             </div>
           </Show>
         </div>
-        <p class="page-lede">Closed accounts keep their history but are left out of totals, queries and SQL.</p>
+        <p class="page-lede">Closed accounts keep their history but are left out of totals and queries.</p>
       </section>
 
       <Show when={(connections.latest?.length ?? 0) === 0 && !connections.loading}>
@@ -126,6 +256,7 @@ export function Accounts(props: Props) {
       <For each={connections.latest ?? []}>
         {(connection) => {
           const healthy = () => statusLabel(connection).toLowerCase() === "healthy"
+          const syncing = () => isConnectionSyncing(connection)
           return (
             <section class="section">
               <div class="section-heading">
@@ -133,19 +264,29 @@ export function Accounts(props: Props) {
                   <Avatar fallback={connection.institution_name} size="small" kind="org" />
                   <h2>{connection.institution_name}</h2>
                   <span class="section-hint">
-                    <span class="status-dot" data-tone={healthy() ? undefined : "warn"} />
-                    {healthy() ? `Synced ${formatAgo(connection.last_synced_at)}` : statusLabel(connection)}
+                    <Show
+                      when={syncing()}
+                      fallback={
+                        <>
+                          <span class="status-dot" data-tone={healthy() ? undefined : "warn"} />
+                          {healthy() ? `Synced ${formatAgo(connection.last_synced_at)}` : statusLabel(connection)}
+                        </>
+                      }
+                    >
+                      <span class="spinner" aria-hidden="true" />
+                      Syncing…
+                    </Show>
                   </span>
                 </div>
                 <Show when={admin()}>
                   <div class="actions">
-                    <Show when={!healthy()}>
+                    <Show when={!healthy() && !syncing()}>
                       <Button variant="neutral" size="small" disabled={busy() !== null} onClick={() => void connect("update", connection.id)}>
                         Reconnect
                       </Button>
                     </Show>
                     <Button
-                      variant={busy() === connection.id ? "loading" : "ghost"}
+                      variant={busy() === connection.id || syncing() ? "loading" : "ghost"}
                       size="small"
                       disabled={busy() !== null}
                       onClick={() => void sync(connection.id)}
@@ -188,38 +329,49 @@ export function Accounts(props: Props) {
             </thead>
             <tbody>
               <For each={accounts.latest ?? []}>
-                {(account) => (
-                  <tr data-dim={account.closed ? "" : undefined}>
-                    <td>
-                      <span class="cell-title">
-                        <strong>{account.name}</strong>
-                        <Show when={account.description}>
-                          <span>{account.description}</span>
-                        </Show>
-                      </span>
-                    </td>
-                    <td class="hide-narrow muted">{account.kind}</td>
-                    <td class="num hide-narrow muted">{formatMoney(account.bank_balance, props.workspace.currency)}</td>
-                    <td class="num">
-                      <strong>{formatMoney(account.book_balance, props.workspace.currency)}</strong>
-                    </td>
-                    <td class="end">
-                      <Switch
-                        checked={!account.closed}
-                        disabled={!admin() && props.workspace.role !== "member"}
-                        onChange={(value) => void toggle(account, value)}
-                        hideLabel
-                      >
-                        Include {account.name}
-                      </Switch>
-                    </td>
-                  </tr>
-                )}
+                {(account) => {
+                  const syncing = () => isAccountSyncing(account)
+                  return (
+                    <tr data-dim={account.closed ? "" : undefined}>
+                      <td>
+                        <span class="cell-title">
+                          <span class="cell-title-row">
+                            <strong>{account.name}</strong>
+                            <Show when={syncing()}>
+                              <span class="row-sync" role="status" aria-live="polite">
+                                <span class="spinner" aria-hidden="true" />
+                                Syncing…
+                              </span>
+                            </Show>
+                          </span>
+                          <Show when={account.description}>
+                            <span>{account.description}</span>
+                          </Show>
+                        </span>
+                      </td>
+                      <td class="hide-narrow muted">{account.kind}</td>
+                      <td class="num hide-narrow muted">{formatMoney(account.bank_balance, props.workspace.currency)}</td>
+                      <td class="num">
+                        <strong>{formatMoney(account.book_balance, props.workspace.currency)}</strong>
+                      </td>
+                      <td class="end">
+                        <Switch
+                          checked={!account.closed}
+                          disabled={!admin() && props.workspace.role !== "member"}
+                          onChange={(value) => void toggle(account, value)}
+                          hideLabel
+                        >
+                          Include {account.name}
+                        </Switch>
+                      </td>
+                    </tr>
+                  )
+                }}
               </For>
             </tbody>
           </table>
           <Show when={!accounts.loading && (accounts.latest?.length ?? 0) === 0}>
-            <p class="table-empty">No accounts yet</p>
+            <p class="table-empty">{statusMessage() ? "Waiting for accounts…" : "No accounts yet"}</p>
           </Show>
         </div>
       </section>
