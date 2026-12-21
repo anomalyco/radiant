@@ -32,6 +32,36 @@ export interface Account {
   readonly drift: number | null
 }
 
+export interface TransactionSplit {
+  readonly id: string
+  readonly account_id: string
+  readonly amount: number
+  readonly status: string
+  readonly transfer_id: string | null
+}
+
+export interface TransactionTransfer {
+  readonly transfer_id: string
+  readonly counterpart_account_id: string | null
+  readonly counterpart_transaction_id: string | null
+}
+
+export interface Transaction {
+  readonly id: string
+  readonly split_id: string | null
+  readonly date: string
+  readonly payee: string | null
+  readonly notes: string | null
+  readonly pending: boolean
+  readonly voided: boolean
+  readonly account_id: string | null
+  readonly amount: number
+  readonly status: string | null
+  readonly category_id: string | null
+  readonly splits: ReadonlyArray<TransactionSplit> | null
+  readonly transfer: TransactionTransfer | null
+}
+
 export interface Batch {
   readonly id: string
   readonly source: string

@@ -5,6 +5,7 @@ import { Switch } from "@opencode/ui/switch"
 import { wsApi, wsRead } from "../api"
 import type { BootWorkspace } from "../boot"
 import { formatAgo, formatMoney } from "../format"
+import { follow, hrefFor } from "../route"
 import type { Account, Connection } from "../types"
 import { attempt, toastSuccess } from "../ui/feedback"
 import { openPlaid } from "../ui/plaid"
@@ -72,7 +73,7 @@ export function Accounts(props: Props) {
 
   const rawToConnection = createMemo(() => {
     const map = new Map<string, string>()
-    for (const raw of rawAccounts.latest ?? []) {
+    for (const raw of rawAccounts.error ? [] : rawAccounts.latest ?? []) {
       map.set(raw.id, raw.connection_id)
     }
     return map
@@ -83,11 +84,10 @@ export function Accounts(props: Props) {
   const isAccountSyncing = (account: Account) => {
     if (!account.raw_account_id) return false
     const active = syncingIds()
-    if (busy() === "sync" && active.size > 0) return true
     const connId = rawToConnection().get(account.raw_account_id)
     if (!connId) return false
     if (active.has(connId)) return true
-    const conn = (connections.latest ?? []).find((c) => c.id === connId)
+    const conn = (connections.error ? [] : connections.latest ?? []).find((c) => c.id === connId)
     return conn ? isLeasedNow(conn) : false
   }
 
@@ -228,12 +228,7 @@ export function Accounts(props: Props) {
           <div class="heading-inline">
             <h1 class="page-title">Accounts</h1>
             <Show when={statusMessage()}>
-              {(message) => (
-                <span class="activity-status" role="status" aria-live="polite">
-                  <span class="spinner" aria-hidden="true" />
-                  <span>{message()}</span>
-                </span>
-              )}
+              {(message) => <span class="spinner spinner-lg" role="status" aria-label={message()} title={message()} />}
             </Show>
           </div>
           <Show when={admin()}>
@@ -299,8 +294,7 @@ export function Accounts(props: Props) {
                         </>
                       }
                     >
-                      <span class="spinner" aria-hidden="true" />
-                      Syncing…
+                      <span class="spinner" role="status" aria-label={`Syncing ${connection.institution_name}`} title={`Syncing ${connection.institution_name}`} />
                     </Show>
                   </span>
                 </div>
@@ -361,15 +355,23 @@ export function Accounts(props: Props) {
                     <tr data-dim={account.closed ? "" : undefined}>
                       <td>
                         <span class="cell-title">
-                          <span class="cell-title-row">
-                            <strong>{account.name}</strong>
-                            <Show when={syncing()}>
-                              <span class="row-sync" role="status" aria-live="polite">
-                                <span class="spinner" aria-hidden="true" />
-                                Syncing…
-                              </span>
+                          <div class="cell-title-row">
+                            <Show
+                              when={props.devMode}
+                              fallback={<strong>{account.name}</strong>}
+                            >
+                              <a
+                                class="row-link"
+                                href={hrefFor({ kind: "workspace", slug: props.workspace.slug, tab: "accounts", accountId: account.id })}
+                                onClick={follow({ kind: "workspace", slug: props.workspace.slug, tab: "accounts", accountId: account.id })}
+                              >
+                                <strong>{account.name}</strong>
+                              </a>
                             </Show>
-                          </span>
+                            <Show when={syncing()}>
+                              <span class="spinner" role="status" aria-label={`Syncing ${account.name}`} title={`Syncing ${account.name}`} />
+                            </Show>
+                          </div>
                           <Show when={account.description}>
                             <span>{account.description}</span>
                           </Show>
@@ -397,7 +399,7 @@ export function Accounts(props: Props) {
             </tbody>
           </table>
           <Show when={!accounts.loading && (accounts.latest?.length ?? 0) === 0}>
-            <p class="table-empty">{statusMessage() ? "Waiting for accounts…" : "No accounts yet"}</p>
+            <p class="table-empty">{busy() === "connect" ? "Waiting for accounts…" : "No accounts yet"}</p>
           </Show>
         </div>
       </section>
