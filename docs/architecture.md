@@ -53,12 +53,12 @@ and creates exactly these 16 tables and their indexes:
 - `change` — insert-only per-transaction event log enforced by SQLite triggers, recording
   `transaction_id`, `batch_id`, `batch_source`, and `op_json`.
 - `"transaction"` — rebuildable header projection with `id`, optional
-  `source_transaction_id`, optional `source_posting_id`, `date`, `payee`, `notes`,
-  `pending`, and `voided`; there is no `refund_of` column and no `source_txn` table.
+  `source_transaction_id`, `date`, `payee`, `notes`, `pending`, and `voided`; there
+  is no `refund_of` column and no `source_txn` table.
 - `posting` — rebuildable balanced postings with `id`, `transaction_id`, `account_id`,
-  `amount`, `status`, `date`, `pending`, and optional `transfer_id`. There is no
-  `line_no`; `id` and `account_id` are never `NULL`; and `SUM(amount) == 0` per
-  transaction.
+  `amount`, `status`, `date`, `pending`, `primary` (boolean `0 | 1`, partial unique
+  index `WHERE "primary" = 1`), and optional `transfer_id`. There is no `line_no`;
+  `id` and `account_id` are never `NULL`; and `SUM(amount) == 0` per transaction.
 
 Each workspace has four system accounts: `Uncategorized`, `Transfers in transit`,
 `Opening balances`, and `Reconciliation differences`.
@@ -136,7 +136,10 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `/accounts`, `/categories`, `/transactions`, `/transactions/{id}/splits`,
   `/transactions/{id}/journal`, `/transfers/link`, `/batches/{batch_id}/undo`,
   `/balances/summary`, and `/spending`. Transaction endpoints accept optional
-  `?include=postings`.
+  `?include=postings`. `GET /transactions` (and MCP `ledger_transactions_list`) accepts
+  `?expand_splits=true` (default `false`) to expand split transactions into one flat row
+  per matching non-primary posting, setting `split_id` on expanded split slices and
+  `splits: null`.
 - Raw mirror reads under `/api/v1/workspaces/{ws}/raw/`: `GET /raw/accounts`,
   `GET /raw/balances/summary`, `GET /raw/balances/history`, `GET /raw/transactions`,
   and `GET /raw/transactions/{tx_id}`.

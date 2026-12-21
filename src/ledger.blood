@@ -245,13 +245,13 @@ pub struct Posting {
     pub amount: i64,
     pub status: PostingStatus,
     pub transfer_id: Option<Id<TransferTag>>,
+    pub primary: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct ReducedTransaction {
     pub id: Id<TransactionTag>,
     pub source_transaction_id: Option<Id<TxTag>>,
-    pub source_posting_id: Option<Id<PostingTag>>,
     pub date: IsoDate,
     pub payee: Option<str>,
     pub notes: Option<str>,
@@ -283,7 +283,6 @@ pub struct SplitInput {
 pub enum ChangeOp {
     CreateTransaction {
         source_transaction_id: Option<Id<TxTag>>,
-        source_posting_id: Option<Id<PostingTag>>,
         date: IsoDate,
         payee: Option<str>,
         notes: Option<str>,
@@ -331,7 +330,6 @@ pub fn decode_change_op(raw: str) -> ChangeOp fails { LedgerError } {
 
 priv struct ReduceState {
     source_transaction_id: Option<Id<TxTag>>,
-    source_posting_id: Option<Id<PostingTag>>,
     date: IsoDate,
     payee: Option<str>,
     notes: Option<str>,
@@ -354,6 +352,27 @@ priv fn postings_sum(postings: Vec<Posting>) -> i64 {
         total += postings[i].amount
     }
     total
+}
+
+pub fn find_primary_idx(postings: Vec<Posting>) -> Option<u64> {
+    for i in 0u64..postings.len() {
+        if postings[i].primary {
+            return Option.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn ensure_at_most_one_primary(postings: Vec<Posting>) -> () fails { LedgerError } {
+    let mut seen: bool = false
+    for i in 0u64..postings.len() {
+        if postings[i].primary {
+            if seen {
+                fail .InvalidInput { message: "at most one primary posting per transaction" }
+            }
+            seen = true
+        }
+    }
 }
 
 priv fn posting_index(postings: Vec<Posting>, id: Id<PostingTag>) -> Option<u64> {
@@ -482,13 +501,9 @@ priv fn apply_op(state: ReduceState, op: ChangeOp, transaction_id: Id<Transactio
             if !s.payee_overridden {
                 s.payee = payee.clone()
             }
-            let primary_id: Id<PostingTag> = match s.source_posting_id.clone() {
-                Option.Some(pid) => pid,
-                Option.None => fail .InvalidInput { message: "BankUpdate requires source_posting_id" },
-            }
-            let primary_idx: u64 = match posting_index(s.postings.clone(), primary_id.clone()) {
+            let primary_idx: u64 = match find_primary_idx(s.postings.clone()) {
                 Option.Some(idx) => idx,
-                Option.None => fail .PostingNotFound { posting_id: primary_id.raw.clone() },
+                Option.None => fail .InvalidInput { message: "BankUpdate requires a primary posting" },
             }
             let was_uncleared: bool = s.postings[primary_idx].status == PostingStatus.Uncleared
             s.postings[primary_idx].amount = amount
@@ -551,6 +566,7 @@ priv fn apply_op(state: ReduceState, op: ChangeOp, transaction_id: Id<Transactio
                                 amount: delta,
                                 status: PostingStatus.Uncleared,
                                 transfer_id: Option<Id<TransferTag>>.None,
+                                primary: false,
                             })
                         }
                     }
@@ -579,6 +595,12 @@ priv fn apply_op(state: ReduceState, op: ChangeOp, transaction_id: Id<Transactio
             match posting_index(s.postings.clone(), posting.id.clone()) {
                 Option.Some(_) => fail .DuplicatePostingId { posting_id: posting.id.raw.clone() },
                 Option.None => (),
+            }
+            if posting.primary {
+                match find_primary_idx(s.postings.clone()) {
+                    Option.Some(_) => fail .InvalidInput { message: "at most one primary posting per transaction" },
+                    Option.None => (),
+                }
             }
             s.postings.push(posting.clone())
             s
@@ -620,16 +642,14 @@ priv fn apply_op(state: ReduceState, op: ChangeOp, transaction_id: Id<Transactio
             }
         }
         ChangeOp.RemovePosting { posting_id } => {
-            match s.source_posting_id.clone() {
-                Option.Some(sid) => {
-                    if sid.raw == posting_id.raw {
-                        fail .CannotRemoveSourcePosting
-                    }
-                }
-                Option.None => (),
-            }
             match posting_index(s.postings.clone(), posting_id.clone()) {
                 Option.Some(idx) => {
+                    if s.postings[idx].primary {
+                        match s.source_transaction_id.clone() {
+                            Option.Some(_) => fail .CannotRemoveSourcePosting,
+                            Option.None => (),
+                        }
+                    }
                     s.postings = remove_at(s.postings.clone(), idx)
                     s
                 }
@@ -659,7 +679,6 @@ priv fn reduce_state(transaction_id: Id<TransactionTag>, changes: Vec<LedgerChan
     let s: ReduceState = match first.op.clone() {
         ChangeOp.CreateTransaction {
             source_transaction_id,
-            source_posting_id,
             date,
             payee,
             notes,
@@ -667,9 +686,9 @@ priv fn reduce_state(transaction_id: Id<TransactionTag>, changes: Vec<LedgerChan
             postings,
         } => {
             ensure_unique_postings(postings.clone())?
+            ensure_at_most_one_primary(postings.clone())?
             ReduceState {
                 source_transaction_id: source_transaction_id.clone(),
-                source_posting_id: source_posting_id.clone(),
                 date: date.clone(),
                 payee: payee.clone(),
                 notes: notes.clone(),
@@ -706,7 +725,6 @@ pub fn reduce_transaction(transaction_id: Id<TransactionTag>, changes: Vec<Ledge
     ReducedTransaction {
         id: transaction_id.clone(),
         source_transaction_id: st.source_transaction_id.clone(),
-        source_posting_id: st.source_posting_id.clone(),
         date: st.date.clone(),
         payee: st.payee.clone(),
         notes: st.notes.clone(),
@@ -724,11 +742,8 @@ priv fn primary_index(reduced: ReducedTransaction) -> u64 fails { LedgerError } 
     if reduced.postings.len() == 0u64 {
         fail .TooFewPostings
     }
-    match reduced.source_posting_id.clone() {
-        Option.Some(pid) => match posting_index(reduced.postings.clone(), pid.clone()) {
-            Option.Some(idx) => idx,
-            Option.None => fail .PostingNotFound { posting_id: pid.raw.clone() },
-        },
+    match find_primary_idx(reduced.postings.clone()) {
+        Option.Some(idx) => idx,
         Option.None => 0u64,
     }
 }
@@ -764,99 +779,120 @@ priv fn diff_posting_ops(current: Vec<Posting>, target: Vec<Posting>, preserve_s
             }
         }
     }
-    // Check whether minimal diff (removals + appended adds) preserves exact target order.
-    let mut projected: Vec<Id<PostingTag>> = []
-    for i in 0u64..current.len() {
-        match posting_index(target.clone(), current[i].id.clone()) {
-            Option.Some(_) => projected.push(current[i].id.clone()),
-            Option.None => (),
-        }
-    }
+    // Find the earliest target index that is new or changes primary. Keeping the
+    // target prefix in place and rebuilding the suffix preserves target order and
+    // emits all removals before any primary posting is added back.
+    let mut first_add_idx: u64 = target.len()
     for j in 0u64..target.len() {
         match posting_index(current.clone(), target[j].id.clone()) {
-            Option.Some(_) => (),
-            Option.None => projected.push(target[j].id.clone()),
+            Option.Some(i) => {
+                if current[i].primary != target[j].primary {
+                    if j < first_add_idx {
+                        first_add_idx = j
+                    }
+                }
+            }
+            Option.None => {
+                if j < first_add_idx {
+                    first_add_idx = j
+                }
+            }
         }
     }
-    let mut order_ok: bool = projected.len() == target.len()
-    if order_ok {
-        for k in 0u64..target.len() {
-            if projected[k].raw != target[k].id.raw {
-                order_ok = false
+    match preserve_source_id.clone() {
+        Option.Some(sid) => {
+            match posting_index(target.clone(), sid.clone()) {
+                Option.Some(_) => (),
+                Option.None => fail .CannotRemoveSourcePosting,
+            }
+            match posting_index(current.clone(), sid.clone()) {
+                Option.Some(_) => (),
+                Option.None => fail .PostingNotFound { posting_id: sid.raw.clone() },
+            }
+        }
+        Option.None => (),
+    }
+    let mut retained: Vec<Id<PostingTag>> = []
+    let mut prefix_ok: bool = true
+    for i in 0u64..current.len() {
+        let mut in_prefix: bool = false
+        for j in 0u64..first_add_idx {
+            if target[j].id.raw == current[i].id.raw {
+                in_prefix = true
+                break
+            }
+        }
+        if in_prefix {
+            retained.push(current[i].id.clone())
+        }
+    }
+    if retained.len() != first_add_idx {
+        prefix_ok = false
+    } else {
+        for k in 0u64..first_add_idx {
+            if retained[k].raw != target[k].id.raw {
+                prefix_ok = false
                 break
             }
         }
     }
-    let ops: Vec<ChangeOp> = []
-    if order_ok {
-        for i in 0u64..current.len() {
-            match posting_index(target.clone(), current[i].id.clone()) {
-                Option.Some(_) => (),
-                Option.None => {
-                    match preserve_source_id.clone() {
-                        Option.Some(sid) => {
-                            if sid.raw == current[i].id.raw {
-                                fail .CannotRemoveSourcePosting
-                            }
-                        }
-                        Option.None => (),
-                    }
-                    ops.push(ChangeOp.RemovePosting { posting_id: current[i].id.clone() })
-                }
-            }
-        }
-        for j in 0u64..target.len() {
-            match posting_index(current.clone(), target[j].id.clone()) {
-                Option.Some(i) => {
-                    let next = set_field_diffs(ops.clone(), current[i].clone(), target[j].clone())
-                    ops = next
-                }
-                Option.None => {
-                    ops.push(ChangeOp.AddPosting { posting: target[j].clone() })
-                }
-            }
-        }
-        ops
-    } else {
-        // Rebuild order. Source posting cannot be removed, so keep it at index 0.
+    if !prefix_ok {
+        let mut preserved_ok: bool = false
         match preserve_source_id.clone() {
             Option.Some(sid) => {
-                match posting_index(target.clone(), sid.clone()) {
-                    Option.Some(tidx) => {
-                        if tidx != 0u64 {
-                            fail .InvalidInput { message: "cannot reorder source posting" }
+                match posting_index(current.clone(), sid.clone()) {
+                    Option.Some(i) => {
+                        if target.len() > 0u64 && target[0u64].id.raw == sid.raw && current[i].primary == target[0u64].primary {
+                            retained = []
+                            retained.push(target[0u64].id.clone())
+                            first_add_idx = 1u64
+                            preserved_ok = true
                         }
                     }
-                    Option.None => fail .CannotRemoveSourcePosting,
+                    Option.None => (),
                 }
-                let source_idx: u64 = match posting_index(current.clone(), sid.clone()) {
-                    Option.Some(idx) => idx,
-                    Option.None => fail .PostingNotFound { posting_id: sid.raw.clone() },
-                }
-                for i in 0u64..current.len() {
-                    if current[i].id.raw != sid.raw {
-                        ops.push(ChangeOp.RemovePosting { posting_id: current[i].id.clone() })
-                    }
-                }
-                let source_target: Posting = target[0].clone()
-                let next_ops = set_field_diffs(ops.clone(), current[source_idx].clone(), source_target.clone())
-                ops = next_ops
-                for j in 1u64..target.len() {
-                    ops.push(ChangeOp.AddPosting { posting: target[j].clone() })
-                }
-                ops
             }
-            Option.None => {
-                for i in 0u64..current.len() {
-                    ops.push(ChangeOp.RemovePosting { posting_id: current[i].id.clone() })
-                }
-                for j in 0u64..target.len() {
-                    ops.push(ChangeOp.AddPosting { posting: target[j].clone() })
-                }
-                ops
-            }
+            Option.None => (),
+        }
+        if !preserved_ok {
+            first_add_idx = 0u64
+            retained = []
         }
     }
+    let mut ops: Vec<ChangeOp> = []
+    for i in 0u64..current.len() {
+        let mut keep: bool = false
+        for k in 0u64..retained.len() {
+            if retained[k].raw == current[i].id.raw {
+                keep = true
+                break
+            }
+        }
+        if !keep {
+            match preserve_source_id.clone() {
+                Option.Some(sid) => {
+                    if sid.raw == current[i].id.raw {
+                        fail .CannotRemoveSourcePosting
+                    }
+                }
+                Option.None => (),
+            }
+            ops.push(ChangeOp.RemovePosting { posting_id: current[i].id.clone() })
+        }
+    }
+    for j in 0u64..first_add_idx {
+        match posting_index(current.clone(), target[j].id.clone()) {
+            Option.Some(i) => {
+                let next = set_field_diffs(ops.clone(), current[i].clone(), target[j].clone())
+                ops = next
+            }
+            Option.None => (),
+        }
+    }
+    for j in first_add_idx..target.len() {
+        ops.push(ChangeOp.AddPosting { posting: target[j].clone() })
+    }
+    ops
 }
 
 // ---------------------------------------------------------------------------
@@ -884,6 +920,7 @@ pub fn decide_create_manual(
             amount: amount,
             status: PostingStatus.Uncleared,
             transfer_id: Option<Id<TransferTag>>.None,
+            primary: true,
         },
         Posting {
             id: p2_id.clone(),
@@ -891,12 +928,12 @@ pub fn decide_create_manual(
             amount: -amount,
             status: PostingStatus.Uncleared,
             transfer_id: Option<Id<TransferTag>>.None,
+            primary: false,
         },
     ]
     let ops: Vec<ChangeOp> = []
     ops.push(ChangeOp.CreateTransaction {
         source_transaction_id: Option<Id<TxTag>>.None,
-        source_posting_id: Option<Id<PostingTag>>.None,
         date: date.clone(),
         payee: payee.clone(),
         notes: notes.clone(),
@@ -978,6 +1015,7 @@ pub fn decide_categorize(
                 amount: -posts[pidx].amount,
                 status: PostingStatus.Uncleared,
                 transfer_id: Option<Id<TransferTag>>.None,
+                primary: false,
             },
         })
         ops
@@ -1047,6 +1085,7 @@ pub fn decide_set_splits(
                 amount: -splits[i].amount,
                 status: PostingStatus.Uncleared,
                 transfer_id: Option<Id<TransferTag>>.None,
+                primary: false,
             },
         })
     }
@@ -1058,6 +1097,7 @@ pub fn decide_set_splits(
                 amount: leftover,
                 status: PostingStatus.Uncleared,
                 transfer_id: Option<Id<TransferTag>>.None,
+                primary: false,
             },
         })
     }
@@ -1130,6 +1170,7 @@ pub fn decide_journal(reduced: ReducedTransaction, postings: Vec<Posting>) -> Ve
         fail .Unbalanced { sum: sum }
     }
     ensure_unique_postings(postings.clone())?
+    ensure_at_most_one_primary(postings.clone())?
     // Existing reconciled postings must be unchanged and present.
     for i in 0u64..reduced.postings.len() {
         if reduced.postings[i].status == PostingStatus.Reconciled {
@@ -1143,28 +1184,30 @@ pub fn decide_journal(reduced: ReducedTransaction, postings: Vec<Posting>) -> Ve
             }
         }
     }
-    // Source posting must be preserved.
-    match reduced.source_posting_id.clone() {
-        Option.Some(sid) => {
-            match posting_index(postings.clone(), sid.clone()) {
-                Option.Some(target_idx) => {
-                    match posting_index(reduced.postings.clone(), sid.clone()) {
-                        Option.Some(orig_idx) => {
-                            let orig: Posting = reduced.postings[orig_idx].clone()
+    // Source posting must be preserved as the primary posting.
+    let mut preserve_primary: Option<Id<PostingTag>> = Option.None
+    match reduced.source_transaction_id.clone() {
+        Option.Some(_) => {
+            match find_primary_idx(reduced.postings.clone()) {
+                Option.Some(orig_idx) => {
+                    let orig: Posting = reduced.postings[orig_idx].clone()
+                    preserve_primary = Option.Some(orig.id.clone())
+                    match posting_index(postings.clone(), orig.id.clone()) {
+                        Option.Some(target_idx) => {
                             let target: Posting = postings[target_idx].clone()
-                            if target.account_id.raw != orig.account_id.raw || target.amount != orig.amount {
-                                fail .InvalidInput { message: "cannot modify source posting account or amount" }
+                            if !target.primary || target.account_id.raw != orig.account_id.raw || target.amount != orig.amount {
+                                fail .InvalidInput { message: "cannot modify source posting account, amount, or primary flag" }
                             }
                         }
-                        Option.None => fail .PostingNotFound { posting_id: sid.raw.clone() },
+                        Option.None => fail .CannotRemoveSourcePosting,
                     }
                 }
-                Option.None => fail .CannotRemoveSourcePosting,
+                Option.None => fail .InvalidInput { message: "source transaction requires a primary posting" },
             }
         }
         Option.None => (),
     }
-    diff_posting_ops(reduced.postings.clone(), postings, reduced.source_posting_id.clone())?
+    diff_posting_ops(reduced.postings.clone(), postings, preserve_primary)?
 }
 
 pub fn decide_link_transfer(
@@ -1225,6 +1268,7 @@ pub fn decide_link_transfer(
             amount: -from_primary.amount,
             status: PostingStatus.Uncleared,
             transfer_id: Option.Some(transfer_id.clone()),
+            primary: false,
         },
     })
     let to_ops: Vec<ChangeOp> = []
@@ -1240,6 +1284,7 @@ pub fn decide_link_transfer(
             amount: -to_primary.amount,
             status: PostingStatus.Uncleared,
             transfer_id: Option.Some(transfer_id.clone()),
+            primary: false,
         },
     })
     (from_ops, to_ops)
@@ -1289,13 +1334,9 @@ pub fn decide_undo_transaction(
             Option.Some(v) => v,
             Option.None => fail .InvalidInput { message: "cannot clear source_transaction_id" },
         }
-        let source_pid: Id<PostingTag> = match sim.source_posting_id.clone() {
-            Option.Some(v) => v,
-            Option.None => fail .InvalidInput { message: "cannot restore pending without source posting" },
-        }
-        let source_idx: u64 = match posting_index(sim.postings.clone(), source_pid.clone()) {
+        let source_idx: u64 = match find_primary_idx(sim.postings.clone()) {
             Option.Some(i) => i,
-            Option.None => fail .PostingNotFound { posting_id: source_pid.raw.clone() },
+            Option.None => fail .InvalidInput { message: "cannot restore pending without primary posting" },
         }
         let old_amount: i64 = sim.postings[source_idx].amount
         let uncat_id: Id<LedgerAccountTag> = sim.postings[source_idx].account_id.clone()
@@ -1325,11 +1366,19 @@ pub fn decide_undo_transaction(
     if !opt_str_eq(sim.notes.clone(), before_state.notes.clone()) {
         ops.push(ChangeOp.SetNotes { notes: before_state.notes.clone() })
     }
-    if !opt_pid_eq(sim.source_posting_id.clone(), before_state.source_posting_id.clone()) {
-        fail .InvalidInput { message: "cannot restore source_posting_id" }
+    let mut preserve_primary: Option<Id<PostingTag>> = Option.None
+    match before_state.source_transaction_id.clone() {
+        Option.Some(_) => {
+            match find_primary_idx(before_state.postings.clone()) {
+                Option.Some(pidx) => {
+                    preserve_primary = Option.Some(before_state.postings[pidx].id.clone())
+                }
+                Option.None => (),
+            }
+        }
+        Option.None => (),
     }
-
-    let posting_ops: Vec<ChangeOp> = diff_posting_ops(sim.postings.clone(), before_state.postings.clone(), before_state.source_posting_id.clone())?
+    let posting_ops: Vec<ChangeOp> = diff_posting_ops(sim.postings.clone(), before_state.postings.clone(), preserve_primary)?
     for i in 0u64..posting_ops.len() {
         ops.push(posting_ops[i].clone())
     }

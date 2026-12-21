@@ -67,6 +67,7 @@ pub struct TransferView {
 @derive(Eq, Show, std.Json)
 pub struct LedgerTransactionView {
     pub id: Id<TransactionTag>,
+    pub split_id: Option<Id<PostingTag>>,
     pub date: IsoDate,
     pub payee: Option<str>,
     pub notes: Option<str>,
@@ -91,6 +92,7 @@ pub struct LedgerTransactionFilter {
     pub pending: Option<bool> = Option.None,
     pub include_voided: bool = false,
     pub include_postings: bool = false,
+    pub expand_splits: bool = false,
     pub limit: u64 = 100u64,
     pub offset: u64 = 0u64,
 }
@@ -153,7 +155,6 @@ priv struct LgTextRow {
 priv struct LgTxRow {
     id: str,
     source_transaction_id: Option<str>,
-    source_posting_id: Option<str>,
     date: str,
     payee: Option<str>,
     notes: Option<str>,
@@ -169,6 +170,26 @@ priv struct LgPostingRow {
     amount: i64,
     status: str,
     transfer_id: Option<str>,
+    primary: bool,
+}
+
+@derive(sql.Row)
+priv struct LgExpandedSplitRow {
+    tx_id: str,
+    tx_date: str,
+    tx_payee: Option<str>,
+    tx_notes: Option<str>,
+    tx_pending: bool,
+    tx_voided: bool,
+    slice_id: str,
+    slice_account_id: str,
+    slice_amount: i64,
+    slice_status: str,
+    slice_transfer_id: Option<str>,
+    slice_account_kind: str,
+    primary_account_id: Option<str>,
+    primary_status: Option<str>,
+    slice_count: i64,
 }
 
 @derive(sql.Row)
@@ -422,15 +443,11 @@ priv fn lg_sql_project_reduced(ws_id: str, reduced: ReducedTransaction) -> () ne
         Option.Some(v) => Option.Some(v.raw.clone()),
         Option.None => Option.None,
     }
-    let src_posting: Option<str> = match reduced.source_posting_id.clone() {
-        Option.Some(v) => Option.Some(v.raw.clone()),
-        Option.None => Option.None,
-    }
     let _ = sql.exec(
-        "INSERT INTO \"transaction\" (workspace_id, id, source_transaction_id, source_posting_id, date, payee, notes, pending, voided) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workspace_id, id) DO UPDATE SET source_transaction_id = excluded.source_transaction_id, source_posting_id = excluded.source_posting_id, date = excluded.date, payee = excluded.payee, notes = excluded.notes, pending = excluded.pending, voided = excluded.voided",
+        "INSERT INTO \"transaction\" (workspace_id, id, source_transaction_id, date, payee, notes, pending, voided) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workspace_id, id) DO UPDATE SET source_transaction_id = excluded.source_transaction_id, date = excluded.date, payee = excluded.payee, notes = excluded.notes, pending = excluded.pending, voided = excluded.voided",
         [
             sql.text(ws_id.clone()), sql.text(reduced.id.raw.clone()),
-            sql.opt_text(src_tx), sql.opt_text(src_posting),
+            sql.opt_text(src_tx),
             sql.text(reduced.date.raw.clone()), sql.opt_text(reduced.payee.clone()),
             sql.opt_text(reduced.notes.clone()), sql.bool(reduced.pending),
             sql.bool(reduced.voided),
@@ -447,13 +464,13 @@ priv fn lg_sql_project_reduced(ws_id: str, reduced: ReducedTransaction) -> () ne
             Option.None => Option.None,
         }
         let _ = sql.exec(
-            "INSERT INTO posting (workspace_id, id, transaction_id, account_id, amount, status, date, pending, transfer_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO posting (workspace_id, id, transaction_id, account_id, amount, status, date, pending, transfer_id, \"primary\") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 sql.text(ws_id.clone()), sql.text(p.id.raw.clone()),
                 sql.text(reduced.id.raw.clone()), sql.text(p.account_id.raw.clone()),
                 sql.int(p.amount), sql.text(p.status.as_str()),
                 sql.text(reduced.date.raw.clone()), sql.bool(reduced.pending),
-                sql.opt_text(transfer_id),
+                sql.opt_text(transfer_id), sql.bool(p.primary),
             ],
         )?
     }
@@ -640,7 +657,6 @@ pub fn ledger_create_account(
         }
         let op: ChangeOp = ChangeOp.CreateTransaction {
             source_transaction_id: Option.None
-            source_posting_id: Option.None
             date: opening_day
             payee: Option.None
             notes: Option.None
@@ -652,6 +668,7 @@ pub fn ledger_create_account(
                     amount: bal
                     status: PostingStatus.Cleared
                     transfer_id: Option.None
+                    primary: true
                 },
                 Posting {
                     id: p2
@@ -659,6 +676,7 @@ pub fn ledger_create_account(
                     amount: -bal
                     status: PostingStatus.Cleared
                     transfer_id: Option.None
+                    primary: false
                 },
             ]
         }
@@ -1052,7 +1070,7 @@ pub fn rebuild_workspace_ledger(ws_id: Id<WorkspaceTag>) -> u64 needs { sql.Db }
 
 priv fn ledger_load_postings(ws_raw: str, tx_id: str) -> Vec<Posting> needs { sql.Db } fails { AppError } {
     let rows: Vec<LgPostingRow> = lg_query_as<LgPostingRow>(
-        "SELECT id, transaction_id, account_id, amount, status, transfer_id FROM posting WHERE workspace_id = ? AND transaction_id = ? ORDER BY rowid ASC",
+        "SELECT id, transaction_id, account_id, amount, status, transfer_id, \"primary\" FROM posting WHERE workspace_id = ? AND transaction_id = ? ORDER BY rowid ASC",
         [sql.text(ws_raw.clone()), sql.text(tx_id.clone())],
     )?
     let out: Vec<Posting> = []
@@ -1069,21 +1087,15 @@ priv fn ledger_load_postings(ws_raw: str, tx_id: str) -> Vec<Posting> needs { sq
             amount: r.amount
             status: status
             transfer_id: transfer
+            primary: r.primary
         })
     }
     out
 }
 
-priv fn lg_primary_idx(source_posting_id: Option<str>, postings: Vec<Posting>) -> Option<u64> {
-    match source_posting_id {
-        Option.Some(pid) => {
-            for i in 0u64..postings.len() {
-                if postings[i].id.raw == pid {
-                    return Option.Some(i)
-                }
-            }
-            Option.None
-        }
+priv fn lg_primary_idx(postings: Vec<Posting>) -> Option<u64> {
+    match find_primary_idx(postings.clone()) {
+        Option.Some(idx) => Option.Some(idx),
         Option.None => {
             if postings.len() > 0u64 {
                 Option.Some(0u64)
@@ -1096,7 +1108,7 @@ priv fn lg_primary_idx(source_posting_id: Option<str>, postings: Vec<Posting>) -
 
 priv fn lg_load_tx_row(ws_raw: str, tx_id: str) -> Option<LgTxRow> needs { sql.Db } fails { AppError } {
     lg_opt<LgTxRow>(
-        "SELECT id, source_transaction_id, source_posting_id, date, payee, notes, pending, voided FROM \"transaction\" WHERE workspace_id = ? AND id = ? LIMIT 1",
+        "SELECT id, source_transaction_id, date, payee, notes, pending, voided FROM \"transaction\" WHERE workspace_id = ? AND id = ? LIMIT 1",
         [sql.text(ws_raw.clone()), sql.text(tx_id.clone())],
     )?
 }
@@ -1104,9 +1116,9 @@ priv fn lg_load_tx_row(ws_raw: str, tx_id: str) -> Option<LgTxRow> needs { sql.D
 priv fn lg_primary_account_of_tx(ws_raw: str, tx_id: str) -> Option<Id<LedgerAccountTag>> needs { sql.Db } fails { AppError } {
     let tx_opt: Option<LgTxRow> = lg_load_tx_row(ws_raw.clone(), tx_id.clone())?
     match tx_opt {
-        Option.Some(row) => {
+        Option.Some(_) => {
             let postings: Vec<Posting> = ledger_load_postings(ws_raw.clone(), tx_id.clone())?
-            match lg_primary_idx(row.source_posting_id.clone(), postings.clone()) {
+            match lg_primary_idx(postings.clone()) {
                 Option.Some(idx) => Option.Some(postings[idx].account_id.clone()),
                 Option.None => Option.None,
             }
@@ -1115,9 +1127,29 @@ priv fn lg_primary_account_of_tx(ws_raw: str, tx_id: str) -> Option<Id<LedgerAcc
     }
 }
 
+priv fn lg_transfer_view(ws_raw: str, tx_id_raw: str, tid: Id<TransferTag>) -> TransferView needs { sql.Db } fails { AppError } {
+    let other_opt: Option<str> = lg_scalar_opt_str(
+        "SELECT p.transaction_id AS val FROM posting p WHERE p.workspace_id = ? AND p.transfer_id = ? AND p.transaction_id <> ? ORDER BY p.transaction_id ASC LIMIT 1",
+        [sql.text(ws_raw.clone()), sql.text(tid.raw.clone()), sql.text(tx_id_raw)],
+    )?
+    let other_account: Option<Id<LedgerAccountTag>> = match other_opt.clone() {
+        Option.Some(oid) => lg_primary_account_of_tx(ws_raw.clone(), oid.clone())?,
+        Option.None => Option.None,
+    }
+    let other_tx: Option<Id<TransactionTag>> = match other_opt {
+        Option.Some(oid) => Option.Some(Id.new<TransactionTag>(oid)),
+        Option.None => Option.None,
+    }
+    TransferView {
+        transfer_id: tid.clone()
+        counterpart_account_id: other_account
+        counterpart_transaction_id: other_tx
+    }
+}
+
 priv fn lg_build_transaction_view(ws_raw: str, row: LgTxRow, include_postings: bool) -> LedgerTransactionView needs { sql.Db } fails { AppError } {
     let postings: Vec<Posting> = ledger_load_postings(ws_raw.clone(), row.id.clone())?
-    let pidx_opt: Option<u64> = lg_primary_idx(row.source_posting_id.clone(), postings.clone())
+    let pidx_opt: Option<u64> = lg_primary_idx(postings.clone())
     let mut account_id: Option<Id<LedgerAccountTag>> = Option.None
     let mut amount: i64 = 0i64
     let mut status: Option<PostingStatus> = Option.None
@@ -1169,23 +1201,7 @@ priv fn lg_build_transaction_view(ws_raw: str, row: LgTxRow, include_postings: b
         match postings[i].transfer_id.clone() {
             Option.Some(tid) => {
                 if transfer_opt is Option.None {
-                    let other_opt: Option<str> = lg_scalar_opt_str(
-                        "SELECT p.transaction_id AS val FROM posting p WHERE p.workspace_id = ? AND p.transfer_id = ? AND p.transaction_id <> ? ORDER BY p.transaction_id ASC LIMIT 1",
-                        [sql.text(ws_raw.clone()), sql.text(tid.raw.clone()), sql.text(row.id.clone())],
-                    )?
-                    let other_account: Option<Id<LedgerAccountTag>> = match other_opt.clone() {
-                        Option.Some(oid) => lg_primary_account_of_tx(ws_raw.clone(), oid.clone())?,
-                        Option.None => Option.None,
-                    }
-                    let other_tx: Option<Id<TransactionTag>> = match other_opt.clone() {
-                        Option.Some(oid) => Option.Some(Id.new<TransactionTag>(oid)),
-                        Option.None => Option.None,
-                    }
-                    transfer_opt = Option.Some(TransferView {
-                        transfer_id: tid
-                        counterpart_account_id: other_account
-                        counterpart_transaction_id: other_tx
-                    })
+                    transfer_opt = Option.Some(lg_transfer_view(ws_raw.clone(), row.id.clone(), tid)?)
                 }
             }
             Option.None => ()
@@ -1198,6 +1214,7 @@ priv fn lg_build_transaction_view(ws_raw: str, row: LgTxRow, include_postings: b
     }
     LedgerTransactionView {
         id: Id.new<TransactionTag>(row.id.clone())
+        split_id: Option.None
         date: IsoDate { raw: row.date.clone() }
         payee: row.payee.clone()
         notes: row.notes.clone()
@@ -1218,7 +1235,141 @@ pub fn ledger_list_transactions(
     filter: LedgerTransactionFilter,
 ) -> Vec<LedgerTransactionView> needs { sql.Db, std.sys.Clock } fails { AppError } {
     let ws_raw: str = ws_id.raw.clone()
-    let query_sql: str = "SELECT id, source_transaction_id, source_posting_id, date, payee, notes, pending, voided FROM \"transaction\" WHERE workspace_id = ?"
+    let effective_limit: u64 = if filter.limit == 0u64 {
+        100u64
+    } else if filter.limit > 1000u64 {
+        1000u64
+    } else {
+        filter.limit
+    }
+    if filter.expand_splits {
+        let query_sql: str = "SELECT t.id AS tx_id, t.date AS tx_date, t.payee AS tx_payee, t.notes AS tx_notes, t.pending AS tx_pending, t.voided AS tx_voided, p.id AS slice_id, p.account_id AS slice_account_id, p.amount AS slice_amount, p.status AS slice_status, p.transfer_id AS slice_transfer_id, a.kind AS slice_account_kind, prim.account_id AS primary_account_id, prim.status AS primary_status, COALESCE(sc.slice_count, 0) AS slice_count FROM posting p JOIN \"transaction\" t ON t.workspace_id = p.workspace_id AND t.id = p.transaction_id JOIN account a ON a.workspace_id = p.workspace_id AND a.id = p.account_id LEFT JOIN posting prim ON prim.workspace_id = p.workspace_id AND prim.transaction_id = t.id AND prim.\"primary\" = 1 LEFT JOIN (SELECT workspace_id, transaction_id, COUNT(*) AS slice_count FROM posting WHERE \"primary\" = 0 GROUP BY workspace_id, transaction_id) sc ON sc.workspace_id = t.workspace_id AND sc.transaction_id = t.id WHERE p.workspace_id = ? AND p.\"primary\" = 0"
+        let params: Vec<sql.Val> = []
+        params.push(sql.text(ws_raw.clone()))
+        if !filter.include_voided {
+            query_sql.push(" AND t.voided = 0")
+        }
+        match filter.date_from.clone() {
+            Option.Some(d) => {
+                query_sql.push(" AND t.date >= ?")
+                params.push(sql.text(d.raw.clone()))
+            }
+            Option.None => ()
+        }
+        match filter.date_to.clone() {
+            Option.Some(d) => {
+                query_sql.push(" AND t.date <= ?")
+                params.push(sql.text(d.raw.clone()))
+            }
+            Option.None => ()
+        }
+        match filter.pending.clone() {
+            Option.Some(want) => {
+                query_sql.push(" AND t.pending = ?")
+                let pv: i64 = if want { 1i64 } else { 0i64 }
+                params.push(sql.int(pv))
+            }
+            Option.None => ()
+        }
+        match filter.category_id.clone() {
+            Option.Some(cid) => {
+                query_sql.push(" AND p.account_id = ?")
+                params.push(sql.text(cid.raw.clone()))
+            }
+            Option.None => ()
+        }
+        if filter.uncategorized {
+            query_sql.push(" AND a.system_kind = 'uncategorized'")
+        }
+        match filter.account_id.clone() {
+            Option.Some(aid) => {
+                query_sql.push(" AND (prim.account_id = ? OR p.account_id = ?)")
+                params.push(sql.text(aid.raw.clone()))
+                params.push(sql.text(aid.raw.clone()))
+            }
+            Option.None => ()
+        }
+        query_sql.push(" ORDER BY t.date DESC, t.id DESC, p.id ASC LIMIT ? OFFSET ?")
+        params.push(sql.int(effective_limit.to_i64()))
+        params.push(sql.int(filter.offset.to_i64()))
+        let rows: Vec<LgExpandedSplitRow> = lg_query_as<LgExpandedSplitRow>(query_sql, params.view_of())?
+        let out: Vec<LedgerTransactionView> = []
+        for i in 0u64..rows.len() {
+            let row: LgExpandedSplitRow = rows[i].clone()
+            let slice_kind: AccountKind = lg_parse_account_kind(row.slice_account_kind.clone())?
+            let slice_status: PostingStatus = lg_parse_posting_status(row.slice_status.clone())?
+            let mut is_non_primary_bs_view: bool = false
+            match filter.account_id.clone() {
+                Option.Some(fa) => {
+                    if fa.raw == row.slice_account_id && (slice_kind == AccountKind.Asset || slice_kind == AccountKind.Liability) {
+                        is_non_primary_bs_view = true
+                    }
+                }
+                Option.None => ()
+            }
+            let view_account_id: Option<Id<LedgerAccountTag>> = if is_non_primary_bs_view {
+                Option.Some(Id.new<LedgerAccountTag>(row.slice_account_id.clone()))
+            } else {
+                match row.primary_account_id.clone() {
+                    Option.Some(pa) => Option.Some(Id.new<LedgerAccountTag>(pa)),
+                    Option.None => Option.Some(Id.new<LedgerAccountTag>(row.slice_account_id.clone())),
+                }
+            }
+            let view_category_id: Option<Id<LedgerAccountTag>> = if is_non_primary_bs_view {
+                Option.None
+            } else {
+                match slice_kind {
+                    AccountKind.Income => Option.Some(Id.new<LedgerAccountTag>(row.slice_account_id.clone())),
+                    AccountKind.Expense => Option.Some(Id.new<LedgerAccountTag>(row.slice_account_id.clone())),
+                    _ => Option.None,
+                }
+            }
+            let view_amount: i64 = if is_non_primary_bs_view { row.slice_amount } else { -row.slice_amount }
+            let view_status: Option<PostingStatus> = if row.slice_count > 1i64 {
+                Option.Some(slice_status.clone())
+            } else {
+                match row.primary_status.clone() {
+                    Option.Some(ps) => Option.Some(lg_parse_posting_status(ps)?),
+                    Option.None => Option.Some(slice_status.clone()),
+                }
+            }
+            let view_split_id: Option<Id<PostingTag>> = if row.slice_count > 1i64 {
+                Option.Some(Id.new<PostingTag>(row.slice_id.clone()))
+            } else {
+                Option.None
+            }
+            let mut view_transfer: Option<TransferView> = Option.None
+            match row.slice_transfer_id.clone() {
+                Option.Some(tid) => {
+                    view_transfer = Option.Some(lg_transfer_view(ws_raw.clone(), row.tx_id.clone(), Id.new<TransferTag>(tid))?)
+                }
+                Option.None => ()
+            }
+            let view_postings: Option<Vec<Posting>> = if filter.include_postings {
+                Option.Some(ledger_load_postings(ws_raw.clone(), row.tx_id.clone())?)
+            } else {
+                Option.None
+            }
+            out.push(LedgerTransactionView {
+                id: Id.new<TransactionTag>(row.tx_id.clone())
+                split_id: view_split_id
+                date: IsoDate { raw: row.tx_date.clone() }
+                payee: row.tx_payee.clone()
+                notes: row.tx_notes.clone()
+                pending: row.tx_pending
+                voided: row.tx_voided
+                account_id: view_account_id
+                amount: view_amount
+                status: view_status
+                category_id: view_category_id
+                splits: Option.None
+                transfer: view_transfer
+                postings: view_postings
+            })
+        }
+        return out
+    }
+    let query_sql: str = "SELECT id, source_transaction_id, date, payee, notes, pending, voided FROM \"transaction\" WHERE workspace_id = ?"
     let params: Vec<sql.Val> = []
     params.push(sql.text(ws_raw.clone()))
     if !filter.include_voided {
@@ -1277,13 +1428,6 @@ pub fn ledger_list_transactions(
                 query_sql.push(" AND 1 = 0")
             }
         }
-    }
-    let effective_limit: u64 = if filter.limit == 0u64 {
-        100u64
-    } else if filter.limit > 1000u64 {
-        1000u64
-    } else {
-        filter.limit
     }
     query_sql.push(" ORDER BY date DESC, id DESC LIMIT ? OFFSET ?")
     params.push(sql.int(effective_limit.to_i64()))
@@ -1767,7 +1911,7 @@ priv fn lg_linked_account_id(ws_raw: str, raw_account_id: str) -> Id<LedgerAccou
 
 priv fn lg_linked_tx_by_source(ws_raw: str, source_tx_id: str) -> Option<LgTxRow> needs { sql.Db } fails { AppError } {
     lg_opt<LgTxRow>(
-        "SELECT id, source_transaction_id, source_posting_id, date, payee, notes, pending, voided FROM \"transaction\" WHERE workspace_id = ? AND source_transaction_id = ? LIMIT 1",
+        "SELECT id, source_transaction_id, date, payee, notes, pending, voided FROM \"transaction\" WHERE workspace_id = ? AND source_transaction_id = ? LIMIT 1",
         [sql.text(ws_raw), sql.text(source_tx_id)],
     )?
 }
@@ -1849,7 +1993,7 @@ priv fn lg_sync_apply_bank_tx(
                 return 0u64
             }
             let postings: Vec<Posting> = ledger_load_postings(ws_raw.clone(), tx_row.id.clone())?
-            let pidx_opt: Option<u64> = lg_primary_idx(tx_row.source_posting_id.clone(), postings.clone())
+            let pidx_opt: Option<u64> = lg_primary_idx(postings.clone())
             let mut changed: bool = force_update
             if src.date != tx_row.date.clone() {
                 changed = true
@@ -1921,6 +2065,7 @@ priv fn lg_sync_apply_bank_tx(
                     amount: src.amount
                     status: pstatus.clone()
                     transfer_id: Option.None
+                    primary: true
                 },
                 Posting {
                     id: p_ctr.clone()
@@ -1928,11 +2073,11 @@ priv fn lg_sync_apply_bank_tx(
                     amount: -src.amount
                     status: pstatus.clone()
                     transfer_id: Option.None
+                    primary: false
                 },
             ]
             let ops: Vec<ChangeOp> = [ChangeOp.CreateTransaction {
                 source_transaction_id: Option.Some(Id.new<TxTag>(src.id.clone()))
-                source_posting_id: Option.Some(p_src.clone())
                 date: IsoDate { raw: src.date.clone() }
                 payee: payee.clone()
                 notes: Option.None
