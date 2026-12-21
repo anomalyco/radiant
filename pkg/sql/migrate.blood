@@ -1,0 +1,330 @@
+/// Embedded forward-only schema migrations tracked by SHA-256 checksum in `schema_migrations`.
+namespace sql;
+
+/// One forward-only embedded schema migration.
+@derive(Eq, Show)
+pub struct Migration {
+    pub version: i64,
+    pub name: str,
+    pub up: str,
+}
+
+/// Compute the lowercase 64-character SHA-256 hex checksum of a migration script.
+@inline
+pub fn migration_checksum(up: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(up))
+}
+
+@inline
+priv fn is_utf8_bom_at(s: str, i: u64) -> bool {
+    let n: u64 = s.len()
+    i <= n
+        && n - i >= 3u64
+        && std.text.byte(s, i) == 239u8
+        && std.text.byte(s, i + 1u64) == 187u8
+        && std.text.byte(s, i + 2u64) == 191u8
+}
+
+/// Reject bare `\r` (not immediately followed by `\n`) inside a `--` line comment spanning
+/// `src[start..end]`, because PostgreSQL terminates `--` at `\r` while SQLite only stops at `\n`.
+priv fn reject_bare_cr_in_comment(src: str, start: u64, end: u64) fails { SqlError } {
+    let n: u64 = src.len()
+    for k in (start + 2u64)..end {
+        if std.text.byte(src, k) == 13u8 {
+            if k + 1u64 >= n || std.text.byte(src, k + 1u64) != 10u8 {
+                fail SqlError.Usage
+            }
+        }
+    }
+}
+
+priv fn is_ascii_blank(s: str) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if is_ascii_ws(std.text.byte(s, i)) {
+            i += 1u64
+        } else if is_utf8_bom_at(s, i) {
+            i += 3u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let n: u64 = s.len()
+    let lo: u64 = 0u64
+    while lo < n && is_ascii_ws(std.text.byte(s, lo)) {
+        lo += 1u64
+    }
+    let hi: u64 = n
+    while hi > lo && is_ascii_ws(std.text.byte(s, hi - 1u64)) {
+        hi -= 1u64
+    }
+    s[lo..hi].clone()
+}
+
+priv fn reject_txn_control(stmt: str) fails { SqlError } {
+    let n: u64 = stmt.len()
+    let i: u64 = 0u64
+    while i < n {
+        match scan_sql_span(stmt, i)? {
+            SqlSpan.LineComment { end } => {
+                reject_bare_cr_in_comment(stmt, i, end)?
+                i = end
+            },
+            SqlSpan.BlockComment { end } => { i = end },
+            SqlSpan.Quote { .. } => { return },
+            SqlSpan.Plain => {
+                let b: u8 = std.text.byte(stmt, i)
+                if is_ascii_ws(b) {
+                    i += 1u64
+                } else if is_utf8_bom_at(stmt, i) {
+                    i += 3u64
+                } else if is_ident_start(b) {
+                    let start: u64 = i
+                    i += 1u64
+                    while i < n && is_ident_continue(std.text.byte(stmt, i)) {
+                        i += 1u64
+                    }
+                    let kw = stmt[start..i]
+                    if eq_ascii_ignore_case(kw, "COMMIT")
+                        || eq_ascii_ignore_case(kw, "END")
+                        || eq_ascii_ignore_case(kw, "ROLLBACK")
+                        || eq_ascii_ignore_case(kw, "ABORT")
+                        || eq_ascii_ignore_case(kw, "BEGIN")
+                        || eq_ascii_ignore_case(kw, "START")
+                    {
+                        fail SqlError.Usage
+                    }
+                    return
+                } else {
+                    return
+                }
+            },
+        }
+    }
+}
+
+/// Split `script` on top-level `;` outside `'...'`, `"..."`, `` `...` ``, `--` line comments,
+/// `/* ... */` (possibly nested) block comments, and PostgreSQL `$tag$...$tag$` dollar-quoted
+/// literals. Whitespace-only, UTF-8-BOM-only, and comment-only segments are omitted; bare `\r`
+/// (not `\r\n`) inside `--` line comments fails with `SqlError.Usage`.
+/// Note: SQLite `CREATE TRIGGER ... BEGIN ...; END;` bodies containing unquoted semicolons are
+/// not parsed as compound blocks; run trigger definitions via a backend-level script until a
+/// transactional script op is added.
+priv fn split_sql_statements(script: str) -> Vec<str> fails { SqlError } {
+    let n: u64 = script.len()
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    let has_code: bool = false
+    while i < n {
+        while i < n {
+            let b: u8 = std.text.byte(script, i)
+            if is_sql_special_byte(b) || b == 59u8 || b == 239u8 || is_ascii_ws(b) { break }
+            has_code = true
+            i += 1u64
+        }
+        if i >= n { break }
+        let b: u8 = std.text.byte(script, i)
+        if b == 59u8 {
+            if has_code {
+                out.push(trim_ascii_ws(script[seg_start..i]))
+            }
+            seg_start = i + 1u64
+            has_code = false
+            i += 1u64
+            continue
+        }
+        if is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
+        if b == 239u8 && is_utf8_bom_at(script, i) {
+            i += 3u64
+            continue
+        }
+        match scan_sql_span(script, i)? {
+            SqlSpan.Quote { end } => {
+                has_code = true
+                i = end
+            },
+            SqlSpan.LineComment { end } => {
+                reject_bare_cr_in_comment(script, i, end)?
+                i = end
+            },
+            SqlSpan.BlockComment { end } => {
+                i = end
+            },
+            SqlSpan.Plain => {
+                has_code = true
+                i += 1u64
+            },
+        }
+    }
+    if has_code {
+        out.push(trim_ascii_ws(script[seg_start..n]))
+    }
+    out
+}
+
+priv struct PreparedMigration {
+    checksum: str,
+    stmts: Vec<str>,
+}
+
+priv fn prepare_migrations(migrations: [Migration]) -> Vec<PreparedMigration> fails { SqlError } {
+    let n: u64 = migrations.len()
+    let out: Vec<PreparedMigration> = Vec.with_capacity<PreparedMigration>(n)
+    let prev_version: i64 = 0i64
+    for i in 0u64..n {
+        let v: i64 = migrations[i].version
+        if v <= 0i64 { fail SqlError.Usage }
+        if i > 0u64 && v <= prev_version { fail SqlError.Usage }
+        prev_version = v
+        if is_ascii_blank(migrations[i].name) { fail SqlError.Usage }
+        if migrations[i].up.len() == 0u64 { fail SqlError.Usage }
+        let stmts: Vec<str> = split_sql_statements(migrations[i].up)?
+        if stmts.len() == 0u64 { fail SqlError.Usage }
+        for j in 0u64..stmts.len() {
+            reject_txn_control(stmts[j])?
+        }
+        out.push(PreparedMigration { checksum: migration_checksum(migrations[i].up), stmts })
+    }
+    out
+}
+
+priv fn create_migrations_table(dialect: Dialect) needs { Db } fails { SqlError } {
+    let ddl: str = match dialect {
+        Dialect.Sqlite => "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)",
+        Dialect.Postgres | Dialect.Duckdb => "CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)",
+        Dialect.Mysql => fail SqlError.Usage,
+    }
+    let _ = Db.exec(ddl, [])?
+}
+
+priv struct AppliedState {
+    checksums: Map<i64, str>,
+    has_any: bool,
+    max_version: i64,
+}
+
+priv fn load_applied_migrations() -> AppliedState needs { Db } fails { SqlError } {
+    let rows: Rows = Db.query(
+        "SELECT version, checksum FROM schema_migrations ORDER BY version ASC",
+        [],
+    )?
+    let checksums: Map<i64, str> = Map.new<i64, str>()
+    let has_any: bool = false
+    let max_version: i64 = 0i64
+    let n: u64 = rows.items.len()
+    if n == 0u64 {
+        return AppliedState { checksums, has_any, max_version }
+    }
+    let map: Vec<u32> = resolve_columns(["version", "checksum"], rows.columns.view_of())?
+    let map_view: [u32] = map.view_of()
+    for i: u64 in 0u64..n {
+        let ver: i64 = decode_at<i64>(rows.items[i], map_view, 0u64)?
+        if ver <= 0i64 { fail SqlError.Decode }
+        if checksums.contains(ver) { fail SqlError.Decode }
+        let sum: str = decode_at<str>(rows.items[i], map_view, 1u64)?
+        checksums.insert(ver, move sum)
+        if !has_any || ver > max_version {
+            has_any = true
+            max_version = ver
+        }
+    }
+    AppliedState { checksums, has_any, max_version }
+}
+
+priv fn apply_one_migration(
+    dialect: Dialect,
+    version: i64,
+    name: str,
+    checksum: str,
+    stmts: [str],
+) needs { Db } fails { SqlError } {
+    let q: QueryBuf = QueryBuf.with_sql(
+        dialect,
+        "INSERT INTO schema_migrations (version, name, checksum) VALUES (",
+    )
+    q.push_val(Val.Int(version))?
+    q.push_sql(", ")
+    q.push_val(Val.Text(name.clone()))?
+    q.push_sql(", ")
+    q.push_val(Val.Text(checksum.clone()))?
+    q.push_sql(")")
+    let (ins_sql, ins_params) = q.finish()
+    tx_write(|mut t: Tx| -> () {
+        for i: u64 in 0u64..stmts.len() {
+            let _ = t.exec(stmts[i], [])?
+        }
+        let _ = t.exec(ins_sql, ins_params.view_of())?
+    })?
+}
+
+/// Apply all pending forward-only migrations in strictly ascending `version` order and return the
+/// number newly applied.
+///
+/// Preflight checks the entire input slice in memory before touching `Db`: metadata (positive
+/// strictly ascending versions, non-blank ASCII-whitespace/UTF-8-BOM `name`), non-empty statements,
+/// terminated lexical spans (not full backend SQL grammar), no bare `\r` (not `\r\n`) inside `--`
+/// line comments, and rejection (skipping leading UTF-8 BOMs, whitespace, and comments) of top-level
+/// transaction-control statements (`COMMIT`, `END`, `ROLLBACK`, `ABORT`, `BEGIN`, `START`) with
+/// `SqlError.Usage`.
+/// Creates `schema_migrations` if absent (no `std.sys.Clock` required), verifies SHA-256 checksums
+/// of all supplied already-applied versions (failing `SqlError.MigrationMismatch { version }` before
+/// applying any migration), and rejects pending migrations older than the highest already-applied
+/// version with `SqlError.Usage`. Already-applied versions omitted from `migrations` (such as an
+/// older binary during a rolling deploy) are ignored. Assumes a single concurrent migrator
+/// (`schema_migrations` creation and reading applied rows run outside `tx_write`). Each pending
+/// migration executes its statements and records its row inside one `tx_write` (`TxMode.Immediate`)
+/// transaction so failures roll back atomically.
+///
+/// Rejects `Dialect.Mysql` with `SqlError.Usage` before creating `schema_migrations` or running
+/// any statement (when `migrations` is non-empty), because MySQL DDL causes an implicit commit
+/// and cannot guarantee atomic rollback with the `schema_migrations` record.
+pub fn migrate(migrations: [Migration]) -> u64 needs { Db } fails { SqlError } {
+    let prepared: Vec<PreparedMigration> = prepare_migrations(migrations)?
+    if prepared.len() == 0u64 { return 0u64 }
+    let dialect: Dialect = Db.dialect()
+    // MySQL DDL triggers an implicit commit, so a failing later statement would leave earlier
+    // schema changes applied without a schema_migrations row.
+    if dialect is Dialect.Mysql { fail SqlError.Usage }
+    create_migrations_table(dialect)?
+    let applied: AppliedState = load_applied_migrations()?
+    let pending: Vec<u64> = Vec.with_capacity<u64>(migrations.len())
+    for i: u64 in 0u64..migrations.len() {
+        let ver: i64 = migrations[i].version
+        if applied.checksums.get_view(ver) is Option.Some { value: stored } {
+            if stored != prepared[i].checksum {
+                fail SqlError.MigrationMismatch { version: ver }
+            }
+        }
+    }
+    for i: u64 in 0u64..migrations.len() {
+        let ver: i64 = migrations[i].version
+        if !applied.checksums.contains(ver) {
+            if applied.has_any && ver < applied.max_version {
+                fail SqlError.Usage
+            }
+            pending.push(i)
+        }
+    }
+    let count: u64 = 0u64
+    for i: u64 in 0u64..pending.len() {
+        let idx: u64 = pending[i]
+        apply_one_migration(
+            dialect,
+            migrations[idx].version,
+            migrations[idx].name,
+            prepared[idx].checksum,
+            prepared[idx].stmts.view_of(),
+        )?
+        count += 1u64
+    }
+    count
+}

@@ -1,0 +1,742 @@
+/// Slim auth and workspaces v2: users, sessions, read-only API tokens, workspaces, and RBAC.
+namespace radiant.blood
+
+// ── Time, ID, and token helpers ─────────────────────────────────────────────
+
+priv fn v2_add_ms(t: std.time.Timestamp, ms: u64) -> std.time.Timestamp {
+    let capped_ms: i64 = if ms > 9000000000000u64 { 9000000000000i64 } else { ms.to_i64() }
+    let delta: i64 = capped_ms * 1000000i64
+    let base: i64 = t.ns
+    let ns: i64 = if base > std.i64.MAX - delta { std.i64.MAX } else { base + delta }
+    std.time.Timestamp { ns: ns }
+}
+
+priv fn v2_now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn v2_expiry_rfc3339(ttl_ms: u64) -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(v2_add_ms(std.sys.Clock.wall(), ttl_ms))
+}
+
+priv fn v2_is_expired(ts: str) -> bool needs { std.sys.Clock } {
+    let parsed: std.time.Timestamp = try {
+        std.time.parse_rfc3339(ts)?
+    } catch {
+        _e => return true
+    }
+    parsed.ns <= std.sys.Clock.wall().ns
+}
+
+priv fn v2_valid_timestamp(ts: str) -> bool {
+    let ok: bool = try {
+        let _ = std.time.parse_rfc3339(ts)?
+        true
+    } catch {
+        _e => false
+    }
+    ok
+}
+
+priv fn v2_new_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } fails { sql.SqlError } {
+    try {
+        new_id(prefix)?
+    } catch {
+        _e => fail sql.SqlError.Internal
+    }
+}
+
+priv fn v2_random_token(prefix: str, bytes: u64) -> str needs { std.sys.Random } fails { sql.SqlError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(bytes)?
+    } catch {
+        _e => fail sql.SqlError.Internal
+    }
+    if raw.len() < bytes {
+        fail sql.SqlError.Internal
+    }
+    let encoded: str = std.enc.base64_str(raw.view_of(), .UrlNoPad)
+    let out: str = prefix.clone()
+    out.push(encoded)
+    out
+}
+
+priv fn v2_opt_expired(ts: Option<str>) -> bool needs { std.sys.Clock } {
+    match ts {
+        Option.None => false,
+        Option.Some(value) => v2_is_expired(value),
+    }
+}
+
+priv fn v2_parse_role(raw: str) -> WorkspaceRole fails { sql.SqlError } {
+    match WorkspaceRole.parse(raw) {
+        Option.Some(role) => role,
+        Option.None => fail sql.SqlError.Decode,
+    }
+}
+
+priv fn v2_role_rank(role: WorkspaceRole) -> u64 {
+    match role {
+        WorkspaceRole.Owner => 4u64,
+        WorkspaceRole.Admin => 3u64,
+        WorkspaceRole.Member => 2u64,
+        WorkspaceRole.Viewer => 1u64,
+    }
+}
+
+priv fn v2_has_role(actual: WorkspaceRole, required: WorkspaceRole) -> bool {
+    v2_role_rank(actual) >= v2_role_rank(required)
+}
+
+/// Lowercase ASCII slug from a display name (1..48 bytes, collapsed dashes).
+priv fn v2_slugify(name: str) -> str {
+    let lowered: str = std.text.lower(std.text.trim(name))
+    let bytes: [u8] = lowered
+    let out: str = ""
+    let prev_dash: bool = false
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        let is_alnum: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            if out.len() < 48u64 {
+                out.push_byte(b)
+                prev_dash = false
+            }
+        } else if !prev_dash && out.len() > 0u64 && out.len() < 48u64 {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    while out.len() > 0u64 && out.ends_with("-") {
+        out = out[0u64..out.len() - 1u64].clone()
+    }
+    out
+}
+
+// ── Users ───────────────────────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct V2User {
+    pub id: Id<UserTag>,
+    pub issuer: str,
+    pub sub: str,
+    pub email: str,
+    pub name: Option<str>,
+    pub disabled_at: Option<str>,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct V2UserRow {
+    id: str,
+    issuer: str,
+    @sql.Row(column: "external_sub")
+    sub: str,
+    email: str,
+    name: Option<str>,
+    disabled_at: Option<str>,
+    created_at: str,
+    updated_at: str,
+}
+
+priv fn v2_user_from_row(move row: V2UserRow) -> V2User {
+    V2User {
+        id: Id.new<UserTag>(row.id),
+        issuer: row.issuer,
+        sub: row.sub,
+        email: row.email,
+        name: row.name,
+        disabled_at: row.disabled_at,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+pub fn v2_upsert_user(
+    issuer: str,
+    sub: str,
+    email: str,
+    name: Option<str>,
+) -> V2User needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.SqlError, AuthError, DomainError } {
+    let existing: Option<V2UserRow> = sql.query_opt<V2UserRow>(
+        "SELECT id, issuer, external_sub, email, name, disabled_at, created_at, updated_at FROM user WHERE issuer = ? AND external_sub = ? LIMIT 1",
+        [sql.text(issuer), sql.text(sub)],
+    )?
+    let now: str = v2_now_rfc3339()
+    match existing {
+        Option.Some(row) => {
+            if row.disabled_at is .Some {
+                fail AuthError.Forbidden
+            }
+            let _ = sql.exec(
+                "UPDATE user SET email = ?, name = ?, updated_at = ? WHERE id = ?",
+                [sql.text(email), sql.opt_text(name), sql.text(now), sql.text(row.id)],
+            )?
+            v2_get_user(Id.new<UserTag>(row.id))?
+        },
+        Option.None => {
+            let id: str = v2_new_id("usr")?
+            let _ = sql.exec(
+                "INSERT INTO user (id, external_sub, issuer, email, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(id), sql.text(sub), sql.text(issuer), sql.text(email),
+                    sql.opt_text(name), sql.text(now), sql.text(now),
+                ],
+            )?
+            v2_get_user(Id.new<UserTag>(id))?
+        },
+    }
+}
+
+pub fn v2_get_user(id: Id<UserTag>) -> V2User needs { sql.Db } fails { sql.SqlError, AuthError, DomainError } {
+    let found: Option<V2UserRow> = sql.query_opt<V2UserRow>(
+        "SELECT id, issuer, external_sub, email, name, disabled_at, created_at, updated_at FROM user WHERE id = ? LIMIT 1",
+        [sql.text(id.raw)],
+    )?
+    match found {
+        Option.Some(row) => v2_user_from_row(move row),
+        Option.None => fail AuthError.NotFound,
+    }
+}
+
+// ── Sessions ────────────────────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct V2SessionUser {
+    pub session_id: str,
+    pub user_id: Id<UserTag>,
+    pub email: str,
+    pub name: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct V2SessionAuthRow {
+    session_id: str,
+    user_id: str,
+    email: str,
+    name: Option<str>,
+    expires_at: str,
+    revoked_at: Option<str>,
+    disabled_at: Option<str>,
+}
+
+pub fn v2_create_session(
+    user_id: Id<UserTag>,
+    ttl_ms: u64,
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.SqlError, AuthError, DomainError } {
+    let id: str = v2_new_id("ses")?
+    let token: str = v2_random_token("rds1_", 32u64)?
+    let token_hash: str = sha256_hex(token)
+    let now: str = v2_now_rfc3339()
+    let expires_at: str = v2_expiry_rfc3339(ttl_ms)
+    let _ = sql.exec(
+        "INSERT INTO session (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+        [sql.text(id), sql.text(user_id.raw), sql.text(token_hash), sql.text(expires_at), sql.text(now)],
+    )?
+    token
+}
+
+pub fn v2_verify_session(
+    raw_token: str,
+) -> Option<V2SessionUser> needs { sql.Db, std.sys.Clock } fails { sql.SqlError, AuthError, DomainError } {
+    if !raw_token.starts_with("rds1_") {
+        return Option<V2SessionUser>.None
+    }
+    let token_hash: str = sha256_hex(raw_token)
+    let row: Option<V2SessionAuthRow> = sql.query_opt<V2SessionAuthRow>(
+        "SELECT s.id AS session_id, s.user_id, u.email, u.name, s.expires_at, s.revoked_at, u.disabled_at FROM session s INNER JOIN user u ON u.id = s.user_id WHERE s.token_hash = ? LIMIT 1",
+        [sql.text(token_hash)],
+    )?
+    match row {
+        Option.None => Option<V2SessionUser>.None,
+        Option.Some(r) => {
+            if r.revoked_at is .Some || r.disabled_at is .Some || v2_is_expired(r.expires_at) {
+                Option<V2SessionUser>.None
+            } else {
+                Option<V2SessionUser>.Some(V2SessionUser {
+                    session_id: r.session_id,
+                    user_id: Id.new<UserTag>(r.user_id),
+                    email: r.email,
+                    name: r.name,
+                })
+            }
+        },
+    }
+}
+
+pub fn v2_revoke_session(
+    raw_token: str,
+) -> () needs { sql.Db, std.sys.Clock } fails { sql.SqlError, AuthError, DomainError } {
+    let token_hash: str = sha256_hex(raw_token)
+    let now: str = v2_now_rfc3339()
+    let _ = sql.exec(
+        "UPDATE session SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+        [sql.text(now), sql.text(token_hash)],
+    )?
+}
+
+// ── Workspace API tokens (rdt1_*, strictly read-only verification) ──────────
+
+@derive(Eq)
+pub struct V2ApiTokenCreated {
+    pub id: str,
+    pub workspace_id: Id<WorkspaceTag>,
+    pub user_id: Id<UserTag>,
+    pub name: str,
+    pub role: WorkspaceRole,
+    pub token: str,
+    pub expires_at: Option<str>,
+    pub created_at: str,
+}
+
+@derive(Eq, Show)
+pub struct V2ApiToken {
+    pub id: str,
+    pub workspace_id: Id<WorkspaceTag>,
+    pub user_id: Id<UserTag>,
+    pub name: str,
+    pub role: WorkspaceRole,
+    pub expires_at: Option<str>,
+    pub revoked_at: Option<str>,
+    pub created_at: str,
+}
+
+@derive(Eq, Show)
+pub struct V2ApiTokenPrincipal {
+    pub token_id: str,
+    pub workspace_id: Id<WorkspaceTag>,
+    pub user_id: Id<UserTag>,
+    pub token_name: str,
+    pub role: WorkspaceRole,
+    pub email: str,
+    pub user_name: Option<str>,
+    pub client_name: str,
+}
+
+@derive(sql.Row)
+priv struct V2ApiTokenRow {
+    id: str,
+    workspace_id: str,
+    user_id: str,
+    name: str,
+    role: str,
+    expires_at: Option<str>,
+    revoked_at: Option<str>,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct V2ApiTokenAuthRow {
+    id: str,
+    workspace_id: str,
+    user_id: str,
+    name: str,
+    role: str,
+    email: str,
+    user_name: Option<str>,
+    expires_at: Option<str>,
+    revoked_at: Option<str>,
+    disabled_at: Option<str>,
+}
+
+pub fn v2_create_api_token(
+    ws_id: Id<WorkspaceTag>,
+    user_id: Id<UserTag>,
+    name: str,
+    role: WorkspaceRole,
+    expires_at: Option<str>,
+) -> V2ApiTokenCreated needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.SqlError, AuthError, DomainError } {
+    let clean_name: str = std.text.trim(name)
+    if clean_name.len() < 1u64 || clean_name.len() > 120u64 {
+        fail DomainError.Validation { message: "Token name must be 1..120 characters" }
+    }
+    match expires_at {
+        Option.Some(ts) => {
+            if !v2_valid_timestamp(ts) {
+                fail DomainError.Validation { message: "expires_at must be an RFC 3339 timestamp" }
+            }
+        },
+        Option.None => (),
+    }
+    let id: str = v2_new_id("tok")?
+    let token: str = v2_random_token("rdt1_", 32u64)?
+    let token_hash: str = sha256_hex(token)
+    let now: str = v2_now_rfc3339()
+    let role_str: str = role.as_str()
+    let _ = sql.exec(
+        "INSERT INTO api_token (id, workspace_id, user_id, name, role, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(id), sql.text(ws_id.raw), sql.text(user_id.raw), sql.text(clean_name),
+            sql.text(role_str), sql.text(token_hash), sql.opt_text(expires_at.clone()), sql.text(now),
+        ],
+    )?
+    V2ApiTokenCreated {
+        id: id,
+        workspace_id: ws_id.clone(),
+        user_id: user_id.clone(),
+        name: clean_name,
+        role: role,
+        token: token,
+        expires_at: expires_at.clone(),
+        created_at: now,
+    }
+}
+
+pub fn v2_verify_api_token(
+    raw_token: str,
+) -> Option<V2ApiTokenPrincipal> needs { sql.Db, std.sys.Clock } fails { sql.SqlError, AuthError, DomainError } {
+    if !raw_token.starts_with("rdt1_") {
+        return Option<V2ApiTokenPrincipal>.None
+    }
+    let token_hash: str = sha256_hex(raw_token)
+    let row: Option<V2ApiTokenAuthRow> = sql.query_opt<V2ApiTokenAuthRow>(
+        "SELECT t.id, t.workspace_id, t.user_id, t.name, t.role, u.email, u.name AS user_name, t.expires_at, t.revoked_at, u.disabled_at FROM api_token t INNER JOIN user u ON u.id = t.user_id WHERE t.token_hash = ? LIMIT 1",
+        [sql.text(token_hash)],
+    )?
+    match row {
+        Option.None => Option<V2ApiTokenPrincipal>.None,
+        Option.Some(r) => {
+            if r.revoked_at is .Some || r.disabled_at is .Some || v2_opt_expired(r.expires_at.clone()) {
+                return Option<V2ApiTokenPrincipal>.None
+            }
+            let role: WorkspaceRole = v2_parse_role(r.role)?
+            let client_name: str = "API Token: "
+            client_name.push(r.name.clone())
+            Option<V2ApiTokenPrincipal>.Some(V2ApiTokenPrincipal {
+                token_id: r.id,
+                workspace_id: Id.new<WorkspaceTag>(r.workspace_id),
+                user_id: Id.new<UserTag>(r.user_id),
+                token_name: r.name,
+                role: role,
+                email: r.email,
+                user_name: r.user_name,
+                client_name: client_name,
+            })
+        },
+    }
+}
+
+pub fn v2_list_api_tokens(
+    ws_id: Id<WorkspaceTag>,
+) -> Vec<V2ApiToken> needs { sql.Db } fails { sql.SqlError, AuthError, DomainError } {
+    let rows: Vec<V2ApiTokenRow> = sql.query_as<V2ApiTokenRow>(
+        "SELECT id, workspace_id, user_id, name, role, expires_at, revoked_at, created_at FROM api_token WHERE workspace_id = ? ORDER BY created_at DESC, id DESC",
+        [sql.text(ws_id.raw)],
+    )?
+    let out: Vec<V2ApiToken> = []
+    for row in rows {
+        let role: WorkspaceRole = v2_parse_role(row.role)?
+        out.push(V2ApiToken {
+            id: row.id.clone(),
+            workspace_id: Id.new<WorkspaceTag>(row.workspace_id.clone()),
+            user_id: Id.new<UserTag>(row.user_id.clone()),
+            name: row.name.clone(),
+            role: role,
+            expires_at: row.expires_at.clone(),
+            revoked_at: row.revoked_at.clone(),
+            created_at: row.created_at.clone(),
+        })
+    }
+    out
+}
+
+pub fn v2_revoke_api_token(
+    ws_id: Id<WorkspaceTag>,
+    token_id: str,
+) -> () needs { sql.Db, std.sys.Clock } fails { sql.SqlError, AuthError, DomainError } {
+    let now: str = v2_now_rfc3339()
+    let changed: i64 = sql.exec(
+        "UPDATE api_token SET revoked_at = ? WHERE workspace_id = ? AND id = ? AND revoked_at IS NULL",
+        [sql.text(now), sql.text(ws_id.raw), sql.text(token_id)],
+    )?
+    if changed == 0i64 {
+        fail AuthError.NotFound
+    }
+}
+
+// ── Workspaces and members ──────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct V2Workspace {
+    pub id: Id<WorkspaceTag>,
+    pub slug: str,
+    pub name: str,
+    pub currency: Currency,
+    pub created_by: Id<UserTag>,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show)
+pub struct V2WorkspaceListing {
+    pub id: Id<WorkspaceTag>,
+    pub slug: str,
+    pub name: str,
+    pub currency: Currency,
+    pub role: WorkspaceRole,
+    pub created_at: str,
+}
+
+@derive(Eq, Show)
+pub struct V2Member {
+    pub user_id: Id<UserTag>,
+    pub email: str,
+    pub name: Option<str>,
+    pub role: WorkspaceRole,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct V2WorkspaceRow {
+    id: str,
+    slug: str,
+    name: str,
+    currency: str,
+    created_by: str,
+    created_at: str,
+    updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct V2WorkspaceListingRow {
+    id: str,
+    slug: str,
+    name: str,
+    currency: str,
+    role: str,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct V2MemberRow {
+    user_id: str,
+    email: str,
+    name: Option<str>,
+    role: str,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct V2IdRow {
+    id: str,
+}
+
+@derive(sql.Row)
+priv struct V2MemberRoleRow {
+    role: str,
+}
+
+priv fn v2_workspace_from_row(move row: V2WorkspaceRow) -> V2Workspace fails { DomainError } {
+    let currency: Currency = Currency.parse(row.currency)?
+    V2Workspace {
+        id: Id.new<WorkspaceTag>(row.id),
+        slug: row.slug,
+        name: row.name,
+        currency: currency,
+        created_by: Id.new<UserTag>(row.created_by),
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+pub fn v2_create_workspace(
+    user_id: Id<UserTag>,
+    name: str,
+    slug: str,
+    currency: Currency,
+) -> V2Workspace needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.SqlError, AuthError, DomainError } {
+    let clean_name: str = std.text.trim(name)
+    if clean_name.len() < 1u64 || clean_name.len() > 120u64 {
+        fail DomainError.Validation { message: "Workspace name must be 1..120 characters" }
+    }
+    let valid_currency: Currency = Currency.parse(currency.code.clone())?
+    let currency_code: str = valid_currency.code.clone()
+    let id: str = v2_new_id("ws")?
+    let tail_start: u64 = if id.len() > 8u64 { id.len() - 8u64 } else { 0u64 }
+    let suffix: str = std.text.lower(id[tail_start..id.len()].clone())
+    let supplied_slug: str = std.text.trim(slug)
+    let raw_base: str = if supplied_slug.len() > 0u64 { v2_slugify(supplied_slug) } else { v2_slugify(clean_name) }
+    let base_slug: str = if raw_base.len() >= 2u64 {
+        raw_base
+    } else {
+        let s: str = "ws-"
+        s.push(suffix.clone())
+        s
+    }
+    let existing: Option<V2IdRow> = sql.query_opt<V2IdRow>(
+        "SELECT id FROM workspace WHERE slug = ? LIMIT 1",
+        [sql.text(base_slug)],
+    )?
+    let final_slug: str = match existing {
+        Option.None => base_slug,
+        Option.Some(_) => {
+            if supplied_slug.len() > 0u64 {
+                fail AuthError.Conflict { message: "Workspace slug is already taken" }
+            }
+            let next: str = base_slug.clone()
+            next.push("-")
+            next.push(suffix)
+            next
+        },
+    }
+    let now: str = v2_now_rfc3339()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(
+            "INSERT INTO workspace (id, slug, name, currency, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(id), sql.text(final_slug), sql.text(clean_name), sql.text(currency_code),
+                sql.text(user_id.raw), sql.text(now), sql.text(now),
+            ],
+        )?
+        let _ = tx.exec(
+            "INSERT INTO workspace_member (workspace_id, user_id, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                sql.text(id), sql.text(user_id.raw), sql.text(WorkspaceRole.Owner.as_str()),
+                sql.text(now), sql.text(now),
+            ],
+        )?
+    })?
+    v2_get_workspace(Id.new<WorkspaceTag>(id))?
+}
+
+pub fn v2_get_workspace(
+    ws_id: Id<WorkspaceTag>,
+) -> V2Workspace needs { sql.Db } fails { sql.SqlError, AuthError, DomainError } {
+    let found: Option<V2WorkspaceRow> = sql.query_opt<V2WorkspaceRow>(
+        "SELECT id, slug, name, currency, created_by, created_at, updated_at FROM workspace WHERE id = ? AND deleted_at IS NULL LIMIT 1",
+        [sql.text(ws_id.raw)],
+    )?
+    match found {
+        Option.Some(row) => v2_workspace_from_row(move row)?,
+        Option.None => fail AuthError.NotFound,
+    }
+}
+
+pub fn v2_list_workspaces(
+    user_id: Id<UserTag>,
+) -> Vec<V2WorkspaceListing> needs { sql.Db } fails { sql.SqlError, AuthError, DomainError } {
+    let rows: Vec<V2WorkspaceListingRow> = sql.query_as<V2WorkspaceListingRow>(
+        "SELECT w.id, w.slug, w.name, w.currency, m.role, w.created_at FROM workspace w INNER JOIN workspace_member m ON m.workspace_id = w.id AND m.user_id = ? WHERE w.deleted_at IS NULL ORDER BY w.created_at ASC, w.id ASC",
+        [sql.text(user_id.raw)],
+    )?
+    let out: Vec<V2WorkspaceListing> = []
+    for row in rows {
+        let role: WorkspaceRole = v2_parse_role(row.role)?
+        let currency: Currency = Currency.parse(row.currency.clone())?
+        out.push(V2WorkspaceListing {
+            id: Id.new<WorkspaceTag>(row.id.clone()),
+            slug: row.slug.clone(),
+            name: row.name.clone(),
+            currency: currency,
+            role: role,
+            created_at: row.created_at.clone(),
+        })
+    }
+    out
+}
+
+pub fn v2_require_role(
+    ws_id: Id<WorkspaceTag>,
+    user_id: Id<UserTag>,
+    min_role: WorkspaceRole,
+) -> WorkspaceRole needs { sql.Db } fails { sql.SqlError, AuthError, DomainError } {
+    let _ = v2_get_workspace(ws_id)?
+    let row: Option<V2MemberRoleRow> = sql.query_opt<V2MemberRoleRow>(
+        "SELECT role FROM workspace_member WHERE workspace_id = ? AND user_id = ? LIMIT 1",
+        [sql.text(ws_id.raw), sql.text(user_id.raw)],
+    )?
+    match row {
+        Option.None => fail AuthError.NotFound,
+        Option.Some(r) => {
+            let role: WorkspaceRole = v2_parse_role(r.role)?
+            if !v2_has_role(role, min_role) {
+                fail AuthError.Forbidden
+            }
+            role
+        },
+    }
+}
+
+pub fn v2_list_members(
+    ws_id: Id<WorkspaceTag>,
+) -> Vec<V2Member> needs { sql.Db } fails { sql.SqlError, AuthError, DomainError } {
+    let rows: Vec<V2MemberRow> = sql.query_as<V2MemberRow>(
+        "SELECT m.user_id, u.email, u.name, m.role, m.created_at FROM workspace_member m INNER JOIN user u ON u.id = m.user_id WHERE m.workspace_id = ? ORDER BY m.created_at ASC, m.user_id ASC",
+        [sql.text(ws_id.raw)],
+    )?
+    let out: Vec<V2Member> = []
+    for row in rows {
+        let role: WorkspaceRole = v2_parse_role(row.role)?
+        out.push(V2Member {
+            user_id: Id.new<UserTag>(row.user_id.clone()),
+            email: row.email.clone(),
+            name: row.name.clone(),
+            role: role,
+            created_at: row.created_at.clone(),
+        })
+    }
+    out
+}
+
+priv fn v2_owner_count(ws_id: Id<WorkspaceTag>) -> i64 needs { sql.Db } fails { sql.SqlError } {
+    sql.scalar_i64(
+        "SELECT COUNT(*) FROM workspace_member WHERE workspace_id = ? AND role = ?",
+        [sql.text(ws_id.raw), sql.text(WorkspaceRole.Owner.as_str())],
+    )?
+}
+
+pub fn v2_update_member_role(
+    ws_id: Id<WorkspaceTag>,
+    target_user_id: Id<UserTag>,
+    role: WorkspaceRole,
+) -> () needs { sql.Db, std.sys.Clock } fails { sql.SqlError, AuthError, DomainError } {
+    let current: Option<V2MemberRoleRow> = sql.query_opt<V2MemberRoleRow>(
+        "SELECT role FROM workspace_member WHERE workspace_id = ? AND user_id = ? LIMIT 1",
+        [sql.text(ws_id.raw), sql.text(target_user_id.raw)],
+    )?
+    let Some(row) = current else {
+        fail AuthError.NotFound
+    }
+    let current_role: WorkspaceRole = v2_parse_role(row.role)?
+    if current_role is .Owner && role != .Owner {
+        if v2_owner_count(ws_id)? <= 1i64 {
+            fail AuthError.Conflict { message: "Cannot demote the last owner of a workspace" }
+        }
+    }
+    let now: str = v2_now_rfc3339()
+    let role_str: str = role.as_str()
+    let changed: i64 = sql.exec(
+        "UPDATE workspace_member SET role = ?, updated_at = ? WHERE workspace_id = ? AND user_id = ?",
+        [sql.text(role_str), sql.text(now), sql.text(ws_id.raw), sql.text(target_user_id.raw)],
+    )?
+    if changed == 0i64 {
+        fail AuthError.NotFound
+    }
+}
+
+pub fn v2_remove_member(
+    ws_id: Id<WorkspaceTag>,
+    target_user_id: Id<UserTag>,
+) -> () needs { sql.Db } fails { sql.SqlError, AuthError, DomainError } {
+    let current: Option<V2MemberRoleRow> = sql.query_opt<V2MemberRoleRow>(
+        "SELECT role FROM workspace_member WHERE workspace_id = ? AND user_id = ? LIMIT 1",
+        [sql.text(ws_id.raw), sql.text(target_user_id.raw)],
+    )?
+    let Some(row) = current else {
+        fail AuthError.NotFound
+    }
+    let current_role: WorkspaceRole = v2_parse_role(row.role)?
+    if current_role is .Owner {
+        if v2_owner_count(ws_id)? <= 1i64 {
+            fail AuthError.Conflict { message: "Cannot remove the last owner of a workspace" }
+        }
+    }
+    let changed: i64 = sql.exec(
+        "DELETE FROM workspace_member WHERE workspace_id = ? AND user_id = ?",
+        [sql.text(ws_id.raw), sql.text(target_user_id.raw)],
+    )?
+    if changed == 0i64 {
+        fail AuthError.NotFound
+    }
+}

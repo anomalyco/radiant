@@ -1,0 +1,1355 @@
+/// Model-Based Test suite for radiant-blood double-entry ledger transaction lifecycle:
+/// exhaustive pkg.verify model of import -> pending/posted BankUpdate, categorize, payee override,
+/// split, reconcile/unreconcile, void/unvoid and undo, driving the REAL ledger.blood decision
+/// functions and reduction with verify.Model + verify.Sut + verify.explore + verify.conform_edges,
+/// plus fail-first mutation gates on the model and on the real-code Sut.
+namespace radiant.blood
+
+@derive(Eq, Hash, Show, Copy)
+pub enum MbtPresence {
+    Empty
+    Pending
+    Posted
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum MbtPayeeKind {
+    None
+    BankPending
+    BankPosted
+    User
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum MbtCategoryKind {
+    Empty
+    Uncategorized
+    Groceries
+    Split
+    SplitTip
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct MbtLedgerCore {
+    presence: MbtPresence
+    category: MbtCategoryKind
+    payee: MbtPayeeKind
+    payee_overridden: bool
+    reconciled: bool
+    voided: bool
+    amount_code: u8
+    date_day: u8
+    stored_count: u8
+    posting_count: u8
+    balanced: bool
+    postings_valid: bool
+    codec_ok: bool
+    undo_exact: bool
+    unvoid_exact: bool
+    bank_preserved_payee: bool
+    bank_preserved_category: bool
+    lock_violated: bool
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct MbtLedgerState {
+    core: MbtLedgerCore
+    prev: MbtLedgerCore
+    has_prev: bool
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum MbtLedgerAct {
+    BankImportPending
+    UserCategorize
+    UserSetPayee
+    UserSplit
+    UserEditDate
+    BankPostSameAmount
+    BankPostTipChange
+    UserReconcile
+    UserUnreconcile
+    UserVoid
+    UserUnvoid
+    UserUndoLast
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum MbtLedgerFault {
+    None
+    ClobberBankPayee
+    DropTipDelta
+    IgnoreReconcileLock
+}
+
+@derive(Eq, Show, Copy)
+pub enum MbtSutFault {
+    None
+    ClobberPayee
+}
+
+@derive(Copy)
+pub struct MbtLedgerModel {
+    fault: MbtLedgerFault
+}
+
+@derive(Copy)
+priv struct MbtCoreFlags {
+    bank_preserved_payee: bool
+    bank_preserved_category: bool
+    codec_ok: bool
+    undo_exact: bool
+    unvoid_exact: bool
+    lock_violated: bool
+}
+
+priv fn mbtl_iso(s: str) -> IsoDate {
+    IsoDate { raw: s.clone() }
+}
+
+priv fn mbtl_pid(s: str) -> Id<PostingTag> {
+    Id.new<PostingTag>(s)
+}
+
+priv fn mbtl_aid(s: str) -> Id<LedgerAccountTag> {
+    Id.new<LedgerAccountTag>(s)
+}
+
+priv fn mbtl_txid() -> Id<TransactionTag> {
+    Id.new<TransactionTag>("tx_mbt")
+}
+
+priv fn mbtl_bid(s: str) -> Id<BatchTag> {
+    Id.new<BatchTag>(s)
+}
+
+priv fn mbtl_srcid(s: str) -> Id<TxTag> {
+    Id.new<TxTag>(s)
+}
+
+priv fn mbtl_core_empty() -> MbtLedgerCore {
+    MbtLedgerCore {
+        presence: MbtPresence.Empty
+        category: MbtCategoryKind.Empty
+        payee: MbtPayeeKind.None
+        payee_overridden: false
+        reconciled: false
+        voided: false
+        amount_code: 0u8
+        date_day: 0u8
+        stored_count: 0u8
+        posting_count: 0u8
+        balanced: true
+        postings_valid: true
+        codec_ok: true
+        undo_exact: true
+        unvoid_exact: true
+        bank_preserved_payee: true
+        bank_preserved_category: true
+        lock_violated: false
+    }
+}
+
+priv fn mbtl_flags_ok() -> MbtCoreFlags {
+    MbtCoreFlags {
+        bank_preserved_payee: true
+        bank_preserved_category: true
+        codec_ok: true
+        undo_exact: true
+        unvoid_exact: true
+        lock_violated: false
+    }
+}
+
+priv fn mbtl_initial_state() -> MbtLedgerState {
+    let c: MbtLedgerCore = mbtl_core_empty()
+    MbtLedgerState { core: c, prev: c, has_prev: false }
+}
+
+impl verify.Named<MbtLedgerAct> for MbtLedgerModel {
+    fn action_name(_m: Self, a: MbtLedgerAct) -> str {
+        match a {
+            MbtLedgerAct.BankImportPending => "BankImportPending",
+            MbtLedgerAct.UserCategorize => "UserCategorize",
+            MbtLedgerAct.UserSetPayee => "UserSetPayee",
+            MbtLedgerAct.UserSplit => "UserSplit",
+            MbtLedgerAct.UserEditDate => "UserEditDate",
+            MbtLedgerAct.BankPostSameAmount => "BankPostSameAmount",
+            MbtLedgerAct.BankPostTipChange => "BankPostTipChange",
+            MbtLedgerAct.UserReconcile => "UserReconcile",
+            MbtLedgerAct.UserUnreconcile => "UserUnreconcile",
+            MbtLedgerAct.UserVoid => "UserVoid",
+            MbtLedgerAct.UserUnvoid => "UserUnvoid",
+            MbtLedgerAct.UserUndoLast => "UserUndoLast",
+        }
+    }
+}
+
+impl verify.Model<MbtLedgerState, MbtLedgerAct> for MbtLedgerModel {
+    fn init(_m: Self, mut out: Vec<MbtLedgerState>) {
+        out.push(mbtl_initial_state())
+    }
+
+    fn actions(_m: Self, s: MbtLedgerState, mut out: Vec<MbtLedgerAct>) {
+        let c: MbtLedgerCore = s.core.clone()
+        if c.presence == MbtPresence.Empty {
+            out.push(MbtLedgerAct.BankImportPending)
+            return
+        }
+        if c.presence == MbtPresence.Pending && !c.voided {
+            out.push(MbtLedgerAct.BankPostSameAmount)
+            out.push(MbtLedgerAct.BankPostTipChange)
+        }
+        if !c.voided {
+            if c.category != MbtCategoryKind.Groceries {
+                out.push(MbtLedgerAct.UserCategorize)
+            }
+            if c.category != MbtCategoryKind.Split {
+                out.push(MbtLedgerAct.UserSplit)
+            }
+        }
+        if c.payee != MbtPayeeKind.User {
+            out.push(MbtLedgerAct.UserSetPayee)
+        }
+        if c.date_day != 9u8 {
+            out.push(MbtLedgerAct.UserEditDate)
+        }
+        if c.presence == MbtPresence.Posted && !c.voided && !c.reconciled {
+            out.push(MbtLedgerAct.UserReconcile)
+        }
+        if c.reconciled {
+            out.push(MbtLedgerAct.UserUnreconcile)
+        }
+        if !c.voided {
+            out.push(MbtLedgerAct.UserVoid)
+        }
+        if c.voided {
+            out.push(MbtLedgerAct.UserUnvoid)
+        }
+        if s.has_prev && !c.reconciled {
+            out.push(MbtLedgerAct.UserUndoLast)
+        }
+    }
+
+    fn step(m: Self, s: MbtLedgerState, a: MbtLedgerAct) -> Option<MbtLedgerState> {
+        let c: MbtLedgerCore = s.core.clone()
+        let mut next: MbtLedgerState = MbtLedgerState { core: c.clone(), prev: s.prev.clone(), has_prev: s.has_prev }
+        let mut n: MbtLedgerCore = c.clone()
+        match a {
+            MbtLedgerAct.BankImportPending => {
+                if c.presence != MbtPresence.Empty { return Option.None }
+                n.presence = MbtPresence.Pending
+                n.category = MbtCategoryKind.Uncategorized
+                n.payee = MbtPayeeKind.BankPending
+                n.payee_overridden = false
+                n.reconciled = false
+                n.voided = false
+                n.amount_code = 5u8
+                n.date_day = 2u8
+                n.stored_count = 2u8
+                n.posting_count = 2u8
+                n.balanced = true
+                n.postings_valid = true
+                n.codec_ok = true
+                n.undo_exact = true
+                n.unvoid_exact = true
+                n.bank_preserved_payee = true
+                n.bank_preserved_category = true
+                n.lock_violated = false
+                next.core = n
+                next.prev = mbtl_core_empty()
+                next.has_prev = false
+                Option.Some { value: next }
+            }
+            MbtLedgerAct.BankPostSameAmount => {
+                if c.presence != MbtPresence.Pending || c.voided { return Option.None }
+                let prev_payee: MbtPayeeKind = c.payee
+                if m.fault is MbtLedgerFault.ClobberBankPayee {
+                    n.payee = MbtPayeeKind.BankPosted
+                } else if !c.payee_overridden {
+                    n.payee = MbtPayeeKind.BankPosted
+                }
+                n.bank_preserved_payee = c.bank_preserved_payee
+                    && (!c.payee_overridden || n.payee == prev_payee)
+                n.presence = MbtPresence.Posted
+                n.date_day = 3u8
+                n.stored_count = c.stored_count
+                n.posting_count = c.stored_count
+                n.balanced = true
+                next.core = n
+                next.prev = mbtl_core_empty()
+                next.has_prev = false
+                Option.Some { value: next }
+            }
+            MbtLedgerAct.BankPostTipChange => {
+                if c.presence != MbtPresence.Pending || c.voided { return Option.None }
+                let prev_payee: MbtPayeeKind = c.payee
+                if m.fault is MbtLedgerFault.ClobberBankPayee {
+                    n.payee = MbtPayeeKind.BankPosted
+                } else if !c.payee_overridden {
+                    n.payee = MbtPayeeKind.BankPosted
+                }
+                n.bank_preserved_payee = c.bank_preserved_payee
+                    && (!c.payee_overridden || n.payee == prev_payee)
+                n.presence = MbtPresence.Posted
+                n.date_day = 3u8
+                n.amount_code = 6u8
+                if c.stored_count == 2u8 {
+                    n.stored_count = 2u8
+                    n.posting_count = 2u8
+                    n.balanced = true
+                } else if c.stored_count >= 3u8 {
+                    if m.fault is MbtLedgerFault.DropTipDelta {
+                        n.stored_count = c.stored_count
+                        n.posting_count = c.stored_count
+                        n.balanced = false
+                    } else {
+                        n.stored_count = c.stored_count + 1u8
+                        n.category = MbtCategoryKind.SplitTip
+                        n.posting_count = n.stored_count
+                        n.balanced = true
+                    }
+                }
+                next.core = n
+                next.prev = mbtl_core_empty()
+                next.has_prev = false
+                Option.Some { value: next }
+            }
+            MbtLedgerAct.UserSetPayee => {
+                if c.presence == MbtPresence.Empty || c.payee == MbtPayeeKind.User { return Option.None }
+                n.payee = MbtPayeeKind.User
+                n.payee_overridden = true
+                next.core = n
+                next.prev = c
+                next.has_prev = true
+                Option.Some { value: next }
+            }
+            MbtLedgerAct.UserEditDate => {
+                if c.presence == MbtPresence.Empty || c.date_day == 9u8 { return Option.None }
+                if c.reconciled {
+                    if !(m.fault is MbtLedgerFault.IgnoreReconcileLock) { return Option.None }
+                    n.lock_violated = true
+                }
+                n.date_day = 9u8
+                next.core = n
+                next.prev = c
+                next.has_prev = true
+                Option.Some { value: next }
+            }
+            MbtLedgerAct.UserCategorize => {
+                if c.presence == MbtPresence.Empty || c.voided || c.category == MbtCategoryKind.Groceries {
+                    return Option.None
+                }
+                if c.reconciled {
+                    if !(m.fault is MbtLedgerFault.IgnoreReconcileLock) { return Option.None }
+                    n.lock_violated = true
+                }
+                n.category = MbtCategoryKind.Groceries
+                n.stored_count = 2u8
+                n.posting_count = 2u8
+                n.balanced = true
+                next.core = n
+                next.prev = c
+                next.has_prev = true
+                Option.Some { value: next }
+            }
+            MbtLedgerAct.UserSplit => {
+                if c.presence == MbtPresence.Empty || c.voided || c.category == MbtCategoryKind.Split {
+                    return Option.None
+                }
+                if c.reconciled {
+                    if !(m.fault is MbtLedgerFault.IgnoreReconcileLock) { return Option.None }
+                    n.lock_violated = true
+                }
+                n.category = MbtCategoryKind.Split
+                n.stored_count = 3u8
+                n.posting_count = 3u8
+                n.balanced = true
+                next.core = n
+                next.prev = c
+                next.has_prev = true
+                Option.Some { value: next }
+            }
+            MbtLedgerAct.UserReconcile => {
+                if c.presence != MbtPresence.Posted || c.voided || c.reconciled { return Option.None }
+                n.reconciled = true
+                next.core = n
+                next.prev = c
+                next.has_prev = true
+                Option.Some { value: next }
+            }
+            MbtLedgerAct.UserUnreconcile => {
+                if !c.reconciled { return Option.None }
+                n.reconciled = false
+                next.core = n
+                next.prev = c
+                next.has_prev = true
+                Option.Some { value: next }
+            }
+            MbtLedgerAct.UserVoid => {
+                if c.presence == MbtPresence.Empty || c.voided { return Option.None }
+                if c.reconciled {
+                    if !(m.fault is MbtLedgerFault.IgnoreReconcileLock) { return Option.None }
+                    n.lock_violated = true
+                }
+                n.voided = true
+                n.posting_count = 0u8
+                n.balanced = true
+                next.core = n
+                next.prev = c
+                next.has_prev = true
+                Option.Some { value: next }
+            }
+            MbtLedgerAct.UserUnvoid => {
+                if !c.voided { return Option.None }
+                n.voided = false
+                n.posting_count = c.stored_count
+                n.balanced = c.balanced
+                next.core = n
+                next.prev = c
+                next.has_prev = true
+                Option.Some { value: next }
+            }
+            MbtLedgerAct.UserUndoLast => {
+                if !s.has_prev || c.reconciled { return Option.None }
+                let before_payee: MbtPayeeKind = c.payee
+                let prev_core: MbtLedgerCore = s.prev.clone()
+                let mut restored: MbtLedgerCore = prev_core.clone()
+                restored.payee = prev_core.payee
+                restored.payee_overridden = c.payee_overridden || prev_core.payee_overridden
+                    || before_payee != prev_core.payee
+                restored.undo_exact = true
+                next.core = restored
+                next.prev = mbtl_core_empty()
+                next.has_prev = false
+                Option.Some { value: next }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: MbtLedgerState, mut broken: Vec<verify.FailureId>) {
+        let c: MbtLedgerCore = s.core.clone()
+        if c.presence != MbtPresence.Empty {
+            if !c.balanced {
+                broken.push(verify.FailureId.invariant("balanced", verify.FailureKind.Custom("unbalanced-postings")))
+            }
+        }
+        if c.presence != MbtPresence.Empty && !c.voided {
+            if c.posting_count < 2u8 || c.posting_count != c.stored_count {
+                broken.push(verify.FailureId.invariant("postings", verify.FailureKind.Custom("too-few-postings")))
+            }
+        }
+        if c.presence == MbtPresence.Empty && c.posting_count != 0u8 {
+            broken.push(verify.FailureId.invariant("postings", verify.FailureKind.Custom("empty-has-postings")))
+        }
+        if c.voided {
+            if c.posting_count != 0u8 {
+                broken.push(verify.FailureId.invariant("void", verify.FailureKind.Custom("voided-has-postings")))
+            }
+        }
+        if c.presence != MbtPresence.Empty && c.stored_count < 2u8 {
+            broken.push(verify.FailureId.invariant("postings", verify.FailureKind.Custom("too-few-postings")))
+        }
+        if !c.postings_valid {
+            broken.push(verify.FailureId.invariant("postings_valid", verify.FailureKind.Custom("missing-posting-id-or-account")))
+        }
+        if c.reconciled && c.voided {
+            broken.push(verify.FailureId.invariant("reconciled_lock", verify.FailureKind.Custom("reconciled-and-voided")))
+        }
+        if c.lock_violated {
+            broken.push(verify.FailureId.invariant("reconciled_lock", verify.FailureKind.Custom("locked-edit-allowed")))
+        }
+        if !c.bank_preserved_payee {
+            broken.push(verify.FailureId.invariant("bankupdate_payee", verify.FailureKind.Custom("clobbered-payee-override")))
+        }
+        if !c.bank_preserved_category {
+            broken.push(verify.FailureId.invariant("bankupdate_category", verify.FailureKind.Custom("clobbered-category")))
+        }
+        if !c.codec_ok {
+            broken.push(verify.FailureId.invariant("codec", verify.FailureKind.Custom("roundtrip-failed")))
+        }
+        if !c.undo_exact {
+            broken.push(verify.FailureId.invariant("undo", verify.FailureKind.Custom("undo-not-exact")))
+        }
+        if !c.unvoid_exact {
+            broken.push(verify.FailureId.invariant("unvoid", verify.FailureKind.Custom("unvoid-not-exact")))
+        }
+    }
+}
+
+priv fn mbtl_opt_str_same(a: Option<str>, b: Option<str>) -> bool {
+    match a.clone() {
+        Option.Some(x) => match b.clone() {
+            Option.Some(y) => x == y,
+            Option.None => false,
+        },
+        Option.None => match b {
+            Option.None => true,
+            Option.Some(_) => false,
+        },
+    }
+}
+
+priv fn mbtl_opt_tx_same(a: Option<Id<TxTag>>, b: Option<Id<TxTag>>) -> bool {
+    match a.clone() {
+        Option.Some(x) => match b.clone() {
+            Option.Some(y) => x.raw == y.raw,
+            Option.None => false,
+        },
+        Option.None => match b {
+            Option.None => true,
+            Option.Some(_) => false,
+        },
+    }
+}
+
+priv fn mbtl_opt_pid_same(a: Option<Id<PostingTag>>, b: Option<Id<PostingTag>>) -> bool {
+    match a.clone() {
+        Option.Some(x) => match b.clone() {
+            Option.Some(y) => x.raw == y.raw,
+            Option.None => false,
+        },
+        Option.None => match b {
+            Option.None => true,
+            Option.Some(_) => false,
+        },
+    }
+}
+
+priv fn mbtl_opt_transfer_same(a: Option<Id<TransferTag>>, b: Option<Id<TransferTag>>) -> bool {
+    match a.clone() {
+        Option.Some(x) => match b.clone() {
+            Option.Some(y) => x.raw == y.raw,
+            Option.None => false,
+        },
+        Option.None => match b {
+            Option.None => true,
+            Option.Some(_) => false,
+        },
+    }
+}
+
+priv fn mbtl_postings_exact_eq(a: Vec<Posting>, b: Vec<Posting>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].id.raw != b[i].id.raw { return false }
+        if a[i].account_id.raw != b[i].account_id.raw { return false }
+        if a[i].amount != b[i].amount { return false }
+        if a[i].status.as_str() != b[i].status.as_str() { return false }
+        if !mbtl_opt_transfer_same(a[i].transfer_id.clone(), b[i].transfer_id.clone()) { return false }
+        if a[i].primary != b[i].primary { return false }
+    }
+    true
+}
+
+priv fn mbtl_reduced_exact_eq(a: ReducedTransaction, b: ReducedTransaction) -> bool {
+    if a.id.raw != b.id.raw { return false }
+    if !mbtl_opt_tx_same(a.source_transaction_id.clone(), b.source_transaction_id.clone()) { return false }
+    if a.date.raw != b.date.raw { return false }
+    if !mbtl_opt_str_same(a.payee.clone(), b.payee.clone()) { return false }
+    if !mbtl_opt_str_same(a.notes.clone(), b.notes.clone()) { return false }
+    if a.pending != b.pending { return false }
+    if a.voided != b.voided { return false }
+    mbtl_postings_exact_eq(a.postings.clone(), b.postings.clone())
+}
+
+priv fn mbtl_op_is_set_payee(op: ChangeOp) -> bool {
+    match op {
+        ChangeOp.SetPayee { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn mbtl_op_is_set_voided(op: ChangeOp) -> bool {
+    match op {
+        ChangeOp.SetVoided { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn mbtl_has_set_payee(changes: Vec<LedgerChange>) -> bool {
+    for i in 0u64..changes.len() {
+        if mbtl_op_is_set_payee(changes[i].op.clone()) { return true }
+    }
+    false
+}
+
+priv fn mbtl_ops_codec_ok(ops: Vec<ChangeOp>) -> bool {
+    for i in 0u64..ops.len() {
+        let op: ChangeOp = ops[i].clone()
+        let encoded: str = encode_change_op(op.clone())
+        let got: Option<ChangeOp> = try {
+            Option.Some { value: decode_change_op(encoded)? }
+        } catch {
+            _e => Option.None
+        }
+        match got {
+            Option.Some { value: decoded } => {
+                if !(decoded == op) { return false }
+            }
+            Option.None => return false,
+        }
+    }
+    true
+}
+
+priv fn mbtl_before_reduced(sut: MbtLedgerSut) -> Option<ReducedTransaction> {
+    if sut.changes.len() == 0u64 { return Option.None }
+    try {
+        Option.Some { value: reduce_transaction(mbtl_txid(), sut.changes.clone())? }
+    } catch {
+        _e => Option.None
+    }
+}
+
+priv fn mbtl_hidden_reduced(changes: Vec<LedgerChange>) -> Option<ReducedTransaction> {
+    let filtered: Vec<LedgerChange> = []
+    for i in 0u64..changes.len() {
+        if !mbtl_op_is_set_voided(changes[i].op.clone()) {
+            filtered.push(changes[i].clone())
+        }
+    }
+    try {
+        Option.Some { value: reduce_transaction(mbtl_txid(), filtered)? }
+    } catch {
+        _e => Option.None
+    }
+}
+
+priv fn mbtl_postings_sum(postings: Vec<Posting>) -> i64 {
+    let total: i64 = 0i64
+    for i in 0u64..postings.len() {
+        total += postings[i].amount
+    }
+    total
+}
+
+priv fn mbtl_postings_valid(postings: Vec<Posting>) -> bool {
+    for i in 0u64..postings.len() {
+        if postings[i].id.raw.len() == 0u64 { return false }
+        if postings[i].account_id.raw.len() == 0u64 { return false }
+        for j in 0u64..postings.len() {
+            if i != j && postings[i].id.raw == postings[j].id.raw { return false }
+        }
+    }
+    true
+}
+
+priv fn mbtl_has_reconciled(postings: Vec<Posting>) -> bool {
+    for i in 0u64..postings.len() {
+        if postings[i].status == PostingStatus.Reconciled { return true }
+    }
+    false
+}
+
+priv fn mbtl_source_posting_index(reduced: ReducedTransaction) -> Option<u64> {
+    find_primary_idx(reduced.postings.clone())
+}
+
+priv fn mbtl_primary_amount_in(postings: Vec<Posting>) -> i64 {
+    match find_primary_idx(postings.clone()) {
+        Option.Some(i) => postings[i].amount,
+        Option.None => {
+            if postings.len() > 0u64 { postings[0u64].amount } else { 0i64 }
+        }
+    }
+}
+
+priv fn mbtl_primary_amount(reduced: ReducedTransaction) -> i64 {
+    mbtl_primary_amount_in(reduced.postings.clone())
+}
+
+priv fn mbtl_counter_account(reduced: ReducedTransaction) -> Option<str> {
+    if reduced.postings.len() != 2u64 { return Option.None }
+    match mbtl_source_posting_index(reduced.clone()) {
+        Option.Some(pi) => {
+            let ci: u64 = if pi == 0u64 { 1u64 } else { 0u64 }
+            Option.Some { value: reduced.postings[ci].account_id.raw.clone() }
+        }
+        Option.None => Option.Some { value: reduced.postings[1u64].account_id.raw.clone() },
+    }
+}
+
+priv fn mbtl_date_day(raw: str) -> u8 {
+    if raw == "2026-01-02" { 2u8 }
+    else if raw == "2026-01-03" { 3u8 }
+    else if raw == "2026-01-09" { 9u8 }
+    else { 0u8 }
+}
+
+priv fn mbtl_payee_kind(payee: Option<str>) -> MbtPayeeKind {
+    match payee {
+        Option.None => MbtPayeeKind.None,
+        Option.Some(p) => {
+            if p == "BANK PENDING" { MbtPayeeKind.BankPending }
+            else if p == "BANK POSTED" { MbtPayeeKind.BankPosted }
+            else if p == "USER PAYEE" { MbtPayeeKind.User }
+            else { MbtPayeeKind.None }
+        }
+    }
+}
+
+priv fn mbtl_category_of(reduced: ReducedTransaction, underlying: Vec<Posting>) -> MbtCategoryKind {
+    let n: u64 = underlying.len()
+    if n == 0u64 { return MbtCategoryKind.Empty }
+    if n == 2u64 {
+        let pi: u64 = match find_primary_idx(underlying.clone()) {
+            Option.Some(idx) => idx,
+            Option.None => 0u64,
+        }
+        let ci: u64 = if pi == 0u64 { 1u64 } else { 0u64 }
+        let acc: str = underlying[ci].account_id.raw.clone()
+        if acc == "expenses:groceries" { MbtCategoryKind.Groceries }
+        else if acc == "system:uncategorized" { MbtCategoryKind.Uncategorized }
+        else { MbtCategoryKind.Uncategorized }
+    } else if n == 3u64 {
+        MbtCategoryKind.Split
+    } else if n == 4u64 {
+        MbtCategoryKind.SplitTip
+    } else {
+        MbtCategoryKind.Uncategorized
+    }
+}
+
+priv fn mbtl_core_from_changes(changes: Vec<LedgerChange>, flags: MbtCoreFlags) -> MbtLedgerCore {
+    if changes.len() == 0u64 {
+        let mut base: MbtLedgerCore = mbtl_core_empty()
+        base.bank_preserved_payee = flags.bank_preserved_payee
+        base.bank_preserved_category = flags.bank_preserved_category
+        base.codec_ok = flags.codec_ok
+        base.undo_exact = flags.undo_exact
+        base.unvoid_exact = flags.unvoid_exact
+        base.lock_violated = flags.lock_violated
+        return base
+    }
+    let reduced_opt: Option<ReducedTransaction> = try {
+        Option.Some { value: reduce_transaction(mbtl_txid(), changes.clone())? }
+    } catch {
+        _e => Option.None
+    }
+    let reduced: ReducedTransaction = match reduced_opt {
+        Option.Some { value: r } => r,
+        Option.None => {
+            let mut bad: MbtLedgerCore = mbtl_core_empty()
+            bad.presence = MbtPresence.Pending
+            bad.category = MbtCategoryKind.Uncategorized
+            bad.stored_count = 1u8
+            bad.posting_count = 1u8
+            bad.balanced = false
+            bad.postings_valid = false
+            bad.codec_ok = flags.codec_ok
+            bad.undo_exact = flags.undo_exact
+            bad.unvoid_exact = flags.unvoid_exact
+            bad.bank_preserved_payee = flags.bank_preserved_payee
+            bad.bank_preserved_category = flags.bank_preserved_category
+            bad.lock_violated = flags.lock_violated
+            return bad
+        }
+    }
+    let visible: Vec<Posting> = reduced.postings.clone()
+    let underlying: Vec<Posting> = if reduced.voided {
+        match mbtl_hidden_reduced(changes.clone()) {
+            Option.Some { value: h } => h.postings.clone(),
+            Option.None => [],
+        }
+    } else {
+        visible.clone()
+    }
+    let stored: u8 = underlying.len().to_u8()
+    let visible_n: u8 = visible.len().to_u8()
+    let balanced: bool = mbtl_postings_sum(visible.clone()) == 0i64
+        && mbtl_postings_sum(underlying.clone()) == 0i64
+    let valid: bool = mbtl_postings_valid(visible.clone()) && mbtl_postings_valid(underlying.clone())
+    let reconciled: bool = mbtl_has_reconciled(underlying.clone())
+    let presence: MbtPresence = if reduced.pending { MbtPresence.Pending } else { MbtPresence.Posted }
+    let category: MbtCategoryKind = mbtl_category_of(reduced.clone(), underlying.clone())
+    let amt: i64 = mbtl_primary_amount_in(underlying.clone())
+    let amount_code: u8 = if amt == -5000i64 || amt == 5000i64 {
+        5u8
+    } else if amt == -6000i64 || amt == 6000i64 {
+        6u8
+    } else if amt == -4000i64 || amt == 4000i64 {
+        5u8
+    } else if amt == -3000i64 || amt == 3000i64 {
+        5u8
+    } else if amt == -2000i64 || amt == 2000i64 {
+        5u8
+    } else {
+        0u8
+    }
+    MbtLedgerCore {
+        presence: presence
+        category: category
+        payee: mbtl_payee_kind(reduced.payee.clone())
+        payee_overridden: mbtl_has_set_payee(changes.clone())
+        reconciled: reconciled
+        voided: reduced.voided
+        amount_code: amount_code
+        date_day: mbtl_date_day(reduced.date.raw.clone())
+        stored_count: stored
+        posting_count: visible_n
+        balanced: balanced
+        postings_valid: valid
+        codec_ok: flags.codec_ok
+        undo_exact: flags.undo_exact
+        unvoid_exact: flags.unvoid_exact
+        bank_preserved_payee: flags.bank_preserved_payee
+        bank_preserved_category: flags.bank_preserved_category
+        lock_violated: flags.lock_violated
+    }
+}
+
+priv fn mbtl_without_batch(changes: Vec<LedgerChange>, batch_raw: str) -> Vec<LedgerChange> {
+    let out: Vec<LedgerChange> = []
+    for i in 0u64..changes.len() {
+        if changes[i].batch_id.raw != batch_raw {
+            out.push(changes[i].clone())
+        }
+    }
+    out
+}
+
+priv fn mbtl_categorize(reduced: ReducedTransaction, pid: Id<PostingTag>) -> Option<Vec<ChangeOp>> {
+    try {
+        Option.Some { value: decide_categorize(reduced, mbtl_aid("expenses:groceries"), pid)? }
+    } catch {
+        _e => Option.None
+    }
+}
+
+priv fn mbtl_split(reduced: ReducedTransaction, p1: Id<PostingTag>, p2: Id<PostingTag>) -> Option<Vec<ChangeOp>> {
+    let amt: i64 = mbtl_primary_amount(reduced.clone())
+    let g_amt: i64 = if amt == -6000i64 { -4000i64 } else { -3000i64 }
+    let splits: Vec<SplitInput> = [
+        SplitInput { account_id: mbtl_aid("expenses:groceries"), amount: g_amt },
+        SplitInput { account_id: mbtl_aid("expenses:household"), amount: -2000i64 },
+    ]
+    let ids: Vec<Id<PostingTag>> = [p1.clone(), p2.clone()]
+    try {
+        Option.Some { value: decide_set_splits(reduced, splits, mbtl_aid("system:uncategorized"), ids)? }
+    } catch {
+        _e => Option.None
+    }
+}
+
+priv fn mbtl_edit_header_date(reduced: ReducedTransaction) -> Option<Vec<ChangeOp>> {
+    try {
+        Option.Some {
+            value: decide_edit_header(
+                reduced,
+                Option.Some { value: mbtl_iso("2026-01-09") },
+                false,
+                Option<str>.None,
+                false,
+                Option<str>.None,
+            )?,
+        }
+    } catch {
+        _e => Option.None
+    }
+}
+
+priv fn mbtl_edit_header_payee(reduced: ReducedTransaction) -> Option<Vec<ChangeOp>> {
+    try {
+        Option.Some {
+            value: decide_edit_header(
+                reduced,
+                Option<IsoDate>.None,
+                true,
+                Option.Some { value: "USER PAYEE".clone() },
+                false,
+                Option<str>.None,
+            )?,
+        }
+    } catch {
+        _e => Option.None
+    }
+}
+
+priv fn mbtl_decide_status(reduced: ReducedTransaction, status: PostingStatus) -> Option<Vec<ChangeOp>> {
+    try {
+        Option.Some { value: decide_set_status(reduced, Option<Id<PostingTag>>.None, status)? }
+    } catch {
+        _e => Option.None
+    }
+}
+
+priv fn mbtl_decide_void(reduced: ReducedTransaction, voided: bool) -> Option<Vec<ChangeOp>> {
+    try {
+        Option.Some { value: decide_void(reduced, voided)? }
+    } catch {
+        _e => Option.None
+    }
+}
+
+priv struct MbtLedgerSut {
+    fault: MbtSutFault
+    changes: Vec<LedgerChange>
+    next_change_id: i64
+    batch_seq: u64
+    next_posting_seq: u64
+    last_user_batch: str
+    has_last_user_batch: bool
+    bank_preserved_payee: bool
+    bank_preserved_category: bool
+    codec_ok: bool
+    undo_exact: bool
+    unvoid_exact: bool
+    lock_violated: bool
+}
+
+priv fn mbtl_sut_new(fault: MbtSutFault) -> MbtLedgerSut {
+    MbtLedgerSut {
+        fault: fault
+        changes: []
+        next_change_id: 1i64
+        batch_seq: 1u64
+        next_posting_seq: 1u64
+        last_user_batch: "".clone()
+        has_last_user_batch: false
+        bank_preserved_payee: true
+        bank_preserved_category: true
+        codec_ok: true
+        undo_exact: true
+        unvoid_exact: true
+        lock_violated: false
+    }
+}
+
+priv fn mbtl_commit(
+    mut sut: MbtLedgerSut,
+    ops: Vec<ChangeOp>,
+    source: BatchSource,
+    is_user: bool,
+    is_undo: bool,
+) {
+    let batch: str = "b_${sut.batch_seq}"
+    sut.batch_seq = sut.batch_seq + 1u64
+    let start: i64 = sut.next_change_id
+    for i in 0u64..ops.len() {
+        sut.changes.push(LedgerChange {
+            id: start + i.to_i64(),
+            transaction_id: mbtl_txid(),
+            batch_id: mbtl_bid(batch.clone()),
+            batch_source: source.clone(),
+            op: ops[i].clone(),
+        })
+    }
+    sut.next_change_id = start + ops.len().to_i64()
+    if is_user {
+        sut.last_user_batch = batch.clone()
+        sut.has_last_user_batch = true
+    }
+    if is_undo {
+        sut.last_user_batch = "".clone()
+        sut.has_last_user_batch = false
+    }
+}
+
+priv fn mbtl_sut_bank_post(mut sut: MbtLedgerSut, amount: i64) -> Option<u64> {
+    let before_opt: Option<ReducedTransaction> = mbtl_before_reduced(sut)
+    let before: ReducedTransaction = match before_opt {
+        Option.Some { value: b } => b,
+        Option.None => return Option.None,
+    }
+    let override_before: bool = mbtl_has_set_payee(sut.changes.clone())
+    let mut ops: Vec<ChangeOp> = [
+        ChangeOp.BankUpdate {
+            source_transaction_id: mbtl_srcid("ext_tx_mbt"),
+            date: mbtl_iso("2026-01-03"),
+            payee: Option.Some { value: "BANK POSTED".clone() },
+            amount: amount,
+            pending: false,
+            uncategorized_account_id: mbtl_aid("system:uncategorized"),
+            delta_posting_id: Option<Id<PostingTag>>.None,
+        },
+    ]
+    if sut.fault is MbtSutFault.ClobberPayee {
+        ops.push(ChangeOp.SetPayee { payee: Option.Some { value: "BANK POSTED".clone() } })
+    }
+    if !mbtl_ops_codec_ok(ops.clone()) {
+        sut.codec_ok = false
+    }
+    let n: u64 = ops.len()
+    mbtl_commit(mut sut, ops, BatchSource.Import, false, false)
+    match mbtl_before_reduced(sut) {
+        Option.Some { value: after } => {
+            if override_before && !mbtl_opt_str_same(after.payee.clone(), before.payee.clone()) {
+                sut.bank_preserved_payee = false
+            }
+            if before.postings.len() == 2u64 {
+                if after.postings.len() != 2u64 {
+                    sut.bank_preserved_category = false
+                } else {
+                    let b_acc: Option<str> = mbtl_counter_account(before.clone())
+                    let a_acc: Option<str> = mbtl_counter_account(after.clone())
+                    if !mbtl_opt_str_same(b_acc, a_acc) {
+                        sut.bank_preserved_category = false
+                    }
+                }
+            }
+        }
+        Option.None => {
+            sut.bank_preserved_payee = false
+            sut.bank_preserved_category = false
+        }
+    }
+    Option.Some { value: n }
+}
+
+priv fn mbtl_sut_undo(mut sut: MbtLedgerSut) -> Option<u64> {
+    if !sut.has_last_user_batch { return Option.None }
+    let target_batch: str = sut.last_user_batch.clone()
+    let prior_changes: Vec<LedgerChange> = mbtl_without_batch(sut.changes.clone(), target_batch.clone())
+    let expected_opt: Option<ReducedTransaction> = try {
+        Option.Some { value: reduce_transaction(mbtl_txid(), prior_changes)? }
+    } catch {
+        _e => Option.None
+    }
+    let ops_opt: Option<Vec<ChangeOp>> = try {
+        Option.Some { value: decide_undo_transaction(mbtl_txid(), sut.changes.clone(), mbtl_bid(target_batch.clone()))? }
+    } catch {
+        _e => Option.None
+    }
+    let ops: Vec<ChangeOp> = match ops_opt {
+        Option.Some { value: v } => v,
+        Option.None => return Option.None,
+    }
+    if !mbtl_ops_codec_ok(ops.clone()) {
+        sut.codec_ok = false
+    }
+    let n: u64 = ops.len()
+    mbtl_commit(mut sut, ops, BatchSource.Undo, false, true)
+    let after_opt: Option<ReducedTransaction> = mbtl_before_reduced(sut)
+    match expected_opt {
+        Option.Some { value: expected } => match after_opt {
+            Option.Some { value: actual } => {
+                if !mbtl_reduced_exact_eq(expected, actual) {
+                    sut.undo_exact = false
+                }
+            }
+            Option.None => { sut.undo_exact = false }
+        },
+        Option.None => { sut.undo_exact = false }
+    }
+    Option.Some { value: n }
+}
+
+impl verify.Sut<MbtLedgerState, MbtLedgerAct, u64> for MbtLedgerSut {
+    fn reset(mut sut: Self) {
+        sut.changes = []
+        sut.next_change_id = 1i64
+        sut.batch_seq = 1u64
+        sut.next_posting_seq = 1u64
+        sut.last_user_batch = "".clone()
+        sut.has_last_user_batch = false
+        sut.bank_preserved_payee = true
+        sut.bank_preserved_category = true
+        sut.codec_ok = true
+        sut.undo_exact = true
+        sut.unvoid_exact = true
+        sut.lock_violated = false
+    }
+
+    fn apply(mut sut: Self, a: MbtLedgerAct) -> u64 fails { verify.Refused } {
+        match a {
+            MbtLedgerAct.BankImportPending => {
+                if sut.changes.len() != 0u64 { fail verify.Refused {} }
+                let ops: Vec<ChangeOp> = [
+                    ChangeOp.CreateTransaction {
+                        source_transaction_id: Option.Some { value: mbtl_srcid("ext_tx_mbt") },
+                        date: mbtl_iso("2026-01-02"),
+                        payee: Option.Some { value: "BANK PENDING".clone() },
+                        notes: Option<str>.None,
+                        pending: true,
+                        postings: [
+                            Posting {
+                                id: mbtl_pid("p_src"),
+                                account_id: mbtl_aid("assets:checking"),
+                                amount: -5000i64,
+                                status: PostingStatus.Uncleared,
+                                transfer_id: Option<Id<TransferTag>>.None,
+                                primary: true,
+                            },
+                            Posting {
+                                id: mbtl_pid("p_uncat"),
+                                account_id: mbtl_aid("system:uncategorized"),
+                                amount: 5000i64,
+                                status: PostingStatus.Uncleared,
+                                transfer_id: Option<Id<TransferTag>>.None,
+                                primary: false,
+                            },
+                        ],
+                    },
+                ]
+                if !mbtl_ops_codec_ok(ops.clone()) {
+                    sut.codec_ok = false
+                }
+                let n: u64 = ops.len()
+                mbtl_commit(mut sut, ops, BatchSource.Import, false, false)
+                n
+            }
+            MbtLedgerAct.BankPostSameAmount => {
+                match mbtl_sut_bank_post(mut sut, -5000i64) {
+                    Option.Some { value: n } => n,
+                    Option.None => fail verify.Refused {},
+                }
+            }
+            MbtLedgerAct.BankPostTipChange => {
+                match mbtl_sut_bank_post(mut sut, -6000i64) {
+                    Option.Some { value: n } => n,
+                    Option.None => fail verify.Refused {},
+                }
+            }
+            MbtLedgerAct.UserSetPayee => {
+                let before: ReducedTransaction = match mbtl_before_reduced(sut) {
+                    Option.Some { value: b } => b,
+                    Option.None => fail verify.Refused {},
+                }
+                let ops: Vec<ChangeOp> = match mbtl_edit_header_payee(before) {
+                    Option.Some { value: v } => v,
+                    Option.None => fail verify.Refused {},
+                }
+                if !mbtl_ops_codec_ok(ops.clone()) {
+                    sut.codec_ok = false
+                }
+                let n: u64 = ops.len()
+                mbtl_commit(mut sut, ops, BatchSource.User, true, false)
+                n
+            }
+            MbtLedgerAct.UserEditDate => {
+                let before: ReducedTransaction = match mbtl_before_reduced(sut) {
+                    Option.Some { value: b } => b,
+                    Option.None => fail verify.Refused {},
+                }
+                let ops: Vec<ChangeOp> = match mbtl_edit_header_date(before.clone()) {
+                    Option.Some { value: v } => v,
+                    Option.None => fail verify.Refused {},
+                }
+                if mbtl_has_reconciled(before.postings.clone()) {
+                    sut.lock_violated = true
+                }
+                if !mbtl_ops_codec_ok(ops.clone()) {
+                    sut.codec_ok = false
+                }
+                let n: u64 = ops.len()
+                mbtl_commit(mut sut, ops, BatchSource.User, true, false)
+                n
+            }
+            MbtLedgerAct.UserCategorize => {
+                let before: ReducedTransaction = match mbtl_before_reduced(sut) {
+                    Option.Some { value: b } => b,
+                    Option.None => fail verify.Refused {},
+                }
+                let pid: Id<PostingTag> = mbtl_pid("p_new_${sut.next_posting_seq}")
+                let ops: Vec<ChangeOp> = match mbtl_categorize(before.clone(), pid) {
+                    Option.Some { value: v } => v,
+                    Option.None => fail verify.Refused {},
+                }
+                sut.next_posting_seq = sut.next_posting_seq + 1u64
+                if mbtl_has_reconciled(before.postings.clone()) {
+                    sut.lock_violated = true
+                }
+                if !mbtl_ops_codec_ok(ops.clone()) {
+                    sut.codec_ok = false
+                }
+                let n: u64 = ops.len()
+                mbtl_commit(mut sut, ops, BatchSource.User, true, false)
+                n
+            }
+            MbtLedgerAct.UserSplit => {
+                let before: ReducedTransaction = match mbtl_before_reduced(sut) {
+                    Option.Some { value: b } => b,
+                    Option.None => fail verify.Refused {},
+                }
+                let p1: Id<PostingTag> = mbtl_pid("p_new_${sut.next_posting_seq}")
+                let n2: u64 = sut.next_posting_seq + 1u64
+                let p2: Id<PostingTag> = mbtl_pid("p_new_${n2}")
+                let ops: Vec<ChangeOp> = match mbtl_split(before.clone(), p1, p2) {
+                    Option.Some { value: v } => v,
+                    Option.None => fail verify.Refused {},
+                }
+                sut.next_posting_seq = sut.next_posting_seq + 2u64
+                if mbtl_has_reconciled(before.postings.clone()) {
+                    sut.lock_violated = true
+                }
+                if !mbtl_ops_codec_ok(ops.clone()) {
+                    sut.codec_ok = false
+                }
+                let n: u64 = ops.len()
+                mbtl_commit(mut sut, ops, BatchSource.User, true, false)
+                n
+            }
+            MbtLedgerAct.UserReconcile => {
+                let before: ReducedTransaction = match mbtl_before_reduced(sut) {
+                    Option.Some { value: b } => b,
+                    Option.None => fail verify.Refused {},
+                }
+                let ops: Vec<ChangeOp> = match mbtl_decide_status(before, PostingStatus.Reconciled) {
+                    Option.Some { value: v } => v,
+                    Option.None => fail verify.Refused {},
+                }
+                if !mbtl_ops_codec_ok(ops.clone()) {
+                    sut.codec_ok = false
+                }
+                let n: u64 = ops.len()
+                mbtl_commit(mut sut, ops, BatchSource.User, true, false)
+                n
+            }
+            MbtLedgerAct.UserUnreconcile => {
+                let before: ReducedTransaction = match mbtl_before_reduced(sut) {
+                    Option.Some { value: b } => b,
+                    Option.None => fail verify.Refused {},
+                }
+                let ops: Vec<ChangeOp> = match mbtl_decide_status(before, PostingStatus.Cleared) {
+                    Option.Some { value: v } => v,
+                    Option.None => fail verify.Refused {},
+                }
+                if !mbtl_ops_codec_ok(ops.clone()) {
+                    sut.codec_ok = false
+                }
+                let n: u64 = ops.len()
+                mbtl_commit(mut sut, ops, BatchSource.User, true, false)
+                n
+            }
+            MbtLedgerAct.UserVoid => {
+                let before: ReducedTransaction = match mbtl_before_reduced(sut) {
+                    Option.Some { value: b } => b,
+                    Option.None => fail verify.Refused {},
+                }
+                let ops: Vec<ChangeOp> = match mbtl_decide_void(before.clone(), true) {
+                    Option.Some { value: v } => v,
+                    Option.None => fail verify.Refused {},
+                }
+                if mbtl_has_reconciled(before.postings.clone()) {
+                    sut.lock_violated = true
+                }
+                if !mbtl_ops_codec_ok(ops.clone()) {
+                    sut.codec_ok = false
+                }
+                let n: u64 = ops.len()
+                mbtl_commit(mut sut, ops, BatchSource.User, true, false)
+                n
+            }
+            MbtLedgerAct.UserUnvoid => {
+                let before: ReducedTransaction = match mbtl_before_reduced(sut) {
+                    Option.Some { value: b } => b,
+                    Option.None => fail verify.Refused {},
+                }
+                let hidden_opt: Option<ReducedTransaction> = mbtl_hidden_reduced(sut.changes.clone())
+                let ops: Vec<ChangeOp> = match mbtl_decide_void(before, false) {
+                    Option.Some { value: v } => v,
+                    Option.None => fail verify.Refused {},
+                }
+                if !mbtl_ops_codec_ok(ops.clone()) {
+                    sut.codec_ok = false
+                }
+                let n: u64 = ops.len()
+                mbtl_commit(mut sut, ops, BatchSource.User, true, false)
+                match mbtl_before_reduced(sut) {
+                    Option.Some { value: after } => match hidden_opt {
+                        Option.Some { value: h } => {
+                            if !mbtl_postings_exact_eq(h.postings.clone(), after.postings.clone()) {
+                                sut.unvoid_exact = false
+                            }
+                        }
+                        Option.None => { sut.unvoid_exact = false }
+                    },
+                    Option.None => { sut.unvoid_exact = false }
+                }
+                n
+            }
+            MbtLedgerAct.UserUndoLast => {
+                match mbtl_sut_undo(mut sut) {
+                    Option.Some { value: n } => n,
+                    Option.None => fail verify.Refused {},
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> MbtLedgerState {
+        let flags: MbtCoreFlags = MbtCoreFlags {
+            bank_preserved_payee: sut.bank_preserved_payee
+            bank_preserved_category: sut.bank_preserved_category
+            codec_ok: sut.codec_ok
+            undo_exact: sut.undo_exact
+            unvoid_exact: sut.unvoid_exact
+            lock_violated: sut.lock_violated
+        }
+        let core: MbtLedgerCore = mbtl_core_from_changes(sut.changes.clone(), flags)
+        if sut.changes.len() == 0u64 {
+            let empty: MbtLedgerCore = mbtl_core_empty()
+            return MbtLedgerState { core: core, prev: empty, has_prev: false }
+        }
+        let last: u64 = sut.changes.len() - 1u64
+        let is_user_last: bool = match sut.changes[last].batch_source.clone() {
+            BatchSource.User => true,
+            _ => false,
+        }
+        if is_user_last {
+            let last_batch: str = sut.changes[last].batch_id.raw.clone()
+            let prior: Vec<LedgerChange> = mbtl_without_batch(sut.changes.clone(), last_batch)
+            let prev_core: MbtLedgerCore = mbtl_core_from_changes(prior, mbtl_flags_ok())
+            MbtLedgerState { core: core, prev: prev_core, has_prev: true }
+        } else {
+            let empty: MbtLedgerCore = mbtl_core_empty()
+            MbtLedgerState { core: core, prev: empty, has_prev: false }
+        }
+    }
+}
+
+test "MBT ledger double-entry lifecycle: exhaustive model, invariants, mutation gates and real-code conformance" {
+    let model: MbtLedgerModel = MbtLedgerModel { fault: MbtLedgerFault.None }
+    let found: verify.Found<MbtLedgerState, MbtLedgerAct> = verify.explore<MbtLedgerModel, MbtLedgerState, MbtLedgerAct>(
+        "ledger_lifecycle", model, verify.ExploreCfg.all(),
+    )
+    if found.verdict is verify.Proof.Proved { states, edges, depth, .. } {
+        assert states == 793u64 && edges == 3037u64 && depth == 10u32
+    } else {
+        assert false
+    }
+
+    let clobber_payee: verify.Found<MbtLedgerState, MbtLedgerAct> = verify.explore<MbtLedgerModel, MbtLedgerState, MbtLedgerAct>(
+        "ledger_mut_payee", MbtLedgerModel { fault: MbtLedgerFault.ClobberBankPayee }, verify.ExploreCfg.all(),
+    )
+    verify.assert_breaks_id(
+        "model_clobber_payee", "bankupdate_payee",
+        Option.Some(verify.FailureKind.Custom("clobbered-payee-override")), clobber_payee.verdict,
+    )
+
+    let drop_delta: verify.Found<MbtLedgerState, MbtLedgerAct> = verify.explore<MbtLedgerModel, MbtLedgerState, MbtLedgerAct>(
+        "ledger_mut_delta", MbtLedgerModel { fault: MbtLedgerFault.DropTipDelta }, verify.ExploreCfg.all(),
+    )
+    verify.assert_breaks_id(
+        "model_drop_tip_delta", "balanced",
+        Option.Some(verify.FailureKind.Custom("unbalanced-postings")), drop_delta.verdict,
+    )
+
+    let ignore_lock: verify.Found<MbtLedgerState, MbtLedgerAct> = verify.explore<MbtLedgerModel, MbtLedgerState, MbtLedgerAct>(
+        "ledger_mut_lock", MbtLedgerModel { fault: MbtLedgerFault.IgnoreReconcileLock }, verify.ExploreCfg.all(),
+    )
+    verify.assert_breaks_id(
+        "model_ignore_reconcile_lock", "reconciled_lock",
+        Option.Some(verify.FailureKind.Custom("locked-edit-allowed")), ignore_lock.verdict,
+    )
+
+    let sut: MbtLedgerSut = mbtl_sut_new(MbtSutFault.None)
+    let conformed: verify.Proof<MbtLedgerAct> = verify.conform_edges<MbtLedgerModel, MbtLedgerSut, MbtLedgerState, MbtLedgerAct, u64>(
+        "ledger_lifecycle", model, found.space.clone(), mut sut, verify.SweepMode.FirstFailure,
+    )
+    if conformed is verify.Proof.Proved { states, edges, depth, .. } {
+        assert states == 793u64 && edges == 3037u64 && depth == 10u32
+    } else {
+        assert false
+    }
+
+    let bad_sut: MbtLedgerSut = mbtl_sut_new(MbtSutFault.ClobberPayee)
+    let broken: verify.Proof<MbtLedgerAct> = verify.conform_edges<MbtLedgerModel, MbtLedgerSut, MbtLedgerState, MbtLedgerAct, u64>(
+        "ledger_lifecycle_mut", model, found.space.clone(), mut bad_sut, verify.SweepMode.FirstFailure,
+    )
+    verify.assert_breaks_id(
+        "sut_clobber_payee", "",
+        Option.Some(verify.FailureKind.ConformDrift), broken,
+    )
+}

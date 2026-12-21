@@ -1,0 +1,255 @@
+/// RSA signature verification (RFC 8017): RSASSA-PSS for handshakes and certificates,
+/// RSASSA-PKCS1-v1_5 for certificates only. Public-key operations on public data, so nothing
+/// here needs constant time; it needs bounds. Numbers arrive as the big-endian magnitudes DER
+/// carries and are worked on as `[u64]` limbs from the Arena, in Montgomery form
+/// (`std.u64.mul_wide`). Tests: rsa_tests.blood (Wycheproof; Python `pow` for `rsa_modpow`).
+namespace tls
+
+priv const RSA_MIN_BITS: u64 = 2048
+priv const RSA_MAX_BITS: u64 = 8192
+
+/// The least public exponent taken on peer keys, F4 = 2^16 + 1, the least taken on trusted
+/// legacy root anchors (3, e.g. Starfield/GoDaddy Class 2 and NetLock Arany), and the bit cap.
+priv const RSA_MIN_E: u64 = 65537
+priv const RSA_ANCHOR_MIN_E: u64 = 3
+priv const RSA_E_MAX_BITS: u64 = 33
+
+/// Whether (n, e) is a peer key this package verifies with: both without a leading zero byte, `n`
+/// odd and `RSA_MIN_BITS..=RSA_MAX_BITS` bits, `e` odd and 65537 <= e < 2^33. The bounds are
+/// what keeps a hostile certificate from buying seconds of CPU (CVE-2023-29409).
+pub fn rsa_key_ok(n: [u8], e: [u8]) -> bool { rsa_modulus_ok(n) && rsa_exponent(e) is Option.Some }
+
+/// Whether (n, e) is a trust-anchor RSA key: same 2048..=8192-bit odd modulus bound, with odd
+/// public exponent `3 <= e < 2^33` for legacy OS trust-store roots.
+priv fn rsa_anchor_key_ok(n: [u8], e: [u8]) -> bool {
+    rsa_modulus_ok(n) && rsa_exponent_min(e, RSA_ANCHOR_MIN_E) is Option.Some
+}
+
+priv fn rsa_modpow_exp(base: [u8], exp: u64, n: [u8], mut out: std.bytes.Bytes) requires base.len == n.len && exp > 0 {
+    provide { Arena } {
+        let k: u64 = (n.len + 7) / 8
+        let m: [u64] = std.slice.new<u64>(k, 0)
+        let x: [u64] = std.slice.new<u64>(k, 0)
+        let word: [u64] = std.slice.new<u64>(k, 0)
+        let rr: [u64] = std.slice.new<u64>(k, 0)
+        let acc: [u64] = std.slice.new<u64>(k, 0)
+        let t: [u64] = std.slice.new<u64>(k + 1, 0)
+        mont_load_be(mut m, n)
+        mont_load_be(mut x, base)
+        let n0inv: u64 = mont_n0inv(m[0])
+        // 2^64 R mod n, where R = 2^(64k): 2^(bits - 1) is below n, and doubling keeps it so.
+        let bits: u64 = rsa_bits(n)
+        word[(bits - 1) / 64] = 1 << ((bits - 1) % 64)
+        for _: u64 in bits - 1..64 * k + 64 { mont_double_mod(mut word, m, mut t, k) }
+        // That is 2^64 in Montgomery form, and its kth power is R in that form: R^2 mod n.
+        rsa_mont_pow(mut rr, word, k, m, n0inv, mut t)
+        // Into Montgomery form, to the power, and out again by multiplying by 1.
+        mont_mul_raw(mut t, rr, x, m, k, n0inv)
+        mont_reduce(mut x, t, m, k)
+        rsa_mont_pow(mut acc, x, exp, m, n0inv, mut t)
+        for i in 0..k { rr[i] = 0 }
+        rr[0] = 1
+        mont_mul_raw(mut t, acc, rr, m, k, n0inv)
+        mont_reduce(mut x, t, m, k)
+        mont_store_be(x, n.len, mut out)
+    }
+}
+
+/// Appends base^e mod n as `n.len` big-endian bytes, for a key `rsa_key_ok` accepts and a
+/// `base` of `n.len` bytes below `n`.
+pub fn rsa_modpow(base: [u8], e: [u8], n: [u8], mut out: std.bytes.Bytes) requires base.len == n.len {
+    rsa_contract(rsa_modulus_ok(n))
+    if rsa_exponent(e) is Option.Some(exp) {
+        rsa_modpow_exp(base, exp, n, mut out)
+    } else {
+        rsa_contract(false)
+    }
+}
+
+/// RSASSA-PKCS1-v1_5 verification (RFC 8017 §8.2.2) of `sig` over a message whose `hash` digest
+/// is `digest`. The expected encoding EM = 0x00 0x01 FF..FF 0x00 DigestInfo (§9.2) is built and
+/// compared whole; the decrypted block is never parsed, so no padding variant is accepted
+/// (Bleichenbacher 2006). Refused: a key `rsa_key_ok` refuses, a `sig` whose length is not
+/// `n.len`, and a `sig` not below `n`.
+pub fn rsa_pkcs1_verify(n: [u8], e: [u8], hash: HashAlg, digest: [u8], sig: [u8]) fails { BadSignature }
+    requires digest.len == hash.len() {
+    rsa_pkcs1_verify_min(n, e, RSA_MIN_E, hash, digest, sig)?
+}
+
+priv fn rsa_pkcs1_verify_min(n: [u8], e: [u8], min_e: u64, hash: HashAlg, digest: [u8], sig: [u8]) fails { BadSignature }
+    requires digest.len == hash.len() {
+    let em = std.bytes.Bytes.new()
+    rsa_vp1_min(n, e, min_e, sig, mut em)?
+    provide { Arena } {
+        // EMSA-PKCS1-v1_5-ENCODE (§9.2): T is the DigestInfo, and PS at least eight bytes of 0xff.
+        let info: [u8; 19] = rsa_digest_info(hash)
+        let t_len: u64 = info.len + digest.len
+        if n.len < t_len + 11 { fail BadSignature {} }
+        let t_at: u64 = n.len - t_len
+        let want: [u8] = std.slice.new<u8>(n.len, 0xff)
+        want[0] = 0x00
+        want[1] = 0x01
+        want[t_at - 1] = 0x00
+        for i in 0..info.len { want[t_at + i] = info[i] }
+        for i in 0..digest.len { want[t_at + info.len + i] = digest[i] }
+        if !std.crypto.ct_eq(em.view_of(), want) { fail BadSignature {} }
+    }
+}
+
+/// RSASSA-PSS verification (RFC 8017 §8.1.2, §9.1.2) with MGF1 over `hash` and a salt as long
+/// as the digest, the only parameters TLS 1.3 allows (RFC 8446 §4.2.3). Refused as
+/// `rsa_pkcs1_verify` refuses, and for a wrong trailer 0xbc, nonzero leftmost bits, a padding
+/// string that is not zeros then 0x01, or a hash that does not match.
+pub fn rsa_pss_verify(n: [u8], e: [u8], hash: HashAlg, digest: [u8], sig: [u8]) fails { BadSignature }
+    requires digest.len == hash.len() {
+    rsa_pss_verify_min(n, e, RSA_MIN_E, hash, digest, sig)?
+}
+
+priv fn rsa_pss_verify_min(n: [u8], e: [u8], min_e: u64, hash: HashAlg, digest: [u8], sig: [u8]) fails { BadSignature }
+    requires digest.len == hash.len() {
+    let rep = std.bytes.Bytes.new()
+    rsa_vp1_min(n, e, min_e, sig, mut rep)?
+    provide { Arena } {
+        // EM = I2OSP(m, emLen) for emBits = modBits - 1 (§8.1.2 step 2c): when modBits - 1 is a
+        // multiple of 8, EM is a byte shorter than the modulus and the byte left out must be zero.
+        let em_bits: u64 = rsa_bits(n) - 1
+        let em_len: u64 = (em_bits + 7) / 8
+        let m: [u8] = rep.view_of()
+        if em_len < n.len && m[0] != 0 { fail BadSignature {} }
+        let em: [u8] = m[n.len - em_len..n.len]
+        // EMSA-PSS-VERIFY (§9.1.2) with sLen = hLen, by the RFC's step numbers.
+        // 3, 4: room for the hash, the salt and two framing bytes; the trailer.
+        let h_len: u64 = hash.len()
+        if em_len < 2 * h_len + 2 || em[em_len - 1] != 0xbc { fail BadSignature {} }
+        // 5: EM = maskedDB || H || 0xbc.
+        let db_len: u64 = em_len - h_len - 1
+        let h: [u8] = em[db_len..db_len + h_len]
+        // 6: the bits of the first byte that lie above emBits are zero.
+        let low: u8 = 0xff >> (8 * em_len - em_bits).to_u8()
+        if em[0] & ~low != 0 { fail BadSignature {} }
+        // 7 to 9: DB = maskedDB xor MGF1(H, db_len) with the same bits cleared, where block c of
+        // the mask is Hash(H || I2OSP(c, 4)) and the last is cut to fit (§B.2.1).
+        let db: [u8] = std.slice.new<u8>(db_len, 0)
+        let block: [u8] = std.slice.new<u8>(h_len, 0)
+        let counter: [u8] = std.slice.new<u8>(4, 0)
+        let ctr: u64 = 0
+        let pos: u64 = 0
+        for i in 0..db_len {
+            if pos == 0 {
+                for j: u64 in 0..4 { counter[j] = ((ctr >> (8 * (3 - j))) & 0xff).to_u8() }
+                let mask: Sha2 = Sha2.new(hash)
+                mask.update(h)
+                mask.update(counter)
+                mask.finish_into(mut block)
+                mask.wipe()
+                ctr = ctr + 1
+            }
+            db[i] = em[i] ^ block[pos]
+            pos = pos + 1
+            if pos == h_len { pos = 0 }
+        }
+        db[0] = db[0] & low
+        // 10: DB = PS || 0x01 || salt with PS all zeros. The salt is hLen bytes, so the 0x01 has
+        // one place it can be.
+        let ps_len: u64 = db_len - h_len - 1
+        let ps: u8 = 0
+        for i in 0..ps_len { ps = ps | db[i] }
+        if ps != 0 || db[ps_len] != 0x01 { fail BadSignature {} }
+        // 11 to 14: H = Hash(eight zero bytes || mHash || salt).
+        let zeros: [u8] = std.slice.new<u8>(8, 0)
+        let sha: Sha2 = Sha2.new(hash)
+        sha.update(zeros)
+        sha.update(digest)
+        sha.update(db[ps_len + 1..db_len])
+        sha.finish_into(mut block)
+        sha.wipe()
+        if !std.crypto.ct_eq(h, block) { fail BadSignature {} }
+    }
+}
+
+/// Whether `n` is a modulus this package takes: no leading zero byte, odd, and
+/// `RSA_MIN_BITS..=RSA_MAX_BITS` bits. The length is bounded first, so no count can overflow.
+priv fn rsa_modulus_ok(n: [u8]) -> bool {
+    if n.len == 0 || n.len > (RSA_MAX_BITS + 7) / 8 || n[0] == 0 { return false }
+    let bits: u64 = rsa_bits(n)
+    n[n.len - 1] & 1 == 1 && bits >= RSA_MIN_BITS && bits <= RSA_MAX_BITS
+}
+
+/// `e` as a number when it is a public exponent at least `min_e`: no leading zero byte, odd,
+/// and `min_e` <= e < 2^`RSA_E_MAX_BITS`.
+priv fn rsa_exponent_min(e: [u8], min_e: u64) -> Option<u64> {
+    if e.len == 0 || e.len > (RSA_E_MAX_BITS + 7) / 8 || e[0] == 0 { return Option.None }
+    let v: u64 = be_uint(e, 0, e.len)
+    if v & 1 == 1 && v >= min_e && v >> RSA_E_MAX_BITS == 0 { Option.Some(v) } else { Option.None }
+}
+
+priv fn rsa_exponent(e: [u8]) -> Option<u64> { rsa_exponent_min(e, RSA_MIN_E) }
+
+/// The bit length of a big-endian magnitude that has no leading zero byte. Computes the leading
+/// zeros of `n[0]` branchlessly so SSE2-only `generic` builds without LZCNT never emit a
+/// zero-check branch around `bsr` on secret prime bytes when called across a shard boundary.
+@inline
+priv fn rsa_bits(n: [u8]) -> u64 requires n.len > 0 {
+    let b: u64 = n[0].to_u64()
+    let z4: u64 = std.crypto.ct_is_zero_u64(b & 0xf0u64)
+    let lz4: u64 = z4 << 2
+    let b4: u64 = std.crypto.ct_select_u64(z4, b, b >> 4)
+    let z2: u64 = std.crypto.ct_is_zero_u64(b4 & 0x0cu64)
+    let lz2: u64 = lz4 | (z2 << 1)
+    let b2: u64 = std.crypto.ct_select_u64(z2, b4, b4 >> 2)
+    let z1: u64 = std.crypto.ct_is_zero_u64(b2 & 0x02u64)
+    let lz1: u64 = lz2 | z1
+    let b1: u64 = std.crypto.ct_select_u64(z1, b2, b2 >> 1)
+    let lz: u64 = lz1.wrapping_add(std.crypto.ct_is_zero_u64(b1))
+    (8 * n.len).wrapping_sub(lz)
+}
+
+/// Whether a < b, for big-endian magnitudes of one length.
+priv fn rsa_below(a: [u8], b: [u8]) -> bool requires a.len == b.len {
+    for i in 0..a.len { if a[i] != b[i] { break a[i] < b[i] } } else { false }
+}
+
+/// Traps unless `held`: a caller broke `rsa_modpow`'s contract, a key `rsa_key_ok` accepts, and
+/// a power under any other key is never answered.
+priv fn rsa_contract(held: bool) requires held { () }
+
+/// RSAVP1 (RFC 8017 §5.2.2) behind the checks both schemes share: appends sig^e mod n to `em` as
+/// `n.len` bytes, refusing a key `rsa_key_ok` refuses, a `sig` whose length is not `n.len`
+/// (§8.1.2 and §8.2.2, step 1) and a signature representative not below `n` (§5.2.2 step 1).
+priv fn rsa_vp1_min(n: [u8], e: [u8], min_e: u64, sig: [u8], mut em: std.bytes.Bytes) fails { BadSignature } {
+    if !rsa_modulus_ok(n) || sig.len != n.len { fail BadSignature {} }
+    let Option.Some(exp) = rsa_exponent_min(e, min_e) else { fail BadSignature {} }
+    if !rsa_below(sig, n) { fail BadSignature {} }
+    rsa_modpow_exp(sig, exp, n, mut em)
+}
+
+/// The DER bytes of `DigestInfo` ahead of the digest (RFC 8017 §9.2 note 1): SEQUENCE {
+/// SEQUENCE { OID, NULL }, OCTET STRING }, with the NULL parameters present. They name the
+/// hash, so a digest of the right length under another hash is refused.
+priv const RSA_DIGEST_INFO_SHA256: [u8; 19] = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20]
+priv const RSA_DIGEST_INFO_SHA384: [u8; 19] = [0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30]
+priv const RSA_DIGEST_INFO_SHA512: [u8; 19] = [0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40]
+
+priv fn rsa_digest_info(hash: HashAlg) -> [u8; 19] {
+    match hash {
+        HashAlg.Sha256 => RSA_DIGEST_INFO_SHA256
+        HashAlg.Sha384 => RSA_DIGEST_INFO_SHA384
+        HashAlg.Sha512 => RSA_DIGEST_INFO_SHA512
+    }
+}
+
+/// acc = x^exp in Montgomery form, for an `x` below n in that form: squares and multiplies from
+/// the bit under the top one of `exp` down. `t` is `mont_mul_raw`'s scratch (`t.len > n.len`).
+priv fn rsa_mont_pow(mut acc: [u64], x: [u64], exp: u64, n: [u64], n0inv: u64, mut t: [u64]) requires exp > 0 {
+    let k: u64 = n.len
+    for i in 0..k { acc[i] = x[i] }
+    let top: u64 = 63 - exp.leading_zeros()
+    for i in 0..top {
+        mont_mul_raw(mut t, acc, acc, n, k, n0inv)
+        mont_reduce(mut acc, t, n, k)
+        if (exp >> (top - 1 - i)) & 1 == 1 {
+            mont_mul_raw(mut t, acc, x, n, k, n0inv)
+            mont_reduce(mut acc, t, n, k)
+        }
+    }
+}

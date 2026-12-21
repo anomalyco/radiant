@@ -1,0 +1,931 @@
+/// Atomic v2 sync planner, connection handoff, linear SyncLease lifecycle, webhooks, cron.
+namespace radiant.blood
+
+priv fn st_init() needs { sql.Db } {
+    try { init_schema_v2()? } catch { _e => assert false }
+}
+
+priv fn st_key(seed: u8) -> str {
+    let raw: [u8; 32] = [seed; 32]
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+priv fn st_keys() -> CryptoKeys fails { AppError } {
+    CryptoKeys.from_b64(st_key(7u8), "v1", Option<str>.None, Option<str>.None)?
+}
+
+priv fn st_currency(code: str) -> Currency {
+    Currency { code: code.clone() }
+}
+
+priv fn st_account(
+    ext_id: str,
+    inst_id: str,
+    name: str,
+    mask: str,
+    acct_type: str,
+    subtype: str,
+    current: Option<i64>,
+    available: Option<i64>,
+    limit: Option<i64>,
+) -> NormAccount {
+    NormAccount {
+        external_account_id: ext_id.clone()
+        institution_id: inst_id.clone()
+        institution_name: "Test Bank".clone()
+        name: name.clone()
+        official_name: Option.Some(name.clone())
+        mask: Option.Some(mask.clone())
+        account_type: acct_type.clone()
+        subtype: Option.Some(subtype.clone())
+        currency: st_currency("USD")
+        current_balance: current
+        available_balance: available
+        credit_limit: limit
+        raw_json: "{}".clone()
+    }
+}
+
+priv fn st_tx(
+    ext_id: str,
+    ext_account_id: str,
+    status: TxStatus,
+    amount: i64,
+    date: str,
+    name: str,
+    raw_json: str,
+) -> NormTx {
+    NormTx {
+        external_tx_id: ext_id.clone()
+        external_account_id: ext_account_id.clone()
+        status: status.clone()
+        amount: Money { amount: amount, currency: st_currency("USD") }
+        date: IsoDate { raw: date.clone() }
+        authorized_date: Option<IsoDate>.None
+        name: name.clone()
+        merchant_name: Option<str>.None
+        raw_category: Option<str>.None
+        raw_json: raw_json.clone()
+    }
+}
+
+priv fn st_existing(
+    id: str,
+    ext_id: str,
+    inst_id: str,
+    mask: str,
+    acct_type: str,
+    current: Option<i64>,
+    available: Option<i64>,
+    limit: Option<i64>,
+) -> ExistingAccount {
+    ExistingAccount {
+        id: id.clone()
+        external_account_id: ext_id.clone()
+        institution_id: inst_id.clone()
+        mask: Option.Some(mask.clone())
+        account_type: acct_type.clone()
+        current_balance: current
+        available_balance: available
+        credit_limit: limit
+    }
+}
+
+test "sync planner change-only snapshots, relink dedup, pending superseding, and removals" {
+    let now: str = "2026-01-02T03:04:05Z"
+    let existing_accounts: Vec<ExistingAccount> = [
+        st_existing(
+            "acc_existing",
+            "ext_old",
+            "ins_1",
+            "1234",
+            "depository",
+            Option.Some(1000i64),
+            Option.Some(900i64),
+            Option<i64>.None,
+        ),
+    ]
+    let existing_pending: Vec<PendingRef> = [
+        PendingRef { id: "tx_pending_row".clone(), external_tx_id: "ext_pending".clone() },
+    ]
+    let relinked: NormAccount = st_account(
+        "ext_new", "ins_1", "Checking Relinked", "1234", "depository", "checking",
+        Option.Some(1000i64), Option.Some(900i64), Option<i64>.None,
+    )
+    let broker: NormAccount = st_account(
+        "ext_broker", "ins_2", "Brokerage", "9999", "investment", "brokerage",
+        Option.Some(5000i64), Option<i64>.None, Option<i64>.None,
+    )
+    let posted: NormTx = st_tx(
+        "ext_posted", "ext_new", TxStatus.Posted { replaces_pending_ext_id: Option.Some("ext_pending".clone()) },
+        -1250i64, "2026-01-02", "COFFEE", "{}",
+    )
+    let pending2: NormTx = st_tx(
+        "ext_pending_2", "ext_new", TxStatus.Pending,
+        500i64, "2026-01-02", "SNACK", "{}",
+    )
+    let batch: SyncBatch = SyncBatch {
+        accounts: [relinked.clone(), broker.clone()]
+        upserted: [posted, pending2]
+        removed: ["ext_removed".clone()]
+        next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-1".clone()) }
+        status: ConnectionStatus.Healthy { last_synced_at: Option.Some(now.clone()) }
+    }
+    let plan: SyncPlan = plan_sync(.Plaid, existing_accounts, existing_pending, batch, now.clone())
+    assert plan.accounts.len() == 2u64
+    assert plan.accounts[0u64].account_id == "acc_existing"
+    assert !plan.accounts[0u64].is_new
+    assert plan.accounts[1u64].is_new
+    assert plan.accounts[1u64].account_id.starts_with("acc_")
+    assert plan.snapshots.len() == 1u64
+    assert plan.snapshots[0u64].account_id == plan.accounts[1u64].account_id
+    assert plan.snapshots[0u64].captured_at == now
+    assert plan.snapshots[0u64].current_balance == Option.Some(5000i64)
+    assert plan.snapshots[0u64].snapshot_id.starts_with("snp_")
+    assert plan.transactions.len() == 2u64
+    assert plan.transactions[0u64].account_id == "acc_existing"
+    assert plan.transactions[0u64].tx.external_tx_id == "ext_posted"
+    assert plan.transactions[0u64].tx_id.starts_with("tx_")
+    assert plan.superseded.len() == 1u64
+    assert plan.superseded[0u64].pending_tx_id == "tx_pending_row"
+    assert plan.superseded[0u64].by_tx_id == plan.transactions[0u64].tx_id
+    match plan.superseded[0u64].status.clone() {
+        TxStatus.Superseded { by_tx_id } => assert by_tx_id == plan.transactions[0u64].tx_id
+        _ => assert false
+    }
+    assert plan.removed.len() == 1u64
+    assert plan.removed[0u64].external_tx_id == "ext_removed"
+    match plan.removed[0u64].status.clone() {
+        TxStatus.Removed { at } => assert at == now
+        _ => assert false
+    }
+
+    // Same balances on an existing account emit no snapshot.
+    let existing_broker: Vec<ExistingAccount> = [
+        st_existing(
+            plan.accounts[1u64].account_id.clone(),
+            "ext_broker",
+            "ins_2",
+            "9999",
+            "investment",
+            Option.Some(5000i64),
+            Option<i64>.None,
+            Option<i64>.None,
+        ),
+    ]
+    let batch_same: SyncBatch = SyncBatch {
+        accounts: [broker.clone()]
+        upserted: []
+        removed: []
+        next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-2".clone()) }
+        status: ConnectionStatus.Healthy { last_synced_at: Option.Some(now.clone()) }
+    }
+    let plan_same: SyncPlan = plan_sync(.Plaid, existing_broker.clone(), [], batch_same, "2026-01-03T00:00:00Z".clone())
+    assert plan_same.accounts.len() == 1u64
+    assert !plan_same.accounts[0u64].is_new
+    assert plan_same.snapshots.len() == 0u64
+
+    let broker_changed: NormAccount = st_account(
+        "ext_broker", "ins_2", "Brokerage", "9999", "investment", "brokerage",
+        Option.Some(6000i64), Option<i64>.None, Option<i64>.None,
+    )
+    let batch_changed: SyncBatch = SyncBatch {
+        accounts: [broker_changed]
+        upserted: []
+        removed: []
+        next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-3".clone()) }
+        status: ConnectionStatus.Healthy { last_synced_at: Option.Some(now.clone()) }
+    }
+    let plan_changed: SyncPlan = plan_sync(.Plaid, existing_broker, [], batch_changed, "2026-01-04T00:00:00Z".clone())
+    assert plan_changed.snapshots.len() == 1u64
+    assert plan_changed.snapshots[0u64].current_balance == Option.Some(6000i64)
+    assert plan_changed.snapshots[0u64].snapshot_id != plan.snapshots[0u64].snapshot_id
+}
+
+test "sync handoff, save connection encrypts credential and raw item atomically" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let handoff: V2ConnectHandoff = v2_create_connect_handoff(
+                    "ws_c", "usr_c", .Plaid, .New, Option<str>.None, "https://app.example/", 900000u64,
+                )?
+                assert handoff.token.starts_with("rdc2_")
+                assert handoff.url == "https://app.example/connect/${handoff.token}"
+                assert handoff.expires_at == "1970-01-01T00:15:00Z"
+                let stored_hash: str = sql.scalar_str("SELECT token_hash FROM connect_token LIMIT 1", [])?
+                assert stored_hash == sha256_hex(handoff.token)
+                let info: V2ConnectTokenInfo = v2_consume_connect_token(handoff.token)?
+                assert info.workspace_id == "ws_c"
+                assert info.user_id == "usr_c"
+                assert info.provider is .Plaid
+                assert info.mode is .New
+                assert info.connection_id is Option.None
+                assert info.consumed_at is Option.Some
+                let consume_twice: str = try {
+                    let _ = v2_consume_connect_token(handoff.token)?
+                    "ok"
+                } catch { e => AppError.code(e) }
+                assert consume_twice == "not_found"
+
+                let update_no_conn: str = try {
+                    let _ = v2_create_connect_handoff(
+                        "ws_c", "usr_c", .Plaid, .Update, Option<str>.None, "https://app.example", 1000u64,
+                    )?
+                    "ok"
+                } catch { e => AppError.code(e) }
+                assert update_no_conn == "validation_error"
+                let update_missing: str = try {
+                    let _ = v2_create_connect_handoff(
+                        "ws_c", "usr_c", .Plaid, .Update, Option.Some("missing"), "https://app.example", 1000u64,
+                    )?
+                    "ok"
+                } catch { e => AppError.code(e) }
+                assert update_missing == "not_found"
+
+                let secret: ProviderSecret = ProviderSecret.Plaid { access_token: "access-1".clone() }
+                let conn_id: str = v2_save_new_connection(
+                    "ws_c", "usr_c", .Plaid, "ext_item_1", "ins_1", "First Bank",
+                    secret, "{}", keys,
+                )?
+                assert conn_id.starts_with("conn_")
+                let enc: str = sql.scalar_str(
+                    "SELECT secret_enc FROM provider_credential WHERE workspace_id = ? AND provider = 'plaid' AND external_item_id = ?",
+                    [sql.text("ws_c"), sql.text("ext_item_1")],
+                )?
+                assert enc.starts_with("v1:")
+                assert sql.scalar_str("SELECT key_version FROM provider_credential WHERE external_item_id = ?", [sql.text("ext_item_1")])? == "v1"
+                let plain: str = decrypt_secret(
+                    enc.clone(), st_key(7u8), "v1", Option<str>.None, Option<str>.None,
+                    "provider_credential:v1:ws_c:plaid:ext_item_1",
+                )?
+                let decoded_secret: ProviderSecret = std.json.decode<ProviderSecret>(plain)?
+                match decoded_secret {
+                    ProviderSecret.Plaid { access_token } => assert access_token == "access-1"
+                    _ => assert false
+                }
+                assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE workspace_id = ? AND id = ? AND provider = 'plaid' AND external_item_id = ? AND sync_dirty = 0 AND sync_cursor_json IS NULL", [sql.text("ws_c"), sql.text(conn_id), sql.text("ext_item_1")])? == 1i64
+                assert sql.scalar_str("SELECT raw_json FROM raw_item WHERE id = ?", [sql.text(conn_id.clone())])? == "{}"
+                let status_json: str = sql.scalar_str("SELECT status_json FROM raw_item WHERE id = ?", [sql.text(conn_id.clone())])?
+                let status: ConnectionStatus = std.json.decode<ConnectionStatus>(status_json)?
+                match status {
+                    ConnectionStatus.Healthy { last_synced_at } => assert last_synced_at is Option.None
+                    _ => assert false
+                }
+
+                let update_handoff: V2ConnectHandoff = v2_create_connect_handoff(
+                    "ws_c", "usr_c", .Plaid, .Update, Option.Some(conn_id.clone()), "https://app.example", 1000u64,
+                )?
+                let update_info: V2ConnectTokenInfo = v2_consume_connect_token(update_handoff.token)?
+                assert update_info.mode is .Update
+                assert update_info.connection_id == Option.Some(conn_id.clone())
+
+                let duplicate: str = try {
+                    let _ = v2_save_new_connection(
+                        "ws_c", "usr_c", .Plaid, "ext_item_1", "ins_1", "First Bank",
+                        ProviderSecret.Plaid { access_token: "access-2".clone() }, "{}", keys,
+                    )?
+                    "ok"
+                } catch { e => AppError.code(e) }
+                assert duplicate == "conflict"
+                assert sql.scalar_i64("SELECT COUNT(*) FROM provider_credential WHERE external_item_id = ?", [sql.text("ext_item_1")])? == 1i64
+                assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE external_item_id = ?", [sql.text("ext_item_1")])? == 1i64
+            }
+        }
+    }
+}
+
+test "sync lease rejects concurrent until expiry and lazily re-encrypts old key" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                st_init()
+                let k1: str = st_key(7u8)
+                let keys_v1: CryptoKeys = CryptoKeys.from_b64(k1.clone(), "v1", Option<str>.None, Option<str>.None)?
+                let conn_id: str = v2_save_new_connection(
+                    "ws_l", "usr_l", .Plaid, "ext_item_l", "ins_l", "Lease Bank",
+                    ProviderSecret.Plaid { access_token: "tok-l".clone() }, "{}", keys_v1,
+                )?
+                let keys_v2: CryptoKeys = CryptoKeys.from_b64(
+                    st_key(8u8), "v2", Option<str>.Some(k1.clone()), Option<str>.Some("v1".clone()),
+                )?
+                let lease1: SyncLease = acquire_sync_lease("ws_l", conn_id.clone(), .Manual, 1000u64, keys_v2)?
+                assert lease1.ws_id == "ws_l"
+                assert lease1.conn_id == conn_id
+                assert lease1.provider is .Plaid
+                assert lease1.ext_item_id == "ext_item_l"
+                assert lease1.run_id.starts_with("syn_")
+                let run_id1: str = lease1.run_id.clone()
+                match lease1.target.clone() {
+                    SyncTarget.Plaid { access_token, cursor } => {
+                        assert access_token == "tok-l"
+                        assert cursor is Option.None
+                    }
+                    _ => assert false
+                }
+                let run_status_running: str = try {
+                    sql.scalar_str("SELECT status FROM sync_run WHERE workspace_id = 'ws_l' AND id = ?", [sql.text(run_id1.clone())])?
+                } catch {
+                    _e => ""
+                }
+                assert run_status_running == "running"
+
+                let second: str = try {
+                    let lease_conflict = acquire_sync_lease("ws_l", conn_id.clone(), .Webhook, 1000u64, keys_v2)?
+                    let _ = try { fail_sync(move lease_conflict, ProviderError.RateLimited)? } catch { _e => () }
+                    "acquired"
+                } catch {
+                    AuthError.Conflict { .. } => "conflict"
+                    _ => "error"
+                }
+                assert second == "conflict"
+                fail_sync(move lease1, ProviderError.RateLimited)?
+
+                assert sql.scalar_str("SELECT key_version FROM provider_credential WHERE workspace_id = 'ws_l' AND provider = 'plaid' AND external_item_id = 'ext_item_l'", [])? == "v2"
+                let enc: str = sql.scalar_str("SELECT secret_enc FROM provider_credential WHERE workspace_id = 'ws_l' AND provider = 'plaid' AND external_item_id = 'ext_item_l'", [])?
+                assert enc.starts_with("v2:")
+                let plain: str = decrypt_secret(
+                    enc.clone(), st_key(8u8), "v2", Option<str>.None, Option<str>.None,
+                    "provider_credential:v2:ws_l:plaid:ext_item_l",
+                )?
+                let decoded: ProviderSecret = std.json.decode<ProviderSecret>(plain)?
+                match decoded {
+                    ProviderSecret.Plaid { access_token } => assert access_token == "tok-l"
+                    _ => assert false
+                }
+
+                let lease_a: SyncLease = acquire_sync_lease("ws_l", conn_id.clone(), .Cron, 1000u64, keys_v2)?
+                RbTestClockControl.advance(std.time.millis(1001i64))
+                let lease_b_opt: Option<SyncLease> = try {
+                    Option.Some(acquire_sync_lease("ws_l", conn_id.clone(), .Cron, 1000u64, keys_v2)?)
+                } catch {
+                    _e => Option.None
+                }
+                let expired_acquired: bool = match lease_b_opt {
+                    Option.Some(lease_b) => {
+                        let _ = try { fail_sync(move lease_b, ProviderError.RateLimited)? } catch { _e => () }
+                        true
+                    }
+                    Option.None => false,
+                }
+                let _ = try { fail_sync(move lease_a, ProviderError.RateLimited)? } catch { _e => () }
+                assert expired_acquired
+            }
+        }
+    }
+}
+
+test "commit_sync atomically writes accounts balances transactions cursor and clears dirty" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let conn_id: str = v2_save_new_connection(
+                    "ws_s", "usr_s", .Plaid, "ext_item_s", "ins_s", "Sync Bank",
+                    ProviderSecret.Plaid { access_token: "tok-s".clone() }, "{}", keys,
+                )?
+                assert mark_sync_dirty(.Plaid, "ext_item_s")?
+                let dirty0: Vec<DirtyConnection> = list_dirty_connections(10u64)?
+                assert dirty0.len() == 1u64
+                assert dirty0[0u64].connection_id == conn_id
+
+                let lease1: SyncLease = acquire_sync_lease("ws_s", conn_id.clone(), .Initial, 60000u64, keys)?
+                let chk: NormAccount = st_account(
+                    "ext_acc_chk", "ins_s", "Checking", "1234", "depository", "checking",
+                    Option.Some(10050i64), Option.Some(9500i64), Option<i64>.None,
+                )
+                let cc: NormAccount = st_account(
+                    "ext_acc_cc", "ins_s", "Sapphire", "9999", "credit", "credit card",
+                    Option.Some(-2525i64), Option<i64>.None, Option.Some(250000i64),
+                )
+                let pending: NormTx = st_tx(
+                    "ext_tx_coffee", "ext_acc_chk", TxStatus.Pending, 1275i64, "2026-01-02", "COFFEE", "{\"p\":1}",
+                )
+                let payroll: NormTx = st_tx(
+                    "ext_tx_payroll", "ext_acc_chk",
+                    TxStatus.Posted { replaces_pending_ext_id: Option<str>.None },
+                    -500000i64, "2026-01-01", "PAYROLL", "{\"p\":2}",
+                )
+                let old_tx: NormTx = st_tx(
+                    "ext_tx_old", "ext_acc_cc",
+                    TxStatus.Posted { replaces_pending_ext_id: Option<str>.None },
+                    -100i64, "2026-01-01", "OLD", "{\"p\":3}",
+                )
+                let batch1: SyncBatch = SyncBatch {
+                    accounts: [chk.clone(), cc.clone()]
+                    upserted: [pending, payroll, old_tx]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-1".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                }
+                let summary1: V2SyncRunSummary = commit_sync(move lease1, batch1)?
+                assert summary1.sync_run_id.starts_with("syn_")
+                assert summary1.connection_id == conn_id
+                assert summary1.added == 3u64
+                assert summary1.modified == 0u64
+                assert summary1.removed == 0u64
+                match summary1.cursor.clone() {
+                    SyncCursor.Plaid { cursor } => assert cursor == Option.Some("cur-1".clone())
+                    _ => assert false
+                }
+                assert sql.scalar_i64("SELECT COUNT(*) FROM raw_account WHERE workspace_id = 'ws_s' AND provider = 'plaid' AND connection_id = ?", [sql.text(conn_id.clone())])? == 2i64
+                assert sql.scalar_i64("SELECT current_balance FROM raw_account WHERE workspace_id = 'ws_s' AND external_account_id = 'ext_acc_chk'", [])? == 10050i64
+                assert sql.scalar_i64("SELECT available_balance FROM raw_account WHERE workspace_id = 'ws_s' AND external_account_id = 'ext_acc_chk'", [])? == 9500i64
+                assert sql.scalar_i64("SELECT credit_limit FROM raw_account WHERE workspace_id = 'ws_s' AND external_account_id = 'ext_acc_cc'", [])? == 250000i64
+                assert sql.scalar_str("SELECT currency FROM raw_account WHERE workspace_id = 'ws_s' AND external_account_id = 'ext_acc_chk'", [])? == "USD"
+                assert sql.scalar_i64("SELECT COUNT(*) FROM raw_balance_snapshot WHERE workspace_id = 'ws_s'", [])? == 2i64
+                assert sql.scalar_i64("SELECT COUNT(*) FROM source_transaction WHERE workspace_id = 'ws_s' AND provider = 'plaid' AND connection_id = ?", [sql.text(conn_id.clone())])? == 3i64
+                assert sql.scalar_i64("SELECT amount FROM source_transaction WHERE workspace_id = 'ws_s' AND external_tx_id = 'ext_tx_payroll'", [])? == -500000i64
+                let pending_status: TxStatus = std.json.decode<TxStatus>(sql.scalar_str("SELECT status_json FROM source_transaction WHERE workspace_id = 'ws_s' AND external_tx_id = 'ext_tx_coffee'", [])?)?
+                match pending_status {
+                    TxStatus.Pending => ()
+                    _ => assert false
+                }
+                let item_status_json: str = sql.scalar_str("SELECT status_json FROM raw_item WHERE workspace_id = 'ws_s' AND id = ?", [sql.text(conn_id.clone())])?
+                let item_status: ConnectionStatus = std.json.decode<ConnectionStatus>(item_status_json)?
+                match item_status {
+                    ConnectionStatus.Healthy { last_synced_at } => assert last_synced_at is Option.Some
+                    _ => assert false
+                }
+                let cursor_json: str = sql.scalar_str("SELECT sync_cursor_json FROM raw_item WHERE workspace_id = 'ws_s' AND id = ?", [sql.text(conn_id.clone())])?
+                let cursor_decoded: SyncCursor = std.json.decode<SyncCursor>(cursor_json)?
+                match cursor_decoded {
+                    SyncCursor.Plaid { cursor } => assert cursor == Option.Some("cur-1".clone())
+                    _ => assert false
+                }
+                assert sql.scalar_i64("SELECT sync_dirty FROM raw_item WHERE workspace_id = 'ws_s' AND id = ?", [sql.text(conn_id.clone())])? == 0i64
+                assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE workspace_id = 'ws_s' AND id = ? AND sync_leased_until IS NULL", [sql.text(conn_id.clone())])? == 1i64
+                assert sql.scalar_i64("SELECT COUNT(*) FROM sync_run WHERE workspace_id = 'ws_s' AND id = ? AND status = 'succeeded' AND added_count = 3 AND modified_count = 0 AND removed_count = 0 AND finished_at IS NOT NULL", [sql.text(summary1.sync_run_id.clone())])? == 1i64
+                assert list_dirty_connections(10u64)?.len() == 0u64
+
+                RbTestClockControl.advance(std.time.millis(60000i64))
+                let lease2: SyncLease = acquire_sync_lease("ws_s", conn_id.clone(), .Manual, 60000u64, keys)?
+                let chk_same: NormAccount = st_account(
+                    "ext_acc_chk", "ins_s", "Checking", "1234", "depository", "checking",
+                    Option.Some(10050i64), Option.Some(9500i64), Option<i64>.None,
+                )
+                let cc_changed: NormAccount = st_account(
+                    "ext_acc_cc", "ins_s", "Sapphire", "9999", "credit", "credit card",
+                    Option.Some(-3000i64), Option<i64>.None, Option.Some(250000i64),
+                )
+                let posted: NormTx = st_tx(
+                    "ext_tx_posted", "ext_acc_chk",
+                    TxStatus.Posted { replaces_pending_ext_id: Option.Some("ext_tx_coffee".clone()) },
+                    1275i64, "2026-01-03", "COFFEE POSTED", "{\"p\":4}",
+                )
+                let payroll2: NormTx = st_tx(
+                    "ext_tx_payroll", "ext_acc_chk",
+                    TxStatus.Posted { replaces_pending_ext_id: Option<str>.None },
+                    -500000i64, "2026-01-01", "PAYROLL CORRECTED", "{\"p\":5}",
+                )
+                let batch2: SyncBatch = SyncBatch {
+                    accounts: [chk_same, cc_changed]
+                    upserted: [posted, payroll2]
+                    removed: ["ext_tx_old".clone()]
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-2".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                }
+                let summary2: V2SyncRunSummary = commit_sync(move lease2, batch2)?
+                assert summary2.added == 1u64
+                assert summary2.modified == 1u64
+                assert summary2.removed == 1u64
+                assert sql.scalar_i64("SELECT COUNT(*) FROM raw_balance_snapshot WHERE workspace_id = 'ws_s'", [])? == 3i64
+                assert sql.scalar_i64("SELECT current_balance FROM raw_account WHERE workspace_id = 'ws_s' AND external_account_id = 'ext_acc_cc'", [])? == -3000i64
+                assert sql.scalar_str("SELECT name FROM source_transaction WHERE workspace_id = 'ws_s' AND external_tx_id = 'ext_tx_payroll'", [])? == "PAYROLL CORRECTED"
+                let posted_id: str = sql.scalar_str("SELECT id FROM source_transaction WHERE workspace_id = 'ws_s' AND external_tx_id = 'ext_tx_posted'", [])?
+                let coffee_status: TxStatus = std.json.decode<TxStatus>(sql.scalar_str("SELECT status_json FROM source_transaction WHERE workspace_id = 'ws_s' AND external_tx_id = 'ext_tx_coffee'", [])?)?
+                match coffee_status {
+                    TxStatus.Superseded { by_tx_id } => assert by_tx_id == posted_id
+                    _ => assert false
+                }
+                let old_status: TxStatus = std.json.decode<TxStatus>(sql.scalar_str("SELECT status_json FROM source_transaction WHERE workspace_id = 'ws_s' AND external_tx_id = 'ext_tx_old'", [])?)?
+                match old_status {
+                    TxStatus.Removed { at } => assert at.len() > 0u64
+                    _ => assert false
+                }
+                assert sql.scalar_i64("SELECT sync_dirty FROM raw_item WHERE workspace_id = 'ws_s' AND id = ?", [sql.text(conn_id.clone())])? == 0i64
+                assert sql.scalar_str("SELECT sync_cursor_json FROM raw_item WHERE workspace_id = 'ws_s' AND id = ?", [sql.text(conn_id)])?.contains("cur-2")
+            }
+        }
+    }
+}
+
+test "fail_sync sets reauth and error status and mark_connection_reauth" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let conn_id: str = v2_save_new_connection(
+                    "ws_f", "usr_f", .Plaid, "ext_item_f", "ins_f", "Fail Bank",
+                    ProviderSecret.Plaid { access_token: "tok-f".clone() }, "{}", keys,
+                )?
+                assert mark_sync_dirty(.Plaid, "ext_item_f")?
+                let lease1: SyncLease = acquire_sync_lease("ws_f", conn_id.clone(), .Webhook, 1000u64, keys)?
+                fail_sync(move lease1, ProviderError.ReauthRequired {
+                    code: "ITEM_LOGIN_REQUIRED".clone(),
+                    message: "login details changed".clone(),
+                })?
+                let status_json: str = sql.scalar_str("SELECT status_json FROM raw_item WHERE workspace_id = 'ws_f' AND id = ?", [sql.text(conn_id.clone())])?
+                let status: ConnectionStatus = std.json.decode<ConnectionStatus>(status_json)?
+                match status {
+                    ConnectionStatus.NeedsReauth { code, message, since } => {
+                        assert code == "ITEM_LOGIN_REQUIRED"
+                        assert message == "login details changed"
+                        assert since.len() > 0u64
+                    }
+                    _ => assert false
+                }
+                assert sql.scalar_i64("SELECT sync_dirty FROM raw_item WHERE workspace_id = 'ws_f' AND id = ?", [sql.text(conn_id.clone())])? == 0i64
+                assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE workspace_id = 'ws_f' AND id = ? AND sync_leased_until IS NULL", [sql.text(conn_id.clone())])? == 1i64
+                assert sql.scalar_str("SELECT status FROM sync_run WHERE workspace_id = 'ws_f' ORDER BY started_at DESC, id DESC LIMIT 1", [])? == "failed"
+                assert sql.scalar_str("SELECT error_code FROM sync_run WHERE workspace_id = 'ws_f' ORDER BY started_at DESC, id DESC LIMIT 1", [])? == "ITEM_LOGIN_REQUIRED"
+                assert sql.scalar_i64("SELECT COUNT(*) FROM sync_run WHERE workspace_id = 'ws_f' AND status = 'failed' AND finished_at IS NOT NULL AND error_message = 'login details changed'", [])? == 1i64
+
+                RbTestClockControl.advance(std.time.millis(1000i64))
+                assert mark_sync_dirty(.Plaid, "ext_item_f")?
+                let lease2: SyncLease = acquire_sync_lease("ws_f", conn_id.clone(), .Manual, 1000u64, keys)?
+                fail_sync(move lease2, ProviderError.Upstream {
+                    code: "INTERNAL_SERVER_ERROR".clone(), message: "boom".clone(),
+                })?
+                let status2_json: str = sql.scalar_str("SELECT status_json FROM raw_item WHERE workspace_id = 'ws_f' AND id = ?", [sql.text(conn_id.clone())])?
+                let status2: ConnectionStatus = std.json.decode<ConnectionStatus>(status2_json)?
+                match status2 {
+                    ConnectionStatus.Error { code, message, .. } => {
+                        assert code == "INTERNAL_SERVER_ERROR"
+                        assert message == "boom"
+                    }
+                    _ => assert false
+                }
+                assert mark_connection_reauth(.Plaid, "ext_item_f", "ITEM_LOGIN_REQUIRED", "webhook reauth")?
+                assert !mark_connection_reauth(.Plaid, "missing", "ITEM_LOGIN_REQUIRED", "nope")?
+                let status3_json: str = sql.scalar_str("SELECT status_json FROM raw_item WHERE workspace_id = 'ws_f' AND id = ?", [sql.text(conn_id.clone())])?
+                let status3: ConnectionStatus = std.json.decode<ConnectionStatus>(status3_json)?
+                match status3 {
+                    ConnectionStatus.NeedsReauth { message, .. } => assert message == "webhook reauth"
+                    _ => assert false
+                }
+                assert sql.scalar_i64("SELECT sync_dirty FROM raw_item WHERE workspace_id = 'ws_f' AND id = ?", [sql.text(conn_id)])? == 0i64
+                assert list_healthy_connections_for_cron()?.len() == 0u64
+            }
+        }
+    }
+}
+
+test "dirty and cron lists filter leased and disconnected, disconnect returns secret" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let plaid_id: str = v2_save_new_connection(
+                    "ws_d", "usr_d", .Plaid, "ext_d_plaid", "ins_d", "Dirty Bank",
+                    ProviderSecret.Plaid { access_token: "tok-d".clone() }, "{}", keys,
+                )?
+                let mx_id: str = v2_save_new_connection(
+                    "ws_d", "usr_d", .Mx, "ext_d_mx", "ins_d", "Dirty Bank",
+                    ProviderSecret.Mx { user_guid: "ug-1".clone(), member_guid: "mg-1".clone() }, "{}", keys,
+                )?
+                assert mark_sync_dirty(.Plaid, "ext_d_plaid")?
+                assert mark_sync_dirty(.Mx, "ext_d_mx")?
+                let dirty1: Vec<DirtyConnection> = list_dirty_connections(10u64)?
+                assert dirty1.len() == 2u64
+                let lease: SyncLease = acquire_sync_lease("ws_d", plaid_id.clone(), .Webhook, 1000u64, keys)?
+                let dirty2: Vec<DirtyConnection> = list_dirty_connections(10u64) ?? []
+                assert dirty2.len() == 1u64
+                assert dirty2[0u64].connection_id == mx_id
+                fail_sync(move lease, ProviderError.RateLimited)?
+                let dirty3: Vec<DirtyConnection> = list_dirty_connections(10u64)?
+                assert dirty3.len() == 1u64
+                assert dirty3[0u64].connection_id == mx_id
+
+                let healthy: Vec<DirtyConnection> = list_healthy_connections_for_cron()?
+                assert healthy.len() == 1u64
+                assert healthy[0u64].connection_id == mx_id
+                assert healthy[0u64].provider is .Mx
+
+                let secret: ProviderSecret = v2_disconnect_connection("ws_d", mx_id.clone(), keys)?
+                match secret {
+                    ProviderSecret.Mx { user_guid, member_guid } => {
+                        assert user_guid == "ug-1"
+                        assert member_guid == "mg-1"
+                    }
+                    _ => assert false
+                }
+                assert sql.scalar_i64("SELECT COUNT(*) FROM provider_credential WHERE workspace_id = 'ws_d' AND provider = 'mx' AND external_item_id = 'ext_d_mx' AND revoked_at IS NOT NULL", [])? == 1i64
+                assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE workspace_id = 'ws_d' AND id = ? AND disconnected_at IS NOT NULL AND sync_dirty = 0 AND sync_leased_until IS NULL", [sql.text(mx_id.clone())])? == 1i64
+                let disc_json: str = sql.scalar_str("SELECT status_json FROM raw_item WHERE workspace_id = 'ws_d' AND id = ?", [sql.text(mx_id.clone())])?
+                let disc: ConnectionStatus = std.json.decode<ConnectionStatus>(disc_json)?
+                match disc {
+                    ConnectionStatus.Disconnected { at } => assert at.len() > 0u64
+                    _ => assert false
+                }
+                assert list_dirty_connections(10u64)?.len() == 0u64
+                assert list_healthy_connections_for_cron()?.len() == 0u64
+                let missing_disc: str = try {
+                    let _ = v2_disconnect_connection("ws_d", "missing", keys)?
+                    "ok"
+                } catch { e => AppError.code(e) }
+                assert missing_disc == "not_found"
+            }
+        }
+    }
+}
+
+test "sync planner supersedes pending from the same batch" {
+    let now: str = "2026-01-02T03:04:05Z"
+    let existing_accounts: Vec<ExistingAccount> = [
+        st_existing("acc_existing", "ext_acc", "ins_1", "1234", "depository", Option.Some(100i64), Option.Some(90i64), Option<i64>.None),
+    ]
+    let pending: NormTx = st_tx("ext_pending_same", "ext_acc", TxStatus.Pending, 500i64, "2026-01-02", "PENDING", "{}")
+    let posted: NormTx = st_tx(
+        "ext_posted_same", "ext_acc",
+        TxStatus.Posted { replaces_pending_ext_id: Option.Some("ext_pending_same".clone()) },
+        500i64, "2026-01-02", "POSTED", "{}",
+    )
+    let batch: SyncBatch = SyncBatch {
+        accounts: []
+        upserted: [posted, pending]
+        removed: []
+        next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-same".clone()) }
+        status: ConnectionStatus.Healthy { last_synced_at: Option.Some(now.clone()) }
+    }
+    let plan: SyncPlan = plan_sync(.Plaid, existing_accounts, [], batch, now)
+    assert plan.transactions.len() == 2u64
+    let pending_planned_id: str = ""
+    for i in 0u64..plan.transactions.len() {
+        if plan.transactions[i].tx.external_tx_id == "ext_pending_same" {
+            pending_planned_id = plan.transactions[i].tx_id.clone()
+        }
+    }
+    assert pending_planned_id.len() > 0u64
+    assert plan.superseded.len() == 1u64
+    assert plan.superseded[0u64].pending_tx_id == pending_planned_id
+}
+
+test "commit_sync supersedes pending from same batch" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let conn_id: str = v2_save_new_connection(
+                    "ws_sb", "usr_sb", .Plaid, "ext_item_sb", "ins_sb", "Same Batch Bank",
+                    ProviderSecret.Plaid { access_token: "tok-sb".clone() }, "{}", keys,
+                )?
+                let lease: SyncLease = acquire_sync_lease("ws_sb", conn_id, .Manual, 60000u64, keys)?
+                let acc: NormAccount = st_account(
+                    "ext_acc_sb", "ins_sb", "Checking", "4321", "depository", "checking",
+                    Option.Some(100i64), Option<i64>.None, Option<i64>.None,
+                )
+                let pending: NormTx = st_tx("ext_pending_sb", "ext_acc_sb", TxStatus.Pending, 500i64, "2026-01-02", "PENDING", "{}")
+                let posted: NormTx = st_tx(
+                    "ext_posted_sb", "ext_acc_sb",
+                    TxStatus.Posted { replaces_pending_ext_id: Option.Some("ext_pending_sb".clone()) },
+                    500i64, "2026-01-02", "POSTED", "{}",
+                )
+                let batch: SyncBatch = SyncBatch {
+                    accounts: [acc]
+                    upserted: [posted, pending]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-sb".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                }
+                let _ = commit_sync(move lease, batch)?
+                let posted_id: str = sql.scalar_str("SELECT id FROM source_transaction WHERE workspace_id = 'ws_sb' AND external_tx_id = 'ext_posted_sb'", [])?
+                let pending_status: TxStatus = std.json.decode<TxStatus>(sql.scalar_str("SELECT status_json FROM source_transaction WHERE workspace_id = 'ws_sb' AND external_tx_id = 'ext_pending_sb'", [])?)?
+                match pending_status {
+                    TxStatus.Superseded { by_tx_id } => assert by_tx_id == posted_id
+                    _ => assert false
+                }
+            }
+        }
+    }
+}
+
+test "v2_save_new_connection reactivates a disconnected item" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let conn_id: str = v2_save_new_connection(
+                    "ws_r", "usr_r", .Plaid, "ext_item_r", "ins_r", "React Bank",
+                    ProviderSecret.Plaid { access_token: "access-r-1".clone() }, "{}", keys,
+                )?
+                let _ = v2_disconnect_connection("ws_r", conn_id.clone(), keys)?
+                assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE workspace_id = 'ws_r' AND id = ? AND disconnected_at IS NOT NULL", [sql.text(conn_id.clone())])? == 1i64
+                let conn_id2: str = v2_save_new_connection(
+                    "ws_r", "usr_r", .Plaid, "ext_item_r", "ins_r", "React Bank",
+                    ProviderSecret.Plaid { access_token: "access-r-2".clone() }, "{}", keys,
+                )?
+                assert conn_id2 == conn_id
+                assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE workspace_id = 'ws_r' AND provider = 'plaid' AND external_item_id = 'ext_item_r'", [])? == 1i64
+                assert sql.scalar_i64("SELECT COUNT(*) FROM provider_credential WHERE workspace_id = 'ws_r' AND provider = 'plaid' AND external_item_id = 'ext_item_r'", [])? == 1i64
+                assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE workspace_id = 'ws_r' AND id = ? AND disconnected_at IS NULL", [sql.text(conn_id.clone())])? == 1i64
+                assert sql.scalar_i64("SELECT COUNT(*) FROM provider_credential WHERE workspace_id = 'ws_r' AND provider = 'plaid' AND external_item_id = 'ext_item_r' AND revoked_at IS NULL", [])? == 1i64
+                let status_json: str = sql.scalar_str("SELECT status_json FROM raw_item WHERE workspace_id = 'ws_r' AND id = ?", [sql.text(conn_id.clone())])?
+                let status: ConnectionStatus = std.json.decode<ConnectionStatus>(status_json)?
+                match status {
+                    ConnectionStatus.Healthy { .. } => ()
+                    _ => assert false
+                }
+                let enc: str = sql.scalar_str("SELECT secret_enc FROM provider_credential WHERE workspace_id = 'ws_r' AND provider = 'plaid' AND external_item_id = 'ext_item_r'", [])?
+                let plain: str = decrypt_secret(
+                    enc, st_key(7u8), "v1", Option<str>.None, Option<str>.None,
+                    "provider_credential:v1:ws_r:plaid:ext_item_r",
+                )?
+                let decoded: ProviderSecret = std.json.decode<ProviderSecret>(plain)?
+                match decoded {
+                    ProviderSecret.Plaid { access_token } => assert access_token == "access-r-2"
+                    _ => assert false
+                }
+            }
+        }
+    }
+}
+
+test "sync lease clears dirty and commit does not resurrect disconnected item" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let conn_id: str = v2_save_new_connection(
+                    "ws_rce", "usr_rce", .Plaid, "ext_item_rce", "ins_rce", "Race Bank",
+                    ProviderSecret.Plaid { access_token: "tok-rce".clone() }, "{}", keys,
+                )?
+                assert mark_sync_dirty(.Plaid, "ext_item_rce")?
+                let lease1: SyncLease = acquire_sync_lease("ws_rce", conn_id.clone(), .Webhook, 60000u64, keys)?
+                let dirty_after_acquire: i64 = try {
+                    sql.scalar_i64("SELECT sync_dirty FROM raw_item WHERE workspace_id = 'ws_rce' AND id = ?", [sql.text(conn_id.clone())])?
+                } catch { _e => -1i64 }
+                assert dirty_after_acquire == 0i64
+                let marked_mid_pull: bool = try { mark_sync_dirty(.Plaid, "ext_item_rce")? } catch { _e => false }
+                assert marked_mid_pull
+                let dirty_after_webhook: i64 = try {
+                    sql.scalar_i64("SELECT sync_dirty FROM raw_item WHERE workspace_id = 'ws_rce' AND id = ?", [sql.text(conn_id.clone())])?
+                } catch { _e => -1i64 }
+                assert dirty_after_webhook == 1i64
+                let batch1: SyncBatch = SyncBatch {
+                    accounts: []
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-rce-1".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                }
+                let _ = commit_sync(move lease1, batch1)?
+                assert sql.scalar_i64("SELECT sync_dirty FROM raw_item WHERE workspace_id = 'ws_rce' AND id = ?", [sql.text(conn_id.clone())])? == 1i64
+                let dirty: Vec<DirtyConnection> = list_dirty_connections(10u64)?
+                assert dirty.len() == 1u64
+                assert dirty[0u64].connection_id == conn_id
+
+                let lease2: SyncLease = acquire_sync_lease("ws_rce", conn_id.clone(), .Webhook, 60000u64, keys)?
+                let disconnected_mid_pull: bool = try {
+                    let _ = v2_disconnect_connection("ws_rce", conn_id.clone(), keys)?
+                    true
+                } catch { _e => false }
+                assert disconnected_mid_pull
+                let batch2: SyncBatch = SyncBatch {
+                    accounts: []
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-rce-2".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                }
+                let _ = commit_sync(move lease2, batch2)?
+                let status_json: str = sql.scalar_str("SELECT status_json FROM raw_item WHERE workspace_id = 'ws_rce' AND id = ?", [sql.text(conn_id.clone())])?
+                let status: ConnectionStatus = std.json.decode<ConnectionStatus>(status_json)?
+                match status {
+                    ConnectionStatus.Disconnected { .. } => ()
+                    _ => assert false
+                }
+                assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE workspace_id = 'ws_rce' AND id = ? AND disconnected_at IS NOT NULL", [sql.text(conn_id.clone())])? == 1i64
+                assert sql.scalar_str("SELECT sync_cursor_json FROM raw_item WHERE workspace_id = 'ws_rce' AND id = ?", [sql.text(conn_id)])? == "{\"Plaid\":{\"cursor\":\"cur-rce-1\"}}"
+            }
+        }
+    }
+}
+
+test "account and transaction ids include provider" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let plaid_conn: str = v2_save_new_connection(
+                    "ws_ids", "usr_ids", .Plaid, "ext_item_ids_p", "ins_ids", "Ids Bank",
+                    ProviderSecret.Plaid { access_token: "tok-ids-p".clone() }, "{}", keys,
+                )?
+                let mx_conn: str = v2_save_new_connection(
+                    "ws_ids", "usr_ids", .Mx, "ext_item_ids_m", "ins_ids", "Ids Bank",
+                    ProviderSecret.Mx { user_guid: "ug".clone(), member_guid: "mg".clone() }, "{}", keys,
+                )?
+                let acc_p: NormAccount = st_account("ext_shared_acc", "ins_ids", "Checking", "1111", "depository", "checking", Option.Some(100i64), Option<i64>.None, Option<i64>.None)
+                let acc_m: NormAccount = st_account("ext_shared_acc", "ins_ids", "Checking", "1111", "depository", "checking", Option.Some(100i64), Option<i64>.None, Option<i64>.None)
+                let tx_p: NormTx = st_tx("ext_shared_tx", "ext_shared_acc", TxStatus.Posted { replaces_pending_ext_id: Option<str>.None }, -100i64, "2026-01-02", "SHARED", "{}")
+                let tx_m: NormTx = st_tx("ext_shared_tx", "ext_shared_acc", TxStatus.Posted { replaces_pending_ext_id: Option<str>.None }, -100i64, "2026-01-02", "SHARED", "{}")
+                let lease_p: SyncLease = acquire_sync_lease("ws_ids", plaid_conn, .Manual, 60000u64, keys)?
+                let batch_p: SyncBatch = SyncBatch {
+                    accounts: [acc_p]
+                    upserted: [tx_p]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-ids-p".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                }
+                let _ = commit_sync(move lease_p, batch_p)?
+                let lease_m: SyncLease = acquire_sync_lease("ws_ids", mx_conn, .Manual, 60000u64, keys)?
+                let batch_m: SyncBatch = SyncBatch {
+                    accounts: [acc_m]
+                    upserted: [tx_m]
+                    removed: []
+                    next_cursor: SyncCursor.DateWindow { since: Option<IsoDate>.None }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                }
+                let _ = commit_sync(move lease_m, batch_m)?
+                let plaid_acc_id: str = sql.scalar_str("SELECT id FROM raw_account WHERE workspace_id = 'ws_ids' AND provider = 'plaid' AND external_account_id = 'ext_shared_acc'", [])?
+                let mx_acc_id: str = sql.scalar_str("SELECT id FROM raw_account WHERE workspace_id = 'ws_ids' AND provider = 'mx' AND external_account_id = 'ext_shared_acc'", [])?
+                assert plaid_acc_id != mx_acc_id
+                let plaid_tx_id: str = sql.scalar_str("SELECT id FROM source_transaction WHERE workspace_id = 'ws_ids' AND provider = 'plaid' AND external_tx_id = 'ext_shared_tx'", [])?
+                let mx_tx_id: str = sql.scalar_str("SELECT id FROM source_transaction WHERE workspace_id = 'ws_ids' AND provider = 'mx' AND external_tx_id = 'ext_shared_tx'", [])?
+                assert plaid_tx_id != mx_tx_id
+            }
+        }
+    }
+}
+
+test "commit_sync uses raw_item institution name when account name is empty" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let conn_id: str = v2_save_new_connection(
+                    "ws_inst", "usr_inst", .Plaid, "ext_item_inst", "ins_inst", "Raw Bank",
+                    ProviderSecret.Plaid { access_token: "tok-inst".clone() }, "{}", keys,
+                )?
+                let lease: SyncLease = acquire_sync_lease("ws_inst", conn_id, .Manual, 60000u64, keys)?
+                let mut acc: NormAccount = st_account(
+                    "ext_acc_inst", "ins_inst", "Checking", "1111", "depository", "checking",
+                    Option.Some(100i64), Option<i64>.None, Option<i64>.None,
+                )
+                acc.institution_name = "".clone()
+                let batch: SyncBatch = SyncBatch {
+                    accounts: [acc]
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-inst".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                }
+                let _ = commit_sync(move lease, batch)?
+                assert sql.scalar_str("SELECT institution_name FROM raw_account WHERE workspace_id = 'ws_inst' AND external_account_id = 'ext_acc_inst'", [])? == "Raw Bank"
+            }
+        }
+    }
+}
+
+test "drain_dirty_connections skips a failing bank and drains the rest" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    st_init()
+                    let keys: CryptoKeys = st_keys()?
+                    let mx_id: str = v2_save_new_connection(
+                        "ws_drain", "usr_drain", .Mx, "ext_drain_mx", "ins_drain", "Drain Bank",
+                        ProviderSecret.Mx { user_guid: "ug-d".clone(), member_guid: "mg-d".clone() }, "{}", keys,
+                    )?
+                    let plaid_id: str = v2_save_new_connection(
+                        "ws_drain", "usr_drain", .Plaid, "ext_drain_plaid", "ins_drain", "Drain Bank",
+                        ProviderSecret.Plaid { access_token: "tok-drain-p".clone() }, "{}", keys,
+                    )?
+                    assert mark_sync_dirty(.Mx, "ext_drain_mx")?
+                    assert mark_sync_dirty(.Plaid, "ext_drain_plaid")?
+                    PlaidClientStubCtrl.set_accounts(PlaidAccountsResponse {
+                        accounts: [PlaidAccount {
+                            account_id: "acc-drain".clone()
+                            name: "Checking".clone()
+                            account_type: "depository".clone()
+                            balances: PlaidBalances { current: Option.Some(12.0), iso_currency_code: Option.Some("USD") }
+                        }]
+                        item: PlaidItemSummary { item_id: "ext_drain_plaid".clone(), institution_id: Option.Some("ins_drain") }
+                    })
+                    PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse {
+                        added: []
+                        modified: []
+                        removed: []
+                        next_cursor: "cur-drain"
+                        has_more: false
+                    })
+                    let drained: u64 = drain_dirty_connections(10u64, 60000u64, keys)?
+                    assert drained == 1u64
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM raw_account WHERE workspace_id = 'ws_drain' AND provider = 'plaid'", [])? == 1i64
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM sync_run WHERE workspace_id = 'ws_drain' AND connection_id = ? AND status = 'failed'", [sql.text(mx_id.clone())])? == 1i64
+                    assert sql.scalar_i64("SELECT COUNT(*) FROM sync_run WHERE workspace_id = 'ws_drain' AND connection_id = ? AND status = 'succeeded'", [sql.text(plaid_id)])? == 1i64
+                }
+            }
+        }
+    }
+}

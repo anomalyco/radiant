@@ -1,0 +1,483 @@
+/// Slim auth and workspaces v2 tests: users, sessions, read-only API tokens, workspaces, and RBAC.
+namespace radiant.blood
+
+priv fn v2_test_insert_member(
+    ws_id: Id<WorkspaceTag>,
+    user_id: Id<UserTag>,
+    role: str,
+) needs { sql.Db } fails { sql.SqlError } {
+    let _ = sql.exec(
+        "INSERT INTO workspace_member (workspace_id, user_id, role, created_at, updated_at) VALUES (?, ?, ?, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z')",
+        [sql.text(ws_id.raw), sql.text(user_id.raw), sql.text(role)],
+    )?
+}
+
+priv fn v2_require_role_forbidden(
+    ws_id: Id<WorkspaceTag>,
+    user_id: Id<UserTag>,
+    min_role: WorkspaceRole,
+) -> bool needs { sql.Db } {
+    try {
+        let _ = v2_require_role(ws_id, user_id, min_role)?
+        false
+    } catch {
+        AuthError.Forbidden => true,
+        _ => false,
+    }
+}
+
+priv fn v2_require_role_missing(
+    ws_id: Id<WorkspaceTag>,
+    user_id: Id<UserTag>,
+    min_role: WorkspaceRole,
+) -> bool needs { sql.Db } {
+    try {
+        let _ = v2_require_role(ws_id, user_id, min_role)?
+        false
+    } catch {
+        AuthError.NotFound => true,
+        _ => false,
+    }
+}
+
+priv fn v2_update_role_conflict(
+    ws_id: Id<WorkspaceTag>,
+    user_id: Id<UserTag>,
+    role: WorkspaceRole,
+) -> bool needs { sql.Db, std.sys.Clock } {
+    try {
+        v2_update_member_role(ws_id, user_id, role)?
+        false
+    } catch {
+        AuthError.Conflict { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn v2_remove_member_conflict(
+    ws_id: Id<WorkspaceTag>,
+    user_id: Id<UserTag>,
+) -> bool needs { sql.Db } {
+    try {
+        v2_remove_member(ws_id, user_id)?
+        false
+    } catch {
+        AuthError.Conflict { .. } => true,
+        _ => false,
+    }
+}
+
+test "auth v2 upserts users idempotently and fetches by typed id" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let u1: V2User = v2_upsert_user("https://id.example", "sub-1", "a@example.com", .Some("Alice"))?
+                assert u1.id.raw.starts_with("usr_")
+                assert u1.issuer == "https://id.example"
+                assert u1.sub == "sub-1"
+                assert u1.email == "a@example.com"
+                assert (u1.name ?? "") == "Alice"
+                assert u1.disabled_at.is_none()
+
+                let u2: V2User = v2_upsert_user("https://id.example", "sub-1", "a2@example.com", Option<str>.None)?
+                assert u2.id.raw == u1.id.raw
+                assert u2.email == "a2@example.com"
+                assert u2.name.is_none()
+
+                let got: V2User = v2_get_user(u1.id)?
+                assert got.id.raw == u1.id.raw
+                assert got.sub == "sub-1"
+                assert got.email == "a2@example.com"
+                assert got.name.is_none()
+
+                let u3: V2User = v2_upsert_user("https://other.example", "sub-1", "b@example.com", .Some("Bob"))?
+                assert u3.id.raw != u1.id.raw
+                assert u3.email == "b@example.com"
+
+                let _ = sql.exec("UPDATE user SET disabled_at = '1970-01-01T00:00:00Z' WHERE id = ?", [sql.text(u1.id.raw)])?
+                let disabled_upsert: bool = try {
+                    let _ = v2_upsert_user("https://id.example", "sub-1", "a3@example.com", Option<str>.None)?
+                    false
+                } catch {
+                    AuthError.Forbidden => true,
+                    _ => false,
+                }
+                assert disabled_upsert
+
+                let missing: bool = try {
+                    let _ = v2_get_user(Id.new<UserTag>("usr_missing"))?
+                    false
+                } catch {
+                    AuthError.NotFound => true,
+                    _ => false,
+                }
+                assert missing
+            }
+        }
+    }
+}
+
+test "auth v2 sessions store hashes and verify, expire, and revoke" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let user: V2User = v2_upsert_user("iss", "1", "s@example.com", .Some("Sam"))?
+                let token: str = v2_create_session(user.id, 60000u64)?
+                assert token.starts_with("rds1_")
+                let stored_hash: str = sql.scalar_str("SELECT token_hash FROM session LIMIT 1", [])?
+                assert stored_hash == sha256_hex(token)
+                assert stored_hash != token
+
+                let verified: Option<V2SessionUser> = v2_verify_session(token)?
+                match verified {
+                    Option.Some(session) => {
+                        assert session.user_id.raw == user.id.raw
+                        assert session.email == "s@example.com"
+                        assert (session.name ?? "") == "Sam"
+                    },
+                    Option.None => assert false,
+                }
+                assert v2_verify_session("rds1_wrong")? is .None
+                assert v2_verify_session("not-a-session-token")? is .None
+
+                v2_revoke_session(token)?
+                assert v2_verify_session(token)? is .None
+
+                let token2: str = v2_create_session(user.id, 60000u64)?
+                assert v2_verify_session(token2)? is .Some
+                RbTestClockControl.advance(std.time.millis(61000i64))
+                assert v2_verify_session(token2)? is .None
+            }
+        }
+    }
+}
+
+test "auth v2 api tokens are hashed, read-only verified, listed, expired, and revoked" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let user: V2User = v2_upsert_user("iss", "1", "api@example.com", .Some("Api"))?
+                let ws: V2Workspace = v2_create_workspace(user.id, "API Workspace", "api-workspace", Currency.parse("USD")?)?
+                let created: V2ApiTokenCreated = v2_create_api_token(
+                    ws.id,
+                    user.id,
+                    "  ci  ",
+                    .Member,
+                    .Some("1970-01-01T00:01:00Z"),
+                )?
+                assert created.token.starts_with("rdt1_")
+                assert created.name == "ci"
+                assert created.role is .Member
+                assert created.workspace_id.raw == ws.id.raw
+                assert created.user_id.raw == user.id.raw
+                let stored_hash: str = sql.scalar_str(
+                    "SELECT token_hash FROM api_token WHERE id = ?",
+                    [sql.text(created.id)],
+                )?
+                assert stored_hash == sha256_hex(created.token)
+                assert stored_hash != created.token
+
+                // Guard the table against any UPDATE while verifying: verification must be read-only.
+                sql.exec_script(
+                    "CREATE TRIGGER v2_api_token_readonly BEFORE UPDATE ON api_token BEGIN SELECT RAISE(ABORT, 'verify must be read-only'); END;",
+                )?
+                let snapshot_before: i64 = sql.scalar_i64(
+                    "SELECT COUNT(*) FROM api_token WHERE id = ? AND workspace_id = ? AND user_id = ? AND name = ? AND role = ? AND token_hash = ? AND expires_at = ? AND revoked_at IS NULL",
+                    [
+                        sql.text(created.id), sql.text(ws.id.raw), sql.text(user.id.raw),
+                        sql.text("ci"), sql.text("member"), sql.text(stored_hash),
+                        sql.text(created.expires_at ?? ""),
+                    ],
+                )?
+                assert snapshot_before == 1i64
+
+                match v2_verify_api_token(created.token)? {
+                    Option.Some(principal) => {
+                        assert principal.token_id == created.id
+                        assert principal.workspace_id.raw == ws.id.raw
+                        assert principal.user_id.raw == user.id.raw
+                        assert principal.role is .Member
+                        assert principal.token_name == "ci"
+                        assert principal.email == "api@example.com"
+                        assert (principal.user_name ?? "") == "Api"
+                        assert principal.client_name == "API Token: ci"
+                    },
+                    Option.None => assert false,
+                }
+                // Verifying again stays clean and leaves the row untouched.
+                assert v2_verify_api_token(created.token)? is .Some
+                let snapshot_after: i64 = sql.scalar_i64(
+                    "SELECT COUNT(*) FROM api_token WHERE id = ? AND workspace_id = ? AND user_id = ? AND name = ? AND role = ? AND token_hash = ? AND expires_at = ? AND revoked_at IS NULL",
+                    [
+                        sql.text(created.id), sql.text(ws.id.raw), sql.text(user.id.raw),
+                        sql.text("ci"), sql.text("member"), sql.text(stored_hash),
+                        sql.text(created.expires_at ?? ""),
+                    ],
+                )?
+                assert snapshot_after == 1i64
+                sql.exec_script("DROP TRIGGER v2_api_token_readonly;")?
+
+                assert v2_verify_api_token("rdt1_bad")? is .None
+                assert v2_verify_api_token("rds1_not_an_api_token")? is .None
+
+                let listed: Vec<V2ApiToken> = v2_list_api_tokens(ws.id)?
+                assert listed.len() == 1u64
+                assert listed[0u64].id == created.id
+                assert listed[0u64].workspace_id.raw == ws.id.raw
+                assert listed[0u64].user_id.raw == user.id.raw
+                assert listed[0u64].name == "ci"
+                assert listed[0u64].role is .Member
+                assert listed[0u64].expires_at is .Some
+                assert listed[0u64].revoked_at.is_none()
+
+                v2_revoke_api_token(ws.id, created.id)?
+                assert v2_verify_api_token(created.token)? is .None
+                let listed_revoked: Vec<V2ApiToken> = v2_list_api_tokens(ws.id)?
+                assert listed_revoked[0u64].revoked_at is .Some
+                let revoke_missing: bool = try {
+                    v2_revoke_api_token(ws.id, created.id)?
+                    false
+                } catch {
+                    AuthError.NotFound => true,
+                    _ => false,
+                }
+                assert revoke_missing
+
+                let expiring: V2ApiTokenCreated = v2_create_api_token(
+                    ws.id,
+                    user.id,
+                    "short",
+                    .Viewer,
+                    .Some("1970-01-01T00:01:00Z"),
+                )?
+                assert v2_verify_api_token(expiring.token)? is .Some
+                RbTestClockControl.advance(std.time.millis(61000i64))
+                assert v2_verify_api_token(expiring.token)? is .None
+
+                let bad_expiry: bool = try {
+                    let _ = v2_create_api_token(
+                        ws.id,
+                        user.id,
+                        "bad",
+                        .Viewer,
+                        .Some("not-a-timestamp"),
+                    )?
+                    false
+                } catch {
+                    DomainError.Validation { .. } => true,
+                    _ => false,
+                }
+                assert bad_expiry
+                let bad_name: bool = try {
+                    let _ = v2_create_api_token(ws.id, user.id, "   ", .Viewer, Option<str>.None)?
+                    false
+                } catch {
+                    DomainError.Validation { .. } => true,
+                    _ => false,
+                }
+                assert bad_name
+            }
+        }
+    }
+}
+
+test "auth v2 workspaces create owner membership, slug, and listings" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let owner: V2User = v2_upsert_user("iss", "owner", "owner@example.com", .Some("Owner"))?
+                let ws: V2Workspace = v2_create_workspace(
+                    owner.id,
+                    "  Household  ",
+                    "Household Slug",
+                    Currency.parse("USD")?,
+                )?
+                assert ws.id.raw.starts_with("ws_")
+                assert ws.name == "Household"
+                assert ws.slug == "household-slug"
+                assert ws.currency.code == "USD"
+                assert ws.created_by.raw == owner.id.raw
+
+                let got: V2Workspace = v2_get_workspace(ws.id)?
+                assert got.id.raw == ws.id.raw
+                assert got.slug == "household-slug"
+                assert got.name == "Household"
+                assert got.currency.code == "USD"
+
+                let members: Vec<V2Member> = v2_list_members(ws.id)?
+                assert members.len() == 1u64
+                assert members[0u64].user_id.raw == owner.id.raw
+                assert members[0u64].email == "owner@example.com"
+                assert (members[0u64].name ?? "") == "Owner"
+                assert members[0u64].role is .Owner
+
+                let listings: Vec<V2WorkspaceListing> = v2_list_workspaces(owner.id)?
+                assert listings.len() == 1u64
+                assert listings[0u64].id.raw == ws.id.raw
+                assert listings[0u64].slug == "household-slug"
+                assert listings[0u64].name == "Household"
+                assert listings[0u64].currency.code == "USD"
+                assert listings[0u64].role is .Owner
+
+                let duplicate_slug: bool = try {
+                    let _ = v2_create_workspace(
+                        owner.id,
+                        "Other",
+                        "household-slug",
+                        Currency.parse("EUR")?,
+                    )?
+                    false
+                } catch {
+                    AuthError.Conflict { .. } => true,
+                    _ => false,
+                }
+                assert duplicate_slug
+
+                let auto_slug: V2Workspace = v2_create_workspace(
+                    owner.id,
+                    "Household",
+                    "",
+                    Currency.parse("EUR")?,
+                )?
+                assert auto_slug.slug == "household"
+                assert auto_slug.slug != ws.slug
+                assert auto_slug.currency.code == "EUR"
+                let auto_slug_dup: V2Workspace = v2_create_workspace(
+                    owner.id,
+                    "Household",
+                    "",
+                    Currency.parse("EUR")?,
+                )?
+                assert auto_slug_dup.slug != auto_slug.slug
+                assert auto_slug_dup.slug.starts_with("household-")
+                let listings2: Vec<V2WorkspaceListing> = v2_list_workspaces(owner.id)?
+                assert listings2.len() == 3u64
+
+                let bad_name: bool = try {
+                    let _ = v2_create_workspace(
+                        owner.id,
+                        "   ",
+                        "bad-name",
+                        Currency.parse("USD")?,
+                    )?
+                    false
+                } catch {
+                    DomainError.Validation { .. } => true,
+                    _ => false,
+                }
+                assert bad_name
+
+                let bad_currency: bool = try {
+                    let _ = v2_create_workspace(
+                        owner.id,
+                        "Bad Currency",
+                        "bad-currency",
+                        Currency { code: "usd" },
+                    )?
+                    false
+                } catch {
+                    DomainError.InvalidCurrency => true,
+                    _ => false,
+                }
+                assert bad_currency
+
+                let missing_ws: bool = try {
+                    let _ = v2_get_workspace(Id.new<WorkspaceTag>("ws_missing"))?
+                    false
+                } catch {
+                    AuthError.NotFound => true,
+                    _ => false,
+                }
+                assert missing_ws
+            }
+        }
+    }
+}
+
+test "auth v2 workspace roles enforce hierarchy and protect the last owner" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                init_schema_v2()?
+                let owner: V2User = v2_upsert_user("iss", "owner", "owner@example.com", .Some("Owner"))?
+                let admin: V2User = v2_upsert_user("iss", "admin", "admin@example.com", .Some("Admin"))?
+                let member: V2User = v2_upsert_user("iss", "member", "member@example.com", .Some("Member"))?
+                let viewer: V2User = v2_upsert_user("iss", "viewer", "viewer@example.com", Option<str>.None)?
+                let outsider: V2User = v2_upsert_user("iss", "outsider", "outsider@example.com", Option<str>.None)?
+                let ws: V2Workspace = v2_create_workspace(
+                    owner.id,
+                    "Team",
+                    "team",
+                    Currency.parse("USD")?,
+                )?
+                v2_test_insert_member(ws.id, admin.id, "admin")?
+                v2_test_insert_member(ws.id, member.id, "member")?
+                v2_test_insert_member(ws.id, viewer.id, "viewer")?
+
+                assert v2_require_role(ws.id, owner.id, .Owner)? is .Owner
+                assert v2_require_role(ws.id, owner.id, .Member)? is .Owner
+                assert v2_require_role(ws.id, admin.id, .Admin)? is .Admin
+                assert v2_require_role(ws.id, admin.id, .Viewer)? is .Admin
+                assert v2_require_role(ws.id, member.id, .Viewer)? is .Member
+                assert v2_require_role(ws.id, member.id, .Member)? is .Member
+                assert v2_require_role(ws.id, viewer.id, .Viewer)? is .Viewer
+
+                assert v2_require_role_forbidden(ws.id, admin.id, .Owner)
+                assert v2_require_role_forbidden(ws.id, member.id, .Admin)
+                assert v2_require_role_forbidden(ws.id, viewer.id, .Member)
+                assert v2_require_role_missing(ws.id, outsider.id, .Viewer)
+                assert v2_require_role_missing(Id.new<WorkspaceTag>("ws_missing"), owner.id, .Viewer)
+
+                // The sole owner cannot be demoted or removed.
+                assert v2_update_role_conflict(ws.id, owner.id, .Admin)
+                assert v2_remove_member_conflict(ws.id, owner.id)
+
+                v2_update_member_role(ws.id, member.id, .Admin)?
+                let members: Vec<V2Member> = v2_list_members(ws.id)?
+                assert members.len() == 4u64
+                let mut found_member: bool = false
+                for m in members {
+                    if m.user_id.raw == member.id.raw {
+                        assert m.role is .Admin
+                        found_member = true
+                    }
+                }
+                assert found_member
+
+                v2_update_member_role(ws.id, member.id, .Owner)?
+                v2_update_member_role(ws.id, owner.id, .Admin)?
+                // member is now the sole remaining owner.
+                assert v2_update_role_conflict(ws.id, member.id, .Admin)
+                assert v2_remove_member_conflict(ws.id, member.id)
+
+                v2_remove_member(ws.id, owner.id)?
+                let after_remove: Vec<V2Member> = v2_list_members(ws.id)?
+                assert after_remove.len() == 3u64
+                for m in after_remove {
+                    assert m.user_id.raw != owner.id.raw
+                }
+
+                let remove_missing: bool = try {
+                    v2_remove_member(ws.id, owner.id)?
+                    false
+                } catch {
+                    AuthError.NotFound => true,
+                    _ => false,
+                }
+                assert remove_missing
+                let update_missing: bool = try {
+                    v2_update_member_role(ws.id, outsider.id, .Member)?
+                    false
+                } catch {
+                    AuthError.NotFound => true,
+                    _ => false,
+                }
+                assert update_missing
+            }
+        }
+    }
+}

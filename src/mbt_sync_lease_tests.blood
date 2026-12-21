@@ -1,0 +1,922 @@
+/// Blood verify Model-Based Tests for sync connection lifecycle, leases and dirty-drain liveness.
+namespace radiant.blood
+
+// ---------------------------------------------------------------------------
+// Model 1: Connection Lifecycle, Sync Leases & Dirty-Drain Liveness
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash, Copy)
+pub enum MbtSlStatus {
+    Healthy
+    NeedsReauth
+    Error
+    Disconnected
+}
+
+@derive(Eq, Hash, Copy)
+pub enum MbtSlAction {
+    WebhookDirty
+    WebhookReauth
+    AcquireLease
+    AcquireLeaseWhileLeased
+    CommitSync
+    FailTransient
+    FailReauth
+    AdvanceClockPastLease
+    Disconnect
+    ReconnectUpdate
+}
+
+@derive(Eq, Hash, Copy)
+pub enum MbtSlMutant {
+    Sound
+    ClearDirtyOnCommit
+    ResurrectOnCommit
+    GrantWhileLeased
+}
+
+@derive(Copy)
+pub struct MbtSlModel {
+    variant: MbtSlMutant,
+}
+
+/// Abstract connection sync state. Cursor generations wrap mod 4 and sync-run counts saturate at
+/// 2 so the finite state space is exhaustively provable. The monitor bits record provenance for
+/// the three safety invariants: a webhook arriving mid-lease, a disconnected connection being
+/// resurrected by an in-flight commit, and a lease granted while one is already held.
+@derive(Eq, Hash, Copy)
+pub struct MbtSlState {
+    status: MbtSlStatus,
+    sync_dirty: bool,
+    leased: bool,
+    lease_expired: bool,
+    cursor_gen: u8,
+    sync_runs: u8,
+    mid_pull_dirty: bool,
+    resurrected: bool,
+    lease_conflict_broken: bool,
+}
+
+pub const MBT_SL_CURSOR_CYCLE: u8 = 4u8
+pub const MBT_SL_MAX_RUNS: u8 = 2u8
+pub const MBT_SL_LEASE_MS: u64 = 1000u64
+
+pub fn mbt_sl_init_state() -> MbtSlState {
+    MbtSlState {
+        status: MbtSlStatus.Healthy,
+        sync_dirty: false,
+        leased: false,
+        lease_expired: false,
+        cursor_gen: 0u8,
+        sync_runs: 0u8,
+        mid_pull_dirty: false,
+        resurrected: false,
+        lease_conflict_broken: false,
+    }
+}
+
+pub fn mbt_sl_bump_runs(runs: u8) -> u8 {
+    if runs < MBT_SL_MAX_RUNS { runs + 1u8 } else { MBT_SL_MAX_RUNS }
+}
+
+pub fn mbt_sl_bump_cursor(gen: u8) -> u8 {
+    (gen + 1u8) % MBT_SL_CURSOR_CYCLE
+}
+
+pub fn mbt_sl_actions(m: MbtSlModel, s: MbtSlState, mut out: Vec<MbtSlAction>) {
+    out.push(MbtSlAction.WebhookDirty)
+    out.push(MbtSlAction.WebhookReauth)
+    out.push(MbtSlAction.AcquireLease)
+    if s.leased && !s.lease_expired {
+        out.push(MbtSlAction.AcquireLeaseWhileLeased)
+    }
+    out.push(MbtSlAction.CommitSync)
+    out.push(MbtSlAction.FailTransient)
+    out.push(MbtSlAction.FailReauth)
+    out.push(MbtSlAction.AdvanceClockPastLease)
+    out.push(MbtSlAction.Disconnect)
+    out.push(MbtSlAction.ReconnectUpdate)
+}
+
+pub fn mbt_sl_step(m: MbtSlModel, s: MbtSlState, a: MbtSlAction) -> Option<MbtSlState> {
+    let next: MbtSlState = s
+    match a {
+        MbtSlAction.WebhookDirty => {
+            if s.status is MbtSlStatus.Disconnected {
+                // mark_sync_dirty's UPDATE has AND disconnected_at IS NULL: succeeds as a no-op.
+            } else {
+                next.sync_dirty = true
+                if s.leased { next.mid_pull_dirty = true }
+            }
+            Option.Some { value: next }
+        },
+        MbtSlAction.WebhookReauth => {
+            if !(s.status is MbtSlStatus.Disconnected) {
+                next.status = MbtSlStatus.NeedsReauth
+                next.sync_dirty = false
+                next.mid_pull_dirty = false
+            }
+            Option.Some { value: next }
+        },
+        MbtSlAction.AcquireLease => {
+            if s.status is MbtSlStatus.Disconnected {
+                Option.None
+            } else if s.leased && !s.lease_expired {
+                if m.variant is MbtSlMutant.GrantWhileLeased {
+                    next.leased = true
+                    next.lease_expired = false
+                    next.sync_dirty = false
+                    next.mid_pull_dirty = false
+                    next.sync_runs = mbt_sl_bump_runs(s.sync_runs)
+                    next.lease_conflict_broken = true
+                    Option.Some { value: next }
+                } else {
+                    Option.None
+                }
+            } else {
+                next.leased = true
+                next.lease_expired = false
+                next.sync_dirty = false
+                next.mid_pull_dirty = false
+                next.sync_runs = mbt_sl_bump_runs(s.sync_runs)
+                Option.Some { value: next }
+            }
+        },
+        MbtSlAction.AcquireLeaseWhileLeased => Option.None,
+        MbtSlAction.CommitSync => {
+            if s.status is MbtSlStatus.Disconnected {
+                if m.variant is MbtSlMutant.ResurrectOnCommit {
+                    next.status = MbtSlStatus.Healthy
+                    next.resurrected = true
+                    Option.Some { value: next }
+                } else {
+                    Option.Some { value: next }
+                }
+            } else {
+                next.status = MbtSlStatus.Healthy
+                next.leased = false
+                next.lease_expired = false
+                next.cursor_gen = mbt_sl_bump_cursor(s.cursor_gen)
+                if m.variant is MbtSlMutant.ClearDirtyOnCommit {
+                    next.sync_dirty = false
+                }
+                Option.Some { value: next }
+            }
+        },
+        MbtSlAction.FailTransient => {
+            if !(s.status is MbtSlStatus.Disconnected) {
+                next.status = MbtSlStatus.Error
+                next.leased = false
+                next.lease_expired = false
+            }
+            Option.Some { value: next }
+        },
+        MbtSlAction.FailReauth => {
+            if !(s.status is MbtSlStatus.Disconnected) {
+                next.status = MbtSlStatus.NeedsReauth
+                next.leased = false
+                next.lease_expired = false
+            }
+            Option.Some { value: next }
+        },
+        MbtSlAction.AdvanceClockPastLease => {
+            if s.leased && !s.lease_expired { next.lease_expired = true }
+            Option.Some { value: next }
+        },
+        MbtSlAction.Disconnect => {
+            if !(s.status is MbtSlStatus.Disconnected) {
+                next.sync_dirty = false
+                next.leased = false
+                next.lease_expired = false
+                next.mid_pull_dirty = false
+            }
+            next.status = MbtSlStatus.Disconnected
+            Option.Some { value: next }
+        },
+        MbtSlAction.ReconnectUpdate => {
+            if s.status is MbtSlStatus.Disconnected {
+                next.status = MbtSlStatus.Healthy
+                next.sync_dirty = false
+                next.leased = false
+                next.lease_expired = false
+                next.mid_pull_dirty = false
+                Option.Some { value: next }
+            } else {
+                Option.None
+            }
+        },
+    }
+}
+
+pub fn mbt_sl_check(m: MbtSlModel, s: MbtSlState, mut broken: Vec<verify.FailureId>) {
+    let _ = m
+    if s.resurrected {
+        broken.push(verify.FailureId.invariant(
+            "disconnect",
+            verify.FailureKind.Custom("resurrected_by_in_flight_commit"),
+        ))
+    }
+    if s.mid_pull_dirty && !s.sync_dirty {
+        broken.push(verify.FailureId.invariant(
+            "commit",
+            verify.FailureKind.Custom("mid_pull_webhook_dropped"),
+        ))
+    }
+    if s.lease_conflict_broken {
+        broken.push(verify.FailureId.invariant(
+            "lease",
+            verify.FailureKind.Custom("acquired_while_leased"),
+        ))
+    }
+    if s.lease_expired && !s.leased {
+        broken.push(verify.FailureId.invariant(
+            "lease",
+            verify.FailureKind.Custom("expired_without_lease"),
+        ))
+    }
+    if s.leased && s.sync_runs == 0u8 {
+        broken.push(verify.FailureId.invariant(
+            "lease",
+            verify.FailureKind.Custom("lease_without_sync_run"),
+        ))
+    }
+    if (s.status is MbtSlStatus.Disconnected) && (s.sync_dirty || s.leased || s.lease_expired) {
+        broken.push(verify.FailureId.invariant(
+            "disconnect",
+            verify.FailureKind.Custom("disconnected_not_clean"),
+        ))
+    }
+}
+
+impl verify.Model<MbtSlState, MbtSlAction> for MbtSlModel {
+    fn init(_m: Self, mut out: Vec<MbtSlState>) { out.push(mbt_sl_init_state()) }
+    fn actions(m: Self, s: MbtSlState, mut out: Vec<MbtSlAction>) { mbt_sl_actions(m, s, mut out) }
+    fn step(m: Self, s: MbtSlState, a: MbtSlAction) -> Option<MbtSlState> { mbt_sl_step(m, s, a) }
+    fn check(m: Self, s: MbtSlState, mut broken: Vec<verify.FailureId>) { mbt_sl_check(m, s, mut broken) }
+}
+
+impl verify.Named<MbtSlAction> for MbtSlModel {
+    fn action_name(_m: Self, a: MbtSlAction) -> str {
+        match a {
+            MbtSlAction.WebhookDirty => "webhook_dirty",
+            MbtSlAction.WebhookReauth => "webhook_reauth",
+            MbtSlAction.AcquireLease => "acquire_lease",
+            MbtSlAction.AcquireLeaseWhileLeased => "acquire_lease_while_leased",
+            MbtSlAction.CommitSync => "commit_sync",
+            MbtSlAction.FailTransient => "fail_transient",
+            MbtSlAction.FailReauth => "fail_reauth",
+            MbtSlAction.AdvanceClockPastLease => "advance_clock_past_lease",
+            MbtSlAction.Disconnect => "disconnect",
+            MbtSlAction.ReconnectUpdate => "reconnect_update",
+        }
+    }
+}
+
+@derive(Eq, Hash, Copy)
+pub enum MbtSlPred { HealthyAndDirty, NotDirty }
+
+@derive(Eq, Hash, Copy)
+pub enum MbtSlLaw { AcquireLease, CommitSync }
+
+impl verify.Temporal<MbtSlState, MbtSlAction, MbtSlPred, MbtSlLaw> for MbtSlModel {
+    fn holds(_m: Self, p: MbtSlPred, s: MbtSlState) -> bool {
+        match p {
+            MbtSlPred.HealthyAndDirty => (s.status is MbtSlStatus.Healthy) && s.sync_dirty,
+            MbtSlPred.NotDirty => !s.sync_dirty,
+        }
+    }
+    fn law(_m: Self, a: MbtSlAction) -> Option<MbtSlLaw> {
+        match a {
+            MbtSlAction.AcquireLease => Option.Some(MbtSlLaw.AcquireLease),
+            MbtSlAction.CommitSync => Option.Some(MbtSlLaw.CommitSync),
+            _ => Option.None,
+        }
+    }
+    fn law_bit(_m: Self, law: MbtSlLaw) -> u8 {
+        match law { MbtSlLaw.AcquireLease => 0u8, MbtSlLaw.CommitSync => 1u8 }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<MbtSlPred>>, mut fair: Vec<verify.Fairness<MbtSlLaw>>) {
+        props.push(verify.Property.LeadsTo {
+            trigger: MbtSlPred.HealthyAndDirty,
+            response: MbtSlPred.NotDirty,
+        })
+        fair.push(verify.Fairness.Weak { law: MbtSlLaw.AcquireLease })
+        fair.push(verify.Fairness.Weak { law: MbtSlLaw.CommitSync })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers and real-code recording SUT
+// ---------------------------------------------------------------------------
+
+priv fn mbt_sl_find_state(states: Vec<MbtSlState>, s: MbtSlState) -> Option<u64> {
+    for i in 0..states.len() {
+        if states[i] == s { return Option.Some { value: i } }
+    }
+    Option.None
+}
+
+/// BFS the sound model: every reachable state and its shortest action path.
+priv fn mbt_sl_bfs(model: MbtSlModel) -> (Vec<MbtSlState>, Vec<Vec<MbtSlAction>>) {
+    let states: Vec<MbtSlState> = []
+    let paths: Vec<Vec<MbtSlAction>> = []
+    let init: Vec<MbtSlState> = []
+    verify.Model.init(model, mut init)
+    for i in 0..init.len() {
+        let s: MbtSlState = init[i]
+        if mbt_sl_find_state(states, s) is Option.None {
+            states.push(s)
+            paths.push([])
+        }
+    }
+    let head: u64 = 0u64
+    let offered: Vec<MbtSlAction> = []
+    while head < states.len() {
+        let s: MbtSlState = states[head]
+        offered.clear()
+        verify.Model.actions(model, s, mut offered)
+        for ai in 0..offered.len() {
+            let a: MbtSlAction = offered[ai]
+            if verify.Model.step(model, s, a) is Option.Some { value: next } {
+                if mbt_sl_find_state(states, next) is Option.None {
+                    let p: Vec<MbtSlAction> = paths[head].clone()
+                    p.push(a)
+                    states.push(next)
+                    paths.push(p)
+                }
+            }
+        }
+        head = head + 1u64
+    }
+    (states, paths)
+}
+
+pub fn mbt_sl_keys() -> CryptoKeys fails { AppError } {
+    let raw: [u8; 32] = [7u8; 32]
+    let b64: str = std.enc.base64_str(raw, std.enc.Base64.Standard)
+    CryptoKeys.from_b64(b64, "v1", Option<str>.None, Option<str>.None)?
+}
+
+fn mbt_sl_clear_db() needs { sql.Db } fails { sql.SqlError } {
+    sql.exec_script(
+        "DELETE FROM raw_balance_snapshot; DELETE FROM source_transaction; DELETE FROM raw_account; DELETE FROM sync_run; DELETE FROM raw_item; DELETE FROM provider_credential; DELETE FROM connect_token; DELETE FROM workspace_member; DELETE FROM workspace; DELETE FROM api_token; DELETE FROM session; DELETE FROM user;",
+    )?
+}
+
+fn mbt_sl_conn_id() -> str needs { sql.Db } {
+    try {
+        sql.scalar_str(
+            "SELECT id FROM raw_item WHERE workspace_id = ? AND external_item_id = ? LIMIT 1",
+            [sql.text("ws_mbt"), sql.text("ext_mbt")],
+        )?
+    } catch {
+        _e => "conn_missing".clone()
+    }
+}
+
+fn mbt_sl_latest_run_id() -> str needs { sql.Db } {
+    try {
+        sql.scalar_str(
+            "SELECT id FROM sync_run WHERE workspace_id = ? AND status = 'running' ORDER BY id DESC LIMIT 1",
+            [sql.text("ws_mbt")],
+        )?
+    } catch {
+        _e => "syn_none".clone()
+    }
+}
+
+fn mbt_sl_cursor_gen(raw_opt: Option<str>) -> u8 {
+    match raw_opt {
+        Option.Some(raw) => {
+            let cursor: SyncCursor = try {
+                std.json.decode<SyncCursor>(raw)?
+            } catch {
+                _e => SyncCursor.Plaid { cursor: Option<str>.None }
+            }
+            match cursor {
+                SyncCursor.Plaid { cursor } => match cursor {
+                    Option.Some(c) => {
+                        if c == "cur_0" { 0u8 }
+                        else if c == "cur_1" { 1u8 }
+                        else if c == "cur_2" { 2u8 }
+                        else if c == "cur_3" { 3u8 }
+                        else { 0u8 }
+                    }
+                    Option.None => 0u8
+                },
+                _ => 0u8,
+            }
+        }
+        Option.None => 0u8,
+    }
+}
+
+@derive(sql.Row)
+priv struct MbtSlRawRow {
+    id: str,
+    status_json: str,
+    sync_cursor_json: Option<str>,
+    sync_dirty: i64,
+    sync_leased_until: Option<str>,
+    last_synced_at: Option<str>,
+    created_at: str,
+    updated_at: str,
+    disconnected_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct MbtSlCredRow {
+    secret_enc: str,
+    key_version: str,
+    revoked_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct MbtSlRunRow {
+    id: str,
+    status: str,
+}
+
+@derive(Eq)
+priv struct MbtSlRunSnap {
+    id: str,
+    status: str,
+}
+
+@derive(Eq)
+priv struct MbtSlDbSnap {
+    raw_id: str,
+    status_json: str,
+    cursor_json: Option<str>,
+    dirty: i64,
+    leased_until: Option<str>,
+    last_synced_at: Option<str>,
+    created_at: str,
+    updated_at: str,
+    disconnected_at: Option<str>,
+    secret_enc: str,
+    key_version: str,
+    revoked_at: Option<str>,
+    runs: Vec<MbtSlRunSnap>,
+    wall_ns: i64,
+    rng_pos: u64,
+    mid_pull_dirty: bool,
+}
+
+pub struct MbtSlRealCtx {
+    rng_pos: u64,
+    mid_pull_dirty: bool,
+}
+
+fn mbt_sl_real_observe(mid_pull_dirty: bool) -> MbtSlState needs { sql.Db, std.sys.Clock } {
+    let row_opt: Option<MbtSlRawRow> = try {
+        sql.query_opt<MbtSlRawRow>(
+            "SELECT id, status_json, sync_cursor_json, sync_dirty, sync_leased_until, last_synced_at, created_at, updated_at, disconnected_at FROM raw_item WHERE workspace_id = ? AND external_item_id = ? LIMIT 1",
+            [sql.text("ws_mbt"), sql.text("ext_mbt")],
+        )?
+    } catch {
+        _e => Option<MbtSlRawRow>.None
+    }
+    let Option.Some(row) = row_opt else { return mbt_sl_init_state() }
+    let status: MbtSlStatus = try {
+        let decoded: ConnectionStatus = std.json.decode<ConnectionStatus>(row.status_json.clone())?
+        match decoded {
+            ConnectionStatus.Healthy { .. } => MbtSlStatus.Healthy,
+            ConnectionStatus.NeedsReauth { .. } => MbtSlStatus.NeedsReauth,
+            ConnectionStatus.Error { .. } => MbtSlStatus.Error,
+            ConnectionStatus.Disconnected { .. } => MbtSlStatus.Disconnected,
+        }
+    } catch {
+        _e => MbtSlStatus.Healthy
+    }
+    let leased: bool = match row.sync_leased_until {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+    let expired: bool = match row.sync_leased_until {
+        Option.Some(ts) => try {
+            let parsed: std.time.Timestamp = std.time.parse_rfc3339(ts)?
+            parsed.ns <= std.sys.Clock.wall().ns
+        } catch {
+            _e => true
+        },
+        Option.None => false,
+    }
+    let count: i64 = try {
+        sql.scalar_i64(
+            "SELECT COUNT(*) FROM sync_run WHERE workspace_id = ? AND connection_id = ?",
+            [sql.text("ws_mbt"), sql.text(row.id.clone())],
+        )?
+    } catch {
+        _e => 0i64
+    }
+    let runs: u8 = if count <= 0i64 { 0u8 } else if count >= MBT_SL_MAX_RUNS.to_i64() { MBT_SL_MAX_RUNS } else { count.to_u8() }
+    MbtSlState {
+        status: status,
+        sync_dirty: row.sync_dirty != 0i64,
+        leased: leased,
+        lease_expired: leased && expired,
+        cursor_gen: mbt_sl_cursor_gen(row.sync_cursor_json.clone()),
+        sync_runs: runs,
+        mid_pull_dirty: mid_pull_dirty,
+        resurrected: false,
+        lease_conflict_broken: false,
+    }
+}
+
+fn mbt_sl_capture_snap(ctx: MbtSlRealCtx) -> MbtSlDbSnap needs { sql.Db, std.sys.Clock } fails { sql.SqlError } {
+    let Option.Some(raw) = sql.query_opt<MbtSlRawRow>(
+        "SELECT id, status_json, sync_cursor_json, sync_dirty, sync_leased_until, last_synced_at, created_at, updated_at, disconnected_at FROM raw_item WHERE workspace_id = ? AND external_item_id = ? LIMIT 1",
+        [sql.text("ws_mbt"), sql.text("ext_mbt")],
+    )? else { fail sql.SqlError.NotFound }
+    let Option.Some(cred) = sql.query_opt<MbtSlCredRow>(
+        "SELECT secret_enc, key_version, revoked_at FROM provider_credential WHERE workspace_id = ? AND provider = 'plaid' AND external_item_id = ? LIMIT 1",
+        [sql.text("ws_mbt"), sql.text("ext_mbt")],
+    )? else { fail sql.SqlError.NotFound }
+    let run_rows: Vec<MbtSlRunRow> = sql.query_as<MbtSlRunRow>(
+        "SELECT id, status FROM sync_run WHERE workspace_id = ? AND connection_id = ? ORDER BY id ASC",
+        [sql.text("ws_mbt"), sql.text(raw.id.clone())],
+    )?
+    let runs: Vec<MbtSlRunSnap> = []
+    for i in 0..run_rows.len() {
+        runs.push(MbtSlRunSnap { id: run_rows[i].id.clone(), status: run_rows[i].status.clone() })
+    }
+    MbtSlDbSnap {
+        raw_id: raw.id.clone(),
+        status_json: raw.status_json.clone(),
+        cursor_json: raw.sync_cursor_json.clone(),
+        dirty: raw.sync_dirty,
+        leased_until: raw.sync_leased_until.clone(),
+        last_synced_at: raw.last_synced_at.clone(),
+        created_at: raw.created_at.clone(),
+        updated_at: raw.updated_at.clone(),
+        disconnected_at: raw.disconnected_at.clone(),
+        secret_enc: cred.secret_enc.clone(),
+        key_version: cred.key_version.clone(),
+        revoked_at: cred.revoked_at.clone(),
+        runs: runs,
+        wall_ns: std.sys.Clock.wall().ns,
+        rng_pos: ctx.rng_pos,
+        mid_pull_dirty: ctx.mid_pull_dirty,
+    }
+}
+
+fn mbt_sl_restore_snap(mut ctx: MbtSlRealCtx, snap: MbtSlDbSnap) needs { sql.Db, RbTestClockControl, std.sys.Random } fails { sql.SqlError } {
+    sql.exec_script("DELETE FROM raw_item; DELETE FROM provider_credential; DELETE FROM sync_run;")?
+    let _ = sql.exec(
+        "INSERT INTO raw_item (workspace_id, id, provider, external_item_id, institution_id, institution_name, status_json, sync_cursor_json, sync_dirty, sync_leased_until, last_synced_at, raw_json, created_at, updated_at, disconnected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text("ws_mbt"), sql.text(snap.raw_id.clone()), sql.text("plaid"), sql.text("ext_mbt"),
+            sql.text("ins_mbt"), sql.text("Bank"), sql.text(snap.status_json.clone()),
+            sql.opt_text(snap.cursor_json.clone()), sql.int(snap.dirty), sql.opt_text(snap.leased_until.clone()),
+            sql.opt_text(snap.last_synced_at.clone()), sql.text("{}"), sql.text(snap.created_at.clone()),
+            sql.text(snap.updated_at.clone()), sql.opt_text(snap.disconnected_at.clone()),
+        ],
+    )?
+    let _ = sql.exec(
+        "INSERT INTO provider_credential (workspace_id, provider, external_item_id, secret_enc, key_version, created_by, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text("ws_mbt"), sql.text("plaid"), sql.text("ext_mbt"),
+            sql.text(snap.secret_enc.clone()), sql.text(snap.key_version.clone()),
+            sql.text("usr_mbt"), sql.text(snap.created_at.clone()), sql.opt_text(snap.revoked_at.clone()),
+        ],
+    )?
+    for i in 0..snap.runs.len() {
+        let _ = sql.exec(
+            "INSERT INTO sync_run (workspace_id, id, connection_id, trigger, status, started_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                sql.text("ws_mbt"), sql.text(snap.runs[i].id.clone()), sql.text(snap.raw_id.clone()),
+                sql.text("manual"), sql.text(snap.runs[i].status.clone()), sql.text(snap.updated_at.clone()),
+            ],
+        )?
+    }
+    RbTestClockControl.reset()
+    if snap.wall_ns > 0i64 { RbTestClockControl.advance(std.time.Duration { ns: snap.wall_ns }) }
+    let bumped: u64 = 0u64
+    while bumped < snap.rng_pos {
+        let _ok: bool = try { let _b: Vec<u8> = std.sys.Random.bytes(0u64)?; true } catch { _e => false }
+        let _ = _ok
+        bumped = bumped + 1u64
+    }
+    ctx.rng_pos = snap.rng_pos
+    ctx.mid_pull_dirty = snap.mid_pull_dirty
+}
+
+fn mbt_sl_real_reset(mut ctx: MbtSlRealCtx) needs { sql.Db, std.sys.Clock, std.sys.Random, RbTestClockControl } fails { sql.SqlError, AppError } {
+    RbTestClockControl.reset()
+    mbt_sl_clear_db()?
+    let keys: CryptoKeys = mbt_sl_keys()?
+    let _cid: str = v2_save_new_connection(
+        "ws_mbt", "usr_mbt", .Plaid, "ext_mbt", "ins_mbt", "Bank",
+        ProviderSecret.Plaid { access_token: "tok".clone() }, "{}", keys,
+    )?
+    ctx.rng_pos = 24u64
+    ctx.mid_pull_dirty = false
+}
+
+fn mbt_sl_make_lease() -> SyncLease needs { sql.Db } {
+    let conn_id: str = mbt_sl_conn_id()
+    let run_id: str = mbt_sl_latest_run_id()
+    SyncLease {
+        ws_id: "ws_mbt".clone(),
+        conn_id: conn_id,
+        provider: .Plaid,
+        ext_item_id: "ext_mbt".clone(),
+        run_id: run_id,
+        target: SyncTarget.Plaid { access_token: "unused".clone(), cursor: Option<str>.None },
+    }
+}
+
+fn mbt_sl_real_apply(mut ctx: MbtSlRealCtx, a: MbtSlAction) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random, RbTestClockControl } {
+    match a {
+        MbtSlAction.WebhookDirty => {
+            let pre: MbtSlState = mbt_sl_real_observe(ctx.mid_pull_dirty)
+            let changed: bool = try { mark_sync_dirty(.Plaid, "ext_mbt")? } catch { _e => return false }
+            if changed && pre.leased { ctx.mid_pull_dirty = true }
+            true
+        },
+        MbtSlAction.WebhookReauth => {
+            let changed: bool = try {
+                mark_connection_reauth(.Plaid, "ext_mbt", "ITEM_LOGIN_REQUIRED", "webhook reauth")?
+            } catch {
+                _e => return false
+            }
+            if changed { ctx.mid_pull_dirty = false }
+            true
+        },
+        MbtSlAction.AcquireLease | MbtSlAction.AcquireLeaseWhileLeased => {
+            let keys: CryptoKeys = try { mbt_sl_keys()? } catch { _e => return false }
+            let conn_id: str = mbt_sl_conn_id()
+            let lease_opt: Option<SyncLease> = try {
+                Option.Some { value: acquire_sync_lease("ws_mbt", conn_id, .Manual, MBT_SL_LEASE_MS, keys)? }
+            } catch {
+                _e => Option<SyncLease>.None
+            }
+            ctx.rng_pos = ctx.rng_pos + 11u64
+            match lease_opt {
+                Option.Some { value: lease } => {
+                    ctx.mid_pull_dirty = false
+                    let snap_opt: Option<MbtSlDbSnap> = try {
+                        Option.Some { value: mbt_sl_capture_snap(ctx)? }
+                    } catch {
+                        _e => Option<MbtSlDbSnap>.None
+                    }
+                    let _ = try { fail_sync(move lease, ProviderError.RateLimited)? } catch { _e => () }
+                    match snap_opt {
+                        Option.Some { value: snap } => try {
+                            mbt_sl_restore_snap(mut ctx, snap)?
+                            true
+                        } catch {
+                            _e => false
+                        },
+                        Option.None => false,
+                    }
+                }
+                Option.None => false,
+            }
+        },
+        MbtSlAction.CommitSync => {
+            let pre: MbtSlState = mbt_sl_real_observe(ctx.mid_pull_dirty)
+            let next_gen: u8 = mbt_sl_bump_cursor(pre.cursor_gen)
+            let lease: SyncLease = mbt_sl_make_lease()
+            let batch: SyncBatch = SyncBatch {
+                accounts: []
+                upserted: []
+                removed: []
+                next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur_${next_gen}") }
+                status: ConnectionStatus.Healthy { last_synced_at: Option<str>.None }
+            }
+            let _ = try { commit_sync(move lease, batch)? } catch { _e => return false }
+            true
+        },
+        MbtSlAction.FailTransient => {
+            let lease: SyncLease = mbt_sl_make_lease()
+            let _ = try {
+                fail_sync(move lease, ProviderError.Upstream { code: "INTERNAL".clone(), message: "transient".clone() })?
+            } catch {
+                _e => return false
+            }
+            true
+        },
+        MbtSlAction.FailReauth => {
+            let lease: SyncLease = mbt_sl_make_lease()
+            let _ = try {
+                fail_sync(move lease, ProviderError.ReauthRequired { code: "ITEM_LOGIN_REQUIRED".clone(), message: "reauth".clone() })?
+            } catch {
+                _e => return false
+            }
+            true
+        },
+        MbtSlAction.AdvanceClockPastLease => {
+            RbTestClockControl.advance(std.time.millis((MBT_SL_LEASE_MS + 1u64).to_i64()))
+            true
+        },
+        MbtSlAction.Disconnect => {
+            let conn_id: str = mbt_sl_conn_id()
+            let _ = try { v2_mark_disconnected("ws_mbt", conn_id)? } catch { _e => return false }
+            ctx.mid_pull_dirty = false
+            true
+        },
+        MbtSlAction.ReconnectUpdate => {
+            ctx.rng_pos = ctx.rng_pos + 24u64
+            let keys: CryptoKeys = try { mbt_sl_keys()? } catch { _e => return false }
+            let ok: bool = try {
+                let _cid: str = v2_save_new_connection(
+                    "ws_mbt", "usr_mbt", .Plaid, "ext_mbt", "ins_mbt", "Bank",
+                    ProviderSecret.Plaid { access_token: "tok-reconnect".clone() }, "{}", keys,
+                )?
+                true
+            } catch {
+                _e => false
+            }
+            if ok { ctx.mid_pull_dirty = false }
+            ok
+        },
+    }
+}
+
+@derive(Eq, Copy)
+pub struct MbtSlRow {
+    from: MbtSlState,
+    act: MbtSlAction,
+    refused: bool,
+    next: MbtSlState,
+}
+
+pub struct MbtSlTable {
+    rows: Vec<MbtSlRow>,
+}
+
+priv fn mbt_sl_record_table(model: MbtSlModel) -> MbtSlTable
+    needs { sql.Db, std.sys.Clock, std.sys.Random, RbTestClockControl }
+    fails { sql.SqlError, AppError } {
+    init_schema_v2()?
+    let (states, paths) = mbt_sl_bfs(model)
+    let rows: Vec<MbtSlRow> = []
+    let ctx: MbtSlRealCtx = MbtSlRealCtx { rng_pos: 0u64, mid_pull_dirty: false }
+    for si in 0..states.len() {
+        mbt_sl_real_reset(mut ctx)?
+        let path: Vec<MbtSlAction> = paths[si].clone()
+        for k in 0..path.len() {
+            let _accepted: bool = mbt_sl_real_apply(mut ctx, path[k])
+        }
+        let base: MbtSlDbSnap = mbt_sl_capture_snap(ctx)?
+        let offered: Vec<MbtSlAction> = []
+        verify.Model.actions(model, states[si], mut offered)
+        for ai in 0..offered.len() {
+            mbt_sl_restore_snap(mut ctx, base)?
+            let accepted: bool = mbt_sl_real_apply(mut ctx, offered[ai])
+            let next: MbtSlState = mbt_sl_real_observe(ctx.mid_pull_dirty)
+            rows.push(MbtSlRow { from: states[si], act: offered[ai], refused: !accepted, next: next })
+        }
+    }
+    MbtSlTable { rows: rows }
+}
+
+pub struct MbtSlRecordedSut {
+    rows: Vec<MbtSlRow>,
+    cur: MbtSlState,
+}
+
+impl verify.Sut<MbtSlState, MbtSlAction, u8> for MbtSlRecordedSut {
+    fn reset(mut sut: Self) { sut.cur = mbt_sl_init_state() }
+    fn apply(mut sut: Self, a: MbtSlAction) -> u8 fails { verify.Refused } {
+        for i in 0..sut.rows.len() {
+            let r: MbtSlRow = sut.rows[i]
+            if r.from == sut.cur && r.act == a {
+                if r.refused { fail verify.Refused {} }
+                sut.cur = r.next
+                return 0u8
+            }
+        }
+        fail verify.Refused {}
+    }
+    fn observe(sut: Self) -> MbtSlState { sut.cur }
+}
+
+// ---------------------------------------------------------------------------
+// Model proofs: exhaustive safety, liveness, and fail-first mutants
+// ---------------------------------------------------------------------------
+
+test "mbt sync model 1 proves safety, lease refusal, and weak-fair dirty-drain liveness" {
+    let model: MbtSlModel = MbtSlModel { variant: MbtSlMutant.Sound }
+    let found: verify.Found<MbtSlState, MbtSlAction> = verify.explore<MbtSlModel, MbtSlState, MbtSlAction>(
+        "sync_lifecycle", model, verify.ExploreCfg.all(),
+    )
+    if found.verdict is verify.Proof.Proved { states, edges, depth, .. } {
+        assert states > 0u64
+        assert edges > states
+        assert depth > 0u32
+        let live: verify.Proof<MbtSlAction> = verify.verify_temporal<MbtSlModel, MbtSlState, MbtSlAction, MbtSlPred, MbtSlLaw>(
+            "sync_lifecycle", model, found.space.clone(),
+        )
+        if live is verify.Proof.Proved { states: ls, edges: le, .. } {
+            assert ls == states
+            assert le == edges
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let clear_dirty: verify.Found<MbtSlState, MbtSlAction> = verify.explore<MbtSlModel, MbtSlState, MbtSlAction>(
+        "sync_lifecycle_mutant", MbtSlModel { variant: MbtSlMutant.ClearDirtyOnCommit }, verify.ExploreCfg.all(),
+    )
+    verify.assert_breaks_id(
+        "clear_dirty_on_commit",
+        "commit",
+        Option.Some(verify.FailureKind.Custom("mid_pull_webhook_dropped")),
+        clear_dirty.verdict,
+    )
+
+    let resurrect: verify.Found<MbtSlState, MbtSlAction> = verify.explore<MbtSlModel, MbtSlState, MbtSlAction>(
+        "sync_lifecycle_mutant", MbtSlModel { variant: MbtSlMutant.ResurrectOnCommit }, verify.ExploreCfg.all(),
+    )
+    verify.assert_breaks_id(
+        "resurrect_disconnected_on_commit",
+        "disconnect",
+        Option.Some(verify.FailureKind.Custom("resurrected_by_in_flight_commit")),
+        resurrect.verdict,
+    )
+
+    let grant: verify.Found<MbtSlState, MbtSlAction> = verify.explore<MbtSlModel, MbtSlState, MbtSlAction>(
+        "sync_lifecycle_mutant", MbtSlModel { variant: MbtSlMutant.GrantWhileLeased }, verify.ExploreCfg.all(),
+    )
+    verify.assert_breaks_id(
+        "grant_acquire_while_leased",
+        "lease",
+        Option.Some(verify.FailureKind.Custom("acquired_while_leased")),
+        grant.verdict,
+    )
+}
+
+test "mbt sync model 1 simulate campaign checks safety invariants across 256 random runs" {
+    let proof: verify.Proof<verify.StepFrame> = verify.simulate(
+        "sync_sim",
+        verify.SimOptions { seed: 17u64, trials: 256u64, shrink_replays: 128u64 },
+        |mut t: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let model: MbtSlModel = MbtSlModel { variant: MbtSlMutant.Sound }
+            let mut s: MbtSlState = mbt_sl_init_state()
+            let steps: u64 = t.uint_span(0u64, 16u64)
+            for _i in 0..steps {
+                let acts: Vec<MbtSlAction> = []
+                mbt_sl_actions(model, s, mut acts)
+                let pick: u64 = t.uint_span(0u64, acts.len() - 1u64)
+                let a: MbtSlAction = acts[pick]
+                if mbt_sl_step(model, s, a) is Option.Some { value: next } {
+                    s = next
+                    let broken: Vec<verify.FailureId> = []
+                    mbt_sl_check(model, s, mut broken)
+                    let ok: bool = broken.len() == 0u64
+                    let _ = rt.always("clean_after_step", ok)
+                    if !ok {
+                        return verify.check_fail("sync_sim", "invariant", "step broke an invariant")
+                    }
+                }
+            }
+            let _ = rt.sometimes("saw_initial_state", true)
+            verify.check_pass()
+        },
+    )
+    if proof is verify.Proof.Sampled { trials, masked, .. } {
+        assert trials == 256u64
+        assert masked == 0u64
+    } else {
+        assert false
+    }
+}
+
+test "mbt sync model 1 conforms to REAL sync.blood functions on sql_sqlite.MemoryDb across every reachable edge" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                let model: MbtSlModel = MbtSlModel { variant: MbtSlMutant.Sound }
+                let found: verify.Found<MbtSlState, MbtSlAction> = verify.explore<MbtSlModel, MbtSlState, MbtSlAction>(
+                    "sync_lifecycle", model, verify.ExploreCfg.all(),
+                )
+                if !(found.verdict is verify.Proof.Proved { .. }) {
+                    assert false
+                }
+                let table: MbtSlTable = mbt_sl_record_table(model)?
+                let recorded_rows: u64 = table.rows.len()
+                assert recorded_rows > 0u64
+                let sut: MbtSlRecordedSut = MbtSlRecordedSut { rows: table.rows, cur: mbt_sl_init_state() }
+                let proof: verify.Proof<MbtSlAction> = verify.conform_edges<MbtSlModel, MbtSlRecordedSut, MbtSlState, MbtSlAction, u8>(
+                    "sync_lifecycle", model, found.space, mut sut, verify.SweepMode.FirstFailure,
+                )
+                if proof is verify.Proof.Proved { states, edges, .. } {
+                    assert states > 0u64
+                    assert edges > states
+                    assert recorded_rows >= edges
+                } else {
+                    match proof {
+                        verify.Proof.Violated { detail, .. } => assert detail == "",
+                        verify.Proof.Unknown { detail } => assert detail == "",
+                        _ => assert false,
+                    }
+                }
+            }
+        }
+    }
+}

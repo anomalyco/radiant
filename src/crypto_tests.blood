@@ -1,0 +1,237 @@
+/// Crypto primitives, token generation, and versioned AES-256-GCM envelopes.
+namespace radiant.blood
+
+priv fn crypto_key(seed: u8, url: bool) -> str {
+    let raw: [u8; 32] = [seed; 32]
+    if url {
+        std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)
+    } else {
+        std.enc.base64_str(raw, std.enc.Base64.Standard)
+    }
+}
+
+priv fn crypto_unpadded_key(seed: u8) -> str {
+    let padded: str = crypto_key(seed, false)
+    padded[0u64..padded.len() - 1u64].clone()
+}
+
+test "crypto sha256_hex and ct_eq_str match known vectors" {
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert ct_eq_str("abc", "abc")
+    assert ct_eq_str("", "")
+    assert !ct_eq_str("abc", "abd")
+    assert !ct_eq_str("abc", "abcd")
+}
+
+test "crypto random_token is prefixed, safe, and advanced" {
+    provide { RbTestEnv } {
+        let t1: str = random_token("rds1_", 32u64)?
+        let t2: str = random_token("rds1_", 32u64)?
+        assert t1.starts_with("rds1_")
+        assert t2.starts_with("rds1_")
+        assert t1 != t2
+        assert t1.len() == "rds1_".len() + 43u64
+        let bytes: [u8] = t1
+        for i in "rds1_".len()..bytes.len {
+            let b: u8 = bytes[i]
+            let safe: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+                || (b >= '0' && b <= '9') || b == '-' || b == '_'
+            assert safe
+        }
+    }
+}
+
+test "crypto encrypt_secret and decrypt_secret roundtrip with rotation and reject tampering" {
+    provide { RbTestEnv } {
+        let key1: str = crypto_key(1u8, false)
+        let key2: str = crypto_key(2u8, true)
+        let aad: str = "crypto-test-context"
+        let envelope: str = encrypt_secret("plaid-access-token", key1, "k1", aad)?
+        assert envelope.starts_with("k1:")
+        assert envelope.count(":") == 2u64
+        assert decrypt_secret(envelope, key1, "k1", Option<str>.None, Option<str>.None, aad)? == "plaid-access-token"
+
+        let envelope2: str = encrypt_secret("plaid-access-token", key1, "k1", aad)?
+        assert envelope2 != envelope
+
+        assert decrypt_secret(envelope, key2, "k2", Option<str>.Some { value: key1.clone() }, Option<str>.Some { value: "k1".clone() }, aad)? == "plaid-access-token"
+        assert decrypt_secret(encrypt_secret("new", key2, "k2", aad)?, key2, "k2", Option<str>.None, Option<str>.None, aad)? == "new"
+
+        let wrong_version: bool = try {
+            let _ = decrypt_secret(envelope, key2, "k2", Option<str>.None, Option<str>.None, aad)?
+            false
+        } catch { _e => true }
+        assert wrong_version
+
+        let wrong_key: bool = try {
+            let _ = decrypt_secret(envelope, key2, "k1", Option<str>.None, Option<str>.None, aad)?
+            false
+        } catch { _e => true }
+        assert wrong_key
+
+        let tampered: str = envelope.clone()
+        tampered.push("A")
+        let bad_tag: bool = try {
+            let _ = decrypt_secret(tampered, key1, "k1", Option<str>.None, Option<str>.None, aad)?
+            false
+        } catch { _e => true }
+        assert bad_tag
+
+        let malformed_parts: [str; 4] = ["nope", "k1:only", "k1:a:b:c", "k1::abc"]
+        for bad_env in malformed_parts {
+            let bad: bool = try {
+                let _ = decrypt_secret(bad_env, key1, "k1", Option<str>.None, Option<str>.None, aad)?
+                false
+            } catch { _e => true }
+            assert bad
+        }
+
+        let short_key: str = std.enc.base64_str([1u8; 16], std.enc.Base64.Standard)
+        let bad_key: bool = try {
+            let _ = encrypt_secret("x", short_key, "k1", aad)?
+            false
+        } catch { _e => true }
+        assert bad_key
+    }
+}
+
+test "crypto AAD mismatch rejects cross-workspace and cross-item transplant" {
+    provide { RbTestEnv } {
+        let key: str = crypto_key(3u8, false)
+        let ws_a_item_1: str = "plaid_credential:v1:ws_a:item_1"
+        let envelope: str = encrypt_secret("transplant-token", key, "v1", ws_a_item_1)?
+        assert decrypt_secret(envelope, key, "v1", Option<str>.None, Option<str>.None, ws_a_item_1)? == "transplant-token"
+
+        let cross_ws: bool = try {
+            let _ = decrypt_secret(envelope, key, "v1", Option<str>.None, Option<str>.None, "plaid_credential:v1:ws_b:item_1")?
+            false
+        } catch { _e => true }
+        assert cross_ws
+
+        let cross_item: bool = try {
+            let _ = decrypt_secret(envelope, key, "v1", Option<str>.None, Option<str>.None, "plaid_credential:v1:ws_a:item_2")?
+            false
+        } catch { _e => true }
+        assert cross_item
+    }
+}
+
+test "crypto rejects invalid key versions, mid-string padding, and wrong iv or ct lengths" {
+    provide { RbTestEnv } {
+        let key: str = crypto_key(4u8, false)
+
+        let bad_versions: [str; 3] = ["", "v1:x", "a:b:c"]
+        for version in bad_versions {
+            let rejected: bool = try {
+                let _ = encrypt_secret("x", key, version, "ctx")?
+                false
+            } catch { _e => true }
+            assert rejected
+            let rejected_ring: bool = try {
+                let _ = CryptoKeys.from_b64(key, version, Option<str>.None, Option<str>.None)?
+                false
+            } catch { _e => true }
+            assert rejected_ring
+        }
+
+        let unpadded: str = crypto_unpadded_key(4u8)
+        let mid_eq: str = unpadded[0u64..10u64].clone()
+        mid_eq.push("=")
+        mid_eq.push(unpadded[10u64..].clone())
+        let mid_padding_rejected: bool = try {
+            let _ = encrypt_secret("x", mid_eq, "v1", "ctx")?
+            false
+        } catch { _e => true }
+        assert mid_padding_rejected
+
+        let unpadded_rejected_mid: bool = try {
+            let _ = decrypt_secret("v1:a=b:c", key, "v1", Option<str>.None, Option<str>.None, "ctx")?
+            false
+        } catch { _e => true }
+        assert unpadded_rejected_mid
+
+        let good_iv: str = std.enc.base64_str([0u8; 12], std.enc.Base64.UrlNoPad)
+        let short_iv: str = std.enc.base64_str([0u8; 11], std.enc.Base64.UrlNoPad)
+        let long_iv: str = std.enc.base64_str([0u8; 13], std.enc.Base64.UrlNoPad)
+        let ct16: str = std.enc.base64_str([7u8; 16], std.enc.Base64.UrlNoPad)
+        let ct15: str = std.enc.base64_str([7u8; 15], std.enc.Base64.UrlNoPad)
+        let bad_envs: [str; 3] = [
+            "v1:${short_iv}:${ct16}",
+            "v1:${long_iv}:${ct16}",
+            "v1:${good_iv}:${ct15}",
+        ]
+        for bad_env in bad_envs {
+            let rejected: bool = try {
+                let _ = decrypt_secret(bad_env, key, "v1", Option<str>.None, Option<str>.None, "ctx")?
+                false
+            } catch { _e => true }
+            assert rejected
+        }
+    }
+}
+
+test "crypto explicit previous key version matches and unknown versions fail even with prev key" {
+    provide { RbTestEnv } {
+        let key1: str = crypto_key(5u8, false)
+        let key2: str = crypto_key(6u8, true)
+        let aad: str = "crypto-rotation-context"
+        let env_v1: str = encrypt_secret("rotation-token", key1, "v1", aad)?
+        let env_v0: str = encrypt_secret("rotation-token", key1, "v0", aad)?
+
+        assert decrypt_secret(env_v1, key2, "v2", Option<str>.Some { value: key1.clone() }, Option<str>.Some { value: "v1".clone() }, aad)? == "rotation-token"
+
+        let unknown_version: bool = try {
+            let _ = decrypt_secret(env_v0, key2, "v2", Option<str>.Some { value: key1.clone() }, Option<str>.Some { value: "v1".clone() }, aad)?
+            false
+        } catch { _e => true }
+        assert unknown_version
+
+        let mismatched_prev_version: bool = try {
+            let _ = decrypt_secret(env_v1, key2, "v2", Option<str>.Some { value: key1.clone() }, Option<str>.Some { value: "v0".clone() }, aad)?
+            false
+        } catch { _e => true }
+        assert mismatched_prev_version
+    }
+}
+
+test "crypto CryptoKeys validates boot keys, pre-expands, and keeps AAD binding" {
+    provide { RbTestEnv } {
+        let key1: str = crypto_key(7u8, false)
+        let key2: str = crypto_key(8u8, true)
+        let short_key: str = std.enc.base64_str([1u8; 16], std.enc.Base64.Standard)
+        let short_rejected: bool = try {
+            let _ = CryptoKeys.from_b64(short_key, "v1", Option<str>.None, Option<str>.None)?
+            false
+        } catch { _e => true }
+        assert short_rejected
+        let malformed_rejected: bool = try {
+            let _ = CryptoKeys.from_b64("not-base64!", "v1", Option<str>.None, Option<str>.None)?
+            false
+        } catch { _e => true }
+        assert malformed_rejected
+        let orphan_prev_rejected: bool = try {
+            let _ = CryptoKeys.from_b64(key1.clone(), "v1", Option<str>.Some { value: key1.clone() }, Option<str>.None)?
+            false
+        } catch { _e => true }
+        assert orphan_prev_rejected
+        let orphan_prev_version_rejected: bool = try {
+            let _ = CryptoKeys.from_b64(key1.clone(), "v1", Option<str>.None, Option<str>.Some { value: "v0".clone() })?
+            false
+        } catch { _e => true }
+        assert orphan_prev_version_rejected
+
+        let keys: CryptoKeys = CryptoKeys.from_b64(key2.clone(), "v2", Option<str>.Some { value: key1.clone() }, Option<str>.Some { value: "v1".clone() })?
+        assert CryptoKeys.active_version(keys) == "v2"
+        let envelope: str = keys.encrypt_secret("ring-secret", "ring-aad")?
+        assert envelope.starts_with("v2:")
+        assert keys.decrypt_secret(envelope.clone(), "ring-aad")? == "ring-secret"
+        let other_aad: bool = try {
+            let _ = keys.decrypt_secret(envelope, "other-aad")?
+            false
+        } catch { _e => true }
+        assert other_aad
+        let old_envelope: str = encrypt_secret("old-secret", key1, "v1", "ring-aad")?
+        assert keys.decrypt_secret(old_envelope, "ring-aad")? == "old-secret"
+    }
+}

@@ -1,0 +1,150 @@
+/// `ModelJudge`: tape-backed `verify.Judge` driving a pure `verify.Model<S, A> + verify.Named<A>`.
+namespace verify
+
+/// Standard `Judge` running any pure `Model<S, A> + Named<A>` over `StatefulTape`, so random
+/// `verify.campaign` / `verify.sweep` runs produce shrinkable `bt1_` tokens that `format_bt1_trace`
+/// decodes and prints step for step.
+pub struct ModelJudge<M, S, A> {
+    suite: str,
+    m: M,
+    priv s: Option<S>,
+    priv a: Option<A>,
+}
+
+pub fn ModelJudge.of<M, S, A>(suite: str, move m: M) -> ModelJudge<M, S, A> {
+    // Public API borrows `suite`; `ModelJudge` owns its suite name.
+    ModelJudge<M, S, A> { suite: suite.clone(), m, s: Option.None, a: Option.None }
+}
+
+priv fn finish_model_trial(mut st: StatefulTape, move end: TrialEnd) -> TrialRun {
+    finish_trial_as(mut st, move end, 0, TapeProtocol.ModelJudge)
+}
+
+priv enum ModelWalkEnd {
+    InitNone,
+    InitMissing { count: u64 },
+    InitBroken { bug: FailureId },
+    StepBroken { step: u64, executed: u64, bug: FailureId },
+    StepRefused { step: u64, action_tag: str },
+    Drift,
+    Passed { executed: u64 },
+}
+
+priv enum ModelWalkEv<S> {
+    Root { state: S },
+    Stop { step: u64 },
+    Step { executed: u64, from: S, act: str, next: S },
+    Refused { step: u64, from: S, act: str },
+}
+
+priv fn model_failure_id(suite: str, move kind: FailureKind) -> FailureId {
+    FailureId.in_suite(suite, "model", move kind)
+}
+
+/// Single authoritative `ModelJudge` tape-walk protocol shared by `ModelJudge.run_trial` and
+/// `format_bt1_trace_outcome` so execution and trace formatting cannot drift.
+priv fn walk_model_judge<M: Model<S, A> + Named<A>, S: Clone, A: Clone>(
+    m: M,
+    suite: str,
+    mut st: StatefulTape,
+    stop_on_drift: bool,
+    emit_events: bool,
+    on_ev: |ModelWalkEv<S>| -> (),
+) -> ModelWalkEnd {
+    let inits: Vec<S> = []
+    Model.init(m, mut inits)
+    if inits.len() == 0 {
+        return ModelWalkEnd.InitNone
+    }
+    let root_idx: u64 = if inits.len() == 1 {
+        0
+    } else if st_draw_limit_hit(st) {
+        return ModelWalkEnd.Drift
+    } else {
+        st.t.pick(inits.len())
+    }
+    if stop_on_drift && (st.t.bad is .Some(_)) {
+        return ModelWalkEnd.Drift
+    }
+    let cur: S = try { inits.swap_remove(root_idx)? } catch {
+        std.NotFound {} => return ModelWalkEnd.InitMissing { count: inits.len() },
+    }
+    if emit_events { on_ev(ModelWalkEv.Root { state: cur.clone() }) }
+    let broken: Vec<FailureId> = []
+    Model.check(m, cur, mut broken)
+    if broken.len() > 0 {
+        return ModelWalkEnd.InitBroken { bug: stamp(broken[0], suite) }
+    }
+    let acts: Vec<A> = []
+    let executed: u64 = 0
+    for step in 0..st.planned {
+        acts.clear()
+        Model.actions(m, cur, mut acts)
+        if acts.len() == 0 {
+            if emit_events { on_ev(ModelWalkEv.Stop { step }) }
+            break
+        }
+        if st_draw_limit_hit(st) {
+            return ModelWalkEnd.Drift
+        }
+        let start: u64 = st.t.at
+        let pick_idx: u64 = st.t.pick(acts.len())
+        if stop_on_drift && (st.t.bad is .Some(_)) {
+            return ModelWalkEnd.Drift
+        }
+        let action_tag: str = Named.action_name(m, acts[pick_idx])
+        match (Model.step(m, cur, acts[pick_idx])) {
+            .Some(next) => {
+                // A frame marks the draws this step spent, so shrinking can delete it whole.
+                st.frames.push(StepFrame { start, end: st.t.at, action_tag: action_tag.clone() })
+                executed += 1
+                if emit_events { on_ev(ModelWalkEv.Step { executed, from: cur.clone(), act: action_tag, next: next.clone() }) }
+                cur = next
+                broken.clear()
+                Model.check(m, cur, mut broken)
+                if broken.len() > 0 {
+                    return ModelWalkEnd.StepBroken { step, executed, bug: stamp(broken[0], suite) }
+                }
+            },
+            .None => {
+                // `actions` offered a step its own `step` refuses: keep the frame covering its draws
+                // so the shrinker's tail truncation cannot drop the failing pick.
+                st.frames.push(StepFrame { start, end: st.t.at, action_tag: action_tag.clone() })
+                if emit_events { on_ev(ModelWalkEv.Refused { step, from: cur.clone(), act: action_tag.clone() }) }
+                return ModelWalkEnd.StepRefused { step, action_tag }
+            },
+        }
+    }
+    ModelWalkEnd.Passed { executed }
+}
+
+impl<M: Model<S, A> + Named<A>, S: Clone, A: Clone> Judge for ModelJudge<M, S, A> {
+    fn run_trial(j: Self, mut st: StatefulTape) -> TrialRun {
+        let end: ModelWalkEnd = walk_model_judge<M, S, A>(j.m, j.suite, mut st, false, false, |_ev: ModelWalkEv<S>| {})
+        match end {
+            ModelWalkEnd.InitNone => {
+                let bug: FailureId = model_failure_id(j.suite, FailureKind.InitNone)
+                finish_model_trial(mut st, TrialEnd.Failed { hit: FailureHit { at: 0, id: bug, detail: "${j.suite}: Model.init produced no initial state, so no trial could start" } })
+            },
+            ModelWalkEnd.InitMissing { count } => {
+                let bug: FailureId = model_failure_id(j.suite, FailureKind.InitMissing)
+                finish_model_trial(mut st, TrialEnd.Failed { hit: FailureHit { at: 0, id: bug, detail: "${j.suite}: Model.init listed ${count} initial states and none could be taken" } })
+            },
+            ModelWalkEnd.InitBroken { bug } => {
+                let detail: str = "${j.suite} breaks ${bug.op} ${bug.kind.text()} at initial state"
+                finish_model_trial(mut st, TrialEnd.Failed { hit: FailureHit { at: 0, id: bug, detail } })
+            },
+            ModelWalkEnd.StepBroken { step, executed, bug } => {
+                let detail: str = "${j.suite} breaks ${bug.op} ${bug.kind.text()} after ${executed} steps"
+                finish_model_trial(mut st, TrialEnd.Failed { hit: FailureHit { at: step, id: bug, detail } })
+            },
+            ModelWalkEnd.StepRefused { step, action_tag } => {
+                let bug: FailureId = model_failure_id(j.suite, FailureKind.StepNone)
+                let detail: str = "${j.suite}: Model.actions offered ${action_tag} at step ${step + 1} and Model.step refused it"
+                finish_model_trial(mut st, TrialEnd.Failed { hit: FailureHit { at: step, id: bug, detail } })
+            },
+            ModelWalkEnd.Drift => finish_model_trial(mut st, TrialEnd.Passed { executed: 0 }),
+            ModelWalkEnd.Passed { executed } => finish_model_trial(mut st, TrialEnd.Passed { executed }),
+        }
+    }
+}

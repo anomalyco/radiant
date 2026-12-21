@@ -1,0 +1,2240 @@
+/// HTTP server config, v2 provider-neutral REST API, auth middleware, and handler dispatch.
+namespace radiant.blood
+
+pub struct ServerConfig {
+    pub port: u16,
+    pub db_path: str,
+    pub base_url: str,
+    pub plaid: PlaidConfig,
+    pub crypto: CryptoKeys,
+}
+
+priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some(value) => {
+            if value.len() > 0u64 {
+                Option.Some(value)
+            } else {
+                Option.None
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } fails { AppError } {
+    let port: u16 = match env_nonempty("PORT") {
+        Option.Some(raw) => {
+            try {
+                std.num.parse_u16(std.text.trim(raw))?
+            } catch {
+                _e => fail .Config { message: "PORT must be a valid u16" }
+            }
+        }
+        Option.None => 8080u16,
+    }
+    let db_path: str = match env_nonempty("RADIANT_DB") {
+        Option.Some(v) => v,
+        Option.None => "radiant-blood.db".clone(),
+    }
+    let base_url: str = match env_nonempty("BASE_URL") {
+        Option.Some(v) => v,
+        Option.None => "http://127.0.0.1:${port}",
+    }
+    let plaid_env: str = match env_nonempty("PLAID_ENV") {
+        Option.Some(v) => v,
+        Option.None => "sandbox".clone(),
+    }
+    let client_id: str = match env_nonempty("PLAID_CLIENT_ID") {
+        Option.Some(v) => v,
+        Option.None => "".clone(),
+    }
+    let secret: str = match env_nonempty("PLAID_SECRET") {
+        Option.Some(v) => v,
+        Option.None => "".clone(),
+    }
+    let key_b64: str = match env_nonempty("ENCRYPTION_KEY") {
+        Option.Some(v) => v,
+        Option.None => fail .Config { message: "ENCRYPTION_KEY is required" },
+    }
+    let key_version: str = match env_nonempty("ENCRYPTION_KEY_VERSION") {
+        Option.Some(v) => v,
+        Option.None => "v1".clone(),
+    }
+    let prev_key: Option<str> = env_nonempty("ENCRYPTION_KEY_PREVIOUS")
+    let prev_key_version: Option<str> = env_nonempty("ENCRYPTION_KEY_PREVIOUS_VERSION")
+    let crypto: CryptoKeys = try {
+        CryptoKeys.from_b64(key_b64, key_version, prev_key, prev_key_version)?
+    } catch {
+        err => fail .Config { message: AppError.message(err) }
+    }
+    ServerConfig {
+        port: port,
+        db_path: db_path,
+        base_url: base_url,
+        plaid: PlaidConfig.new(plaid_env, client_id, secret),
+        crypto: crypto,
+    }
+}
+
+// ── JSON response views ─────────────────────────────────────────────────────
+
+@derive(std.Json)
+pub struct ApiErrorBody {
+    pub error: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+pub struct HealthView {
+    pub ok: bool,
+    pub service: str,
+}
+
+@derive(std.Json)
+pub struct OkView {
+    pub ok: bool,
+}
+
+@derive(std.Json)
+pub struct WorkspaceView {
+    pub id: str,
+    pub slug: str,
+    pub name: str,
+    pub currency: str,
+    pub created_by: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(std.Json)
+pub struct WorkspaceListingView {
+    pub id: str,
+    pub slug: str,
+    pub name: str,
+    pub currency: str,
+    pub role: str,
+    pub created_at: str,
+}
+
+@derive(std.Json)
+pub struct MemberView {
+    pub user_id: str,
+    pub email: str,
+    pub name: Option<str>,
+    pub role: str,
+    pub created_at: str,
+}
+
+@derive(std.Json)
+pub struct ApiTokenView {
+    pub id: str,
+    pub workspace_id: str,
+    pub user_id: str,
+    pub name: str,
+    pub role: str,
+    pub expires_at: Option<str>,
+    pub revoked_at: Option<str>,
+    pub created_at: str,
+}
+
+@derive(std.Json)
+pub struct ApiTokenCreatedView {
+    pub id: str,
+    pub workspace_id: str,
+    pub user_id: str,
+    pub name: str,
+    pub role: str,
+    pub token: str,
+    pub expires_at: Option<str>,
+    pub created_at: str,
+}
+
+@derive(std.Json)
+pub struct ConnectHandoffView {
+    pub token: str,
+    pub url: str,
+    pub expires_at: str,
+}
+
+@derive(std.Json)
+pub struct SyncRunSummaryView {
+    pub sync_run_id: str,
+    pub connection_id: str,
+    pub added: u64,
+    pub modified: u64,
+    pub removed: u64,
+    pub cursor: SyncCursor,
+}
+
+@derive(std.Json)
+pub struct FinishConnectionView {
+    pub connection_id: str,
+    pub provider: str,
+    pub institution_id: str,
+    pub institution_name: str,
+    pub sync: SyncRunSummaryView,
+}
+
+@derive(std.Json)
+pub struct ConnectionView {
+    pub workspace_id: str,
+    pub id: str,
+    pub provider: str,
+    pub external_item_id: str,
+    pub institution_id: str,
+    pub institution_name: str,
+    pub status: ConnectionStatus,
+    pub sync_cursor: Option<SyncCursor>,
+    pub sync_dirty: bool,
+    pub sync_leased_until: Option<str>,
+    pub last_synced_at: Option<str>,
+    pub raw_json: str,
+    pub created_at: str,
+    pub updated_at: str,
+    pub disconnected_at: Option<str>,
+}
+
+@derive(std.Json)
+pub struct SyncRunView {
+    pub workspace_id: str,
+    pub id: str,
+    pub connection_id: str,
+    pub trigger: str,
+    pub status: str,
+    pub added_count: u64,
+    pub modified_count: u64,
+    pub removed_count: u64,
+    pub cursor_before: Option<SyncCursor>,
+    pub cursor_after: Option<SyncCursor>,
+    pub error_code: Option<str>,
+    pub error_message: Option<str>,
+    pub started_at: str,
+    pub finished_at: Option<str>,
+}
+
+@derive(std.Json)
+pub struct AccountView {
+    pub workspace_id: str,
+    pub id: str,
+    pub connection_id: str,
+    pub provider: str,
+    pub external_account_id: str,
+    pub institution_id: str,
+    pub institution_name: str,
+    pub name: str,
+    pub official_name: Option<str>,
+    pub mask: Option<str>,
+    pub account_type: str,
+    pub subtype: Option<str>,
+    pub currency: str,
+    pub current_balance: Option<i64>,
+    pub available_balance: Option<i64>,
+    pub credit_limit: Option<i64>,
+    pub raw_json: str,
+    pub created_at: str,
+    pub updated_at: str,
+    pub removed_at: Option<str>,
+}
+
+@derive(std.Json)
+pub struct BalanceSnapshotView {
+    pub workspace_id: str,
+    pub id: str,
+    pub account_id: str,
+    pub captured_at: str,
+    pub currency: str,
+    pub current_balance: Option<i64>,
+    pub available_balance: Option<i64>,
+    pub credit_limit: Option<i64>,
+}
+
+@derive(std.Json)
+pub struct CurrencyBalanceView {
+    pub currency: str,
+    pub assets: i64,
+    pub liabilities: i64,
+    pub net_worth: i64,
+}
+
+@derive(std.Json)
+pub struct TypeBalanceView {
+    pub account_type: str,
+    pub net: i64,
+}
+
+@derive(std.Json)
+pub struct BalanceAccountView {
+    pub id: str,
+    pub name: str,
+    pub institution_name: str,
+    pub account_type: str,
+    pub subtype: Option<str>,
+    pub currency: str,
+    pub current_balance: Option<i64>,
+    pub available_balance: Option<i64>,
+    pub credit_limit: Option<i64>,
+}
+
+@derive(std.Json)
+pub struct BalancesSummaryView {
+    pub by_currency: Vec<CurrencyBalanceView>,
+    pub by_type: Vec<TypeBalanceView>,
+    pub accounts: Vec<BalanceAccountView>,
+}
+
+@derive(std.Json)
+pub struct TransactionView {
+    pub workspace_id: str,
+    pub id: str,
+    pub account_id: str,
+    pub connection_id: str,
+    pub provider: str,
+    pub external_tx_id: str,
+    pub status: TxStatus,
+    pub amount: i64,
+    pub currency: str,
+    pub date: str,
+    pub authorized_date: Option<str>,
+    pub name: str,
+    pub merchant_name: Option<str>,
+    pub raw_category: Option<str>,
+    pub raw_json: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+// ── Request payloads ────────────────────────────────────────────────────────
+
+@derive(std.Json)
+priv struct CreateWorkspaceReq {
+    name: Option<str> = Option.None,
+    slug: Option<str> = Option.None,
+    currency: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct CreateTokenReq {
+    name: Option<str> = Option.None,
+    role: Option<str> = Option.None,
+    expires_at: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct HandoffReq {
+    provider: Option<str> = Option.None,
+    mode: Option<str> = Option.None,
+    connection_id: Option<str> = Option.None,
+    ttl_ms: Option<u64> = Option.None,
+}
+
+@derive(std.Json)
+priv struct StartReq {
+    provider: Option<str> = Option.None,
+    mode: Option<str> = Option.None,
+    connection_id: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct FinishReq {
+    provider: Option<str> = Option.None,
+    connection_id: Option<str> = Option.None,
+    public_token: Option<str> = Option.None,
+    connect_token: Option<str> = Option.None,
+    user_guid: Option<str> = Option.None,
+    member_guid: Option<str> = Option.None,
+    setup_token: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct SyncReq {
+    refresh: Option<bool> = Option.None,
+    trigger: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct PlaidWebhookError {
+    error_code: Option<str> = Option.None,
+    error_message: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct PlaidWebhookPayload {
+    webhook_type: Option<str> = Option.None,
+    webhook_code: Option<str> = Option.None,
+    item_id: Option<str> = Option.None,
+    error: Option<PlaidWebhookError> = Option.None,
+}
+
+@derive(std.Json)
+priv struct LedgerCreateAccountReq {
+    name: Option<str> = Option.None,
+    kind: Option<str> = Option.None,
+    parent_id: Option<str> = Option.None,
+    description: Option<str> = Option.None,
+    opening_balance: Option<i64> = Option.None,
+    opening_date: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct LedgerUpdateAccountReq {
+    name: Option<str> = Option.None,
+    parent_id: Option<str> = Option.None,
+    description: Option<str> = Option.None,
+    closed: Option<bool> = Option.None,
+}
+
+@derive(std.Json)
+priv struct LedgerCreateCategoryReq {
+    name: Option<str> = Option.None,
+    kind: Option<str> = Option.None,
+    parent_id: Option<str> = Option.None,
+    description: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct LedgerCreateTransactionReq {
+    account_id: Option<str> = Option.None,
+    date: Option<str> = Option.None,
+    amount: Option<i64> = Option.None,
+    payee: Option<str> = Option.None,
+    category_id: Option<str> = Option.None,
+    notes: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+priv struct LedgerPatchTransactionReq {
+    date: Option<str> = Option.None,
+    payee: Option<str> = Option.None,
+    notes: Option<str> = Option.None,
+    category_id: Option<str> = Option.None,
+    status: Option<str> = Option.None,
+    status_posting_id: Option<str> = Option.None,
+    voided: Option<bool> = Option.None,
+}
+
+@derive(std.Json)
+priv struct LedgerSplitReq {
+    account_id: Option<str> = Option.None,
+    amount: Option<i64> = Option.None,
+}
+
+@derive(std.Json)
+priv struct LedgerSetSplitsReq {
+    splits: Option<Vec<LedgerSplitReq>> = Option.None,
+}
+
+@derive(std.Json)
+priv struct LedgerPostingReq {
+    id: Option<str> = Option.None,
+    account_id: Option<str> = Option.None,
+    amount: Option<i64> = Option.None,
+    status: Option<str> = Option.None,
+    transfer_id: Option<str> = Option.None,
+    primary: Option<bool> = Option.None,
+}
+
+@derive(std.Json)
+priv struct LedgerSetJournalReq {
+    postings: Option<Vec<LedgerPostingReq>> = Option.None,
+}
+
+@derive(std.Json)
+priv struct LedgerTransferLinkReq {
+    from_transaction_id: Option<str> = Option.None,
+    to_transaction_id: Option<str> = Option.None,
+}
+
+// ── Auth extraction and workspace RBAC ──────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub enum AuthKind {
+    Session
+    ApiToken
+}
+
+@derive(Eq, Show)
+pub struct AuthContext {
+    pub kind: AuthKind,
+    pub user_id: Id<UserTag>,
+    pub workspace_id: Option<Id<WorkspaceTag>>,
+    pub token_role: Option<WorkspaceRole>,
+    pub email: str,
+    pub name: Option<str>,
+}
+
+priv fn header_get(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in headers {
+        let (key, value) = pair
+        if key.eq_ignore_ascii_case(name) {
+            return Option.Some(value.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn bearer_from_header(raw: str) -> str fails { AppError } {
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.len() < 8u64 {
+        fail .Unauthorized
+    }
+    let prefix: str = std.text.lower(trimmed[0u64..6u64].clone())
+    if prefix != "bearer" || std.text.byte(trimmed, 6u64) != ' ' {
+        fail .Unauthorized
+    }
+    let token: str = std.text.trim(trimmed[7u64..].clone())
+    if token.len() == 0u64 {
+        fail .Unauthorized
+    }
+    token
+}
+
+pub fn authenticate_bearer_header(
+    authorization: Option<str>,
+) -> AuthContext needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let raw: str = match authorization {
+        Option.Some(value) => value,
+        Option.None => fail .Unauthorized,
+    }
+    let token: str = bearer_from_header(raw)?
+    let principal_opt: Option<V2ApiTokenPrincipal> = try {
+        v2_verify_api_token(token.clone())?
+    } catch {
+        _ => fail .Internal { message: "Failed to verify API token" },
+    }
+    match principal_opt {
+        Option.None => fail .Unauthorized,
+        Option.Some(p) => AuthContext {
+            kind: .ApiToken,
+            user_id: p.user_id.clone(),
+            workspace_id: Option.Some(p.workspace_id.clone()),
+            token_role: Option.Some(p.role),
+            email: p.email.clone(),
+            name: p.user_name.clone(),
+        },
+    }
+}
+
+pub fn authenticate_headers(
+    headers: Vec<(str, str)>,
+) -> AuthContext needs { sql.Db, std.sys.Clock } fails { AppError } {
+    match header_get(headers.clone(), "Authorization") {
+        Option.Some(raw) => {
+            let token: str = bearer_from_header(raw)?
+            let principal_opt: Option<V2ApiTokenPrincipal> = try {
+                v2_verify_api_token(token)?
+            } catch {
+                _ => fail .Internal { message: "Failed to verify API token" },
+            }
+            match principal_opt {
+                Option.None => fail .Unauthorized,
+                Option.Some(p) => AuthContext {
+                    kind: .ApiToken,
+                    user_id: p.user_id.clone(),
+                    workspace_id: Option.Some(p.workspace_id.clone()),
+                    token_role: Option.Some(p.role),
+                    email: p.email.clone(),
+                    name: p.user_name.clone(),
+                },
+            }
+        }
+        Option.None => {
+            match header_get(headers.clone(), "Cookie") {
+                Option.Some(cookie_header) => {
+                    match http.cookie_get(cookie_header, "radiant_session") {
+                        Option.Some(token) => {
+                            let session_opt: Option<V2SessionUser> = try {
+                                v2_verify_session(token)?
+                            } catch {
+                                _ => fail .Internal { message: "Failed to verify session" },
+                            }
+                            match session_opt {
+                                Option.None => fail .Unauthorized,
+                                Option.Some(s) => AuthContext {
+                                    kind: .Session,
+                                    user_id: s.user_id.clone(),
+                                    workspace_id: Option<Id<WorkspaceTag>>.None,
+                                    token_role: Option<WorkspaceRole>.None,
+                                    email: s.email.clone(),
+                                    name: s.name.clone(),
+                                },
+                            }
+                        }
+                        Option.None => fail .Unauthorized,
+                    }
+                }
+                Option.None => fail .Unauthorized,
+            }
+        }
+    }
+}
+
+priv fn role_rank(role: WorkspaceRole) -> u64 {
+    match role {
+        WorkspaceRole.Owner => 4u64,
+        WorkspaceRole.Admin => 3u64,
+        WorkspaceRole.Member => 2u64,
+        WorkspaceRole.Viewer => 1u64,
+    }
+}
+
+pub fn authorize_workspace(
+    auth: AuthContext,
+    ws_id: str,
+    min_role: WorkspaceRole,
+) -> WorkspaceRole needs { sql.Db } fails { AppError } {
+    if auth.kind is .ApiToken {
+        match auth.workspace_id.clone() {
+            Option.Some(token_ws) => {
+                if token_ws.raw != ws_id {
+                    fail .Forbidden
+                }
+            }
+            Option.None => fail .Forbidden,
+        }
+        match auth.token_role {
+            Option.Some(token_role) => {
+                if role_rank(token_role) < role_rank(min_role) {
+                    fail .Forbidden
+                }
+            }
+            Option.None => fail .Forbidden,
+        }
+    }
+    let typed_ws: Id<WorkspaceTag> = Id.new<WorkspaceTag>(ws_id)
+    try {
+        v2_require_role(typed_ws, auth.user_id.clone(), min_role)?
+    } catch {
+        AuthError.NotFound => fail .NotFound { resource: "workspace" },
+        AuthError.Forbidden => fail .Forbidden,
+        AuthError.Unauthorized => fail .Unauthorized,
+        AuthError.Conflict { message } => fail .Conflict { message: message },
+        DomainError.Validation { message } => fail .Validation { message: message },
+        _ => fail .Internal { message: "workspace authorization failed" },
+    }
+}
+
+// ── v2 auth wrapper helpers ─────────────────────────────────────────────────
+
+pub fn http_list_workspaces_for_auth(
+    auth: AuthContext,
+) -> Vec<V2WorkspaceListing> needs { sql.Db } fails { AppError } {
+    let all: Vec<V2WorkspaceListing> = http_list_workspaces(auth.user_id.clone())?
+    match auth.kind {
+        .Session => all,
+        .ApiToken => {
+            let token_ws: Id<WorkspaceTag> = match auth.workspace_id {
+                Option.Some(v) => v,
+                Option.None => fail .Forbidden,
+            }
+            let out: Vec<V2WorkspaceListing> = []
+            for w in all {
+                if w.id.raw == token_ws.raw {
+                    out.push(w.clone())
+                }
+            }
+            out
+        }
+    }
+}
+
+pub fn http_list_workspaces(
+    user_id: Id<UserTag>,
+) -> Vec<V2WorkspaceListing> needs { sql.Db } fails { AppError } {
+    try {
+        v2_list_workspaces(user_id)?
+    } catch {
+        AuthError.NotFound => fail .NotFound { resource: "workspace" },
+        AuthError.Forbidden => fail .Forbidden,
+        _ => fail .Internal { message: "Failed to list workspaces" },
+    }
+}
+
+priv fn http_parse_currency(raw: str) -> Currency fails { AppError } {
+    try {
+        Currency.parse(raw)?
+    } catch {
+        DomainError.InvalidCurrency => fail .Validation { message: "currency must be a 3-letter uppercase code" },
+        _ => fail .Validation { message: "Invalid currency" },
+    }
+}
+
+priv fn http_create_workspace(
+    user_id: Id<UserTag>,
+    name: str,
+    slug: str,
+    currency: Currency,
+) -> V2Workspace needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    try {
+        v2_create_workspace(user_id, name, slug, currency)?
+    } catch {
+        AuthError.Conflict { message } => fail .Conflict { message: message },
+        AuthError.NotFound => fail .NotFound { resource: "workspace" },
+        AuthError.Forbidden => fail .Forbidden,
+        DomainError.Validation { message } => fail .Validation { message: message },
+        DomainError.InvalidCurrency => fail .Validation { message: "Invalid currency" },
+        _ => fail .Internal { message: "Failed to create workspace" },
+    }
+}
+
+priv fn http_list_members(ws_id: str) -> Vec<V2Member> needs { sql.Db } fails { AppError } {
+    try {
+        v2_list_members(Id.new<WorkspaceTag>(ws_id))?
+    } catch {
+        AuthError.NotFound => fail .NotFound { resource: "workspace" },
+        AuthError.Forbidden => fail .Forbidden,
+        _ => fail .Internal { message: "Failed to list members" },
+    }
+}
+
+pub fn http_list_tokens(ws_id: str) -> Vec<V2ApiToken> needs { sql.Db } fails { AppError } {
+    try {
+        v2_list_api_tokens(Id.new<WorkspaceTag>(ws_id))?
+    } catch {
+        AuthError.NotFound => fail .NotFound { resource: "workspace" },
+        AuthError.Forbidden => fail .Forbidden,
+        _ => fail .Internal { message: "Failed to list API tokens" },
+    }
+}
+
+priv fn http_create_token(
+    ws_id: str,
+    user_id: Id<UserTag>,
+    name: str,
+    role: WorkspaceRole,
+    expires_at: Option<str>,
+) -> V2ApiTokenCreated needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    try {
+        v2_create_api_token(Id.new<WorkspaceTag>(ws_id), user_id, name, role, expires_at)?
+    } catch {
+        DomainError.Validation { message } => fail .Validation { message: message },
+        AuthError.NotFound => fail .NotFound { resource: "workspace" },
+        AuthError.Forbidden => fail .Forbidden,
+        _ => fail .Internal { message: "Failed to create API token" },
+    }
+}
+
+priv fn http_revoke_token(ws_id: str, token_id: str) -> () needs { sql.Db, std.sys.Clock } fails { AppError } {
+    try {
+        v2_revoke_api_token(Id.new<WorkspaceTag>(ws_id), token_id)?
+    } catch {
+        AuthError.NotFound => fail .NotFound { resource: "api_token" },
+        AuthError.Forbidden => fail .Forbidden,
+        _ => fail .Internal { message: "Failed to revoke API token" },
+    }
+}
+
+pub fn http_provider_error(err: ProviderError) -> AppError {
+    match err {
+        .ReauthRequired { code, message } => .Upstream { message: "${code}: ${message}" },
+        .PaginationMutation => .Upstream { message: "Pagination cursor mutated during sync" },
+        .RateLimited => .RateLimited,
+        .Upstream { code, message } => .Upstream { message: "${code}: ${message}" },
+        .UnsupportedProvider => .Validation { message: "Provider is not supported" },
+    }
+}
+
+pub fn http_run_sync(
+    ws_id: str,
+    conn_id: str,
+    trigger: SyncTrigger,
+    refresh: bool,
+    lease_ms: u64,
+    keys: CryptoKeys,
+) -> V2SyncRunSummary needs { sql.Db, PlaidClient, std.sys.Clock, std.sys.Random } fails { AppError } {
+    try {
+        run_sync(ws_id, conn_id, trigger, refresh, lease_ms, keys)?
+    } catch {
+        AuthError.Conflict { message } => fail .Conflict { message: message },
+        AuthError.NotFound => fail .NotFound { resource: "connection" },
+        AuthError.Forbidden => fail .Forbidden,
+        AuthError.Unauthorized => fail .Unauthorized,
+        err => fail err,
+    }
+}
+
+priv fn parse_provider_opt(raw: Option<str>, default_value: str) -> ProviderKind fails { AppError } {
+    let chosen: str = match raw {
+        Option.Some(v) => if v.len() > 0u64 { v } else { default_value },
+        Option.None => default_value,
+    }
+    let parsed: Option<ProviderKind> = try {
+        Option.Some(ProviderKind.parse(chosen)?)
+    } catch {
+        _ => Option.None,
+    }
+    match parsed {
+        Option.Some(p) => p,
+        Option.None => fail .Validation { message: "provider must be plaid, mx, or simplefin" },
+    }
+}
+
+priv fn parse_mode_opt(raw: Option<str>, default_value: str) -> ConnectMode fails { AppError } {
+    let chosen: str = match raw {
+        Option.Some(v) => if v.len() > 0u64 { v } else { default_value },
+        Option.None => default_value,
+    }
+    match ConnectMode.parse(chosen) {
+        Option.Some(m) => m,
+        Option.None => fail .Validation { message: "mode must be new or update" },
+    }
+}
+
+priv fn parse_role_opt(raw: Option<str>, default_value: WorkspaceRole) -> WorkspaceRole fails { AppError } {
+    match raw {
+        Option.Some(v) => {
+            match WorkspaceRole.parse(v) {
+                Option.Some(r) => r,
+                Option.None => fail .Validation { message: "Invalid role" },
+            }
+        }
+        Option.None => default_value,
+    }
+}
+
+priv fn parse_trigger_opt(raw: Option<str>, default_value: SyncTrigger) -> SyncTrigger fails { AppError } {
+    match raw {
+        Option.Some(v) => {
+            match SyncTrigger.parse(v) {
+                Option.Some(t) => t,
+                Option.None => fail .Validation { message: "Invalid sync trigger" },
+            }
+        }
+        Option.None => default_value,
+    }
+}
+
+priv fn parse_ledger_account_kind(raw: str) -> AccountKind fails { AppError } {
+    let kind: AccountKind = try {
+        AccountKind.parse(raw)?
+    } catch {
+        _e => fail .BadRequest { message: "kind must be asset, liability, income, expense, or equity" }
+    }
+    kind
+}
+
+priv fn ledger_account_kind_for(ws_raw: str, account_id: str) -> AccountKind needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let accounts: Vec<LedgerAccountRow> = ledger_list_accounts(Id.new<WorkspaceTag>(ws_raw.clone()), true, true)?
+    for a in accounts {
+        if a.id.raw == account_id {
+            return a.kind.clone()
+        }
+    }
+    let categories: Vec<LedgerAccountRow> = ledger_list_categories(Id.new<WorkspaceTag>(ws_raw), true, true)?
+    for c in categories {
+        if c.id.raw == account_id {
+            return c.kind.clone()
+        }
+    }
+    fail .NotFound { resource: "account" }
+}
+
+priv fn parse_iso_date(raw: str) -> IsoDate fails { AppError } {
+    let parsed: IsoDate = try {
+        IsoDate.parse(raw)?
+    } catch {
+        _e => fail .BadRequest { message: "date must be YYYY-MM-DD" }
+    }
+    parsed
+}
+
+priv fn parse_posting_status(raw: str) -> PostingStatus fails { AppError } {
+    let parsed: PostingStatus = try {
+        PostingStatus.parse(raw)?
+    } catch {
+        _e => fail .BadRequest { message: "status must be uncleared, cleared, or reconciled" }
+    }
+    parsed
+}
+
+priv fn parse_opt_ledger_account_id(raw: Option<str>) -> Option<Id<LedgerAccountTag>> {
+    match raw {
+        Option.Some(v) => if v.len() > 0u64 { Option.Some(Id.new<LedgerAccountTag>(v)) } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+priv fn query_iso_date_opt(query: str, key: str) -> Option<IsoDate> fails { AppError } {
+    match query_nonempty(query, key) {
+        Option.Some(raw) => Option.Some(parse_iso_date(raw)?),
+        Option.None => Option.None,
+    }
+}
+
+// ── Route table ─────────────────────────────────────────────────────────────
+
+const R_HEALTH: u64 = 0u64
+const R_WEBHOOK_PLAID: u64 = 1u64
+const R_WORKSPACES_GET: u64 = 2u64
+const R_WORKSPACES_CREATE: u64 = 3u64
+const R_MEMBERS_GET: u64 = 4u64
+const R_TOKENS_GET: u64 = 5u64
+const R_TOKENS_POST: u64 = 6u64
+const R_TOKENS_DELETE: u64 = 7u64
+const R_CONNECTIONS_HANDOFF: u64 = 8u64
+const R_CONNECTIONS_START: u64 = 9u64
+const R_CONNECTIONS_FINISH: u64 = 10u64
+const R_CONNECTIONS_GET: u64 = 11u64
+const R_CONNECTION_SYNC: u64 = 12u64
+const R_CONNECTION_DELETE: u64 = 13u64
+const R_SYNC_RUNS: u64 = 14u64
+const R_ACCOUNTS: u64 = 15u64
+const R_BALANCES_SUMMARY: u64 = 16u64
+const R_BALANCES_HISTORY: u64 = 17u64
+const R_TRANSACTIONS: u64 = 18u64
+const R_TRANSACTION_GET: u64 = 19u64
+const R_LEDGER_ACCOUNTS: u64 = 20u64
+const R_LEDGER_ACCOUNTS_CREATE: u64 = 21u64
+const R_LEDGER_ACCOUNT_UPDATE: u64 = 22u64
+const R_LEDGER_CATEGORIES: u64 = 23u64
+const R_LEDGER_CATEGORIES_CREATE: u64 = 24u64
+const R_LEDGER_CATEGORY_UPDATE: u64 = 25u64
+const R_LEDGER_TX_LIST: u64 = 26u64
+const R_LEDGER_TX_CREATE: u64 = 27u64
+const R_LEDGER_TX_GET: u64 = 28u64
+const R_LEDGER_TX_PATCH: u64 = 29u64
+const R_LEDGER_TX_SPLITS: u64 = 30u64
+const R_LEDGER_TX_JOURNAL: u64 = 31u64
+const R_LEDGER_TRANSFER_LINK: u64 = 32u64
+const R_LEDGER_BATCH_UNDO: u64 = 33u64
+const R_LEDGER_BALANCES_SUMMARY: u64 = 34u64
+const R_LEDGER_SPENDING: u64 = 35u64
+const R_LEDGER_ACCOUNT_DELETE: u64 = 36u64
+const R_LEDGER_CATEGORY_DELETE: u64 = 37u64
+const R_LEDGER_TX_BATCH: u64 = 38u64
+const R_MCP: u64 = 39u64
+
+pub fn api_routes() -> Vec<http.Endpoint> {
+    let routes: Vec<http.Endpoint> = []
+    routes.push(http.get_route("/health"))
+    routes.push(http.post_route("/webhooks/plaid"))
+    routes.push(http.get_route("/api/v1/workspaces"))
+    routes.push(http.post_route("/api/v1/workspaces"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/members"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/tokens"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/tokens"))
+    routes.push(http.delete_route("/api/v1/workspaces/{ws}/tokens/{id}"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/connections/handoff"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/connections/start"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/connections/finish"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/connections"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/connections/{id}/sync"))
+    routes.push(http.delete_route("/api/v1/workspaces/{ws}/connections/{id}"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/sync-runs"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/raw/accounts"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/raw/balances/summary"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/raw/balances/history"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/raw/transactions"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/raw/transactions/{tx_id}"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/accounts"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/accounts"))
+    routes.push(http.patch_route("/api/v1/workspaces/{ws}/accounts/{id}"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/categories"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/categories"))
+    routes.push(http.patch_route("/api/v1/workspaces/{ws}/categories/{id}"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/transactions"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/transactions"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/transactions/{id}"))
+    routes.push(http.patch_route("/api/v1/workspaces/{ws}/transactions/{id}"))
+    routes.push(http.put_route("/api/v1/workspaces/{ws}/transactions/{id}/splits"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/transactions/{id}/journal"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/transfers/link"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/batches/{batch_id}/undo"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/balances/summary"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/spending"))
+    routes.push(http.delete_route("/api/v1/workspaces/{ws}/accounts/{id}"))
+    routes.push(http.delete_route("/api/v1/workspaces/{ws}/categories/{id}"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/transactions/batch"))
+    routes.push(http.post_route("/mcp"))
+    routes
+}
+
+// ── Request helpers ─────────────────────────────────────────────────────────
+
+pub struct ApiRequest {
+    pub method: http.Method,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+}
+
+pub fn api_request(method: http.Method, url: str, headers: Vec<(str, str)>, body: str) -> ApiRequest {
+    let question: u64 = try { std.text.find(url, "?")? } catch { _e => url.len() }
+    let path: str = if question < url.len() { url[0u64..question].clone() } else { url.clone() }
+    let query: str = if question < url.len() { url[question + 1u64..].clone() } else { "".clone() }
+    ApiRequest { method: method, path: path, query: query, headers: headers.clone(), body: body.clone() }
+}
+
+priv fn decode_json_body<T: std.Json>(body: str) -> T fails { AppError } {
+    let trimmed: str = std.text.trim(body)
+    let text: str = if trimmed.len() == 0u64 { "{}".clone() } else { trimmed }
+    try {
+        std.json.decode<T>(text)?
+    } catch {
+        _e => fail .BadRequest { message: "Invalid JSON body" }
+    }
+}
+
+priv fn json_field_present(root: std.json.Cursor, key: str) -> bool fails { AppError } {
+    try {
+        match root.get_field(key)? {
+            Option.Some(_) => true,
+            Option.None => false,
+        }
+    } catch {
+        _e => fail .BadRequest { message: "Invalid JSON body" }
+    }
+}
+
+priv fn json_opt_str(root: std.json.Cursor, key: str) -> Option<str> fails { AppError } {
+    try {
+        root.opt_str(key)?
+    } catch {
+        _e => fail .BadRequest { message: "Invalid JSON body" }
+    }
+}
+
+priv fn json_opt_bool(root: std.json.Cursor, key: str) -> Option<bool> fails { AppError } {
+    try {
+        root.opt_bool(key)?
+    } catch {
+        _e => fail .BadRequest { message: "Invalid JSON body" }
+    }
+}
+
+priv fn require_field(value: Option<str>, field: str) -> str fails { AppError } {
+    match value {
+        Option.Some(v) => {
+            if v.len() == 0u64 {
+                fail .BadRequest { message: "Missing required field: ${field}" }
+            }
+            v.clone()
+        }
+        Option.None => fail .BadRequest { message: "Missing required field: ${field}" },
+    }
+}
+
+priv fn query_opt(query: str, key: str) -> Option<str> {
+    if query.len() == 0u64 {
+        return Option.None
+    }
+    try {
+        Option.Some(std.url.query_param(query, key)?)
+    } catch {
+        _e => Option.None
+    }
+}
+
+priv fn query_nonempty(query: str, key: str) -> Option<str> {
+    match query_opt(query, key) {
+        Option.Some(v) => if v.len() > 0u64 { Option.Some(v) } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+priv fn query_u64_or(query: str, key: str, fallback: u64) -> u64 fails { AppError } {
+    match query_opt(query, key) {
+        Option.None => fallback,
+        Option.Some(raw) => {
+            try {
+                std.num.parse_u64(raw)?
+            } catch {
+                _e => fail .BadRequest { message: "Query parameter ${key} must be a non-negative integer" }
+            }
+        }
+    }
+}
+
+priv fn query_bool_opt(query: str, key: str) -> Option<bool> fails { AppError } {
+    match query_opt(query, key) {
+        Option.None => Option.None,
+        Option.Some(raw) => {
+            let lowered: str = std.text.lower(raw)
+            if lowered == "true" || lowered == "1" {
+                Option.Some(true)
+            } else if lowered == "false" || lowered == "0" {
+                Option.Some(false)
+            } else {
+                fail .BadRequest { message: "Query parameter ${key} must be a boolean" }
+            }
+        }
+    }
+}
+
+priv fn query_bool_or(query: str, key: str, fallback: bool) -> bool fails { AppError } {
+    match query_bool_opt(query, key)? {
+        Option.None => fallback,
+        Option.Some(v) => v,
+    }
+}
+
+priv fn param_of(hit: http.Hit, name: str) -> str {
+    for p in hit.params {
+        if p.name == name {
+            return p.value.clone()
+        }
+    }
+    "".clone()
+}
+
+pub fn raw_json_response(status: u16, body: str) -> http.Response {
+    http.Response { status: status, content_type: "application/json".clone(), headers: "".clone(), body: body.clone() }
+}
+
+pub fn error_response(err: AppError) -> http.Response {
+    http.Response.json(
+        AppError.http_status(err),
+        ApiErrorBody { error: AppError.code(err), message: AppError.message(err) },
+    )
+}
+
+// ── View conversions ────────────────────────────────────────────────────────
+
+pub fn workspace_view(ws: V2Workspace) -> WorkspaceView {
+    WorkspaceView {
+        id: ws.id.raw.clone(),
+        slug: ws.slug.clone(),
+        name: ws.name.clone(),
+        currency: ws.currency.code.clone(),
+        created_by: ws.created_by.raw.clone(),
+        created_at: ws.created_at.clone(),
+        updated_at: ws.updated_at.clone(),
+    }
+}
+
+pub fn listing_view(w: V2WorkspaceListing) -> WorkspaceListingView {
+    WorkspaceListingView {
+        id: w.id.raw.clone(),
+        slug: w.slug.clone(),
+        name: w.name.clone(),
+        currency: w.currency.code.clone(),
+        role: w.role.as_str().clone(),
+        created_at: w.created_at.clone(),
+    }
+}
+
+pub fn member_view(m: V2Member) -> MemberView {
+    MemberView {
+        user_id: m.user_id.raw.clone(),
+        email: m.email.clone(),
+        name: m.name.clone(),
+        role: m.role.as_str().clone(),
+        created_at: m.created_at.clone(),
+    }
+}
+
+pub fn token_view(t: V2ApiToken) -> ApiTokenView {
+    ApiTokenView {
+        id: t.id.clone(),
+        workspace_id: t.workspace_id.raw.clone(),
+        user_id: t.user_id.raw.clone(),
+        name: t.name.clone(),
+        role: t.role.as_str().clone(),
+        expires_at: t.expires_at.clone(),
+        revoked_at: t.revoked_at.clone(),
+        created_at: t.created_at.clone(),
+    }
+}
+
+pub fn token_created_view(t: V2ApiTokenCreated) -> ApiTokenCreatedView {
+    ApiTokenCreatedView {
+        id: t.id.clone(),
+        workspace_id: t.workspace_id.raw.clone(),
+        user_id: t.user_id.raw.clone(),
+        name: t.name.clone(),
+        role: t.role.as_str().clone(),
+        token: t.token.clone(),
+        expires_at: t.expires_at.clone(),
+        created_at: t.created_at.clone(),
+    }
+}
+
+pub fn handoff_view(h: V2ConnectHandoff) -> ConnectHandoffView {
+    ConnectHandoffView { token: h.token.clone(), url: h.url.clone(), expires_at: h.expires_at.clone() }
+}
+
+pub fn summary_view(s: V2SyncRunSummary) -> SyncRunSummaryView {
+    SyncRunSummaryView {
+        sync_run_id: s.sync_run_id.clone(),
+        connection_id: s.connection_id.clone(),
+        added: s.added,
+        modified: s.modified,
+        removed: s.removed,
+        cursor: s.cursor.clone(),
+    }
+}
+
+pub fn connection_view(c: V2Connection) -> ConnectionView {
+    ConnectionView {
+        workspace_id: c.workspace_id.clone(),
+        id: c.id.clone(),
+        provider: c.provider.as_str().clone(),
+        external_item_id: c.external_item_id.clone(),
+        institution_id: c.institution_id.clone(),
+        institution_name: c.institution_name.clone(),
+        status: c.status.clone(),
+        sync_cursor: c.sync_cursor.clone(),
+        sync_dirty: c.sync_dirty,
+        sync_leased_until: c.sync_leased_until.clone(),
+        last_synced_at: c.last_synced_at.clone(),
+        raw_json: c.raw_json.clone(),
+        created_at: c.created_at.clone(),
+        updated_at: c.updated_at.clone(),
+        disconnected_at: c.disconnected_at.clone(),
+    }
+}
+
+pub fn sync_run_view(r: V2SyncRun) -> SyncRunView {
+    SyncRunView {
+        workspace_id: r.workspace_id.clone(),
+        id: r.id.clone(),
+        connection_id: r.connection_id.clone(),
+        trigger: r.trigger.as_str().clone(),
+        status: r.status.as_str().clone(),
+        added_count: r.added_count,
+        modified_count: r.modified_count,
+        removed_count: r.removed_count,
+        cursor_before: r.cursor_before.clone(),
+        cursor_after: r.cursor_after.clone(),
+        error_code: r.error_code.clone(),
+        error_message: r.error_message.clone(),
+        started_at: r.started_at.clone(),
+        finished_at: r.finished_at.clone(),
+    }
+}
+
+pub fn account_view(a: V2Account) -> AccountView {
+    AccountView {
+        workspace_id: a.workspace_id.clone(),
+        id: a.id.clone(),
+        connection_id: a.connection_id.clone(),
+        provider: a.provider.as_str().clone(),
+        external_account_id: a.external_account_id.clone(),
+        institution_id: a.institution_id.clone(),
+        institution_name: a.institution_name.clone(),
+        name: a.name.clone(),
+        official_name: a.official_name.clone(),
+        mask: a.mask.clone(),
+        account_type: a.account_type.clone(),
+        subtype: a.subtype.clone(),
+        currency: a.currency.clone(),
+        current_balance: a.current_balance,
+        available_balance: a.available_balance,
+        credit_limit: a.credit_limit,
+        raw_json: a.raw_json.clone(),
+        created_at: a.created_at.clone(),
+        updated_at: a.updated_at.clone(),
+        removed_at: a.removed_at.clone(),
+    }
+}
+
+pub fn balance_snapshot_view(b: V2BalanceSnapshot) -> BalanceSnapshotView {
+    BalanceSnapshotView {
+        workspace_id: b.workspace_id.clone(),
+        id: b.id.clone(),
+        account_id: b.account_id.clone(),
+        captured_at: b.captured_at.clone(),
+        currency: b.currency.clone(),
+        current_balance: b.current_balance,
+        available_balance: b.available_balance,
+        credit_limit: b.credit_limit,
+    }
+}
+
+pub fn balances_summary_view(s: V2BalancesSummary) -> BalancesSummaryView {
+    let by_currency: Vec<CurrencyBalanceView> = []
+    for c in s.by_currency {
+        by_currency.push(CurrencyBalanceView {
+            currency: c.currency.clone(),
+            assets: c.assets,
+            liabilities: c.liabilities,
+            net_worth: c.net_worth,
+        })
+    }
+    let by_type: Vec<TypeBalanceView> = []
+    for t in s.by_type {
+        by_type.push(TypeBalanceView { account_type: t.account_type.clone(), net: t.net })
+    }
+    let accounts: Vec<BalanceAccountView> = []
+    for a in s.accounts {
+        accounts.push(BalanceAccountView {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            institution_name: a.institution_name.clone(),
+            account_type: a.account_type.clone(),
+            subtype: a.subtype.clone(),
+            currency: a.currency.clone(),
+            current_balance: a.current_balance,
+            available_balance: a.available_balance,
+            credit_limit: a.credit_limit,
+        })
+    }
+    BalancesSummaryView { by_currency: by_currency, by_type: by_type, accounts: accounts }
+}
+
+pub fn transaction_view(t: V2Transaction) -> TransactionView {
+    TransactionView {
+        workspace_id: t.workspace_id.clone(),
+        id: t.id.clone(),
+        account_id: t.account_id.clone(),
+        connection_id: t.connection_id.clone(),
+        provider: t.provider.as_str().clone(),
+        external_tx_id: t.external_tx_id.clone(),
+        status: t.status.clone(),
+        amount: t.amount,
+        currency: t.currency.clone(),
+        date: t.date.clone(),
+        authorized_date: t.authorized_date.clone(),
+        name: t.name.clone(),
+        merchant_name: t.merchant_name.clone(),
+        raw_category: t.raw_category.clone(),
+        raw_json: t.raw_json.clone(),
+        created_at: t.created_at.clone(),
+        updated_at: t.updated_at.clone(),
+    }
+}
+
+// ── Route handling ──────────────────────────────────────────────────────────
+
+priv fn handle_route(
+    config: ServerConfig,
+    index: u64,
+    ws: str,
+    id: str,
+    tx_id: str,
+    batch_id: str,
+    query: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } {
+    try {
+        handle_route_fallible(config, index, ws, id, tx_id, batch_id, query, headers, body)?
+    } catch {
+        err => error_response(err)
+    }
+}
+
+priv fn handle_route_fallible(
+    config: ServerConfig,
+    index: u64,
+    ws: str,
+    id: str,
+    tx_id: str,
+    batch_id: str,
+    query: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } fails { AppError } {
+    if index == R_HEALTH {
+        return http.Response.json(200u16, HealthView { ok: true, service: "radiant-blood".clone() })
+    }
+    if index == R_WEBHOOK_PLAID {
+        let verification: str = match header_get(headers.clone(), "Plaid-Verification") {
+            Option.Some(v) => v,
+            Option.None => fail .Unauthorized,
+        }
+        PlaidWebhookCache.verify(verification, body.clone())?
+        let payload: PlaidWebhookPayload = decode_json_body(body)?
+        match payload.webhook_type.clone() {
+            Option.Some(wtype) => {
+                if wtype == "ITEM" {
+                    let code: str = match payload.error.clone() {
+                        Option.Some(err) => match err.error_code {
+                            Option.Some(c) => c,
+                            Option.None => match payload.webhook_code.clone() {
+                                Option.Some(c) => c,
+                                Option.None => "".clone(),
+                            },
+                        },
+                        Option.None => match payload.webhook_code.clone() {
+                            Option.Some(c) => c,
+                            Option.None => "".clone(),
+                        },
+                    }
+                    let message: str = match payload.error.clone() {
+                        Option.Some(err) => match err.error_message {
+                            Option.Some(m) => m,
+                            Option.None => "Connection requires reauthentication".clone(),
+                        },
+                        Option.None => "Connection requires reauthentication".clone(),
+                    }
+                    if code == "ITEM_LOGIN_REQUIRED" || code == "PENDING_EXPIRATION" || code == "USER_PERMISSION_REVOKED" {
+                        match payload.item_id.clone() {
+                            Option.Some(item_id) => {
+                                if item_id.len() > 0u64 {
+                                    let _ = mark_connection_reauth(.Plaid, item_id, code.clone(), message.clone())?
+                                }
+                            }
+                            Option.None => (),
+                        }
+                    }
+                } else if wtype == "TRANSACTIONS" {
+                    match payload.item_id.clone() {
+                        Option.Some(item_id) => {
+                            if item_id.len() > 0u64 {
+                                let _ = mark_sync_dirty(.Plaid, item_id)?
+                            }
+                        }
+                        Option.None => (),
+                    }
+                }
+            }
+            Option.None => (),
+        }
+        return http.Response.json(200u16, OkView { ok: true })
+    }
+    if index == R_WORKSPACES_GET {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let workspaces: Vec<V2WorkspaceListing> = http_list_workspaces_for_auth(auth)?
+        let views: Vec<WorkspaceListingView> = []
+        for w in workspaces {
+            views.push(listing_view(w))
+        }
+        return http.Response.json(200u16, views)
+    }
+    if index == R_WORKSPACES_CREATE {
+        let auth: AuthContext = authenticate_headers(headers)?
+        if auth.kind is .ApiToken {
+            fail .Forbidden
+        }
+        let req: CreateWorkspaceReq = decode_json_body(body)?
+        let name: str = require_field(req.name.clone(), "name")?
+        let slug: str = match req.slug {
+            Option.Some(v) => v,
+            Option.None => "".clone(),
+        }
+        let currency_raw: str = match req.currency {
+            Option.Some(v) => v,
+            Option.None => "USD".clone(),
+        }
+        let currency: Currency = http_parse_currency(currency_raw)?
+        let created: V2Workspace = http_create_workspace(auth.user_id, name, slug, currency)?
+        return http.Response.json(201u16, workspace_view(created))
+    }
+    if index == R_MEMBERS_GET {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let members: Vec<V2Member> = http_list_members(ws.clone())?
+        let views: Vec<MemberView> = []
+        for m in members {
+            views.push(member_view(m))
+        }
+        return http.Response.json(200u16, views)
+    }
+    if index == R_TOKENS_GET {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Admin)?
+        let tokens: Vec<V2ApiToken> = http_list_tokens(ws.clone())?
+        let views: Vec<ApiTokenView> = []
+        for t in tokens {
+            views.push(token_view(t))
+        }
+        return http.Response.json(200u16, views)
+    }
+    if index == R_TOKENS_POST {
+        let auth: AuthContext = authenticate_headers(headers)?
+        if auth.kind is .ApiToken {
+            fail .Forbidden
+        }
+        let caller_role: WorkspaceRole = authorize_workspace(auth.clone(), ws.clone(), .Admin)?
+        let req: CreateTokenReq = decode_json_body(body)?
+        let name: str = require_field(req.name.clone(), "name")?
+        let role: WorkspaceRole = parse_role_opt(req.role.clone(), .Member)?
+        if role_rank(role) > role_rank(caller_role) {
+            fail .Forbidden
+        }
+        let expires_at: Option<str> = match req.expires_at {
+            Option.Some(v) => if v.len() > 0u64 { Option.Some(v) } else { Option.None },
+            Option.None => Option.None,
+        }
+        let created: V2ApiTokenCreated = http_create_token(ws.clone(), auth.user_id, name, role, expires_at)?
+        return http.Response.json(201u16, token_created_view(created))
+    }
+    if index == R_TOKENS_DELETE {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Admin)?
+        http_revoke_token(ws.clone(), id.clone())?
+        return http.Response.json(200u16, OkView { ok: true })
+    }
+    if index == R_CONNECTIONS_HANDOFF {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth.clone(), ws.clone(), .Member)?
+        let req: HandoffReq = decode_json_body(body)?
+        let provider: ProviderKind = parse_provider_opt(req.provider.clone(), "plaid")?
+        let mode: ConnectMode = parse_mode_opt(req.mode.clone(), "new")?
+        let conn_id: Option<str> = match req.connection_id {
+            Option.Some(v) => if v.len() > 0u64 { Option.Some(v) } else { Option.None },
+            Option.None => Option.None,
+        }
+        let ttl_ms: u64 = match req.ttl_ms {
+            Option.Some(v) => v,
+            Option.None => 600000u64,
+        }
+        let handoff: V2ConnectHandoff = v2_create_connect_handoff(
+            ws.clone(), auth.user_id.raw.clone(), provider, mode, conn_id, config.base_url.clone(), ttl_ms,
+        )?
+        return http.Response.json(200u16, handoff_view(handoff))
+    }
+    if index == R_CONNECTIONS_START {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let req: StartReq = decode_json_body(body)?
+        let provider: ProviderKind = parse_provider_opt(req.provider.clone(), "plaid")?
+        let mode: ConnectMode = parse_mode_opt(req.mode.clone(), "new")?
+        let existing_secret: Option<ProviderSecret> = match mode {
+            ConnectMode.Update => {
+                let conn_id: str = require_field(req.connection_id.clone(), "connection_id")?
+                Option.Some(v2_load_connection_secret(ws.clone(), conn_id, config.crypto.clone())?)
+            }
+            ConnectMode.New => Option<ProviderSecret>.None,
+        }
+        let webhook_url: str = "${config.base_url.clone()}/webhooks/plaid"
+        let started: ConnectStart = try {
+            provider_start_connect(provider, ws.clone(), existing_secret, webhook_url)?
+        } catch {
+            err => fail http_provider_error(err),
+        }
+        return http.Response.json(200u16, started)
+    }
+    if index == R_CONNECTIONS_FINISH {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth.clone(), ws.clone(), .Member)?
+        let req: FinishReq = decode_json_body(body)?
+        let mut_provider: ProviderKind = parse_provider_opt(req.provider.clone(), "plaid")?
+        let update_conn_id: Option<str> = match req.connection_id.clone() {
+            Option.Some(v) => if v.len() > 0u64 { Option.Some(v) } else { Option.None },
+            Option.None => Option.None,
+        }
+        match req.connect_token.clone() {
+            Option.Some(raw_token) => {
+                if raw_token.len() > 0u64 {
+                    let info: V2ConnectTokenInfo = v2_consume_connect_token(raw_token)?
+                    if info.workspace_id != ws {
+                        fail .Forbidden
+                    }
+                    mut_provider = info.provider
+                    if info.mode is ConnectMode.Update {
+                        match info.connection_id.clone() {
+                            Option.Some(cid) => update_conn_id = Option.Some(cid),
+                            Option.None => fail .Validation { message: "update token is missing connection_id" },
+                        }
+                    }
+                }
+            }
+            Option.None => (),
+        }
+        let finish: ConnectFinish = match mut_provider {
+            ProviderKind.Plaid => {
+                let public_token: str = require_field(req.public_token.clone(), "public_token")?
+                ConnectFinish.Plaid { public_token: public_token }
+            }
+            ProviderKind.Mx => {
+                let user_guid: str = require_field(req.user_guid.clone(), "user_guid")?
+                let member_guid: str = require_field(req.member_guid.clone(), "member_guid")?
+                ConnectFinish.Mx { user_guid: user_guid, member_guid: member_guid }
+            }
+            ProviderKind.SimpleFin => {
+                let setup_token: str = require_field(req.setup_token.clone(), "setup_token")?
+                ConnectFinish.SimpleFin { setup_token: setup_token }
+            }
+        }
+        let connected: ConnectedProvider = try {
+            provider_finish_connect(finish)?
+        } catch {
+            err => fail http_provider_error(err),
+        }
+        let provider: ProviderKind = connected.provider
+        let ext_item_id: str = connected.ext_item_id.clone()
+        let institution_id: str = connected.institution_id.clone()
+        let institution_name: str = connected.institution_name.clone()
+        let secret: ProviderSecret = connected.secret.clone()
+        let raw_json: str = connected.raw_json.clone()
+        let conn_id: str = match update_conn_id {
+            Option.Some(existing_id) => {
+                v2_update_connection_credentials(
+                    ws.clone(), existing_id.clone(), institution_id.clone(), institution_name.clone(),
+                    secret, raw_json, config.crypto.clone(),
+                )?
+                existing_id
+            }
+            Option.None => v2_save_new_connection(
+                ws.clone(), auth.user_id.raw.clone(), provider, ext_item_id,
+                institution_id.clone(), institution_name.clone(), secret, raw_json, config.crypto.clone(),
+            )?,
+        }
+        let summary: V2SyncRunSummary = http_run_sync(
+            ws.clone(), conn_id.clone(), .Initial, false, 60000u64, config.crypto.clone(),
+        )?
+        return http.Response.json(200u16, FinishConnectionView {
+            connection_id: conn_id,
+            provider: provider.as_str().clone(),
+            institution_id: institution_id,
+            institution_name: institution_name,
+            sync: summary_view(summary),
+        })
+    }
+    if index == R_CONNECTIONS_GET {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let conns: Vec<V2Connection> = v2_list_connections(ws.clone())?
+        let views: Vec<ConnectionView> = []
+        for c in conns {
+            views.push(connection_view(c))
+        }
+        return http.Response.json(200u16, views)
+    }
+    if index == R_CONNECTION_SYNC {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let req: SyncReq = decode_json_body(body)?
+        let refresh: bool = match req.refresh {
+            Option.Some(v) => v,
+            Option.None => false,
+        }
+        let trigger: SyncTrigger = parse_trigger_opt(req.trigger.clone(), .Manual)?
+        let summary: V2SyncRunSummary = http_run_sync(
+            ws.clone(), id.clone(), trigger, refresh, 60000u64, config.crypto.clone(),
+        )?
+        return http.Response.json(200u16, summary_view(summary))
+    }
+    if index == R_CONNECTION_DELETE {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Admin)?
+        let secret: ProviderSecret = v2_load_connection_secret(ws.clone(), id.clone(), config.crypto.clone())?
+        try {
+            provider_disconnect(secret)?
+        } catch {
+            err => fail http_provider_error(err),
+        }
+        v2_mark_disconnected(ws.clone(), id.clone())?
+        return http.Response.json(200u16, OkView { ok: true })
+    }
+    if index == R_SYNC_RUNS {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let conn_filter: Option<str> = query_nonempty(query.clone(), "connection_id")
+        let limit: u64 = query_u64_or(query.clone(), "limit", 50u64)?
+        let runs: Vec<V2SyncRun> = v2_list_sync_runs(ws.clone(), conn_filter, limit)?
+        let views: Vec<SyncRunView> = []
+        for r in runs {
+            views.push(sync_run_view(r))
+        }
+        return http.Response.json(200u16, views)
+    }
+    if index == R_ACCOUNTS {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let accounts: Vec<V2Account> = v2_list_accounts(ws.clone())?
+        let views: Vec<AccountView> = []
+        for a in accounts {
+            views.push(account_view(a))
+        }
+        return http.Response.json(200u16, views)
+    }
+    if index == R_BALANCES_SUMMARY {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let summary: V2BalancesSummary = v2_balances_summary(ws.clone())?
+        return http.Response.json(200u16, balances_summary_view(summary))
+    }
+    if index == R_BALANCES_HISTORY {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let account_id: str = match query_opt(query.clone(), "account_id") {
+            Option.Some(v) => v,
+            Option.None => "".clone(),
+        }
+        let limit: u64 = query_u64_or(query.clone(), "limit", 100u64)?
+        let history: Vec<V2BalanceSnapshot> = v2_balance_history(ws.clone(), account_id, limit)?
+        let views: Vec<BalanceSnapshotView> = []
+        for h in history {
+            views.push(balance_snapshot_view(h))
+        }
+        return http.Response.json(200u16, views)
+    }
+    if index == R_TRANSACTIONS {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let filter: V2TxFilter = V2TxFilter {
+            account_id: query_nonempty(query.clone(), "account_id")
+            connection_id: query_nonempty(query.clone(), "connection_id")
+            date_from: query_nonempty(query.clone(), "date_from")
+            date_to: query_nonempty(query.clone(), "date_to")
+            pending: query_bool_opt(query.clone(), "pending")?
+            include_removed: query_bool_or(query.clone(), "include_removed", false)?
+            include_superseded: query_bool_or(query.clone(), "include_superseded", false)?
+            limit: query_u64_or(query.clone(), "limit", 100u64)?
+            offset: query_u64_or(query.clone(), "offset", 0u64)?
+        }
+        let txs: Vec<V2Transaction> = v2_query_transactions(ws.clone(), filter)?
+        let views: Vec<TransactionView> = []
+        for t in txs {
+            views.push(transaction_view(t))
+        }
+        return http.Response.json(200u16, views)
+    }
+    if index == R_TRANSACTION_GET {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let tx: V2Transaction = v2_get_transaction(ws.clone(), tx_id.clone())?
+        return http.Response.json(200u16, transaction_view(tx))
+    }
+    if index == R_LEDGER_ACCOUNTS {
+        let auth: AuthContext = authenticate_headers(headers)?;
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?;
+        let include_system: bool = query_bool_or(query.clone(), "include_system", false)?
+        let include_closed: bool = query_bool_or(query.clone(), "include_closed", false)?
+        let accounts: Vec<LedgerAccountRow> = ledger_list_accounts(
+            Id.new<WorkspaceTag>(ws.clone()), include_system, include_closed,
+        )?
+        return http.Response.json(200u16, accounts)
+    }
+    if index == R_LEDGER_ACCOUNTS_CREATE {
+        let auth: AuthContext = authenticate_headers(headers)?;
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?;
+        let req: LedgerCreateAccountReq = decode_json_body(body)?
+        let name: str = require_field(req.name.clone(), "name")?
+        let kind_raw: str = require_field(req.kind.clone(), "kind")?
+        let kind: AccountKind = parse_ledger_account_kind(kind_raw)?
+        match kind {
+            AccountKind.Asset => (),
+            AccountKind.Liability => (),
+            _ => fail .BadRequest { message: "account kind must be asset or liability" },
+        }
+        let parent_id: Option<Id<LedgerAccountTag>> = parse_opt_ledger_account_id(req.parent_id.clone())
+        let opening_date: Option<IsoDate> = match req.opening_date.clone() {
+            Option.Some(raw) => if raw.len() > 0u64 { Option.Some(parse_iso_date(raw)?) } else { Option.None },
+            Option.None => Option.None,
+        }
+        let created: LedgerAccountRow = ledger_create_account(
+            Id.new<WorkspaceTag>(ws.clone()), name, kind, parent_id,
+            req.description.clone(), req.opening_balance.clone(), opening_date,
+        )?
+        return http.Response.json(201u16, created)
+    }
+    if index == R_LEDGER_ACCOUNT_UPDATE {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let existing_kind: AccountKind = ledger_account_kind_for(ws.clone(), id.clone())?
+        match existing_kind {
+            AccountKind.Asset => (),
+            AccountKind.Liability => (),
+            _ => fail .BadRequest { message: "account must be asset or liability" },
+        }
+        let trimmed: str = std.text.trim(body)
+        let text: str = if trimmed.len() == 0u64 { "{}".clone() } else { trimmed }
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
+        try {
+            let _ = root.get_field("__radiant_probe__")?
+        } catch {
+            _e => fail .BadRequest { message: "Invalid JSON body" }
+        }
+        let name: Option<str> = json_opt_str(root, "name")?
+        let parent_id_set: bool = json_field_present(root, "parent_id")?
+        let parent_id: Option<Id<LedgerAccountTag>> = parse_opt_ledger_account_id(json_opt_str(root, "parent_id")?)
+        let description_set: bool = json_field_present(root, "description")?
+        let description: Option<str> = json_opt_str(root, "description")?
+        let closed: Option<bool> = json_opt_bool(root, "closed")?
+        let updated: LedgerAccountRow = ledger_update_account(
+            Id.new<WorkspaceTag>(ws.clone()),
+            Id.new<LedgerAccountTag>(id.clone()),
+            name,
+            parent_id_set,
+            parent_id,
+            description_set,
+            description,
+            closed,
+        )?
+        return http.Response.json(200u16, updated)
+    }
+    if index == R_LEDGER_CATEGORIES {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let include_system: bool = query_bool_or(query.clone(), "include_system", false)?
+        let include_closed: bool = query_bool_or(query.clone(), "include_closed", false)?
+        let cats: Vec<LedgerAccountRow> = ledger_list_categories(
+            Id.new<WorkspaceTag>(ws.clone()), include_system, include_closed,
+        )?
+        return http.Response.json(200u16, cats)
+    }
+    if index == R_LEDGER_CATEGORIES_CREATE {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let req: LedgerCreateCategoryReq = decode_json_body(body)?
+        let name: str = require_field(req.name.clone(), "name")?
+        let kind_raw: str = require_field(req.kind.clone(), "kind")?
+        let kind: AccountKind = if kind_raw == "income" {
+            AccountKind.Income
+        } else if kind_raw == "expense" {
+            AccountKind.Expense
+        } else {
+            fail .BadRequest { message: "category kind must be income or expense" }
+        }
+        let parent_id: Option<Id<LedgerAccountTag>> = parse_opt_ledger_account_id(req.parent_id.clone())
+        let created: LedgerAccountRow = ledger_create_account(
+            Id.new<WorkspaceTag>(ws.clone()), name, kind, parent_id,
+            req.description.clone(), Option<i64>.None, Option<IsoDate>.None,
+        )?
+        return http.Response.json(201u16, created)
+    }
+    if index == R_LEDGER_CATEGORY_UPDATE {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let existing_kind: AccountKind = ledger_account_kind_for(ws.clone(), id.clone())?
+        match existing_kind {
+            AccountKind.Income => (),
+            AccountKind.Expense => (),
+            _ => fail .BadRequest { message: "category must be income or expense" },
+        }
+        let trimmed: str = std.text.trim(body)
+        let text: str = if trimmed.len() == 0u64 { "{}".clone() } else { trimmed }
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
+        try {
+            let _ = root.get_field("__radiant_probe__")?
+        } catch {
+            _e => fail .BadRequest { message: "Invalid JSON body" }
+        }
+        let name: Option<str> = json_opt_str(root, "name")?
+        let parent_id_set: bool = json_field_present(root, "parent_id")?
+        let parent_id: Option<Id<LedgerAccountTag>> = parse_opt_ledger_account_id(json_opt_str(root, "parent_id")?)
+        let description_set: bool = json_field_present(root, "description")?
+        let description: Option<str> = json_opt_str(root, "description")?
+        let closed: Option<bool> = json_opt_bool(root, "closed")?
+        let updated: LedgerAccountRow = ledger_update_account(
+            Id.new<WorkspaceTag>(ws.clone()),
+            Id.new<LedgerAccountTag>(id.clone()),
+            name,
+            parent_id_set,
+            parent_id,
+            description_set,
+            description,
+            closed,
+        )?
+        return http.Response.json(200u16, updated)
+    }
+    if index == R_LEDGER_TX_LIST {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let account_id: Option<Id<LedgerAccountTag>> = match query_nonempty(query.clone(), "account_id") {
+            Option.Some(v) => Option.Some(Id.new<LedgerAccountTag>(v)),
+            Option.None => Option.None,
+        }
+        let category_id: Option<Id<LedgerAccountTag>> = match query_nonempty(query.clone(), "category_id") {
+            Option.Some(v) => Option.Some(Id.new<LedgerAccountTag>(v)),
+            Option.None => Option.None,
+        }
+        let uncategorized: bool = query_bool_or(query.clone(), "uncategorized", false)?
+        let date_from: Option<IsoDate> = query_iso_date_opt(query.clone(), "from")?
+        let date_to: Option<IsoDate> = query_iso_date_opt(query.clone(), "to")?
+        let pending: Option<bool> = query_bool_opt(query.clone(), "pending")?
+        let include_voided: bool = query_bool_or(query.clone(), "include_voided", false)?
+        let include_raw: Option<str> = query_nonempty(query.clone(), "include")
+        let include_postings: bool = match include_raw {
+            Option.Some(v) => v.contains("postings"),
+            Option.None => false,
+        }
+        let expand_splits: bool = query_bool_or(query.clone(), "expand_splits", false)?
+        let limit: u64 = query_u64_or(query.clone(), "limit", 100u64)?
+        let offset: u64 = query_u64_or(query.clone(), "offset", 0u64)?
+        let filter: LedgerTransactionFilter = LedgerTransactionFilter {
+            account_id: account_id,
+            category_id: category_id,
+            uncategorized: uncategorized,
+            date_from: date_from,
+            date_to: date_to,
+            pending: pending,
+            include_voided: include_voided,
+            include_postings: include_postings,
+            expand_splits: expand_splits,
+            limit: limit,
+            offset: offset,
+        }
+        let txs: Vec<LedgerTransactionView> = ledger_list_transactions(
+            Id.new<WorkspaceTag>(ws.clone()), filter,
+        )?
+        return http.Response.json(200u16, txs)
+    }
+    if index == R_LEDGER_TX_CREATE {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let req: LedgerCreateTransactionReq = decode_json_body(body)?
+        let account_raw: str = require_field(req.account_id.clone(), "account_id")?
+        let date_raw: str = require_field(req.date.clone(), "date")?
+        let date: IsoDate = parse_iso_date(date_raw)?
+        let amount: i64 = match req.amount.clone() {
+            Option.Some(v) => v,
+            Option.None => fail .BadRequest { message: "Missing required field: amount" },
+        }
+        let category_id: Option<Id<LedgerAccountTag>> = parse_opt_ledger_account_id(req.category_id.clone())
+        let created: LedgerWriteResult = ledger_create_manual_transaction(
+            Id.new<WorkspaceTag>(ws.clone()),
+            Id.new<LedgerAccountTag>(account_raw),
+            date,
+            amount,
+            req.payee.clone(),
+            category_id,
+            req.notes.clone(),
+        )?
+        return http.Response.json(201u16, created)
+    }
+    if index == R_LEDGER_TX_GET {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let include_raw: Option<str> = query_nonempty(query.clone(), "include")
+        let include_postings: bool = match include_raw {
+            Option.Some(v) => v.contains("postings"),
+            Option.None => false,
+        }
+        let tx: LedgerTransactionView = ledger_get_transaction(
+            Id.new<WorkspaceTag>(ws.clone()),
+            Id.new<TransactionTag>(id.clone()),
+            include_postings,
+        )?
+        return http.Response.json(200u16, tx)
+    }
+    if index == R_LEDGER_TX_PATCH {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let trimmed: str = std.text.trim(body)
+        let text: str = if trimmed.len() == 0u64 { "{}".clone() } else { trimmed }
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
+        try {
+            let _ = root.get_field("__radiant_probe__")?
+        } catch {
+            _e => fail .BadRequest { message: "Invalid JSON body" }
+        }
+        let date: Option<IsoDate> = match json_opt_str(root, "date")? {
+            Option.Some(raw) => if raw.len() > 0u64 { Option.Some(parse_iso_date(raw)?) } else { Option.None },
+            Option.None => Option.None,
+        }
+        let payee_set: bool = json_field_present(root, "payee")?
+        let payee: Option<str> = json_opt_str(root, "payee")?
+        let notes_set: bool = json_field_present(root, "notes")?
+        let notes: Option<str> = json_opt_str(root, "notes")?
+        let category_id: Option<Id<LedgerAccountTag>> = parse_opt_ledger_account_id(json_opt_str(root, "category_id")?)
+        let status: Option<PostingStatus> = match json_opt_str(root, "status")? {
+            Option.Some(raw) => if raw.len() > 0u64 { Option.Some(parse_posting_status(raw)?) } else { Option.None },
+            Option.None => Option.None,
+        }
+        let status_posting_id: Option<Id<PostingTag>> = match json_opt_str(root, "status_posting_id")? {
+            Option.Some(v) => if v.len() > 0u64 { Option.Some(Id.new<PostingTag>(v)) } else { Option.None },
+            Option.None => Option.None,
+        }
+        let voided: Option<bool> = json_opt_bool(root, "voided")?
+        let patched: LedgerWriteResult = ledger_patch_transaction(
+            Id.new<WorkspaceTag>(ws.clone()),
+            Id.new<TransactionTag>(id.clone()),
+            date,
+            payee_set,
+            payee,
+            notes_set,
+            notes,
+            category_id,
+            status,
+            status_posting_id,
+            voided,
+        )?
+        return http.Response.json(200u16, patched)
+    }
+    if index == R_LEDGER_TX_SPLITS {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let req: LedgerSetSplitsReq = decode_json_body(body)?
+        let raw_splits: Vec<LedgerSplitReq> = match req.splits.clone() {
+            Option.Some(v) => v,
+            Option.None => fail .BadRequest { message: "Missing required field: splits" },
+        }
+        let splits: Vec<SplitInput> = []
+        for i in 0u64..raw_splits.len() {
+            let item: LedgerSplitReq = raw_splits[i].clone()
+            let aid: str = require_field(item.account_id.clone(), "account_id")?
+            let amt: i64 = match item.amount.clone() {
+                Option.Some(v) => v,
+                Option.None => fail .BadRequest { message: "Missing required field: amount" },
+            }
+            splits.push(SplitInput { account_id: Id.new<LedgerAccountTag>(aid), amount: amt })
+        }
+        let res: LedgerWriteResult = ledger_set_splits(
+            Id.new<WorkspaceTag>(ws.clone()),
+            Id.new<TransactionTag>(id.clone()),
+            splits,
+        )?
+        return http.Response.json(200u16, res)
+    }
+    if index == R_LEDGER_TX_JOURNAL {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let req: LedgerSetJournalReq = decode_json_body(body)?
+        let raw_postings: Vec<LedgerPostingReq> = match req.postings.clone() {
+            Option.Some(v) => v,
+            Option.None => fail .BadRequest { message: "Missing required field: postings" },
+        }
+        let existing_view: LedgerTransactionView = ledger_get_transaction(
+            Id.new<WorkspaceTag>(ws.clone()),
+            Id.new<TransactionTag>(id.clone()),
+            true,
+        )?
+        let existing_postings: Vec<Posting> = match existing_view.postings.clone() {
+            Option.Some(v) => v,
+            Option.None => [],
+        }
+        let postings: Vec<Posting> = []
+        for i in 0u64..raw_postings.len() {
+            let item: LedgerPostingReq = raw_postings[i].clone()
+            let pid: str = require_field(item.id.clone(), "id")?
+            let aid: str = require_field(item.account_id.clone(), "account_id")?
+            let amt: i64 = match item.amount.clone() {
+                Option.Some(v) => v,
+                Option.None => fail .BadRequest { message: "Missing required field: amount" },
+            }
+            let st: PostingStatus = match item.status.clone() {
+                Option.Some(raw) => if raw.len() > 0u64 { parse_posting_status(raw)? } else { PostingStatus.Uncleared },
+                Option.None => PostingStatus.Uncleared,
+            }
+            let transfer_id: Option<Id<TransferTag>> = match item.transfer_id.clone() {
+                Option.Some(raw) => if raw.len() > 0u64 { Option.Some(Id.new<TransferTag>(raw)) } else { Option.None },
+                Option.None => Option.None,
+            }
+            let primary: bool = match item.primary.clone() {
+                Option.Some(v) => v,
+                Option.None => {
+                    let mut inherited: bool = false
+                    for j in 0u64..existing_postings.len() {
+                        if existing_postings[j].id.raw == pid {
+                            inherited = existing_postings[j].primary
+                        }
+                    }
+                    inherited
+                }
+            }
+            postings.push(Posting {
+                id: Id.new<PostingTag>(pid),
+                account_id: Id.new<LedgerAccountTag>(aid),
+                amount: amt,
+                status: st,
+                transfer_id: transfer_id,
+                primary: primary,
+            })
+        }
+        let res: LedgerWriteResult = ledger_set_journal(
+            Id.new<WorkspaceTag>(ws.clone()),
+            Id.new<TransactionTag>(id.clone()),
+            postings,
+        )?
+        return http.Response.json(200u16, res)
+    }
+    if index == R_LEDGER_TRANSFER_LINK {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let req: LedgerTransferLinkReq = decode_json_body(body)?
+        let from_raw: str = require_field(req.from_transaction_id.clone(), "from_transaction_id")?
+        let to_raw: str = require_field(req.to_transaction_id.clone(), "to_transaction_id")?
+        let res: TransferLinkResult = ledger_link_transfer(
+            Id.new<WorkspaceTag>(ws.clone()),
+            Id.new<TransactionTag>(from_raw),
+            Id.new<TransactionTag>(to_raw),
+        )?
+        return http.Response.json(200u16, res)
+    }
+    if index == R_LEDGER_BATCH_UNDO {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let res: UndoBatchResult = ledger_undo_batch(
+            Id.new<WorkspaceTag>(ws.clone()),
+            Id.new<BatchTag>(batch_id.clone()),
+        )?
+        return http.Response.json(200u16, res)
+    }
+    if index == R_LEDGER_BALANCES_SUMMARY {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let as_of: Option<IsoDate> = query_iso_date_opt(query.clone(), "as_of")?
+        let summary: LedgerBalancesSummary = ledger_balances_summary(
+            Id.new<WorkspaceTag>(ws.clone()), as_of,
+        )?
+        return http.Response.json(200u16, summary)
+    }
+    if index == R_LEDGER_SPENDING {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
+        let date_from: Option<IsoDate> = query_iso_date_opt(query.clone(), "from")?
+        let date_to: Option<IsoDate> = query_iso_date_opt(query.clone(), "to")?
+        let rows: Vec<CategorySpendingRow> = ledger_spending(
+            Id.new<WorkspaceTag>(ws.clone()), date_from, date_to,
+        )?
+        return http.Response.json(200u16, rows)
+    }
+    if index == R_LEDGER_ACCOUNT_DELETE {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let existing_kind: AccountKind = ledger_account_kind_for(ws.clone(), id.clone())?
+        match existing_kind {
+            AccountKind.Asset => (),
+            AccountKind.Liability => (),
+            _ => fail .BadRequest { message: "account must be asset or liability" },
+        }
+        let reassign_to: Option<str> = query_nonempty(query.clone(), "reassign_to")
+        let res: DeleteAccountResult = ledger_delete_account(
+            Id.new<WorkspaceTag>(ws.clone()),
+            Id.new<LedgerAccountTag>(id.clone()),
+            parse_opt_ledger_account_id(reassign_to),
+        )?
+        return http.Response.json(200u16, res)
+    }
+    if index == R_LEDGER_CATEGORY_DELETE {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let existing_kind: AccountKind = ledger_account_kind_for(ws.clone(), id.clone())?
+        match existing_kind {
+            AccountKind.Income => (),
+            AccountKind.Expense => (),
+            _ => fail .BadRequest { message: "category must be income or expense" },
+        }
+        let reassign_to: Option<str> = query_nonempty(query.clone(), "reassign_to")
+        let res: DeleteAccountResult = ledger_delete_account(
+            Id.new<WorkspaceTag>(ws.clone()),
+            Id.new<LedgerAccountTag>(id.clone()),
+            parse_opt_ledger_account_id(reassign_to),
+        )?
+        return http.Response.json(200u16, res)
+    }
+    if index == R_LEDGER_TX_BATCH {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws.clone(), .Member)?
+        let trimmed: str = std.text.trim(body)
+        let text: str = if trimmed.len() == 0u64 { "{}".clone() } else { trimmed }
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
+        try {
+            let _ = root.get_field("__radiant_probe__")?
+        } catch {
+            _e => fail .BadRequest { message: "Invalid JSON body" }
+        }
+        let ids_opt: Option<std.json.Cursor> = try {
+            root.get_field("transaction_ids")?
+        } catch {
+            _e => fail .BadRequest { message: "Invalid JSON body" }
+        }
+        let ids_cursor: std.json.Cursor = match ids_opt {
+            Option.Some(c) => c,
+            Option.None => fail .BadRequest { message: "Missing required field: transaction_ids" },
+        }
+        let raw_ids: Vec<str> = try {
+            ids_cursor.decode<Vec<str>>()?
+        } catch {
+            _e => fail .BadRequest { message: "transaction_ids must be an array of non-empty strings" }
+        }
+        if raw_ids.len() == 0u64 {
+            fail .BadRequest { message: "transaction_ids must not be empty" }
+        }
+        let tx_ids: Vec<Id<TransactionTag>> = []
+        for i in 0u64..raw_ids.len() {
+            if raw_ids[i].len() == 0u64 {
+                fail .BadRequest { message: "transaction_ids must be an array of non-empty strings" }
+            }
+            tx_ids.push(Id.new<TransactionTag>(raw_ids[i].clone()))
+        }
+        let patch_opt: Option<std.json.Cursor> = try {
+            root.get_field("patch")?
+        } catch {
+            _e => fail .BadRequest { message: "Invalid JSON body" }
+        }
+        let patch: std.json.Cursor = match patch_opt {
+            Option.Some(c) => c,
+            Option.None => fail .BadRequest { message: "Missing required field: patch" },
+        }
+        try {
+            let _ = patch.get_field("__radiant_probe__")?
+        } catch {
+            _e => fail .BadRequest { message: "patch must be a JSON object" },
+        }
+        let date: Option<IsoDate> = match json_opt_str(patch, "date")? {
+            Option.Some(raw) => if raw.len() > 0u64 { Option.Some(parse_iso_date(raw)?) } else { Option.None },
+            Option.None => Option.None,
+        }
+        let payee_set: bool = json_field_present(patch, "payee")?
+        let payee: Option<str> = json_opt_str(patch, "payee")?
+        let notes_set: bool = json_field_present(patch, "notes")?
+        let notes: Option<str> = json_opt_str(patch, "notes")?
+        let category_id: Option<Id<LedgerAccountTag>> = parse_opt_ledger_account_id(json_opt_str(patch, "category_id")?)
+        let status: Option<PostingStatus> = match json_opt_str(patch, "status")? {
+            Option.Some(raw) => if raw.len() > 0u64 { Option.Some(parse_posting_status(raw)?) } else { Option.None },
+            Option.None => Option.None,
+        }
+        let voided: Option<bool> = json_opt_bool(patch, "voided")?
+        let res: BatchWriteResult = ledger_batch_patch_transactions(
+            Id.new<WorkspaceTag>(ws.clone()),
+            tx_ids,
+            date,
+            payee_set,
+            payee,
+            notes_set,
+            notes,
+            category_id,
+            status,
+            Option<Id<PostingTag>>.None,
+            voided,
+        )?
+        return http.Response.json(200u16, res)
+    }
+    if index == R_MCP {
+        let auth_header: Option<str> = header_get(headers.clone(), "Authorization")
+        return handle_mcp(config.clone(), auth_header, body.clone())
+    }
+    fail .NotFound { resource: "route" }
+}
+
+priv fn handle_hit(
+    config: ServerConfig,
+    hit: http.Hit,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } {
+    let index: u64 = hit.index
+    let ws: str = param_of(hit, "ws")
+    let id: str = param_of(hit, "id")
+    let tx_id: str = param_of(hit, "tx_id")
+    let batch_id: str = param_of(hit, "batch_id")
+    let query: str = hit.query.clone()
+    handle_route(config, index, ws, id, tx_id, batch_id, query, headers, body)
+}
+
+pub fn dispatch(
+    config: ServerConfig,
+    input: ApiRequest,
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } {
+    let routes: Vec<http.Endpoint> = api_routes()
+    let hit: http.Hit = http.Hit { index: 0u64, params: [], query: "" }
+    match http.resolve(routes, input.method, input.path.clone(), input.query.clone(), mut hit) {
+        http.Found.Some { index: _ } => {
+            handle_hit(config, hit, input.headers, input.body)
+        }
+        http.Found.WrongMethod { allow } => http.Response.wrong_method(allow),
+        http.Found.None => http.Response.json(404u16, ApiErrorBody { error: "not_found".clone(), message: "not found: route".clone() }),
+    }
+}
+
+pub layer RbHttpApp(config: ServerConfig): http.HttpApp needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } {
+    fn answer(hit: http.Hit, req: http.Request, rx: [u8]) -> http.Response {
+        let headers: Vec<(str, str)> = []
+        let names: Vec<str> = []
+        names.push("Authorization".clone())
+        names.push("Cookie".clone())
+        names.push("Plaid-Verification".clone())
+        names.push("Content-Type".clone())
+        for name in names {
+            match http.request_header(req, rx, name.clone()) {
+                Option.Some(v) => headers.push((name.clone(), v)),
+                Option.None => (),
+            }
+        }
+        let body_off: u64 = req.body.off.to_u64()
+        let body_end: u64 = body_off + req.body.len.to_u64()
+        let body: str = if body_end <= rx.len {
+            std.bytes.to_str(rx[body_off..body_end]) ?? ""
+        } else {
+            "".clone()
+        }
+        handle_hit(config, hit, headers, body)
+    }
+}

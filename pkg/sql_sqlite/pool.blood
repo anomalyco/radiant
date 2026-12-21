@@ -1,0 +1,667 @@
+/// Single-writer `Channel<Conn>` pool with optional POSIX WAL reader connections, per-connection
+/// LRU prepared-statement caches, monotonic non-zero transaction IDs, and poisoned-connection recovery.
+namespace sql_sqlite
+
+/// Default busy timeout (in milliseconds) shared by SQLite lock waits and pool checkout waits.
+pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000u64
+
+priv const BUSY_TIMEOUT_I64_MAX: u64 = 2_147_483_647u64
+
+priv linear struct ActiveTx {
+    id: u64,
+    conn: Conn,
+    poisoned: bool,
+}
+
+// Linear by its Channel fields; left without `linear` so structural Shareable holds.
+// `active` is a capacity-1 token channel holding exactly one `Option<ActiveTx>` (a movable lock
+// that avoids holding a Mutex across `Channel` checkout or `Fs` reopen).
+priv struct Pool {
+    path: str,
+    in_memory: bool,
+    busy_ms: u64,
+    busy_ns: u64,
+    stmt_cache_cap: u64,
+    writer: std.sync.Channel<Conn>,
+    readers: std.sync.Channel<Conn>,
+    live_readers: std.sync.Atomic<u64>,
+    poisoned: std.sync.Atomic<u8>,
+    active: std.sync.Channel<Option<ActiveTx>>,
+    next_id: std.sync.Atomic<u64>,
+}
+
+priv fn ms_to_ns_sat(ms: u64) -> u64 {
+    let limit = std.u64.MAX / 1_000_000u64
+    if ms > limit { std.u64.MAX } else { ms * 1_000_000u64 }
+}
+
+priv fn clamp_busy_i64(ms: u64) -> i64 {
+    if ms > BUSY_TIMEOUT_I64_MAX { BUSY_TIMEOUT_I64_MAX.to_i64() } else { ms.to_i64() }
+}
+
+priv fn is_poisoned(pool: Pool) -> bool {
+    std.sync.Atomic.load(pool.poisoned, std.sync.Ordering.Acquire) != 0u8
+}
+
+priv fn mark_poisoned(pool: Pool) {
+    std.sync.Atomic.store(pool.poisoned, 1u8, std.sync.Ordering.Release)
+    std.sync.Channel.close<Conn>(pool.writer)
+}
+
+priv fn supports_wal_readers() -> bool {
+    std.os.target() is .Linux | .MacOs
+}
+
+priv fn try_enable_wal(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { sql.SqlError } {
+    let rows = stmt_query_rows(mut db, "PRAGMA journal_mode = WAL", [])?
+    if rows.items.len() == 0u64 || rows.items[0u64].vals.len() == 0u64 {
+        return false
+    }
+    match rows.items[0u64].vals[0u64] {
+        sql.Val.Text(mode) => ascii_eq_lower(mode, "wal"),
+        _ => false,
+    }
+}
+
+priv fn open_and_configure_writer(path: str, busy_ms: u64, cache_cap: u64) -> (Conn, bool) needs { std.sys.Fs } fails { sql.SqlError } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail map_bs_error(e) }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout_ms(clamp_busy_i64(busy_ms))
+    let is_wal = try_enable_wal(mut db)?
+    try {
+        let _ = db.exec("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON")?
+    } catch {
+        e => fail map_bs_error(e),
+    }
+    (conn_new(move db, cache_cap), is_wal)
+}
+
+priv fn open_and_configure_reader(path: str, busy_ms: u64, cache_cap: u64) -> Conn needs { std.sys.Fs } fails { bsqlite.BsError } {
+    let db = bsqlite.Database.open(path)?
+    db.set_busy_timeout_ms(clamp_busy_i64(busy_ms))
+    conn_new(move db, cache_cap)
+}
+
+priv fn close_all(move ch: std.sync.Channel<Conn>) needs { std.sys.Fs } {
+    let conns = std.sync.Channel.into_vec<Conn>(move ch)
+    for conn in move conns {
+        conn_close(move conn)
+    }
+}
+
+priv fn close_conn_vec(move conns: Vec<Conn>) needs { std.sys.Fs } {
+    for conn in move conns {
+        conn_close(move conn)
+    }
+}
+
+priv fn close_opt_tx(move opt: Option<ActiveTx>) needs { std.sys.Fs } {
+    match move opt {
+        .Some(tx) => {
+            let ActiveTx { conn, poisoned, .. } = move tx
+            if !poisoned && !conn.db.is_poisoned() && conn.db.in_transaction() {
+                let _ = try conn.db.exec("ROLLBACK")
+            }
+            conn_close(move conn)
+        }
+        .None => (),
+    }
+}
+
+priv fn return_or_close(ch: std.sync.Channel<Conn>, move conn: Conn) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<Conn>(ch, move conn) {
+        std.Result.Ok { .. } => (),
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => conn_close(move item),
+            std.sync.SendError.Closed { item } => conn_close(move item),
+        },
+    }
+}
+
+priv fn put_active(ch: std.sync.Channel<Option<ActiveTx>>, move opt: Option<ActiveTx>) needs { std.sys.Fs } {
+    match move std.sync.Channel.try_send<Option<ActiveTx>>(ch, move opt) {
+        std.Result.Ok { .. } => (),
+        std.Result.Err { error } => match move error {
+            std.sync.SendError.Full { item } => close_opt_tx(move item),
+            std.sync.SendError.Closed { item } => close_opt_tx(move item),
+        },
+    }
+}
+
+priv fn lock_active(pool: Pool) -> Option<ActiveTx> fails { sql.SqlError } {
+    try {
+        std.sync.Channel.recv<Option<ActiveTx>>(pool.active)?
+    } catch {
+        std.sync.ChannelClosed { .. } => fail sql.SqlError.Transaction,
+    }
+}
+
+priv fn new_active_channel() -> std.sync.Channel<Option<ActiveTx>> needs { std.sys.Fs } {
+    let ch = std.sync.Channel.new<Option<ActiveTx>>(1u64)
+    put_active(ch, Option<ActiveTx>.None)
+    move ch
+}
+
+priv fn populate_readers(path: str, requested: u64, busy_ms: u64, cache_cap: u64) -> (std.sync.Channel<Conn>, u64) needs { std.sys.Fs } {
+    let opened: Vec<Conn> = Vec.new_linear<Conn>()
+    let ok = true
+    for _ in 0u64..requested {
+        match move (try open_and_configure_reader(path, busy_ms, cache_cap)) {
+            .Ok(r) => opened.push_linear(move r),
+            .Err(_) => {
+                ok = false
+                break
+            }
+        }
+    }
+    if !ok || opened.is_empty_linear() {
+        close_conn_vec(move opened)
+        return (std.sync.Channel.new<Conn>(1u64), 0u64)
+    }
+    let ch = std.sync.Channel.new<Conn>(requested)
+    let count = 0u64
+    for r in move opened {
+        match move std.sync.Channel.try_send<Conn>(ch, move r) {
+            std.Result.Ok { .. } => count += 1u64,
+            std.Result.Err { error } => match move error {
+                std.sync.SendError.Full { item } => conn_close(move item),
+                std.sync.SendError.Closed { item } => conn_close(move item),
+            },
+        }
+    }
+    (move ch, count)
+}
+
+priv fn pool_open(path: str, readers: u64, busy_ms: u64) -> Pool needs { std.sys.Fs } fails { sql.SqlError } {
+    let cache_cap = DEFAULT_STMT_CACHE_CAP
+    let (writer_conn, is_wal) = open_and_configure_writer(path, busy_ms, cache_cap)?
+    let writer = std.sync.Channel.new<Conn>(1u64)
+    return_or_close(writer, move writer_conn)
+    let (reader_ch, reader_count) = if readers > 0u64 && is_wal && supports_wal_readers() {
+        populate_readers(path, readers, busy_ms, cache_cap)
+    } else {
+        (std.sync.Channel.new<Conn>(1u64), 0u64)
+    }
+    Pool {
+        path: path.clone(),
+        in_memory: false,
+        busy_ms,
+        busy_ns: ms_to_ns_sat(busy_ms),
+        stmt_cache_cap: cache_cap,
+        writer: move writer,
+        readers: move reader_ch,
+        live_readers: std.sync.Atomic.new<u64>(reader_count),
+        poisoned: std.sync.Atomic.new<u8>(0u8),
+        active: new_active_channel(),
+        next_id: std.sync.Atomic.new<u64>(1u64),
+    }
+}
+
+priv fn pool_open_memory_with_cache(busy_ms: u64, cache_cap: u64) -> Pool needs { std.sys.Fs } fails { sql.SqlError } {
+    let db = try { bsqlite.Database.open_memory_rw()? } catch { e => fail map_bs_error(e) }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout_ms(clamp_busy_i64(busy_ms))
+    try {
+        let _ = db.exec("PRAGMA foreign_keys = ON")?
+    } catch {
+        e => fail map_bs_error(e),
+    }
+    let writer = std.sync.Channel.new<Conn>(1u64)
+    return_or_close(writer, conn_new(move db, cache_cap))
+    Pool {
+        path: "",
+        in_memory: true,
+        busy_ms,
+        busy_ns: ms_to_ns_sat(busy_ms),
+        stmt_cache_cap: cache_cap,
+        writer: move writer,
+        readers: std.sync.Channel.new<Conn>(1u64),
+        live_readers: std.sync.Atomic.new<u64>(0u64),
+        poisoned: std.sync.Atomic.new<u8>(0u8),
+        active: new_active_channel(),
+        next_id: std.sync.Atomic.new<u64>(1u64),
+    }
+}
+
+priv fn pool_open_memory(busy_ms: u64) -> Pool needs { std.sys.Fs } fails { sql.SqlError } {
+    pool_open_memory_with_cache(busy_ms, DEFAULT_STMT_CACHE_CAP)?
+}
+
+priv fn pool_close(move p: Pool) needs { std.sys.Fs } {
+    let Pool { writer, readers, active, .. } = move p
+    let slots = std.sync.Channel.into_vec<Option<ActiveTx>>(move active)
+    for opt in move slots {
+        close_opt_tx(move opt)
+    }
+    close_all(move readers)
+    close_all(move writer)
+}
+
+priv fn pool_reader_count(pool: Pool) -> u64 {
+    std.sync.Atomic.load(pool.live_readers, std.sync.Ordering.Acquire)
+}
+
+priv fn acquire_writer(pool: Pool) -> Conn fails { sql.SqlError } {
+    if is_poisoned(pool) { fail sql.SqlError.Transaction }
+    match move std.sync.Channel.recv_timeout<Conn>(pool.writer, pool.busy_ns) {
+        std.Result.Ok { value } => move value,
+        std.Result.Err { error } => match error {
+            std.sync.RecvTimeoutError.Timeout => fail sql.SqlError.Busy,
+            std.sync.RecvTimeoutError.Closed => {
+                if is_poisoned(pool) { fail sql.SqlError.Transaction }
+                fail sql.SqlError.Connection
+            }
+        },
+    }
+}
+
+priv fn replace_or_poison_writer(pool: Pool) needs { std.sys.Fs } {
+    if pool.in_memory || is_poisoned(pool) {
+        mark_poisoned(pool)
+        return
+    }
+    match move (try open_and_configure_writer(pool.path, pool.busy_ms, pool.stmt_cache_cap)) {
+        .Ok((fresh, _)) => return_or_close(pool.writer, move fresh),
+        .Err(_) => mark_poisoned(pool),
+    }
+}
+
+priv fn release_writer(pool: Pool, move conn: Conn, poison: bool) needs { std.sys.Fs } {
+    let bad = poison || conn.db.is_poisoned() || is_poisoned(pool)
+    if !bad && conn.db.in_transaction() {
+        let _ = try conn.db.exec("ROLLBACK")
+        if conn.db.is_poisoned() || conn.db.in_transaction() { bad = true }
+    }
+    if bad {
+        conn_close(move conn)
+        replace_or_poison_writer(pool)
+        return
+    }
+    return_or_close(pool.writer, move conn)
+}
+
+priv fn drop_reader_slot(pool: Pool) {
+    let prev = std.sync.Atomic.fetch_sub(pool.live_readers, 1u64, std.sync.Ordering.AcqRel)
+    if prev <= 1u64 {
+        std.sync.Channel.close<Conn>(pool.readers)
+    }
+}
+
+priv fn replace_reader(pool: Pool) needs { std.sys.Fs } {
+    if pool.in_memory || is_poisoned(pool) {
+        drop_reader_slot(pool)
+        return
+    }
+    match move (try open_and_configure_reader(pool.path, pool.busy_ms, pool.stmt_cache_cap)) {
+        .Ok(fresh) => {
+            match move std.sync.Channel.try_send<Conn>(pool.readers, move fresh) {
+                std.Result.Ok { .. } => (),
+                std.Result.Err { error } => {
+                    match move error {
+                        std.sync.SendError.Full { item } => conn_close(move item),
+                        std.sync.SendError.Closed { item } => conn_close(move item),
+                    }
+                    drop_reader_slot(pool)
+                }
+            }
+        }
+        .Err(_) => drop_reader_slot(pool),
+    }
+}
+
+priv fn release_reader(pool: Pool, move conn: Conn, poison: bool) needs { std.sys.Fs } {
+    let bad = poison || conn.db.is_poisoned() || is_poisoned(pool)
+    if !bad && conn.db.in_transaction() {
+        let _ = try conn.db.exec("ROLLBACK")
+        if conn.db.is_poisoned() || conn.db.in_transaction() { bad = true }
+    }
+    if bad {
+        conn_close(move conn)
+        replace_reader(pool)
+        return
+    }
+    return_or_close(pool.readers, move conn)
+}
+
+/// Allocate the next monotonic non-zero transaction ID, reserving `0` as the exhausted sentinel.
+priv fn alloc_tx_id(next_id: std.sync.Atomic<u64>) -> u64 fails { sql.SqlError } {
+    loop {
+        let cur = std.sync.Atomic.load(next_id, std.sync.Ordering.Relaxed)
+        if cur == 0u64 { fail sql.SqlError.Transaction }
+        let after = if cur == std.u64.MAX { 0u64 } else { cur + 1u64 }
+        let (_, ok) = std.sync.Atomic.compare_exchange(
+            next_id, cur, after, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed,
+        )
+        if ok { return cur }
+    }
+}
+
+priv fn finish_non_tx<T>(move res: Result<T, sql.SqlError>, dangling: bool) -> T fails { sql.SqlError } {
+    match move res {
+        .Ok(val) => {
+            if dangling { fail sql.SqlError.Transaction }
+            val
+        }
+        .Err(e) => fail e,
+    }
+}
+
+priv fn pool_query_stmt(
+    pool: Pool,
+    query: str,
+    params: [sql.Val],
+    stmt_id: u64,
+    prepare: sql.PrepareMode,
+) -> sql.Rows needs { std.sys.Fs } fails { sql.SqlError } {
+    if is_poisoned(pool) { fail sql.SqlError.Transaction }
+    if std.sync.Atomic.load(pool.live_readers, std.sync.Ordering.Acquire) > 0u64 {
+        match move std.sync.Channel.recv_timeout<Conn>(pool.readers, pool.busy_ns) {
+            std.Result.Ok { value: conn } => {
+                let res = try stmt_query_cached(mut conn, query, params, stmt_id, prepare)
+                let dangling = !conn.db.is_poisoned() && conn.db.in_transaction()
+                release_reader(pool, move conn, false)
+                return finish_non_tx(move res, dangling)?
+            }
+            std.Result.Err { error } => match error {
+                std.sync.RecvTimeoutError.Timeout => fail sql.SqlError.Busy,
+                std.sync.RecvTimeoutError.Closed => (),
+            },
+        }
+    }
+    let conn = acquire_writer(pool)?
+    let res = try stmt_query_cached(mut conn, query, params, stmt_id, prepare)
+    let dangling = !conn.db.is_poisoned() && conn.db.in_transaction()
+    release_writer(pool, move conn, false)
+    finish_non_tx(move res, dangling)?
+}
+
+priv fn pool_query(pool: Pool, query: str, params: [sql.Val]) -> sql.Rows needs { std.sys.Fs } fails { sql.SqlError } {
+    pool_query_stmt(pool, query, params, 0u64, .None)?
+}
+
+priv fn pool_exec_stmt(
+    pool: Pool,
+    query: str,
+    params: [sql.Val],
+    stmt_id: u64,
+    prepare: sql.PrepareMode,
+) -> i64 needs { std.sys.Fs } fails { sql.SqlError } {
+    let conn = acquire_writer(pool)?
+    let res = try stmt_exec_cached(mut conn, query, params, stmt_id, prepare)
+    let dangling = !conn.db.is_poisoned() && conn.db.in_transaction()
+    release_writer(pool, move conn, false)
+    finish_non_tx(res, dangling)?
+}
+
+priv fn pool_exec(pool: Pool, query: str, params: [sql.Val]) -> i64 needs { std.sys.Fs } fails { sql.SqlError } {
+    pool_exec_stmt(pool, query, params, 0u64, .None)?
+}
+
+priv fn pool_exec_script(pool: Pool, script: str) needs { std.sys.Fs } fails { sql.SqlError } {
+    let conn = acquire_writer(pool)?
+    let res = try run_exec_script(mut conn.db, script)
+    let dangling = !conn.db.is_poisoned() && conn.db.in_transaction()
+    release_writer(pool, move conn, false)
+    finish_non_tx(res, dangling)?
+}
+
+priv fn pool_returning(pool: Pool, query: str, params: [sql.Val]) -> sql.Rows needs { std.sys.Fs } fails { sql.SqlError } {
+    let conn = acquire_writer(pool)?
+    let res = try stmt_query_rows(mut conn.db, query, params)
+    let dangling = !conn.db.is_poisoned() && conn.db.in_transaction()
+    release_writer(pool, move conn, false)
+    finish_non_tx(move res, dangling)?
+}
+
+priv fn pool_writer_query(pool: Pool, query: str) -> sql.Rows needs { std.sys.Fs } fails { sql.SqlError } {
+    let conn = acquire_writer(pool)?
+    let res = try stmt_query_rows(mut conn.db, query, [])
+    let dangling = !conn.db.is_poisoned() && conn.db.in_transaction()
+    release_writer(pool, move conn, false)
+    finish_non_tx(move res, dangling)?
+}
+
+priv fn pool_pragma_i64(pool: Pool, name: str) -> i64 needs { std.sys.Fs } fails { sql.SqlError } {
+    sql.validate_ident(name)?
+    let rows = pool_writer_query(pool, "PRAGMA ${name}")?
+    decode_scalar_i64_rows(rows)?
+}
+
+priv fn pool_pragma_str(pool: Pool, name: str) -> str needs { std.sys.Fs } fails { sql.SqlError } {
+    sql.validate_ident(name)?
+    let rows = pool_writer_query(pool, "PRAGMA ${name}")?
+    decode_scalar_str_rows(move rows)?
+}
+
+priv fn pool_pragma_exec(pool: Pool, pragma: str) needs { std.sys.Fs } fails { sql.SqlError } {
+    validate_pragma_expr(pragma)?
+    let _ = pool_exec(pool, "PRAGMA ${pragma}", [])?
+}
+
+priv fn pool_last_insert_rowid(pool: Pool) -> i64 needs { std.sys.Fs } fails { sql.SqlError } {
+    let conn = acquire_writer(pool)?
+    let rowid = conn.db.last_insert_rowid()
+    release_writer(pool, move conn, false)
+    rowid
+}
+
+priv fn pool_changes(pool: Pool) -> i64 needs { std.sys.Fs } fails { sql.SqlError } {
+    let conn = acquire_writer(pool)?
+    let changed = conn.db.changes()
+    release_writer(pool, move conn, false)
+    changed
+}
+
+priv fn pool_wal_checkpoint(pool: Pool, mode: CheckpointMode) -> CheckpointStatus needs { std.sys.Fs } fails { sql.SqlError } {
+    let rows = pool_writer_query(pool, checkpoint_mode_sql(mode))?
+    decode_checkpoint_rows(rows)?
+}
+
+priv fn run_batch_on(mut conn: Conn, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> needs { std.sys.Fs } fails { sql.SqlError } {
+    let out: Vec<sql.BatchOut> = Vec.with_capacity<sql.BatchOut>(ops.len())
+    for i in 0u64..ops.len() {
+        let item: sql.BatchOut = match ops[i].kind {
+            .Exec => .Exec {
+                changes: stmt_exec_cached(mut conn, ops[i].sql, ops[i].params.view_of(), ops[i].stmt_id, ops[i].prepare)?,
+            },
+            .Query | .Returning => .Rows {
+                rows: stmt_query_cached(mut conn, ops[i].sql, ops[i].params.view_of(), ops[i].stmt_id, ops[i].prepare)?,
+            },
+        }
+        out.push(move item)
+    }
+    out
+}
+
+priv fn pool_run_batch(pool: Pool, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> needs { std.sys.Fs } fails { sql.SqlError } {
+    if is_poisoned(pool) { fail sql.SqlError.Transaction }
+    if ops.len() == 0u64 { return Vec.new<sql.BatchOut>() }
+    let read_only = true
+    for i in 0u64..ops.len() {
+        if !(ops[i].kind is .Query) {
+            read_only = false
+            break
+        }
+    }
+    if read_only && std.sync.Atomic.load(pool.live_readers, std.sync.Ordering.Acquire) > 0u64 {
+        match move std.sync.Channel.recv_timeout<Conn>(pool.readers, pool.busy_ns) {
+            std.Result.Ok { value: conn } => {
+                let res = try run_batch_on(mut conn, ops)
+                let dangling = !conn.db.is_poisoned() && conn.db.in_transaction()
+                release_reader(pool, move conn, false)
+                return finish_non_tx(move res, dangling)?
+            }
+            std.Result.Err { error } => match error {
+                std.sync.RecvTimeoutError.Timeout => fail sql.SqlError.Busy,
+                std.sync.RecvTimeoutError.Closed => (),
+            },
+        }
+    }
+    let conn = acquire_writer(pool)?
+    let res = try run_batch_on(mut conn, ops)
+    let dangling = !conn.db.is_poisoned() && conn.db.in_transaction()
+    release_writer(pool, move conn, false)
+    finish_non_tx(move res, dangling)?
+}
+
+priv fn pool_begin(pool: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Fs } fails { sql.SqlError } {
+    if is_poisoned(pool) { fail sql.SqlError.Transaction }
+    if std.sync.Atomic.load(pool.next_id, std.sync.Ordering.Relaxed) == 0u64 {
+        fail sql.SqlError.Transaction
+    }
+    let conn = acquire_writer(pool)?
+    match (try conn.db.exec(tx_begin_sql(mode))) {
+        .Ok(_) => (),
+        .Err(e) => {
+            release_writer(pool, move conn, false)
+            fail map_bs_error(e)
+        }
+    }
+    let id = match (try alloc_tx_id(pool.next_id)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            release_writer(pool, move conn, false)
+            fail e
+        }
+    }
+    let prev = match move (try lock_active(pool)) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            release_writer(pool, move conn, false)
+            fail e
+        }
+    }
+    put_active(pool.active, .Some(ActiveTx { id, conn: move conn, poisoned: false }))
+    close_opt_tx(move prev)
+    id
+}
+
+/// Re-register `conn` if the SQLite transaction is still open; otherwise retire `id` first
+/// (putting `.None` into `pool.active`) and return or replace `conn` exactly once.
+priv fn finish_tx_step(pool: Pool, id: u64, move conn: Conn, prev_poison: bool) needs { std.sys.Fs } {
+    let bad = prev_poison || conn.db.is_poisoned()
+    if !conn.db.in_transaction() {
+        put_active(pool.active, .None)
+        release_writer(pool, move conn, bad)
+    } else {
+        put_active(pool.active, .Some(ActiveTx { id, conn: move conn, poisoned: bad }))
+    }
+}
+
+priv fn pool_commit(pool: Pool, tx_id: u64) needs { std.sys.Fs } fails { sql.SqlError } {
+    if tx_id == 0u64 { fail sql.SqlError.Transaction }
+    match move lock_active(pool)? {
+        .None => {
+            put_active(pool.active, .None)
+            fail sql.SqlError.Transaction
+        }
+        .Some(tx) => {
+            let ActiveTx { id, conn, poisoned } = move tx
+            if id != tx_id {
+                put_active(pool.active, .Some(ActiveTx { id, conn: move conn, poisoned }))
+                fail sql.SqlError.Transaction
+            }
+            if poisoned || conn.db.is_poisoned() {
+                finish_tx_step(pool, id, move conn, true)
+                fail sql.SqlError.Transaction
+            }
+            match (try conn.db.exec("COMMIT")) {
+                .Ok(_) => {
+                    let still_open = conn.db.in_transaction()
+                    let bad = conn.db.is_poisoned()
+                    finish_tx_step(pool, id, move conn, bad)
+                    if still_open || bad { fail sql.SqlError.Transaction }
+                }
+                .Err(e) => {
+                    finish_tx_step(pool, id, move conn, false)
+                    fail map_bs_error(e)
+                }
+            }
+        }
+    }
+}
+
+priv fn pool_rollback(pool: Pool, tx_id: u64) needs { std.sys.Fs } fails { sql.SqlError } {
+    if tx_id == 0u64 { fail sql.SqlError.Transaction }
+    match move lock_active(pool)? {
+        .None => {
+            put_active(pool.active, .None)
+            fail sql.SqlError.Transaction
+        }
+        .Some(tx) => {
+            let ActiveTx { id, conn, poisoned } = move tx
+            if id != tx_id {
+                put_active(pool.active, .Some(ActiveTx { id, conn: move conn, poisoned }))
+                fail sql.SqlError.Transaction
+            }
+            let already_bad = poisoned || conn.db.is_poisoned()
+            let (bad, err): (bool, Option<sql.SqlError>) = if already_bad || !conn.db.in_transaction() {
+                (already_bad, .None)
+            } else {
+                match (try conn.db.exec("ROLLBACK")) {
+                    .Ok(_) => {
+                        if conn.db.is_poisoned() || conn.db.in_transaction() {
+                            (true, .Some(sql.SqlError.Transaction))
+                        } else {
+                            (false, .None)
+                        }
+                    }
+                    .Err(e) => (true, .Some(map_bs_error(e))),
+                }
+            }
+            put_active(pool.active, .None)
+            release_writer(pool, move conn, bad)
+            if err is .Some(e) { fail e }
+        }
+    }
+}
+
+/// Acquire the active transaction matching `tx_id` for a statement step.
+/// Restores `pool.active` unchanged when empty or on a stale `tx_id`, and retains the slot with
+/// `poisoned: true` when the active transaction or its connection is poisoned so `pool_rollback`
+/// stays responsible for tearing it down.
+priv fn acquire_active_tx(pool: Pool, tx_id: u64) -> ActiveTx needs { std.sys.Fs } fails { sql.SqlError } {
+    if tx_id == 0u64 { fail sql.SqlError.Transaction }
+    match move lock_active(pool)? {
+        .None => {
+            put_active(pool.active, .None)
+            fail sql.SqlError.Transaction
+        }
+        .Some(tx) => {
+            let ActiveTx { id, conn, poisoned } = move tx
+            if id != tx_id {
+                put_active(pool.active, .Some(ActiveTx { id, conn: move conn, poisoned }))
+                fail sql.SqlError.Transaction
+            }
+            if poisoned || conn.db.is_poisoned() {
+                put_active(pool.active, .Some(ActiveTx { id, conn: move conn, poisoned: true }))
+                fail sql.SqlError.Transaction
+            }
+            ActiveTx { id, conn: move conn, poisoned: false }
+        }
+    }
+}
+
+priv fn pool_tx_query(pool: Pool, tx_id: u64, query: str, params: [sql.Val]) -> sql.Rows needs { std.sys.Fs } fails { sql.SqlError } {
+    let ActiveTx { id, conn, poisoned } = acquire_active_tx(pool, tx_id)?
+    let res = try stmt_query_rows(mut conn.db, query, params)
+    finish_tx_step(pool, id, move conn, poisoned)
+    match move res {
+        .Ok(rows) => rows,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn pool_tx_exec(pool: Pool, tx_id: u64, query: str, params: [sql.Val]) -> i64 needs { std.sys.Fs } fails { sql.SqlError } {
+    let ActiveTx { id, conn, poisoned } = acquire_active_tx(pool, tx_id)?
+    let res = try stmt_exec(mut conn.db, query, params)
+    finish_tx_step(pool, id, move conn, poisoned)
+    match res {
+        .Ok(changes) => changes,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn pool_tx_returning(pool: Pool, tx_id: u64, query: str, params: [sql.Val]) -> sql.Rows needs { std.sys.Fs } fails { sql.SqlError } {
+    pool_tx_query(pool, tx_id, query, params)?
+}

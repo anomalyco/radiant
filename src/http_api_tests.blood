@@ -1,0 +1,1735 @@
+/// In-process HTTP handler dispatch tests over MemoryDb + PlaidClientStub + RbTestEnv.
+namespace radiant.blood
+
+priv fn api_test_config() -> ServerConfig fails { AppError } {
+    let raw: [u8; 32] = [7; 32]
+    let crypto: CryptoKeys = CryptoKeys.from_b64(std.enc.base64_str(raw, std.enc.Base64.Standard), "v1", Option<str>.None, Option<str>.None)?
+    ServerConfig {
+        port: 0u16
+        db_path: ""
+        base_url: "http://localhost:8080"
+        plaid: PlaidConfig.sandbox("test-client", "test-secret")
+        crypto: crypto
+    }
+}
+
+priv layer RbTestEnvVars(values: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for pair in values {
+            let (key, value) = pair
+            if key == name {
+                return Option.Some(value.clone())
+            }
+        }
+        Option.None
+    }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+priv fn api_init() needs { sql.Db } {
+    try { init_schema_v2()? } catch { _e => assert false }
+}
+
+priv fn api_auth(token: str) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    let value: str = "Bearer "
+    value.push(token.clone())
+    headers.push(("Authorization", value))
+    headers
+}
+
+priv fn api_cookie(session: str) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    let value: str = "radiant_session="
+    value.push(session.clone())
+    headers.push(("Cookie", value))
+    headers
+}
+
+priv fn api_account(plaid_id: str, name: str, mask: str, acct_type: str, current: f64) -> PlaidAccount {
+    PlaidAccount {
+        account_id: plaid_id.clone()
+        name: name.clone()
+        mask: Option.Some(mask.clone())
+        account_type: acct_type.clone()
+        subtype: Option.Some("checking".clone())
+        balances: PlaidBalances {
+            current: Option.Some(current)
+            available: Option.Some(current)
+            iso_currency_code: Option.Some("USD")
+        }
+    }
+}
+
+priv fn api_tx(plaid_id: str, account_id: str, amount: f64, name: str) -> PlaidTransaction {
+    PlaidTransaction {
+        transaction_id: plaid_id.clone()
+        account_id: account_id.clone()
+        amount: amount
+        date: "2026-01-05".clone()
+        name: name.clone()
+        pending: false
+        raw_json: "{}".clone()
+    }
+}
+
+priv fn api_accounts_body(accounts: Vec<PlaidAccount>, item_id: str) -> PlaidAccountsResponse {
+    PlaidAccountsResponse {
+        accounts: accounts.clone()
+        item: PlaidItemSummary {
+            item_id: item_id.clone()
+            institution_id: Option.Some("ins_dev")
+        }
+    }
+}
+
+test "GET /health returns ok and service" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let resp: http.Response = dispatch(cfg, api_request(http.Method.Get, "/health", [], ""))
+                        assert resp.status == 200u16
+                        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(resp.body))
+                        assert root.opt_bool("ok")? == Option.Some(true)
+                        assert root.opt_str("service")? == Option.Some("radiant-blood")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "unauthenticated API requests and invalid bearer tokens return 401" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let anon: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces", [], ""))
+                        assert anon.status == 401u16
+                        let bad: http.Response = dispatch(cfg, api_request(http.Method.Get, "/api/v1/workspaces", api_auth("rdt1_bogus"), ""))
+                        assert bad.status == 401u16
+                        let mcp_anon: http.Response = dispatch(cfg, api_request(http.Method.Post, "/mcp", [], "{}"))
+                        assert mcp_anon.status == 401u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "workspace creation by session cookie and read-only API token auth" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.Some("Owner"))?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie_headers: Vec<(str, str)> = api_cookie(session.clone())
+                        let create: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces", cookie_headers, r#"{"name":"Acme Finance","currency":"USD"}"#),
+                        )
+                        assert create.status == 201u16
+                        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(create.body))
+                        let ws_id: str = root.opt_str("id")? ?? ""
+                        assert ws_id.starts_with("ws_")
+
+                        let mk_token: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws_id}/tokens", api_cookie(session.clone()), r#"{"name":"reader","role":"viewer"}"#),
+                        )
+                        assert mk_token.status == 201u16
+                        let token_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(mk_token.body))
+                        let api_tok: str = token_root.opt_str("token")? ?? ""
+                        let api_tok_id: str = token_root.opt_str("id")? ?? ""
+                        assert api_tok.starts_with("rdt1_")
+
+                        let listed: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces", api_auth(api_tok.clone()), ""),
+                        )
+                        assert listed.status == 200u16
+                        let second_ws: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces", api_cookie(session.clone()), r#"{"name":"Other Finance","currency":"USD"}"#),
+                        )
+                        assert second_ws.status == 201u16
+                        let restricted: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces", api_auth(api_tok.clone()), ""),
+                        )
+                        assert restricted.status == 200u16
+                        let restricted_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(restricted.body)?
+                        assert restricted_val.len() == 1u64
+                        assert restricted_val[0u64].get("id")?.as_str() == Option.Some(ws_id.clone())
+                        let create_denied: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces", api_auth(api_tok.clone()), r#"{"name":"Nope","currency":"USD"}"#),
+                        )
+                        assert create_denied.status == 403u16
+                        let members: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/members", api_auth(api_tok.clone()), ""),
+                        )
+                        assert members.status == 200u16
+                        let token_list: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/tokens", api_cookie(session.clone()), ""),
+                        )
+                        assert token_list.status == 200u16
+                        let write_denied: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws_id}/connections/start", api_auth(api_tok.clone()), r#"{"provider":"plaid"}"#),
+                        )
+                        assert write_denied.status == 403u16
+
+                        let revoked: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "/api/v1/workspaces/${ws_id}/tokens/${api_tok_id}", api_cookie(session.clone()), ""),
+                        )
+                        assert revoked.status == 200u16
+                        let after_revoke: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces", api_auth(api_tok), ""),
+                        )
+                        assert after_revoke.status == 401u16
+
+                        let intruder: V2User = v2_upsert_user("iss", "2", "other@example.com", Option.None)?
+                        let intruder_sess: str = v2_create_session(intruder.id, 3600000u64)?
+                        let denied: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws_id}/members", api_cookie(intruder_sess), ""),
+                        )
+                        assert denied.status == 404u16 || denied.status == 403u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "connection handoff, start, finish, reads, manual sync, update and disconnect over v2 REST" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Flow WS", "flow-ws", Currency.parse("USD")?)?
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "rest", .Viewer, Option<str>.None)?
+                        let reader: Vec<(str, str)> = api_auth(tok.token)
+
+                        let handoff: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/handoff", cookie, r#"{"provider":"plaid","mode":"new"}"#),
+                        )
+                        assert handoff.status == 200u16
+                        let h_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(handoff.body))
+                        assert (h_root.opt_str("token")? ?? "").starts_with("rdc2_")
+                        assert (h_root.opt_str("url")? ?? "").contains("/connect/")
+
+                        PlaidClientStubCtrl.set_link_token(PlaidLinkTokenResponse { link_token: "link-dev-1", expiration: "2027-01-01T00:00:00Z" })
+                        PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse { access_token: "access-dev", item_id: "item-dev" })
+                        PlaidClientStubCtrl.set_accounts(api_accounts_body([api_account("acc-dev", "Checking", "1111", "depository", 100.0)], "item-dev"))
+                        PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse { institution_id: "ins_dev", name: "Dev Bank" })
+                        PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse {
+                            added: [
+                                api_tx("tx-dev-1", "acc-dev", 12.34, "Coffee"),
+                                api_tx("tx-dev-2", "acc-dev", -50.0, "Salary"),
+                            ]
+                            modified: []
+                            removed: []
+                            next_cursor: "cur-dev-1"
+                            has_more: false
+                        })
+
+                        let started: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/start", api_cookie(session.clone()), r#"{"provider":"plaid"}"#),
+                        )
+                        assert started.status == 200u16
+                        assert started.body.contains("link-dev-1")
+
+                        let finished: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/finish", api_cookie(session.clone()), r#"{"provider":"plaid","public_token":"public-dev"}"#),
+                        )
+                        assert finished.status == 200u16
+                        let f_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(finished.body))
+                        let conn_id: str = f_root.opt_str("connection_id")? ?? ""
+                        assert conn_id.starts_with("conn_")
+
+                        let conns: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/connections", reader, ""),
+                        )
+                        assert conns.status == 200u16
+                        let conns_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(conns.body)?
+                        assert conns_val.len() == 1u64
+                        assert conns_val[0u64].get("id")?.as_str() == Option.Some(conn_id.clone())
+
+                        let accounts: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/raw/accounts", reader, ""),
+                        )
+                        assert accounts.status == 200u16
+                        let accounts_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(accounts.body)?
+                        assert accounts_val.len() == 1u64
+                        assert accounts_val[0u64].get("name")?.as_str() == Option.Some("Checking")
+                        assert accounts_val[0u64].get("institution_name")?.as_str() == Option.Some("Dev Bank")
+                        let acc_id: str = accounts_val[0u64].get("id")?.as_str() ?? ""
+
+                        let txs: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/raw/transactions?limit=20", reader, ""),
+                        )
+                        assert txs.status == 200u16
+                        let txs_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(txs.body)?
+                        assert txs_val.len() == 2u64
+                        let outflow_amount: i64 = 0i64
+                        let inflow_amount: i64 = 0i64
+                        let coffee_id: str = ""
+                        for i in 0u64..txs_val.len() {
+                            let item: std.json.Value = txs_val[i].clone()
+                            let tx_name: str = item.get("name")?.as_str() ?? ""
+                            let tx_amount: i64 = item.get("amount")?.as_i64() ?? 0i64
+                            if tx_name == "Coffee" {
+                                outflow_amount = tx_amount
+                                coffee_id = item.get("id")?.as_str() ?? ""
+                            }
+                            if tx_name == "Salary" {
+                                inflow_amount = tx_amount
+                            }
+                        }
+                        assert outflow_amount == -1234i64
+                        assert inflow_amount == 5000i64
+                        assert coffee_id.len() > 0u64
+
+                        let tx_one: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/raw/transactions/${coffee_id}", reader, ""),
+                        )
+                        assert tx_one.status == 200u16
+                        let tx_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(tx_one.body))
+                        assert tx_root.opt_str("name")? == Option.Some("Coffee")
+
+                        let summary: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/raw/balances/summary", reader, ""),
+                        )
+                        assert summary.status == 200u16
+                        let hist: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/raw/balances/history?account_id=${acc_id}", reader, ""),
+                        )
+                        assert hist.status == 200u16
+                        let hist_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(hist.body)?
+                        assert hist_val.len() == 1u64
+
+                        let runs: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/sync-runs", reader, ""),
+                        )
+                        assert runs.status == 200u16
+                        let runs_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(runs.body)?
+                        assert runs_val.len() >= 1u64
+                        assert runs_val[0u64].get("trigger")?.as_str() == Option.Some("initial")
+
+                        let synced: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/${conn_id}/sync", api_cookie(session.clone()), r#"{"refresh":false}"#),
+                        )
+                        assert synced.status == 200u16
+
+                        let update_started: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/start", api_cookie(session.clone()), "{\"provider\":\"plaid\",\"mode\":\"update\",\"connection_id\":\"${conn_id}\"}"),
+                        )
+                        assert update_started.status == 200u16
+                        let link_reqs: Vec<PlaidLinkTokenRequest> = PlaidClientStubCtrl.link_token_requests()
+                        assert link_reqs.len() >= 2u64
+                        assert link_reqs[link_reqs.len() - 1u64].access_token == "access-dev"
+
+                        let deleted: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "/api/v1/workspaces/${ws.id.raw}/connections/${conn_id}", api_cookie(session.clone()), ""),
+                        )
+                        assert deleted.status == 200u16
+                        assert PlaidClientStubCtrl.remove_tokens().contains("access-dev")
+                        let conns_after: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "/api/v1/workspaces/${ws.id.raw}/connections", reader, ""),
+                        )
+                        let after_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(conns_after.body)?
+                        assert after_val.len() == 0u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn wh_b64u(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+priv fn wh_sha256_hex(text: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(text))
+    std.enc.hex_str(digest)
+}
+
+priv fn wh_der_sig_to_raw(der: Vec<u8>) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    let at: u64 = 1u64
+    let seq_len: u8 = der[at]
+    assert (seq_len & 0x80) == 0
+    at = 2u64
+    assert der[at] == 0x02
+    at = 3u64
+    let rlen: u64 = der[at].to_u64()
+    at = 4u64
+    let rsrc_len: u64 = if rlen > 32u64 { rlen - 1u64 } else { rlen }
+    let rsrc_at: u64 = at + (rlen - rsrc_len)
+    for i in 0..rsrc_len {
+        out[32u64 - rsrc_len + i] = der[rsrc_at + i]
+    }
+    at += rlen
+    assert der[at] == 0x02
+    at += 1u64
+    let slen: u64 = der[at].to_u64()
+    at += 1u64
+    let ssrc_len: u64 = if slen > 32u64 { slen - 1u64 } else { slen }
+    let ssrc_at: u64 = at + (slen - ssrc_len)
+    for i in 0..ssrc_len {
+        out[64u64 - ssrc_len + i] = der[ssrc_at + i]
+    }
+    out
+}
+
+priv fn wh_sign(priv_scalar: [u8; 32], body: str) -> str {
+    let iat: i64 = 0i64
+    let header_json: str = r#"{"alg":"ES256","kid":"kid-api","typ":"JWT"}"#
+    let hash: str = wh_sha256_hex(body)
+    let payload_json: str = "{\"iat\":${iat},\"request_body_sha256\":\"${hash}\"}"
+    let h: str = wh_b64u(std.bytes.of_str(header_json))
+    let p: str = wh_b64u(std.bytes.of_str(payload_json))
+    let signing_input: str = "${h}.${p}"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(signing_input))
+    let der: Vec<u8> = tls.ecdsa_p256_sign(priv_scalar, digest)
+    let raw_sig: [u8; 64] = wh_der_sig_to_raw(der)
+    let jwt: str = "${signing_input}."
+    jwt.push(wh_b64u(raw_sig))
+    jwt
+}
+
+test "signed POST /webhooks/plaid sets dirty without inline sync and drain_dirty_connections syncs it" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Webhook WS", "webhook-ws", Currency.parse("USD")?)?
+                        let keys: CryptoKeys = cfg.crypto
+                        let conn_id: str = v2_save_new_connection(
+                            ws.id.raw, owner.id.raw, .Plaid, "item-hook", "ins_hook", "Hook Bank",
+                            ProviderSecret.Plaid { access_token: "access-hook".clone() }, "{}", keys,
+                        )?
+                        PlaidClientStubCtrl.set_accounts(api_accounts_body([api_account("acc-hook", "Checking", "2222", "depository", 55.0)], "item-hook"))
+                        PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse {
+                            added: [api_tx("tx-hook-1", "acc-hook", 7.5, "Hook Coffee")]
+                            modified: []
+                            removed: []
+                            next_cursor: "cur-hook"
+                            has_more: false
+                        })
+
+                        let priv_scalar: [u8; 32] = [0x42; 32]
+                        let point: [u8; 65] = [0; 65]
+                        tls.p256_public_into(priv_scalar, mut point)
+                        let jwk: PlaidJwk = PlaidJwk {
+                            kty: "EC"
+                            crv: "P-256"
+                            x: wh_b64u(point[1..33])
+                            y: wh_b64u(point[33..65])
+                            alg: Option.Some("ES256")
+                            kid: Option.Some("kid-api")
+                        }
+                        PlaidClientStubCtrl.set_webhook_key(jwk)
+
+                        let body: str = r#"{"webhook_type":"TRANSACTIONS","webhook_code":"SYNC_UPDATES_AVAILABLE","item_id":"item-hook"}"#
+                        let jwt: str = wh_sign(priv_scalar, body)
+                        let headers: Vec<(str, str)> = []
+                        headers.push(("Plaid-Verification", jwt))
+                        let resp: http.Response = dispatch(cfg, api_request(http.Method.Post, "/webhooks/plaid", headers.clone(), body.clone()))
+                        assert resp.status == 200u16
+                        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(resp.body))
+                        assert root.opt_bool("ok")? == Option.Some(true)
+                        assert sql.scalar_i64("SELECT sync_dirty FROM raw_item WHERE workspace_id = ? AND id = ?", [sql.text(ws.id.raw.clone()), sql.text(conn_id.clone())])? == 1i64
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM sync_run WHERE workspace_id = ?", [sql.text(ws.id.raw.clone())])? == 0i64
+
+                        let drained: u64 = drain_dirty_connections(10u64, 60000u64, keys)?
+                        assert drained == 1u64
+                        assert sql.scalar_i64("SELECT sync_dirty FROM raw_item WHERE workspace_id = ? AND id = ?", [sql.text(ws.id.raw.clone()), sql.text(conn_id.clone())])? == 0i64
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM sync_run WHERE workspace_id = ? AND status = 'succeeded'", [sql.text(ws.id.raw.clone())])? == 1i64
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM source_transaction WHERE workspace_id = ?", [sql.text(ws.id.raw.clone())])? == 1i64
+
+                        let item_body: str = r#"{"webhook_type":"ITEM","webhook_code":"ERROR","item_id":"item-hook","error":{"error_code":"ITEM_LOGIN_REQUIRED","error_message":"login required"}}"#
+                        let item_jwt: str = wh_sign(priv_scalar, item_body)
+                        let item_headers: Vec<(str, str)> = []
+                        item_headers.push(("Plaid-Verification", item_jwt))
+                        let item_resp: http.Response = dispatch(cfg, api_request(http.Method.Post, "/webhooks/plaid", item_headers, item_body))
+                        assert item_resp.status == 200u16
+                        let conns: Vec<V2Connection> = v2_list_connections(ws.id.raw)?
+                        match conns[0u64].status.clone() {
+                            ConnectionStatus.NeedsReauth { code, .. } => assert code == "ITEM_LOGIN_REQUIRED"
+                            _ => assert false
+                        }
+
+                        let bad_headers: Vec<(str, str)> = []
+                        bad_headers.push(("Plaid-Verification", "not-a-jwt"))
+                        let bad: http.Response = dispatch(cfg, api_request(http.Method.Post, "/webhooks/plaid", bad_headers, body))
+                        assert bad.status == 401u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "ServerConfig rejects invalid ENCRYPTION_KEY and key version at startup" {
+    let raw: [u8; 32] = [7; 32]
+    let good_key: str = std.enc.base64_str(raw, std.enc.Base64.Standard)
+    let short_key: str = std.enc.base64_str([1u8; 16], std.enc.Base64.Standard)
+
+    let env_bad_b64: Vec<(str, str)> = []
+    env_bad_b64.push(("ENCRYPTION_KEY".clone(), "not-base64!".clone()))
+    let bad_b64: str = try {
+        provide { RbTestEnvVars(env_bad_b64) } {
+            let _ = ServerConfig.from_env()?
+            "ok"
+        }
+    } catch { e => AppError.code(e) }
+    assert bad_b64 == "config_error"
+
+    let env_bad_version: Vec<(str, str)> = []
+    env_bad_version.push(("ENCRYPTION_KEY".clone(), good_key.clone()))
+    env_bad_version.push(("ENCRYPTION_KEY_VERSION".clone(), "v1:bad".clone()))
+    let bad_version: str = try {
+        provide { RbTestEnvVars(env_bad_version) } {
+            let _ = ServerConfig.from_env()?
+            "ok"
+        }
+    } catch { e => AppError.code(e) }
+    assert bad_version == "config_error"
+}
+
+test "connection sync preserves AppError HTTP status on REST and MCP" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Status WS", "status-ws", Currency.parse("USD")?)?
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "mcp", .Admin, Option<str>.None)?
+
+                        let missing_rest: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/missing/sync", cookie.clone(), r#"{"refresh":false}"#),
+                        )
+                        assert missing_rest.status == 404u16
+
+                        let missing_mcp: http.Response = dispatch(
+                            cfg,
+                            api_request(
+                                http.Method.Post, "/mcp", api_auth(tok.token),
+                                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"connection_sync","arguments":{"connection_id":"missing"}}}"#,
+                            ),
+                        )
+                        assert missing_mcp.status == 200u16
+                        let mcp_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(missing_mcp.body))
+                        let mcp_text: str = mcp_root.field("result")?.field("content")?.index(0u64)?.field("text")?.as_str()?
+                        assert mcp_text.contains("not found: connection")
+
+                        let conn_id: str = v2_save_new_connection(
+                            ws.id.raw, owner.id.raw, .Plaid, "item-err", "ins_err", "Err Bank",
+                            ProviderSecret.Plaid { access_token: "access-err".clone() }, "{}", cfg.crypto,
+                        )?
+                        PlaidClientStubCtrl.set_accounts_error(PlaidError {
+                            error_type: "API_ERROR".clone()
+                            error_code: "INTERNAL_SERVER_ERROR".clone()
+                            error_message: "provider boom".clone()
+                            http_status: 500u16
+                        })
+                        let upstream_rest: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/${conn_id}/sync", cookie, r#"{"refresh":false}"#),
+                        )
+                        assert upstream_rest.status == 502u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "update connect finish reuses connection and direct connection_id reauthorizes" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Update WS", "update-ws", Currency.parse("USD")?)?
+                        let accounts_body: PlaidAccountsResponse = api_accounts_body([api_account("acc-upd", "Checking", "1111", "depository", 10.0)], "item-upd")
+                        PlaidClientStubCtrl.set_accounts(accounts_body.clone())
+                        PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse { institution_id: "ins_upd", name: "Upd Bank" })
+                        PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse { added: [], modified: [], removed: [], next_cursor: "cur-upd-1", has_more: false })
+                        PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse { access_token: "access-upd-1".clone(), item_id: "item-upd".clone() })
+                        let finished: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/finish", cookie.clone(), r#"{"provider":"plaid","public_token":"public-upd-1"}"#),
+                        )
+                        assert finished.status == 200u16
+                        let f_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(finished.body))
+                        let conn_id: str = f_root.opt_str("connection_id")? ?? ""
+                        assert conn_id.starts_with("conn_")
+
+                        let handoff: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/handoff", cookie.clone(), "{\"provider\":\"plaid\",\"mode\":\"update\",\"connection_id\":\"${conn_id}\"}"),
+                        )
+                        assert handoff.status == 200u16
+                        let h_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(handoff.body))
+                        let update_token: str = h_root.opt_str("token")? ?? ""
+                        assert update_token.starts_with("rdc2_")
+                        PlaidClientStubCtrl.clear_calls()
+                        PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse { access_token: "access-upd-2".clone(), item_id: "item-upd".clone() })
+                        PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse { added: [], modified: [], removed: [], next_cursor: "cur-upd-2", has_more: false })
+                        let updated: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/finish", cookie.clone(), "{\"provider\":\"plaid\",\"connect_token\":\"${update_token}\",\"public_token\":\"public-upd-2\"}"),
+                        )
+                        assert updated.status == 200u16
+                        let u_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(updated.body))
+                        assert u_root.opt_str("connection_id")? == Option.Some(conn_id.clone())
+                        let updated_conns: Vec<V2Connection> = v2_list_connections(ws.id.raw)?
+                        assert updated_conns.len() == 1u64
+                        assert updated_conns[0u64].id == conn_id
+                        match updated_conns[0u64].status.clone() {
+                            ConnectionStatus.Healthy { .. } => ()
+                            _ => assert false
+                        }
+                        assert PlaidClientStubCtrl.accounts_get_tokens().contains("access-upd-2")
+
+                        PlaidClientStubCtrl.set_exchange(PlaidExchangeResponse { access_token: "access-upd-3".clone(), item_id: "item-upd".clone() })
+                        let reauthed: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/connections/finish", cookie, "{\"provider\":\"plaid\",\"connection_id\":\"${conn_id}\",\"public_token\":\"public-upd-3\"}"),
+                        )
+                        assert reauthed.status == 200u16
+                        let r_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(reauthed.body))
+                        assert r_root.opt_str("connection_id")? == Option.Some(conn_id.clone())
+                        let reauth_conns: Vec<V2Connection> = v2_list_connections(ws.id.raw)?
+                        assert reauth_conns.len() == 1u64
+                        assert PlaidClientStubCtrl.accounts_get_tokens().contains("access-upd-3")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "disconnect revokes provider before marking database disconnected" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Disc WS", "disc-ws", Currency.parse("USD")?)?
+                        let conn_id: str = v2_save_new_connection(
+                            ws.id.raw, owner.id.raw, .Plaid, "item-disc", "ins_disc", "Disc Bank",
+                            ProviderSecret.Plaid { access_token: "access-disc".clone() }, "{}", cfg.crypto,
+                        )?
+                        PlaidClientStubCtrl.set_item_remove_error(PlaidError {
+                            error_type: "API_ERROR".clone()
+                            error_code: "INTERNAL_SERVER_ERROR".clone()
+                            error_message: "remove failed".clone()
+                            http_status: 500u16
+                        })
+                        let failed: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "/api/v1/workspaces/${ws.id.raw}/connections/${conn_id}", cookie.clone(), ""),
+                        )
+                        assert failed.status == 502u16
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE workspace_id = ? AND id = ? AND disconnected_at IS NULL", [sql.text(ws.id.raw.clone()), sql.text(conn_id.clone())])? == 1i64
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM provider_credential WHERE workspace_id = ? AND provider = 'plaid' AND external_item_id = 'item-disc' AND revoked_at IS NULL", [sql.text(ws.id.raw.clone())])? == 1i64
+                        let still_listed: Vec<V2Connection> = v2_list_connections(ws.id.raw.clone())?
+                        assert still_listed.len() == 1u64
+
+                        PlaidClientStubCtrl.clear_item_remove_error()
+                        let ok: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "/api/v1/workspaces/${ws.id.raw}/connections/${conn_id}", cookie, ""),
+                        )
+                        assert ok.status == 200u16
+                        assert PlaidClientStubCtrl.remove_tokens().contains("access-disc")
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM raw_item WHERE workspace_id = ? AND id = ? AND disconnected_at IS NOT NULL", [sql.text(ws.id.raw.clone()), sql.text(conn_id)])? == 1i64
+                        assert sql.scalar_i64("SELECT COUNT(*) FROM provider_credential WHERE workspace_id = ? AND provider = 'plaid' AND external_item_id = 'item-disc' AND revoked_at IS NOT NULL", [sql.text(ws.id.raw)])? == 1i64
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "ledger HTTP accounts and categories CRUD with opening balance" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Ledger CRUD", "ledger-crud", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "viewer", .Viewer, Option<str>.None)?
+                        let viewer: Vec<(str, str)> = api_auth(tok.token)
+
+                        let create_acc: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Checking","kind":"asset","description":"Main","opening_balance":10000,"opening_date":"2026-01-01"}"#),
+                        )
+                        assert create_acc.status == 201u16
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(create_acc.body)?
+                        assert checking.id.raw.starts_with("acc_")
+                        assert checking.name == "Checking"
+                        assert checking.kind == AccountKind.Asset
+                        assert checking.description == Option.Some("Main")
+                        assert checking.book_balance == 10000i64
+                        assert checking.closed == false
+
+                        let list_acc: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/accounts", viewer.clone(), ""),
+                        )
+                        assert list_acc.status == 200u16
+                        let accs: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(list_acc.body)?
+                        assert accs.len() == 1u64
+                        assert accs[0u64].id == checking.id
+
+                        let list_all_acc: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/accounts?include_system=true&include_closed=true", viewer.clone(), ""),
+                        )
+                        assert list_all_acc.status == 200u16
+                        let all_accs: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(list_all_acc.body)?
+                        assert all_accs.len() == 5u64
+
+                        let patch_acc_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/accounts/${checking.id.raw}", cookie.clone(), r#"{"name":"Main Checking","description":"Updated","closed":true}"#),
+                        )
+                        assert patch_acc_resp.status == 200u16
+                        let patched_acc: LedgerAccountRow = std.json.decode<LedgerAccountRow>(patch_acc_resp.body)?
+                        assert patched_acc.name == "Main Checking"
+                        assert patched_acc.description == Option.Some("Updated")
+                        assert patched_acc.closed
+
+                        let open_accs: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/accounts", viewer.clone(), ""),
+                        )
+                        let open_accs_val: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(open_accs.body)?
+                        assert open_accs_val.len() == 0u64
+
+                        let closed_accs: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/accounts?include_closed=true", viewer.clone(), ""),
+                        )
+                        let closed_accs_val: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(closed_accs.body)?
+                        assert closed_accs_val.len() == 1u64
+                        assert closed_accs_val[0u64].closed
+
+                        let opening_txs: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions?account_id=${checking.id.raw}&include=postings", viewer.clone(), ""),
+                        )
+                        assert opening_txs.status == 200u16
+                        let opening_list: Vec<LedgerTransactionView> = std.json.decode<Vec<LedgerTransactionView>>(opening_txs.body)?
+                        assert opening_list.len() == 1u64
+                        assert opening_list[0u64].amount == 10000i64
+                        assert opening_list[0u64].date.raw == "2026-01-01"
+                        match opening_list[0u64].postings.clone() {
+                            Option.Some(p) => assert p.len() == 2u64,
+                            Option.None => assert false,
+                        }
+
+                        let create_cat: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Food","kind":"expense"}"#),
+                        )
+                        assert create_cat.status == 201u16
+                        let food: LedgerAccountRow = std.json.decode<LedgerAccountRow>(create_cat.body)?
+                        assert food.id.raw.starts_with("acc_")
+                        assert food.kind == AccountKind.Expense
+                        assert food.book_balance == 0i64
+
+                        let create_inc: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Salary","kind":"income"}"#),
+                        )
+                        assert create_inc.status == 201u16
+                        let salary: LedgerAccountRow = std.json.decode<LedgerAccountRow>(create_inc.body)?
+                        assert salary.kind == AccountKind.Income
+
+                        let bad_cat: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Bad","kind":"asset"}"#),
+                        )
+                        assert bad_cat.status == 400u16
+
+                        let list_cats: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/categories", viewer.clone(), ""),
+                        )
+                        assert list_cats.status == 200u16
+                        let cats: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(list_cats.body)?
+                        assert cats.len() == 2u64
+
+                        let patch_cat_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/categories/${food.id.raw}", cookie.clone(), r#"{"name":"Groceries","description":"Food and drink","closed":true}"#),
+                        )
+                        assert patch_cat_resp.status == 200u16
+                        let patched_cat: LedgerAccountRow = std.json.decode<LedgerAccountRow>(patch_cat_resp.body)?
+                        assert patched_cat.name == "Groceries"
+                        assert patched_cat.description == Option.Some("Food and drink")
+                        assert patched_cat.closed
+
+                        let cats_open: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/categories", viewer.clone(), ""),
+                        )
+                        let cats_open_val: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(cats_open.body)?
+                        assert cats_open_val.len() == 1u64
+
+                        let cats_all: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/categories?include_closed=true&include_system=true", viewer.clone(), ""),
+                        )
+                        let cats_all_val: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(cats_all.body)?
+                        assert cats_all_val.len() == 3u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "ledger HTTP transaction lifecycle reports and viewer RBAC" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Ledger TX", "ledger-tx", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "viewer", .Viewer, Option<str>.None)?
+                        let viewer: Vec<(str, str)> = api_auth(tok.token)
+
+                        let checking_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Checking","kind":"asset","opening_balance":10000,"opening_date":"2026-01-01"}"#),
+                        )
+                        assert checking_resp.status == 201u16
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(checking_resp.body)?
+                        let food_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Food","kind":"expense"}"#),
+                        )
+                        assert food_resp.status == 201u16
+                        let food: LedgerAccountRow = std.json.decode<LedgerAccountRow>(food_resp.body)?
+                        let rent_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Rent","kind":"expense"}"#),
+                        )
+                        assert rent_resp.status == 201u16
+                        let rent: LedgerAccountRow = std.json.decode<LedgerAccountRow>(rent_resp.body)?
+
+                        let create_tx: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-01-10\",\"amount\":-2500,\"payee\":\"Lunch\",\"notes\":\"team meal\"}"),
+                        )
+                        assert create_tx.status == 201u16
+                        let created: LedgerWriteResult = std.json.decode<LedgerWriteResult>(create_tx.body)?
+                        let tx_id: str = created.transaction.id.raw.clone()
+                        assert created.batch_id.raw.len() > 0u64
+                        assert created.transaction.amount == -2500i64
+                        assert created.transaction.payee == Option.Some("Lunch")
+                        assert created.transaction.notes == Option.Some("team meal")
+                        assert created.transaction.account_id == Option.Some(checking.id.clone())
+
+                        let patch_tx: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/transactions/${tx_id}", cookie.clone(), "{\"date\":\"2026-01-11\",\"payee\":\"Cafe\",\"notes\":\"updated\",\"category_id\":\"${food.id.raw}\",\"status\":\"cleared\"}"),
+                        )
+                        assert patch_tx.status == 200u16
+                        let patched: LedgerWriteResult = std.json.decode<LedgerWriteResult>(patch_tx.body)?
+                        assert patched.transaction.date.raw == "2026-01-11"
+                        assert patched.transaction.payee == Option.Some("Cafe")
+                        assert patched.transaction.notes == Option.Some("updated")
+                        assert patched.transaction.category_id == Option.Some(food.id.clone())
+                        assert patched.transaction.status == Option.Some(PostingStatus.Cleared)
+
+                        let set_splits: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Put, "${base}/transactions/${tx_id}/splits", cookie.clone(), "{\"splits\":[{\"account_id\":\"${food.id.raw}\",\"amount\":-1500},{\"account_id\":\"${rent.id.raw}\",\"amount\":-1000}]}"),
+                        )
+                        assert set_splits.status == 200u16
+                        let split_res: LedgerWriteResult = std.json.decode<LedgerWriteResult>(set_splits.body)?
+                        assert split_res.transaction.category_id == Option.None
+                        match split_res.transaction.splits.clone() {
+                            Option.Some(sp) => {
+                                assert sp.len() == 2u64
+                                assert sp[0u64].account_id == food.id
+                                assert sp[0u64].amount == -1500i64
+                                assert sp[1u64].account_id == rent.id
+                                assert sp[1u64].amount == -1000i64
+                            }
+                            Option.None => assert false,
+                        }
+
+                        let default_split_list: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions?category_id=${food.id.raw}", viewer.clone(), ""),
+                        )
+                        assert default_split_list.status == 200u16
+                        let default_split_views: Vec<LedgerTransactionView> = std.json.decode<Vec<LedgerTransactionView>>(default_split_list.body)?
+                        assert default_split_views.len() == 1u64
+                        assert default_split_views[0u64].amount == -2500i64
+                        assert default_split_views[0u64].split_id == Option.None
+                        match default_split_views[0u64].splits.clone() {
+                            Option.Some(sp) => assert sp.len() == 2u64,
+                            Option.None => assert false,
+                        }
+
+                        let expanded_split_list: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions?category_id=${food.id.raw}&expand_splits=true", viewer.clone(), ""),
+                        )
+                        assert expanded_split_list.status == 200u16
+                        assert expanded_split_list.body.contains("\"split_id\":\"")
+                        assert expanded_split_list.body.contains("\"splits\":null")
+                        let expanded_split_views: Vec<LedgerTransactionView> = std.json.decode<Vec<LedgerTransactionView>>(expanded_split_list.body)?
+                        assert expanded_split_views.len() == 1u64
+                        assert expanded_split_views[0u64].amount == -1500i64
+                        assert expanded_split_views[0u64].splits == Option.None
+                        match expanded_split_views[0u64].split_id.clone() {
+                            Option.Some(sid) => assert sid.raw.len() > 0u64,
+                            Option.None => assert false,
+                        }
+
+                        let get_tx: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx_id}?include=postings", viewer.clone(), ""),
+                        )
+                        assert get_tx.status == 200u16
+                        let detail: LedgerTransactionView = std.json.decode<LedgerTransactionView>(get_tx.body)?
+                        assert detail.id.raw == tx_id
+                        assert detail.amount == -2500i64
+                        match detail.postings.clone() {
+                            Option.Some(p) => assert p.len() == 3u64,
+                            Option.None => assert false,
+                        }
+
+                        let list_account_tx: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions?account_id=${checking.id.raw}&pending=false&include_voided=true&limit=10&offset=0", viewer.clone(), ""),
+                        )
+                        assert list_account_tx.status == 200u16
+                        let account_txs: Vec<LedgerTransactionView> = std.json.decode<Vec<LedgerTransactionView>>(list_account_tx.body)?
+                        assert account_txs.len() == 2u64
+
+                        let list_food_tx: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions?category_id=${food.id.raw}&from=2026-01-11&to=2026-01-11&include=postings", viewer.clone(), ""),
+                        )
+                        assert list_food_tx.status == 200u16
+                        assert !list_food_tx.body.contains("source_transaction_id")
+                        assert list_food_tx.body.contains("\"date\":\"2026-01-11\"")
+                        assert !list_food_tx.body.contains("{\"raw\":\"2026-01-11\"}")
+                        assert list_food_tx.body.contains("\"status\":\"cleared\"")
+                        let food_txs: Vec<LedgerTransactionView> = std.json.decode<Vec<LedgerTransactionView>>(list_food_tx.body)?
+                        assert food_txs.len() == 1u64
+                        assert food_txs[0u64].id.raw == tx_id
+                        match food_txs[0u64].postings.clone() {
+                            Option.Some(p) => assert p.len() == 3u64,
+                            Option.None => assert false,
+                        }
+
+                        let journal_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions/${tx_id}/journal", cookie.clone(), "{\"postings\":[{\"id\":\"jpost_1\",\"account_id\":\"${checking.id.raw}\",\"amount\":-500,\"status\":\"cleared\"},{\"id\":\"jpost_2\",\"account_id\":\"${food.id.raw}\",\"amount\":500,\"status\":\"cleared\"}]}"),
+                        )
+                        assert journal_resp.status == 200u16
+                        let journal_res: LedgerWriteResult = std.json.decode<LedgerWriteResult>(journal_resp.body)?
+                        assert journal_res.batch_id.raw.len() > 0u64
+                        let journal_get: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx_id}?include=postings", viewer.clone(), ""),
+                        )
+                        let journal_detail: LedgerTransactionView = std.json.decode<LedgerTransactionView>(journal_get.body)?
+                        assert journal_detail.amount == -500i64
+                        match journal_detail.postings.clone() {
+                            Option.Some(p) => assert p.len() == 2u64,
+                            Option.None => assert false,
+                        }
+
+                        let undo_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/batches/${journal_res.batch_id.raw}/undo", cookie.clone(), ""),
+                        )
+                        assert undo_resp.status == 200u16
+                        let undone: UndoBatchResult = std.json.decode<UndoBatchResult>(undo_resp.body)?
+                        assert undone.undo_batch_id.raw != journal_res.batch_id.raw
+                        assert undone.transactions.len() == 1u64
+                        assert undone.transactions[0u64].id.raw == tx_id
+                        assert undone.transactions[0u64].amount == -2500i64
+
+                        let summary: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/balances/summary?as_of=2026-01-31", viewer.clone(), ""),
+                        )
+                        assert summary.status == 200u16
+                        let summary_obj: LedgerBalancesSummary = std.json.decode<LedgerBalancesSummary>(summary.body)?
+                        assert summary_obj.assets == 7500i64
+                        assert summary_obj.liabilities == 0i64
+                        assert summary_obj.net_worth == 7500i64
+                        assert summary_obj.in_transit == 0i64
+
+                        let summary_early: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/balances/summary?as_of=2026-01-05", viewer.clone(), ""),
+                        )
+                        let summary_early_obj: LedgerBalancesSummary = std.json.decode<LedgerBalancesSummary>(summary_early.body)?
+                        assert summary_early_obj.assets == 10000i64
+
+                        let spending: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/spending?from=2026-01-01&to=2026-01-31", viewer.clone(), ""),
+                        )
+                        assert spending.status == 200u16
+                        let spend_rows: Vec<CategorySpendingRow> = std.json.decode<Vec<CategorySpendingRow>>(spending.body)?
+                        assert spend_rows.len() == 2u64
+                        let food_amount: i64 = 0i64
+                        let rent_amount: i64 = 0i64
+                        for i in 0u64..spend_rows.len() {
+                            if spend_rows[i].account_id == food.id {
+                                food_amount = spend_rows[i].amount
+                            }
+                            if spend_rows[i].account_id == rent.id {
+                                rent_amount = spend_rows[i].amount
+                            }
+                        }
+                        assert food_amount == 1500i64
+                        assert rent_amount == 1000i64
+
+                        let deny_acc_post: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", viewer.clone(), r#"{"name":"Nope","kind":"asset"}"#),
+                        )
+                        assert deny_acc_post.status == 403u16
+                        let deny_acc_patch: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/accounts/${checking.id.raw}", viewer.clone(), r#"{"name":"Nope"}"#),
+                        )
+                        assert deny_acc_patch.status == 403u16
+                        let deny_cat_post: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", viewer.clone(), r#"{"name":"Nope","kind":"expense"}"#),
+                        )
+                        assert deny_cat_post.status == 403u16
+                        let deny_cat_patch: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/categories/${food.id.raw}", viewer.clone(), r#"{"name":"Nope"}"#),
+                        )
+                        assert deny_cat_patch.status == 403u16
+                        let deny_tx_post: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", viewer.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-01-12\",\"amount\":-100}"),
+                        )
+                        assert deny_tx_post.status == 403u16
+                        let deny_tx_patch: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/transactions/${tx_id}", viewer.clone(), r#"{"payee":"Nope"}"#),
+                        )
+                        assert deny_tx_patch.status == 403u16
+                        let deny_splits: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Put, "${base}/transactions/${tx_id}/splits", viewer.clone(), r#"{"splits":[]}"#),
+                        )
+                        assert deny_splits.status == 403u16
+                        let deny_journal: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions/${tx_id}/journal", viewer.clone(), r#"{"postings":[]}"#),
+                        )
+                        assert deny_journal.status == 403u16
+                        let deny_transfer: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transfers/link", viewer.clone(), "{\"from_transaction_id\":\"${tx_id}\",\"to_transaction_id\":\"${tx_id}\"}"),
+                        )
+                        assert deny_transfer.status == 403u16
+                        let deny_undo: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/batches/${journal_res.batch_id.raw}/undo", viewer.clone(), ""),
+                        )
+                        assert deny_undo.status == 403u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "ledger HTTP transfer link and raw mirror reads" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Ledger Transfer", "ledger-transfer", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "viewer", .Viewer, Option<str>.None)?
+                        let viewer: Vec<(str, str)> = api_auth(tok.token)
+
+                        let checking_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Checking","kind":"asset","opening_balance":10000,"opening_date":"2026-01-01"}"#),
+                        )
+                        assert checking_resp.status == 201u16
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(checking_resp.body)?
+                        let savings_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Savings","kind":"asset"}"#),
+                        )
+                        assert savings_resp.status == 201u16
+                        let savings: LedgerAccountRow = std.json.decode<LedgerAccountRow>(savings_resp.body)?
+
+                        let out_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-01-13\",\"amount\":-5000,\"payee\":\"Transfer out\"}"),
+                        )
+                        assert out_resp.status == 201u16
+                        let out_res: LedgerWriteResult = std.json.decode<LedgerWriteResult>(out_resp.body)?
+                        let in_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${savings.id.raw}\",\"date\":\"2026-01-13\",\"amount\":5000,\"payee\":\"Transfer in\"}"),
+                        )
+                        assert in_resp.status == 201u16
+                        let in_res: LedgerWriteResult = std.json.decode<LedgerWriteResult>(in_resp.body)?
+
+                        let link_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transfers/link", cookie.clone(), "{\"from_transaction_id\":\"${out_res.transaction.id.raw}\",\"to_transaction_id\":\"${in_res.transaction.id.raw}\"}"),
+                        )
+                        assert link_resp.status == 200u16
+                        let linked: TransferLinkResult = std.json.decode<TransferLinkResult>(link_resp.body)?
+                        assert linked.transfer_id.raw.len() > 0u64
+                        match linked.from_transaction.transfer.clone() {
+                            Option.Some(t) => {
+                                assert t.counterpart_account_id == Option.Some(savings.id.clone())
+                                assert t.counterpart_transaction_id == Option.Some(in_res.transaction.id.clone())
+                            }
+                            Option.None => assert false,
+                        }
+                        match linked.to_transaction.transfer.clone() {
+                            Option.Some(t) => {
+                                assert t.counterpart_account_id == Option.Some(checking.id.clone())
+                                assert t.counterpart_transaction_id == Option.Some(out_res.transaction.id.clone())
+                            }
+                            Option.None => assert false,
+                        }
+
+                        let summary: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/balances/summary", viewer.clone(), ""),
+                        )
+                        assert summary.status == 200u16
+                        let summary_obj: LedgerBalancesSummary = std.json.decode<LedgerBalancesSummary>(summary.body)?
+                        assert summary_obj.assets == 10000i64
+                        assert summary_obj.in_transit == 0i64
+
+                        let raw_accounts: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/raw/accounts", viewer.clone(), ""),
+                        )
+                        assert raw_accounts.status == 200u16
+                        let raw_accounts_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(raw_accounts.body)?
+                        assert raw_accounts_val.len() == 0u64
+
+                        let raw_txs: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/raw/transactions?limit=20", viewer.clone(), ""),
+                        )
+                        assert raw_txs.status == 200u16
+                        let raw_txs_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(raw_txs.body)?
+                        assert raw_txs_val.len() == 0u64
+
+                        let raw_summary: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/raw/balances/summary", viewer.clone(), ""),
+                        )
+                        assert raw_summary.status == 200u16
+                        let raw_summary_obj: BalancesSummaryView = std.json.decode<BalancesSummaryView>(raw_summary.body)?
+                        assert raw_summary_obj.accounts.len() == 0u64
+
+                        let raw_history: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/raw/balances/history", viewer.clone(), ""),
+                        )
+                        assert raw_history.status == 200u16
+                        let raw_history_val: Vec<BalanceSnapshotView> = std.json.decode<Vec<BalanceSnapshotView>>(raw_history.body)?
+                        assert raw_history_val.len() == 0u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "M-8 token minting confined to sessions and caller role" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let owner_session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(owner_session)
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Token WS", "token-ws", Currency.parse("USD")?)?
+
+                        let admin: V2User = v2_upsert_user("iss", "2", "admin@example.com", Option.None)?
+                        let _ = sql.exec(
+                            "INSERT INTO workspace_member (workspace_id, user_id, role, created_at, updated_at) VALUES (?, ?, ?, '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z')",
+                            [sql.text(ws.id.raw.clone()), sql.text(admin.id.raw.clone()), sql.text("admin")],
+                        )?
+                        let admin_session: str = v2_create_session(admin.id, 3600000u64)?
+                        let admin_cookie: Vec<(str, str)> = api_cookie(admin_session)
+
+                        let escalate: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/tokens", admin_cookie.clone(), r#"{"name":"escalate","role":"owner"}"#),
+                        )
+                        assert escalate.status == 403u16
+
+                        let allowed: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/tokens", admin_cookie, r#"{"name":"member","role":"member"}"#),
+                        )
+                        assert allowed.status == 201u16
+
+                        let api_tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "admin-api", .Admin, Option<str>.None)?
+                        let via_api: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "/api/v1/workspaces/${ws.id.raw}/tokens", api_auth(api_tok.token), r#"{"name":"nope","role":"viewer"}"#),
+                        )
+                        assert via_api.status == 403u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "M-9 PATCH transaction clears nullable notes and payee on explicit null" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session)
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Patch Null", "patch-null", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+
+                        let acc_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Checking","kind":"asset"}"#),
+                        )
+                        assert acc_resp.status == 201u16
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(acc_resp.body)?
+
+                        let create_tx: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-01-10\",\"amount\":-2500,\"payee\":\"Lunch\",\"notes\":\"team meal\"}"),
+                        )
+                        assert create_tx.status == 201u16
+                        let created: LedgerWriteResult = std.json.decode<LedgerWriteResult>(create_tx.body)?
+                        let tx_id: str = created.transaction.id.raw.clone()
+
+                        let patch_tx: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/transactions/${tx_id}", cookie, r#"{"notes": null, "payee": null}"#),
+                        )
+                        assert patch_tx.status == 200u16
+                        let patched: LedgerWriteResult = std.json.decode<LedgerWriteResult>(patch_tx.body)?
+                        assert patched.transaction.payee == Option.None
+                        assert patched.transaction.notes == Option.None
+                        assert patched.transaction.date.raw == "2026-01-10"
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "M-10 accounts and categories enforce account kind boundaries" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session)
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Kind Guard", "kind-guard", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+
+                        let bad_account: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Bad","kind":"expense"}"#),
+                        )
+                        assert bad_account.status == 400u16
+
+                        let acc_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Checking","kind":"asset"}"#),
+                        )
+                        assert acc_resp.status == 201u16
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(acc_resp.body)?
+
+                        let cat_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Food","kind":"expense"}"#),
+                        )
+                        assert cat_resp.status == 201u16
+                        let food: LedgerAccountRow = std.json.decode<LedgerAccountRow>(cat_resp.body)?
+
+                        let patch_cat_as_account: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/categories/${checking.id.raw}", cookie.clone(), r#"{"name":"Nope"}"#),
+                        )
+                        assert patch_cat_as_account.status == 400u16
+
+                        let patch_account_as_cat: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/accounts/${food.id.raw}", cookie, r#"{"name":"Nope"}"#),
+                        )
+                        assert patch_account_as_cat.status == 400u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "DELETE /accounts hard deletes unused account and enforces kind, system, viewer guards" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session)
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Delete Accounts", "delete-accounts", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "viewer", .Viewer, Option<str>.None)?
+                        let viewer: Vec<(str, str)> = api_auth(tok.token)
+
+                        let acc_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Unused","kind":"asset"}"#),
+                        )
+                        assert acc_resp.status == 201u16
+                        let unused: LedgerAccountRow = std.json.decode<LedgerAccountRow>(acc_resp.body)?
+
+                        let cat_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Food","kind":"expense"}"#),
+                        )
+                        assert cat_resp.status == 201u16
+                        let food: LedgerAccountRow = std.json.decode<LedgerAccountRow>(cat_resp.body)?
+
+                        let del_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/accounts/${unused.id.raw}", cookie.clone(), ""),
+                        )
+                        assert del_resp.status == 200u16
+                        let del: DeleteAccountResult = std.json.decode<DeleteAccountResult>(del_resp.body)?
+                        assert del.deleted
+                        assert del.hard_deleted
+                        assert del.batch_id == Option.None
+                        assert del.reassigned_postings == 0u64
+
+                        let cat_as_acc: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/accounts/${food.id.raw}", cookie.clone(), ""),
+                        )
+                        assert cat_as_acc.status == 400u16
+
+                        let sys: SystemAccounts = ensure_system_accounts(Id.new<WorkspaceTag>(ws.id.raw.clone()))?
+                        let sys_del: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/accounts/${sys.in_transit.raw}", cookie.clone(), ""),
+                        )
+                        assert sys_del.status == 400u16
+
+                        let viewer_del: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/accounts/${unused.id.raw}", viewer, ""),
+                        )
+                        assert viewer_del.status == 403u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "DELETE /categories soft deletes, reassigns postings, and guards kind and reconciliation" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session)
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Delete Categories", "delete-categories", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+                        let sys: SystemAccounts = ensure_system_accounts(Id.new<WorkspaceTag>(ws.id.raw.clone()))?
+
+                        let checking_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Checking","kind":"asset"}"#),
+                        )
+                        assert checking_resp.status == 201u16
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(checking_resp.body)?
+
+                        let food_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Food","kind":"expense"}"#),
+                        )
+                        assert food_resp.status == 201u16
+                        let food: LedgerAccountRow = std.json.decode<LedgerAccountRow>(food_resp.body)?
+
+                        let rent_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Rent","kind":"expense"}"#),
+                        )
+                        assert rent_resp.status == 201u16
+                        let rent: LedgerAccountRow = std.json.decode<LedgerAccountRow>(rent_resp.body)?
+
+                        let travel_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Travel","kind":"expense"}"#),
+                        )
+                        assert travel_resp.status == 201u16
+                        let travel: LedgerAccountRow = std.json.decode<LedgerAccountRow>(travel_resp.body)?
+
+                        let recon_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Recon","kind":"expense"}"#),
+                        )
+                        assert recon_resp.status == 201u16
+                        let recon: LedgerAccountRow = std.json.decode<LedgerAccountRow>(recon_resp.body)?
+
+                        let tx1_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-05-01\",\"amount\":-100,\"payee\":\"Lunch\",\"category_id\":\"${food.id.raw}\"}"),
+                        )
+                        assert tx1_resp.status == 201u16
+                        let tx1: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx1_resp.body)?
+
+                        let food_del_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/categories/${food.id.raw}", cookie.clone(), ""),
+                        )
+                        assert food_del_resp.status == 200u16
+                        let food_del: DeleteAccountResult = std.json.decode<DeleteAccountResult>(food_del_resp.body)?
+                        assert food_del.deleted
+                        assert !food_del.hard_deleted
+                        assert food_del.reassigned_postings == 1u64
+                        assert food_del.batch_id != Option.None
+
+                        let tx1_get: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx1.transaction.id.raw}", cookie.clone(), ""),
+                        )
+                        assert tx1_get.status == 200u16
+                        let tx1_view: LedgerTransactionView = std.json.decode<LedgerTransactionView>(tx1_get.body)?
+                        assert tx1_view.category_id == Option.Some(sys.uncategorized.clone())
+
+                        let tx2_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-05-02\",\"amount\":-200,\"payee\":\"Flight\",\"category_id\":\"${travel.id.raw}\"}"),
+                        )
+                        assert tx2_resp.status == 201u16
+                        let tx2: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx2_resp.body)?
+
+                        let reassign_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/categories/${travel.id.raw}?reassign_to=${rent.id.raw}", cookie.clone(), ""),
+                        )
+                        assert reassign_resp.status == 200u16
+                        let reassign: DeleteAccountResult = std.json.decode<DeleteAccountResult>(reassign_resp.body)?
+                        assert reassign.deleted
+                        assert !reassign.hard_deleted
+                        assert reassign.reassigned_postings == 1u64
+                        assert reassign.batch_id != Option.None
+
+                        let tx2_get: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx2.transaction.id.raw}", cookie.clone(), ""),
+                        )
+                        assert tx2_get.status == 200u16
+                        let tx2_view: LedgerTransactionView = std.json.decode<LedgerTransactionView>(tx2_get.body)?
+                        assert tx2_view.category_id == Option.Some(rent.id.clone())
+
+                        let acc_as_cat: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/categories/${checking.id.raw}", cookie.clone(), ""),
+                        )
+                        assert acc_as_cat.status == 400u16
+
+                        let tx3_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-05-03\",\"amount\":-300,\"payee\":\"Reconciled\",\"category_id\":\"${recon.id.raw}\"}"),
+                        )
+                        assert tx3_resp.status == 201u16
+                        let tx3: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx3_resp.body)?
+
+                        let rec_patch: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/transactions/${tx3.transaction.id.raw}", cookie.clone(), r#"{"status":"reconciled"}"#),
+                        )
+                        assert rec_patch.status == 200u16
+
+                        let recon_del: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Delete, "${base}/categories/${recon.id.raw}", cookie.clone(), ""),
+                        )
+                        assert recon_del.status == 409u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "POST /transactions/batch updates, undoes, rolls back atomically, and validates RBAC and input" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session)
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Batch Patch", "batch-patch", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "viewer", .Viewer, Option<str>.None)?
+                        let viewer: Vec<(str, str)> = api_auth(tok.token)
+                        let sys: SystemAccounts = ensure_system_accounts(Id.new<WorkspaceTag>(ws.id.raw.clone()))?
+
+                        let checking_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Checking","kind":"asset"}"#),
+                        )
+                        assert checking_resp.status == 201u16
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(checking_resp.body)?
+
+                        let food_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Food","kind":"expense"}"#),
+                        )
+                        assert food_resp.status == 201u16
+                        let food: LedgerAccountRow = std.json.decode<LedgerAccountRow>(food_resp.body)?
+
+                        let tx1_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-06-01\",\"amount\":-100,\"payee\":\"P1\",\"notes\":\"N1\"}"),
+                        )
+                        assert tx1_resp.status == 201u16
+                        let tx1: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx1_resp.body)?
+                        let tx2_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-06-02\",\"amount\":-200,\"payee\":\"P2\",\"notes\":\"N2\"}"),
+                        )
+                        assert tx2_resp.status == 201u16
+                        let tx2: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx2_resp.body)?
+                        let tx3_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-06-03\",\"amount\":-300,\"payee\":\"P3\",\"notes\":\"N3\"}"),
+                        )
+                        assert tx3_resp.status == 201u16
+                        let tx3: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx3_resp.body)?
+                        let tx4_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"date\":\"2026-06-04\",\"amount\":-400,\"payee\":\"P4\",\"notes\":\"N4\"}"),
+                        )
+                        assert tx4_resp.status == 201u16
+                        let tx4: LedgerWriteResult = std.json.decode<LedgerWriteResult>(tx4_resp.body)?
+
+                        let batch_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions/batch", cookie.clone(), "{\"transaction_ids\":[\"${tx1.transaction.id.raw}\",\"${tx2.transaction.id.raw}\"],\"patch\":{\"payee\":\"Batch Payee\",\"notes\":null,\"category_id\":\"${food.id.raw}\"}}"),
+                        )
+                        assert batch_resp.status == 200u16
+                        let batch: BatchWriteResult = std.json.decode<BatchWriteResult>(batch_resp.body)?
+                        assert batch.batch_id.raw.len() > 0u64
+                        assert batch.transactions.len() == 2u64
+                        for i in 0u64..batch.transactions.len() {
+                            assert batch.transactions[i].payee == Option.Some("Batch Payee")
+                            assert batch.transactions[i].notes == Option.None
+                            assert batch.transactions[i].category_id == Option.Some(food.id.clone())
+                        }
+
+                        let undo_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/batches/${batch.batch_id.raw}/undo", cookie.clone(), ""),
+                        )
+                        assert undo_resp.status == 200u16
+                        let undone: UndoBatchResult = std.json.decode<UndoBatchResult>(undo_resp.body)?
+                        assert undone.transactions.len() == 2u64
+
+                        let restored1_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx1.transaction.id.raw}", cookie.clone(), ""),
+                        )
+                        assert restored1_resp.status == 200u16
+                        let restored1: LedgerTransactionView = std.json.decode<LedgerTransactionView>(restored1_resp.body)?
+                        assert restored1.payee == Option.Some("P1")
+                        assert restored1.notes == Option.Some("N1")
+                        assert restored1.category_id == Option.Some(sys.uncategorized.clone())
+
+                        let restored2_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx2.transaction.id.raw}", cookie.clone(), ""),
+                        )
+                        assert restored2_resp.status == 200u16
+                        let restored2: LedgerTransactionView = std.json.decode<LedgerTransactionView>(restored2_resp.body)?
+                        assert restored2.payee == Option.Some("P2")
+                        assert restored2.notes == Option.Some("N2")
+                        assert restored2.category_id == Option.Some(sys.uncategorized.clone())
+
+                        let rec_patch: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Patch, "${base}/transactions/${tx4.transaction.id.raw}", cookie.clone(), r#"{"status":"reconciled"}"#),
+                        )
+                        assert rec_patch.status == 200u16
+
+                        let atomic_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions/batch", cookie.clone(), "{\"transaction_ids\":[\"${tx3.transaction.id.raw}\",\"${tx4.transaction.id.raw}\"],\"patch\":{\"payee\":\"Should Not Apply\",\"voided\":true}}"),
+                        )
+                        assert atomic_resp.status == 409u16
+
+                        let after3_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx3.transaction.id.raw}", cookie.clone(), ""),
+                        )
+                        assert after3_resp.status == 200u16
+                        let after3: LedgerTransactionView = std.json.decode<LedgerTransactionView>(after3_resp.body)?
+                        assert after3.payee == Option.Some("P3")
+                        assert after3.notes == Option.Some("N3")
+                        assert !after3.voided
+
+                        let after4_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Get, "${base}/transactions/${tx4.transaction.id.raw}", cookie.clone(), ""),
+                        )
+                        assert after4_resp.status == 200u16
+                        let after4: LedgerTransactionView = std.json.decode<LedgerTransactionView>(after4_resp.body)?
+                        assert after4.payee == Option.Some("P4")
+                        assert after4.notes == Option.Some("N4")
+                        assert !after4.voided
+
+                        let viewer_batch: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions/batch", viewer, "{\"transaction_ids\":[\"${tx3.transaction.id.raw}\"],\"patch\":{\"payee\":\"Nope\"}}"),
+                        )
+                        assert viewer_batch.status == 403u16
+
+                        let empty_batch: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base}/transactions/batch", cookie.clone(), r#"{"transaction_ids":[],"patch":{}}"#),
+                        )
+                        assert empty_batch.status == 400u16
+                    }
+                }
+            }
+        }
+    }
+}
+

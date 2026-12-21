@@ -1,0 +1,1481 @@
+namespace radiant.blood
+
+// Pure bsqlite-backed sql.Db layers so verify.Sut (pure trait ops, cannot declare
+// needs) can drive real radiant-blood crypto/sync code from verify.conform_edges.
+// Blood refuses providing host-capability layers such as sql_sqlite.MemoryDb in a
+// non-entry function; this equivalent in-memory adapter mirrors MemoryDb, while a
+// separate test runs the same real code over every reachable edge on the real
+// sql_sqlite.MemoryDb layer at the test root.
+
+priv fn mbt_map_err(e: bsqlite.BsError) -> sql.SqlError {
+    match e {
+        .Io => .Connection,
+        .BrokenPipe => .Connection,
+        .Busy => .Busy,
+        .Constraint => .Constraint,
+        .Sql { at } => .Syntax { at },
+        .NotFound => .NotFound,
+        .Mismatch => .Decode,
+        .IntegerOverflow => .Decode,
+        .Transaction => .Transaction,
+        .Usage => .Usage,
+        .Unsupported => .Usage,
+        .Ambiguous => .Usage,
+        .Truncated => .Internal,
+        .Corrupt => .Internal,
+        .InvalidHeader => .Internal,
+        .ResourceLimit => .Internal,
+        .Full => .Internal,
+    }
+}
+
+priv fn mbt_val_to_owned(v: sql.Val) -> Result<bsqlite.OwnedVal, sql.SqlError> {
+    match v {
+        sql.Val.Null => Result<bsqlite.OwnedVal, sql.SqlError>.Ok { value: bsqlite.OwnedVal.Null },
+        sql.Val.Bool(b) => Result<bsqlite.OwnedVal, sql.SqlError>.Ok { value: bsqlite.OwnedVal.bool(b) },
+        sql.Val.Int(i) => Result<bsqlite.OwnedVal, sql.SqlError>.Ok { value: bsqlite.OwnedVal.Int(i) },
+        sql.Val.Real(f) => Result<bsqlite.OwnedVal, sql.SqlError>.Ok { value: bsqlite.OwnedVal.Real(f) },
+        sql.Val.Text(s) => Result<bsqlite.OwnedVal, sql.SqlError>.Ok { value: bsqlite.OwnedVal.text(s) },
+        sql.Val.Bytes(b) => Result<bsqlite.OwnedVal, sql.SqlError>.Ok { value: bsqlite.OwnedVal.blob(b.view_of()) },
+        sql.Val.Ext { .. } => Result<bsqlite.OwnedVal, sql.SqlError>.Err { error: sql.SqlError.Usage },
+    }
+}
+
+priv fn mbt_cell_to_val(c: view bsqlite.OwnedVal) -> Result<sql.Val, sql.SqlError> {
+    match c {
+        .Null => Result<sql.Val, sql.SqlError>.Ok { value: sql.Val.Null },
+        .Int(i) => Result<sql.Val, sql.SqlError>.Ok { value: sql.Val.Int(i) },
+        .Real(f) => Result<sql.Val, sql.SqlError>.Ok { value: sql.Val.Real(f) },
+        .Text(b) => {
+            let decoded: Result<str, sql.SqlError> = try {
+                Result<str, sql.SqlError>.Ok { value: std.bytes.to_str(b.view_of())? }
+            } catch {
+                std.Malformed { .. } => Result<str, sql.SqlError>.Err { error: sql.SqlError.Decode },
+            }
+            match decoded {
+                Result.Ok(s) => Result<sql.Val, sql.SqlError>.Ok { value: sql.Val.Text(s) },
+                Result.Err(e) => Result<sql.Val, sql.SqlError>.Err { error: e },
+            }
+        }
+        .Blob(b) => Result<sql.Val, sql.SqlError>.Ok { value: sql.Val.Bytes(b.clone()) },
+    }
+}
+
+priv fn mbt_owned_params(params: [sql.Val]) -> Result<Vec<bsqlite.OwnedVal>, sql.SqlError> {
+    let owned: Vec<bsqlite.OwnedVal> = []
+    for i in 0u64..params.len() {
+        match mbt_val_to_owned(params[i].clone()) {
+            Result.Ok(v) => owned.push(v),
+            Result.Err(e) => return Result<Vec<bsqlite.OwnedVal>, sql.SqlError>.Err { error: e },
+        }
+    }
+    Result<Vec<bsqlite.OwnedVal>, sql.SqlError>.Ok { value: owned }
+}
+
+priv fn mbt_rowset_to_rows(rs: bsqlite.RowSet) -> Result<sql.Rows, sql.SqlError> {
+    let columns: Vec<str> = []
+    let ncols: u64 = rs.columns.len()
+    for c in 0u64..ncols {
+        columns.push(rs.columns[c].name.clone())
+    }
+    let items: Vec<sql.Record> = []
+    let nrows: u64 = rs.rows.len()
+    for r in 0u64..nrows {
+        let vals: Vec<sql.Val> = []
+        for c in 0u64..ncols {
+            match rs.cell(r, c) {
+                Option.Some(cell) => match mbt_cell_to_val(cell) {
+                    Result.Ok(v) => vals.push(v),
+                    Result.Err(e) => return Result<sql.Rows, sql.SqlError>.Err { error: e },
+                },
+                Option.None => return Result<sql.Rows, sql.SqlError>.Err { error: sql.SqlError.Decode },
+            }
+        }
+        items.push(sql.Record { vals })
+    }
+    Result<sql.Rows, sql.SqlError>.Ok { value: sql.Rows { columns, items } }
+}
+
+priv fn mbt_query_impl(mut db: bsqlite.Database, s: str, params: [sql.Val]) -> Result<sql.Rows, sql.SqlError> needs { std.sys.Fs } {
+    let owned: Vec<bsqlite.OwnedVal> = match mbt_owned_params(params) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result<sql.Rows, sql.SqlError>.Err { error: e },
+    }
+    let got: Result<bsqlite.RowSet, sql.SqlError> = try {
+        Result<bsqlite.RowSet, sql.SqlError>.Ok { value: db.query_params(s, owned)? }
+    } catch {
+        e => Result<bsqlite.RowSet, sql.SqlError>.Err { error: mbt_map_err(e) },
+    }
+    match got {
+        Result.Ok(rs) => mbt_rowset_to_rows(rs),
+        Result.Err(e) => Result<sql.Rows, sql.SqlError>.Err { error: e },
+    }
+}
+
+priv fn mbt_exec_impl(mut db: bsqlite.Database, s: str, params: [sql.Val]) -> Result<i64, sql.SqlError> needs { std.sys.Fs } {
+    let owned: Vec<bsqlite.OwnedVal> = match mbt_owned_params(params) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result<i64, sql.SqlError>.Err { error: e },
+    }
+    try {
+        Result<i64, sql.SqlError>.Ok { value: db.exec_params(s, owned)? }
+    } catch {
+        e => Result<i64, sql.SqlError>.Err { error: mbt_map_err(e) },
+    }
+}
+
+priv fn mbt_exec_script_impl(mut db: bsqlite.Database, script: str) -> Result<(), sql.SqlError> needs { std.sys.Fs } {
+    try {
+        let _ = db.exec(script)?
+        Result<(), sql.SqlError>.Ok { value: () }
+    } catch {
+        e => Result<(), sql.SqlError>.Err { error: mbt_map_err(e) },
+    }
+}
+
+priv fn mbt_returning_impl(mut db: bsqlite.Database, s: str, params: [sql.Val]) -> Result<sql.Rows, sql.SqlError> needs { std.sys.Fs } {
+    let owned: Vec<bsqlite.OwnedVal> = match mbt_owned_params(params) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result<sql.Rows, sql.SqlError>.Err { error: e },
+    }
+    let got: Result<bsqlite.RowSet, sql.SqlError> = try {
+        Result<bsqlite.RowSet, sql.SqlError>.Ok { value: db.returning_params(s, owned)? }
+    } catch {
+        e => Result<bsqlite.RowSet, sql.SqlError>.Err { error: mbt_map_err(e) },
+    }
+    match got {
+        Result.Ok(rs) => mbt_rowset_to_rows(rs),
+        Result.Err(e) => Result<sql.Rows, sql.SqlError>.Err { error: e },
+    }
+}
+
+priv fn mbt_drop_opt_db(move old: Option<bsqlite.Database>) {
+    match move old {
+        Option.None => (),
+        Option.Some(db) => provide { std.sys.MemFs } { bsqlite.Database.close(move db) },
+    }
+}
+
+priv struct MbtDbPool {
+    slot: std.sync.Channel<Option<bsqlite.Database>>,
+    tx_next: std.sync.Atomic<u64>,
+}
+
+priv fn mbt_open_pool() -> MbtDbPool {
+    let slot: std.sync.Channel<Option<bsqlite.Database>> = std.sync.Channel.new<Option<bsqlite.Database>>(1u64)
+    provide { std.sys.MemFs } {
+        try {
+            let db: bsqlite.Database = bsqlite.Database.open_memory_rw()?
+            let item: Option<bsqlite.Database> = Option<bsqlite.Database>.Some { value: db }
+            let sent: Result<(), std.sync.SendError<Option<bsqlite.Database>>> =
+                std.sync.Channel.send<Option<bsqlite.Database>>(slot, move item)
+            match move sent {
+                Result.Ok(_) => (),
+                Result.Err(std.sync.SendError.Full { item }) => mbt_drop_opt_db(move item),
+                Result.Err(std.sync.SendError.Closed { item }) => mbt_drop_opt_db(move item),
+            }
+        } catch {
+            _e => (),
+        }
+    }
+    MbtDbPool { slot, tx_next: std.sync.Atomic.new<u64>(1u64) }
+}
+
+priv fn mbt_pool_take(pool: MbtDbPool) -> Result<Option<bsqlite.Database>, sql.SqlError> {
+    let got: Result<Option<bsqlite.Database>, std.sync.ChannelClosed> = try {
+        Result<Option<bsqlite.Database>, std.sync.ChannelClosed>.Ok {
+            value: std.sync.Channel.recv<Option<bsqlite.Database>>(pool.slot)?,
+        }
+    } catch {
+        e => Result<Option<bsqlite.Database>, std.sync.ChannelClosed>.Err { error: e },
+    }
+    match got {
+        Result.Ok(db_opt) => Result<Option<bsqlite.Database>, sql.SqlError>.Ok { value: db_opt },
+        Result.Err(_) => Result<Option<bsqlite.Database>, sql.SqlError>.Err { error: sql.SqlError.Connection },
+    }
+}
+
+priv fn mbt_pool_put(pool: MbtDbPool, move db: bsqlite.Database) -> Result<(), sql.SqlError> {
+    let item: Option<bsqlite.Database> = Option<bsqlite.Database>.Some { value: db }
+    let sent: Result<(), std.sync.SendError<Option<bsqlite.Database>>> =
+        std.sync.Channel.send<Option<bsqlite.Database>>(pool.slot, move item)
+    match move sent {
+        Result.Ok(_) => Result<(), sql.SqlError>.Ok { value: () },
+        Result.Err(std.sync.SendError.Full { item }) => {
+            mbt_drop_opt_db(move item)
+            Result<(), sql.SqlError>.Err { error: sql.SqlError.Connection }
+        }
+        Result.Err(std.sync.SendError.Closed { item }) => {
+            mbt_drop_opt_db(move item)
+            Result<(), sql.SqlError>.Err { error: sql.SqlError.Connection }
+        }
+    }
+}
+
+priv fn mbt_pool_query(pool: MbtDbPool, s: str, params: [sql.Val]) -> Result<sql.Rows, sql.SqlError> {
+    let taken: Result<Option<bsqlite.Database>, sql.SqlError> = mbt_pool_take(pool)
+    match taken {
+        Result.Ok(db_opt) => match move db_opt {
+            Option.Some(db) => {
+                let mut db: bsqlite.Database = db
+                let out: Result<sql.Rows, sql.SqlError> = provide { std.sys.MemFs } {
+                    mbt_query_impl(mut db, s, params)
+                }
+                match mbt_pool_put(pool, move db) {
+                    Result.Ok(_) => out,
+                    Result.Err(e) => Result<sql.Rows, sql.SqlError>.Err { error: e },
+                }
+            }
+            Option.None => Result<sql.Rows, sql.SqlError>.Err { error: sql.SqlError.Connection },
+        },
+        Result.Err(e) => Result<sql.Rows, sql.SqlError>.Err { error: e },
+    }
+}
+
+priv fn mbt_pool_exec(pool: MbtDbPool, s: str, params: [sql.Val]) -> Result<i64, sql.SqlError> {
+    let taken: Result<Option<bsqlite.Database>, sql.SqlError> = mbt_pool_take(pool)
+    match taken {
+        Result.Ok(db_opt) => match move db_opt {
+            Option.Some(db) => {
+                let mut db: bsqlite.Database = db
+                let out: Result<i64, sql.SqlError> = provide { std.sys.MemFs } {
+                    mbt_exec_impl(mut db, s, params)
+                }
+                match mbt_pool_put(pool, move db) {
+                    Result.Ok(_) => out,
+                    Result.Err(e) => Result<i64, sql.SqlError>.Err { error: e },
+                }
+            }
+            Option.None => Result<i64, sql.SqlError>.Err { error: sql.SqlError.Connection },
+        },
+        Result.Err(e) => Result<i64, sql.SqlError>.Err { error: e },
+    }
+}
+
+priv fn mbt_pool_script(pool: MbtDbPool, script: str) -> Result<(), sql.SqlError> {
+    let taken: Result<Option<bsqlite.Database>, sql.SqlError> = mbt_pool_take(pool)
+    match taken {
+        Result.Ok(db_opt) => match move db_opt {
+            Option.Some(db) => {
+                let mut db: bsqlite.Database = db
+                let out: Result<(), sql.SqlError> = provide { std.sys.MemFs } {
+                    mbt_exec_script_impl(mut db, script)
+                }
+                match mbt_pool_put(pool, move db) {
+                    Result.Ok(_) => out,
+                    Result.Err(e) => Result<(), sql.SqlError>.Err { error: e },
+                }
+            }
+            Option.None => Result<(), sql.SqlError>.Err { error: sql.SqlError.Connection },
+        },
+        Result.Err(e) => Result<(), sql.SqlError>.Err { error: e },
+    }
+}
+
+priv fn mbt_pool_returning(pool: MbtDbPool, s: str, params: [sql.Val]) -> Result<sql.Rows, sql.SqlError> {
+    let taken: Result<Option<bsqlite.Database>, sql.SqlError> = mbt_pool_take(pool)
+    match taken {
+        Result.Ok(db_opt) => match move db_opt {
+            Option.Some(db) => {
+                let mut db: bsqlite.Database = db
+                let out: Result<sql.Rows, sql.SqlError> = provide { std.sys.MemFs } {
+                    mbt_returning_impl(mut db, s, params)
+                }
+                match mbt_pool_put(pool, move db) {
+                    Result.Ok(_) => out,
+                    Result.Err(e) => Result<sql.Rows, sql.SqlError>.Err { error: e },
+                }
+            }
+            Option.None => Result<sql.Rows, sql.SqlError>.Err { error: sql.SqlError.Connection },
+        },
+        Result.Err(e) => Result<sql.Rows, sql.SqlError>.Err { error: e },
+    }
+}
+
+priv fn mbt_pool_begin(pool: MbtDbPool, mode: sql.TxMode) -> Result<u64, sql.SqlError> {
+    let stmt: str = match mode {
+        sql.TxMode.Deferred => "BEGIN DEFERRED",
+        sql.TxMode.Immediate => "BEGIN IMMEDIATE",
+        sql.TxMode.Exclusive => "BEGIN EXCLUSIVE",
+        sql.TxMode.ReadOnly => "BEGIN DEFERRED",
+    }
+    let taken: Result<Option<bsqlite.Database>, sql.SqlError> = mbt_pool_take(pool)
+    match taken {
+        Result.Ok(db_opt) => match move db_opt {
+            Option.Some(db) => {
+                let mut db: bsqlite.Database = db
+                let out: Result<u64, sql.SqlError> = provide { std.sys.MemFs } {
+                    match mbt_exec_script_impl(mut db, stmt) {
+                        Result.Ok(_) => {
+                            let id: u64 = std.sync.Atomic.fetch_add(pool.tx_next, 1u64, std.sync.Ordering.AcqRel)
+                            Result<u64, sql.SqlError>.Ok { value: id }
+                        }
+                        Result.Err(e) => Result<u64, sql.SqlError>.Err { error: e },
+                    }
+                }
+                match mbt_pool_put(pool, move db) {
+                    Result.Ok(_) => out,
+                    Result.Err(e) => Result<u64, sql.SqlError>.Err { error: e },
+                }
+            }
+            Option.None => Result<u64, sql.SqlError>.Err { error: sql.SqlError.Connection },
+        },
+        Result.Err(e) => Result<u64, sql.SqlError>.Err { error: e },
+    }
+}
+
+priv fn mbt_pool_close(move pool: MbtDbPool) {
+    let MbtDbPool { slot, tx_next } = move pool
+    let _ = tx_next
+    let items: Vec<Option<bsqlite.Database>> = std.sync.Channel.into_vec<Option<bsqlite.Database>>(move slot)
+    for item in move items {
+        mbt_drop_opt_db(move item)
+    }
+}
+
+priv layer MbtDbLive: sql.Db {
+    let pool: MbtDbPool = mbt_open_pool()
+    defer mbt_pool_close(move pool)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+
+    fn query(s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+        match mbt_pool_query(pool, s, params) {
+            Result.Ok(rows) => rows,
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn exec(s: str, params: [sql.Val]) -> i64 fails { sql.SqlError } {
+        match mbt_pool_exec(pool, s, params) {
+            Result.Ok(n) => n,
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn exec_script(script: str) fails { sql.SqlError } {
+        match mbt_pool_script(pool, script) {
+            Result.Ok(_) => (),
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn returning(s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+        match mbt_pool_returning(pool, s, params) {
+            Result.Ok(rows) => rows,
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.SqlError } {
+        match mbt_pool_begin(pool, mode) {
+            Result.Ok(id) => id,
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn commit(_tx_id: u64) fails { sql.SqlError } {
+        match mbt_pool_script(pool, "COMMIT") {
+            Result.Ok(_) => (),
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.SqlError } {
+        match mbt_pool_script(pool, "ROLLBACK") {
+            Result.Ok(_) => (),
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn tx_query(_tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+        match mbt_pool_query(pool, s, params) {
+            Result.Ok(rows) => rows,
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn tx_exec(_tx_id: u64, s: str, params: [sql.Val]) -> i64 fails { sql.SqlError } {
+        match mbt_pool_exec(pool, s, params) {
+            Result.Ok(n) => n,
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn tx_returning(_tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+        match mbt_pool_returning(pool, s, params) {
+            Result.Ok(rows) => rows,
+            Result.Err(e) => fail e,
+        }
+    }
+}
+
+priv layer MbtDbOnPool(pool: MbtDbPool): sql.Db {
+    fn dialect() -> sql.Dialect { .Sqlite }
+
+    fn query(s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+        match mbt_pool_query(pool, s, params) {
+            Result.Ok(rows) => rows,
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn exec(s: str, params: [sql.Val]) -> i64 fails { sql.SqlError } {
+        match mbt_pool_exec(pool, s, params) {
+            Result.Ok(n) => n,
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn exec_script(script: str) fails { sql.SqlError } {
+        match mbt_pool_script(pool, script) {
+            Result.Ok(_) => (),
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn returning(s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+        match mbt_pool_returning(pool, s, params) {
+            Result.Ok(rows) => rows,
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.SqlError } {
+        match mbt_pool_begin(pool, mode) {
+            Result.Ok(id) => id,
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn commit(_tx_id: u64) fails { sql.SqlError } {
+        match mbt_pool_script(pool, "COMMIT") {
+            Result.Ok(_) => (),
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.SqlError } {
+        match mbt_pool_script(pool, "ROLLBACK") {
+            Result.Ok(_) => (),
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn tx_query(_tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+        match mbt_pool_query(pool, s, params) {
+            Result.Ok(rows) => rows,
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn tx_exec(_tx_id: u64, s: str, params: [sql.Val]) -> i64 fails { sql.SqlError } {
+        match mbt_pool_exec(pool, s, params) {
+            Result.Ok(n) => n,
+            Result.Err(e) => fail e,
+        }
+    }
+
+    fn tx_returning(_tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows fails { sql.SqlError } {
+        match mbt_pool_returning(pool, s, params) {
+            Result.Ok(rows) => rows,
+            Result.Err(e) => fail e,
+        }
+    }
+}
+
+priv fn mbt_key_for(ver: u8) -> str {
+    let seed: u8 = match ver {
+        1u8 => 41u8,
+        2u8 => 42u8,
+        _ => 43u8,
+    }
+    let raw: [u8; 32] = [seed; 32]
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+priv fn mbt_keys_for(active: u8, prev: Option<u8>) -> Result<CryptoKeys, AppError> {
+    let active_str: str = "v${active}"
+    match prev {
+        Option.Some(p) => {
+            let prev_str: str = "v${p}"
+            try {
+                Result<CryptoKeys, AppError>.Ok {
+                    value: CryptoKeys.from_b64(
+                        mbt_key_for(active),
+                        active_str,
+                        Option<str>.Some { value: mbt_key_for(p) },
+                        Option<str>.Some { value: prev_str },
+                    )?,
+                }
+            } catch {
+                e => Result<CryptoKeys, AppError>.Err { error: e },
+            }
+        }
+        Option.None => {
+            try {
+                Result<CryptoKeys, AppError>.Ok {
+                    value: CryptoKeys.from_b64(
+                        mbt_key_for(active),
+                        active_str,
+                        Option<str>.None,
+                        Option<str>.None,
+                    )?,
+                }
+            } catch {
+                e => Result<CryptoKeys, AppError>.Err { error: e },
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model: AES-256-GCM key rotation, AAD binding & lazy re-encryption
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum SyncAudit {
+    Untested,
+    Synced,
+    FailedUnknownKey,
+    WildcardFallback,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct CryptoState {
+    pub active_ver: u8,
+    pub prev_ver: Option<u8>,
+    pub c1_ver: Option<u8>,
+    pub c2_ver: Option<u8>,
+    pub transplant_rejected_count: u8,
+    pub transplant_attempts: u8,
+    pub c1_audit: SyncAudit,
+    pub c2_audit: SyncAudit,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum CryptoAct {
+    LinkW1,
+    LinkW2,
+    RotateKey,
+    DropPrevKey,
+    SyncW1,
+    SyncW2,
+    AttemptCrossWorkspaceTransplant,
+}
+
+@derive(Eq, Copy)
+pub enum CryptoFault {
+    None,
+    EmptyAadAllowsTransplant,
+    WildcardKeyFallback,
+}
+
+@derive(Copy)
+pub struct CryptoModel {
+    pub fault: CryptoFault,
+}
+
+priv fn crypto_initial_state() -> CryptoState {
+    CryptoState {
+        active_ver: 1u8,
+        prev_ver: Option<u8>.None,
+        c1_ver: Option<u8>.None,
+        c2_ver: Option<u8>.None,
+        transplant_rejected_count: 0u8,
+        transplant_attempts: 0u8,
+        c1_audit: SyncAudit.Untested,
+        c2_audit: SyncAudit.Untested,
+    }
+}
+
+priv fn crypto_decryptable(ver: u8, s: CryptoState) -> bool {
+    if ver == s.active_ver {
+        return true
+    }
+    match s.prev_ver {
+        Option.Some(p) => ver == p,
+        Option.None => false,
+    }
+}
+
+priv fn crypto_set_conn(s: CryptoState, which: u8, ver: Option<u8>, audit: SyncAudit) -> CryptoState {
+    let out: CryptoState = s
+    if which == 1u8 {
+        out.c1_ver = ver
+        out.c1_audit = audit
+    } else {
+        out.c2_ver = ver
+        out.c2_audit = audit
+    }
+    out
+}
+
+priv fn crypto_inc3(x: u8) -> u8 {
+    if x < 3u8 { x + 1u8 } else { 3u8 }
+}
+
+impl verify.Model<CryptoState, CryptoAct> for CryptoModel {
+    fn init(_m: Self, mut out: Vec<CryptoState>) {
+        out.push(crypto_initial_state())
+    }
+
+    fn actions(_m: Self, s: CryptoState, mut out: Vec<CryptoAct>) {
+        if s.c1_ver is Option.None { out.push(CryptoAct.LinkW1) }
+        if s.c2_ver is Option.None { out.push(CryptoAct.LinkW2) }
+        if s.active_ver < 3u8 { out.push(CryptoAct.RotateKey) }
+        if s.prev_ver is Option.Some { out.push(CryptoAct.DropPrevKey) }
+        if s.c1_ver is Option.Some { out.push(CryptoAct.SyncW1) }
+        if s.c2_ver is Option.Some { out.push(CryptoAct.SyncW2) }
+        if s.c1_ver is Option.Some && s.c2_ver is Option.Some && s.transplant_attempts == 0u8 {
+            out.push(CryptoAct.AttemptCrossWorkspaceTransplant)
+        }
+    }
+
+    fn step(m: Self, s: CryptoState, a: CryptoAct) -> Option<CryptoState> {
+        match a {
+            CryptoAct.LinkW1 => {
+                if s.c1_ver is Option.None {
+                    Option<CryptoState>.Some { value: crypto_set_conn(s, 1u8, Option<u8>.Some { value: s.active_ver }, SyncAudit.Untested) }
+                } else {
+                    Option<CryptoState>.None
+                }
+            }
+            CryptoAct.LinkW2 => {
+                if s.c2_ver is Option.None {
+                    Option<CryptoState>.Some { value: crypto_set_conn(s, 2u8, Option<u8>.Some { value: s.active_ver }, SyncAudit.Untested) }
+                } else {
+                    Option<CryptoState>.None
+                }
+            }
+            CryptoAct.RotateKey => {
+                if s.active_ver >= 3u8 {
+                    Option<CryptoState>.None
+                } else {
+                    let old: u8 = s.active_ver
+                    let out: CryptoState = s
+                    out.active_ver = old + 1u8
+                    out.prev_ver = Option<u8>.Some { value: old }
+                    out.c1_audit = SyncAudit.Untested
+                    out.c2_audit = SyncAudit.Untested
+                    Option<CryptoState>.Some { value: out }
+                }
+            }
+            CryptoAct.DropPrevKey => {
+                if s.prev_ver is Option.Some {
+                    let out: CryptoState = s
+                    out.prev_ver = Option<u8>.None
+                    Option<CryptoState>.Some { value: out }
+                } else {
+                    Option<CryptoState>.None
+                }
+            }
+            CryptoAct.SyncW1 => {
+                match s.c1_ver {
+                    Option.Some(v) => {
+                        if crypto_decryptable(v, s) {
+                            Option<CryptoState>.Some {
+                                value: crypto_set_conn(s, 1u8, Option<u8>.Some { value: s.active_ver }, SyncAudit.Synced),
+                            }
+                        } else if m.fault is CryptoFault.WildcardKeyFallback {
+                            Option<CryptoState>.Some {
+                                value: crypto_set_conn(s, 1u8, Option<u8>.Some { value: s.active_ver }, SyncAudit.WildcardFallback),
+                            }
+                        } else {
+                            Option<CryptoState>.Some {
+                                value: crypto_set_conn(s, 1u8, Option<u8>.Some { value: v }, SyncAudit.FailedUnknownKey),
+                            }
+                        }
+                    }
+                    Option.None => Option<CryptoState>.None,
+                }
+            }
+            CryptoAct.SyncW2 => {
+                match s.c2_ver {
+                    Option.Some(v) => {
+                        if crypto_decryptable(v, s) {
+                            Option<CryptoState>.Some {
+                                value: crypto_set_conn(s, 2u8, Option<u8>.Some { value: s.active_ver }, SyncAudit.Synced),
+                            }
+                        } else if m.fault is CryptoFault.WildcardKeyFallback {
+                            Option<CryptoState>.Some {
+                                value: crypto_set_conn(s, 2u8, Option<u8>.Some { value: s.active_ver }, SyncAudit.WildcardFallback),
+                            }
+                        } else {
+                            Option<CryptoState>.Some {
+                                value: crypto_set_conn(s, 2u8, Option<u8>.Some { value: v }, SyncAudit.FailedUnknownKey),
+                            }
+                        }
+                    }
+                    Option.None => Option<CryptoState>.None,
+                }
+            }
+            CryptoAct.AttemptCrossWorkspaceTransplant => {
+                if s.transplant_attempts != 0u8 {
+                    return Option<CryptoState>.None
+                }
+                match (s.c1_ver, s.c2_ver) {
+                    (Option.Some(v1), Option.Some(v2)) => {
+                        let out: CryptoState = s
+                        out.transplant_attempts = crypto_inc3(s.transplant_attempts)
+                        let mutant_succeeds: bool = (m.fault is CryptoFault.EmptyAadAllowsTransplant)
+                            && v1 == v2 && crypto_decryptable(v1, s)
+                        if mutant_succeeds {
+                            out.c2_ver = Option<u8>.Some { value: s.active_ver }
+                            out.c2_audit = SyncAudit.Synced
+                        } else {
+                            out.transplant_rejected_count = crypto_inc3(s.transplant_rejected_count)
+                        }
+                        Option<CryptoState>.Some { value: out }
+                    }
+                    _ => Option<CryptoState>.None,
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: CryptoState, mut broken: Vec<verify.FailureId>) {
+        if s.transplant_rejected_count != s.transplant_attempts {
+            broken.push(verify.FailureId.invariant(
+                "transplant",
+                verify.FailureKind.Custom("cross_workspace_transplant_accepted"),
+            ))
+        }
+        match s.prev_ver {
+            Option.Some(p) => {
+                if p == 0u8 || p >= s.active_ver {
+                    broken.push(verify.FailureId.invariant("keys", verify.FailureKind.Custom("invalid_prev_version")))
+                }
+            }
+            Option.None => (),
+        }
+        if s.active_ver < 1u8 || s.active_ver > 3u8 {
+            broken.push(verify.FailureId.invariant("keys", verify.FailureKind.Custom("invalid_active_version")))
+        }
+        if s.c1_audit is SyncAudit.Synced {
+            match s.c1_ver {
+                Option.Some(v) => if v != s.active_ver {
+                    broken.push(verify.FailureId.invariant("sync_w1", verify.FailureKind.Custom("synced_not_active")))
+                },
+                Option.None => broken.push(verify.FailureId.invariant("sync_w1", verify.FailureKind.Custom("synced_not_active"))),
+            }
+        }
+        if s.c2_audit is SyncAudit.Synced {
+            match s.c2_ver {
+                Option.Some(v) => if v != s.active_ver {
+                    broken.push(verify.FailureId.invariant("sync_w2", verify.FailureKind.Custom("synced_not_active")))
+                },
+                Option.None => broken.push(verify.FailureId.invariant("sync_w2", verify.FailureKind.Custom("synced_not_active"))),
+            }
+        }
+        if s.prev_ver is Option.None {
+            if s.c1_ver is Option.Some && s.c1_audit is SyncAudit.FailedUnknownKey {
+                match s.c1_ver {
+                    Option.Some(v) => if v == s.active_ver {
+                        broken.push(verify.FailureId.invariant("sync_w1", verify.FailureKind.Custom("active_failed_after_drop")))
+                    },
+                    Option.None => (),
+                }
+            }
+            if s.c2_ver is Option.Some && s.c2_audit is SyncAudit.FailedUnknownKey {
+                match s.c2_ver {
+                    Option.Some(v) => if v == s.active_ver {
+                        broken.push(verify.FailureId.invariant("sync_w2", verify.FailureKind.Custom("active_failed_after_drop")))
+                    },
+                    Option.None => (),
+                }
+            }
+        }
+        let c1_stale: bool = match s.c1_ver {
+            Option.Some(v) => !crypto_decryptable(v, s),
+            Option.None => false,
+        }
+        let c2_stale: bool = match s.c2_ver {
+            Option.Some(v) => !crypto_decryptable(v, s),
+            Option.None => false,
+        }
+        if s.c1_audit is SyncAudit.WildcardFallback {
+            broken.push(verify.FailureId.invariant("sync_w1", verify.FailureKind.Custom("wildcard_key_fallback")))
+        }
+        if s.c2_audit is SyncAudit.WildcardFallback {
+            broken.push(verify.FailureId.invariant("sync_w2", verify.FailureKind.Custom("wildcard_key_fallback")))
+        }
+        if c1_stale && s.c1_audit is SyncAudit.Synced {
+            broken.push(verify.FailureId.invariant("sync_w1", verify.FailureKind.Custom("stale_version_synced")))
+        }
+        if c2_stale && s.c2_audit is SyncAudit.Synced {
+            broken.push(verify.FailureId.invariant("sync_w2", verify.FailureKind.Custom("stale_version_synced")))
+        }
+        if s.c1_audit is SyncAudit.FailedUnknownKey && !c1_stale {
+            broken.push(verify.FailureId.invariant("sync_w1", verify.FailureKind.Custom("unknown_key_was_decryptable")))
+        }
+        if s.c2_audit is SyncAudit.FailedUnknownKey && !c2_stale {
+            broken.push(verify.FailureId.invariant("sync_w2", verify.FailureKind.Custom("unknown_key_was_decryptable")))
+        }
+    }
+}
+
+impl verify.Named<CryptoAct> for CryptoModel {
+    fn action_name(_m: Self, a: CryptoAct) -> str {
+        match a {
+            CryptoAct.LinkW1 => "link_w1",
+            CryptoAct.LinkW2 => "link_w2",
+            CryptoAct.RotateKey => "rotate_key",
+            CryptoAct.DropPrevKey => "drop_prev_key",
+            CryptoAct.SyncW1 => "sync_w1",
+            CryptoAct.SyncW2 => "sync_w2",
+            CryptoAct.AttemptCrossWorkspaceTransplant => "attempt_cross_workspace_transplant",
+        }
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum CryptoPred {
+    Quiescent,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum CryptoLaw {
+    SyncW1,
+    SyncW2,
+}
+
+impl verify.Temporal<CryptoState, CryptoAct, CryptoPred, CryptoLaw> for CryptoModel {
+    fn holds(_m: Self, p: CryptoPred, s: CryptoState) -> bool {
+        match p {
+            CryptoPred.Quiescent => {
+                let c1_waiting: bool = match (s.c1_ver, s.prev_ver) {
+                    (Option.Some(v), Option.Some(pv)) => v == pv && v != s.active_ver,
+                    _ => false,
+                }
+                let c2_waiting: bool = match (s.c2_ver, s.prev_ver) {
+                    (Option.Some(v), Option.Some(pv)) => v == pv && v != s.active_ver,
+                    _ => false,
+                }
+                !c1_waiting && !c2_waiting
+            }
+        }
+    }
+
+    fn law(_m: Self, a: CryptoAct) -> Option<CryptoLaw> {
+        match a {
+            CryptoAct.SyncW1 => Option<CryptoLaw>.Some { value: CryptoLaw.SyncW1 },
+            CryptoAct.SyncW2 => Option<CryptoLaw>.Some { value: CryptoLaw.SyncW2 },
+            _ => Option<CryptoLaw>.None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: CryptoLaw) -> u8 {
+        match law {
+            CryptoLaw.SyncW1 => 0u8,
+            CryptoLaw.SyncW2 => 1u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<CryptoPred>>, mut fair: Vec<verify.Fairness<CryptoLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: CryptoPred.Quiescent })
+        fair.push(verify.Fairness.Weak { law: CryptoLaw.SyncW1 })
+        fair.push(verify.Fairness.Weak { law: CryptoLaw.SyncW2 })
+    }
+}
+
+priv enum CryptoReplayErr {
+    Refused,
+}
+
+priv fn crypto_empty_batch() -> SyncBatch {
+    SyncBatch {
+        accounts: []
+        upserted: []
+        removed: []
+        next_cursor: SyncCursor.Plaid { cursor: Option<str>.None }
+        status: ConnectionStatus.Healthy { last_synced_at: Option<str>.None }
+    }
+}
+
+priv fn crypto_parse_ver(raw: str) -> Option<u8> {
+    if raw == "v1" { Option<u8>.Some { value: 1u8 } }
+    else if raw == "v2" { Option<u8>.Some { value: 2u8 } }
+    else if raw == "v3" { Option<u8>.Some { value: 3u8 } }
+    else { Option<u8>.None }
+}
+
+priv fn crypto_cred_version(ws: str, ext: str) -> Result<Option<u8>, CryptoReplayErr> needs { sql.Db } {
+    let got: Result<str, sql.SqlError> = try {
+        Result<str, sql.SqlError>.Ok {
+            value: sql.scalar_str(
+                "SELECT key_version FROM provider_credential WHERE workspace_id = ? AND provider = 'plaid' AND external_item_id = ?",
+                [sql.text(ws.clone()), sql.text(ext.clone())],
+            )?,
+        }
+    } catch {
+        e => Result<str, sql.SqlError>.Err { error: e },
+    }
+    match got {
+        Result.Ok(v) => Result<Option<u8>, CryptoReplayErr>.Ok { value: crypto_parse_ver(v) },
+        Result.Err(sql.SqlError.NotFound) => Result<Option<u8>, CryptoReplayErr>.Ok { value: Option<u8>.None },
+        Result.Err(_) => Result<Option<u8>, CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+    }
+}
+
+priv fn crypto_cred_secret(ws: str, ext: str) -> Result<str, CryptoReplayErr> needs { sql.Db } {
+    let got: Result<str, sql.SqlError> = try {
+        Result<str, sql.SqlError>.Ok {
+            value: sql.scalar_str(
+                "SELECT secret_enc FROM provider_credential WHERE workspace_id = ? AND provider = 'plaid' AND external_item_id = ?",
+                [sql.text(ws.clone()), sql.text(ext.clone())],
+            )?,
+        }
+    } catch {
+        e => Result<str, sql.SqlError>.Err { error: e },
+    }
+    match got {
+        Result.Ok(v) => Result<str, CryptoReplayErr>.Ok { value: v },
+        Result.Err(_) => Result<str, CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+    }
+}
+
+priv struct CryptoRuntime {
+    active_ver: u8,
+    prev_ver: Option<u8>,
+    conn1: Option<str>,
+    conn2: Option<str>,
+    attempts: u8,
+    rejected: u8,
+    c1_audit: SyncAudit,
+    c2_audit: SyncAudit,
+}
+
+priv fn crypto_runtime_init() -> CryptoRuntime {
+    CryptoRuntime {
+        active_ver: 1u8,
+        prev_ver: Option<u8>.None,
+        conn1: Option<str>.None,
+        conn2: Option<str>.None,
+        attempts: 0u8,
+        rejected: 0u8,
+        c1_audit: SyncAudit.Untested,
+        c2_audit: SyncAudit.Untested,
+    }
+}
+
+priv fn crypto_runtime_clone(r: CryptoRuntime) -> CryptoRuntime {
+    CryptoRuntime {
+        active_ver: r.active_ver,
+        prev_ver: r.prev_ver,
+        conn1: r.conn1.clone(),
+        conn2: r.conn2.clone(),
+        attempts: r.attempts,
+        rejected: r.rejected,
+        c1_audit: r.c1_audit,
+        c2_audit: r.c2_audit,
+    }
+}
+
+priv fn crypto_apply_action(mut rt: CryptoRuntime, act: CryptoAct) -> Result<(), CryptoReplayErr> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    match act {
+        CryptoAct.LinkW1 => {
+            match rt.conn1 {
+                Option.Some(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+                Option.None => (),
+            }
+            let keys: CryptoKeys = match mbt_keys_for(rt.active_ver, rt.prev_ver) {
+                Result.Ok(k) => k,
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let saved: Result<str, AppError> = try {
+                Result<str, AppError>.Ok {
+                    value: v2_save_new_connection(
+                        "ws1", "user1", .Plaid, "ext_w1", "ins_w1", "Bank One",
+                        ProviderSecret.Plaid { access_token: "tok-w1".clone() },
+                        "{}", keys,
+                    )?,
+                }
+            } catch {
+                e => Result<str, AppError>.Err { error: e },
+            }
+            match saved {
+                Result.Ok(id) => {
+                    rt.conn1 = Option<str>.Some { value: id }
+                    rt.c1_audit = SyncAudit.Untested
+                }
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+        }
+        CryptoAct.LinkW2 => {
+            match rt.conn2 {
+                Option.Some(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+                Option.None => (),
+            }
+            let keys: CryptoKeys = match mbt_keys_for(rt.active_ver, rt.prev_ver) {
+                Result.Ok(k) => k,
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let saved: Result<str, AppError> = try {
+                Result<str, AppError>.Ok {
+                    value: v2_save_new_connection(
+                        "ws2", "user2", .Plaid, "ext_w2", "ins_w2", "Bank Two",
+                        ProviderSecret.Plaid { access_token: "tok-w2".clone() },
+                        "{}", keys,
+                    )?,
+                }
+            } catch {
+                e => Result<str, AppError>.Err { error: e },
+            }
+            match saved {
+                Result.Ok(id) => {
+                    rt.conn2 = Option<str>.Some { value: id }
+                    rt.c2_audit = SyncAudit.Untested
+                }
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+        }
+        CryptoAct.RotateKey => {
+            if rt.active_ver >= 3u8 {
+                return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused }
+            }
+            let old: u8 = rt.active_ver
+            rt.active_ver = old + 1u8
+            rt.prev_ver = Option<u8>.Some { value: old }
+            rt.c1_audit = SyncAudit.Untested
+            rt.c2_audit = SyncAudit.Untested
+            let keys_check: Result<CryptoKeys, AppError> = mbt_keys_for(rt.active_ver, rt.prev_ver)
+            match keys_check {
+                Result.Ok(_) => (),
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+        }
+        CryptoAct.DropPrevKey => {
+            match rt.prev_ver {
+                Option.None => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+                Option.Some(_) => (),
+            }
+            rt.prev_ver = Option<u8>.None
+            let keys_check: Result<CryptoKeys, AppError> = mbt_keys_for(rt.active_ver, rt.prev_ver)
+            match keys_check {
+                Result.Ok(_) => (),
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+        }
+        CryptoAct.SyncW1 => {
+            let cid: str = match rt.conn1.clone() {
+                Option.Some(id) => id,
+                Option.None => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let keys: CryptoKeys = match mbt_keys_for(rt.active_ver, rt.prev_ver) {
+                Result.Ok(k) => k,
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let sync_res: Result<(), CryptoReplayErr> = try {
+                let lease: SyncLease = acquire_sync_lease("ws1", cid.clone(), .Manual, 60000u64, keys)?
+                let _summary: V2SyncRunSummary = commit_sync(move lease, crypto_empty_batch())?
+                rt.c1_audit = SyncAudit.Synced
+                Result<(), CryptoReplayErr>.Ok { value: () }
+            } catch {
+                AppError.Crypto { .. } => {
+                    rt.c1_audit = SyncAudit.FailedUnknownKey
+                    Result<(), CryptoReplayErr>.Ok { value: () }
+                }
+                _ => Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            match sync_res {
+                Result.Ok(_) => (),
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+        }
+        CryptoAct.SyncW2 => {
+            let cid: str = match rt.conn2.clone() {
+                Option.Some(id) => id,
+                Option.None => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let keys: CryptoKeys = match mbt_keys_for(rt.active_ver, rt.prev_ver) {
+                Result.Ok(k) => k,
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let sync_res: Result<(), CryptoReplayErr> = try {
+                let lease: SyncLease = acquire_sync_lease("ws2", cid.clone(), .Manual, 60000u64, keys)?
+                let _summary: V2SyncRunSummary = commit_sync(move lease, crypto_empty_batch())?
+                rt.c2_audit = SyncAudit.Synced
+                Result<(), CryptoReplayErr>.Ok { value: () }
+            } catch {
+                AppError.Crypto { .. } => {
+                    rt.c2_audit = SyncAudit.FailedUnknownKey
+                    Result<(), CryptoReplayErr>.Ok { value: () }
+                }
+                _ => Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            match sync_res {
+                Result.Ok(_) => (),
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+        }
+        CryptoAct.AttemptCrossWorkspaceTransplant => {
+            let cid2: str = match rt.conn2.clone() {
+                Option.Some(id) => id,
+                Option.None => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            match rt.conn1 {
+                Option.Some(_) => (),
+                Option.None => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let w1_enc: str = match crypto_cred_secret("ws1", "ext_w1") {
+                Result.Ok(v) => v,
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let w2_orig_enc: str = match crypto_cred_secret("ws2", "ext_w2") {
+                Result.Ok(v) => v,
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let w2_orig_ver_opt: Option<u8> = match crypto_cred_version("ws2", "ext_w2") {
+                Result.Ok(v) => v,
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let w2_orig_ver: str = match w2_orig_ver_opt {
+                Option.Some(v) => "v${v}",
+                Option.None => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let keys: CryptoKeys = match mbt_keys_for(rt.active_ver, rt.prev_ver) {
+                Result.Ok(k) => k,
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let overwrite: Result<i64, sql.SqlError> = try {
+                Result<i64, sql.SqlError>.Ok {
+                    value: sql.exec(
+                        "UPDATE provider_credential SET secret_enc = ? WHERE workspace_id = ? AND provider = 'plaid' AND external_item_id = ?",
+                        [sql.text(w1_enc.clone()), sql.text("ws2"), sql.text("ext_w2")],
+                    )?,
+                }
+            } catch {
+                e => Result<i64, sql.SqlError>.Err { error: e },
+            }
+            match overwrite {
+                Result.Ok(_) => (),
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let mut rejected_this: bool = false
+            let attempt_res: Result<(), CryptoReplayErr> = try {
+                let lease: SyncLease = acquire_sync_lease("ws2", cid2.clone(), .Manual, 60000u64, keys)?
+                let _summary: V2SyncRunSummary = commit_sync(move lease, crypto_empty_batch())?
+                Result<(), CryptoReplayErr>.Ok { value: () }
+            } catch {
+                AppError.Crypto { .. } => {
+                    rejected_this = true
+                    Result<(), CryptoReplayErr>.Ok { value: () }
+                }
+                _ => Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            let restore: Result<i64, sql.SqlError> = try {
+                Result<i64, sql.SqlError>.Ok {
+                    value: sql.exec(
+                        "UPDATE provider_credential SET secret_enc = ?, key_version = ? WHERE workspace_id = ? AND provider = 'plaid' AND external_item_id = ?",
+                        [sql.text(w2_orig_enc.clone()), sql.text(w2_orig_ver.clone()), sql.text("ws2"), sql.text("ext_w2")],
+                    )?,
+                }
+            } catch {
+                e => Result<i64, sql.SqlError>.Err { error: e },
+            }
+            match restore {
+                Result.Ok(_) => (),
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+            }
+            match attempt_res {
+                Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+                Result.Ok(_) => (),
+            }
+            rt.attempts = crypto_inc3(rt.attempts)
+            if rejected_this {
+                rt.rejected = crypto_inc3(rt.rejected)
+            }
+        }
+    }
+    Result<(), CryptoReplayErr>.Ok { value: () }
+}
+
+priv fn crypto_observe_state(rt: CryptoRuntime) -> Result<CryptoState, CryptoReplayErr> needs { sql.Db } {
+    let c1_ver: Option<u8> = match crypto_cred_version("ws1", "ext_w1") {
+        Result.Ok(v) => v,
+        Result.Err(_) => return Result<CryptoState, CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+    }
+    let c2_ver: Option<u8> = match crypto_cred_version("ws2", "ext_w2") {
+        Result.Ok(v) => v,
+        Result.Err(_) => return Result<CryptoState, CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+    }
+    Result<CryptoState, CryptoReplayErr>.Ok {
+        value: CryptoState {
+            active_ver: rt.active_ver,
+            prev_ver: rt.prev_ver,
+            c1_ver: c1_ver,
+            c2_ver: c2_ver,
+            transplant_rejected_count: rt.rejected,
+            transplant_attempts: rt.attempts,
+            c1_audit: rt.c1_audit,
+            c2_audit: rt.c2_audit,
+        },
+    }
+}
+
+priv fn crypto_clear_tables() -> Result<(), CryptoReplayErr> needs { sql.Db } {
+    let tables: [str; 6] = [
+        "source_transaction", "raw_balance_snapshot", "sync_run", "raw_account", "raw_item",
+        "provider_credential",
+    ]
+    for i in 0u64..6u64 {
+        let stmt: str = "DELETE FROM ${tables[i]}"
+        let done: Result<i64, sql.SqlError> = try {
+            Result<i64, sql.SqlError>.Ok { value: sql.exec(stmt, [])? }
+        } catch {
+            e => Result<i64, sql.SqlError>.Err { error: e },
+        }
+        match done {
+            Result.Ok(_) => (),
+            Result.Err(_) => return Result<(), CryptoReplayErr>.Err { error: CryptoReplayErr.Refused },
+        }
+    }
+    Result<(), CryptoReplayErr>.Ok { value: () }
+}
+
+priv layer CryptoStepEnv(wall0: i64, rng0: u64): std.sys.Clock, std.sys.Random {
+    fn now() -> u64 {
+        if wall0 <= 0i64 { 0u64 } else { wall0.to_u64() }
+    }
+
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: wall0 }
+    }
+
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0i64
+    }
+
+    fn sleep(_d: std.time.Duration) {
+        ()
+    }
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(rng0, n)
+    }
+}
+
+priv fn crypto_pool_init(pool: MbtDbPool) -> bool {
+    provide { MbtDbOnPool(pool) } {
+        provide { RbTestEnv } {
+            let r: Result<(), sql.SqlError> = try {
+                init_schema_v2()?
+                Result<(), sql.SqlError>.Ok { value: () }
+            } catch {
+                e => Result<(), sql.SqlError>.Err { error: e },
+            }
+            match r {
+                Result.Ok(_) => true,
+                Result.Err(_) => false,
+            }
+        }
+    }
+}
+
+priv fn crypto_pool_clear(pool: MbtDbPool) {
+    provide { MbtDbOnPool(pool) } {
+        let _ = crypto_clear_tables()
+    }
+}
+
+priv fn crypto_pool_apply(pool: MbtDbPool, mut rt: CryptoRuntime, a: CryptoAct, rng_base: u64) -> Result<CryptoState, CryptoReplayErr> {
+    provide { MbtDbOnPool(pool) } {
+        provide { CryptoStepEnv(0i64, rng_base) } {
+            match crypto_apply_action(mut rt, a) {
+                Result.Ok(_) => crypto_observe_state(rt),
+                Result.Err(e) => Result<CryptoState, CryptoReplayErr>.Err { error: e },
+            }
+        }
+    }
+}
+
+priv fn crypto_make_sut() -> CryptoReplaySut {
+    let pool: MbtDbPool = mbt_open_pool()
+    let init_ok: bool = crypto_pool_init(pool)
+    let _ = init_ok
+    let boxed: u64 = match std.hot.try_box_new<MbtDbPool>(move pool) {
+        Result.Ok(h) => h,
+        Result.Err(p) => {
+            mbt_pool_close(move p)
+            0u64
+        }
+    }
+    CryptoReplaySut {
+        box: boxed,
+        rt: crypto_runtime_init(),
+        obs: crypto_initial_state(),
+        rng_base: 1u64,
+    }
+}
+
+priv struct CryptoReplaySut {
+    box: u64,
+    rt: CryptoRuntime,
+    obs: CryptoState,
+    rng_base: u64,
+}
+
+impl verify.Sut<CryptoState, CryptoAct, u8> for CryptoReplaySut {
+    fn reset(mut sut: Self) {
+        sut.rt = crypto_runtime_init()
+        sut.obs = crypto_initial_state()
+        sut.rng_base = 1u64
+        let pool: MbtDbPool = std.hot.box_take<MbtDbPool>(sut.box)
+        crypto_pool_clear(pool)
+        std.hot.box_put<MbtDbPool>(sut.box, move pool)
+    }
+
+    fn apply(mut sut: Self, a: CryptoAct) -> u8 fails { verify.Refused } {
+        let mut out: CryptoRuntime = crypto_runtime_clone(sut.rt)
+        let pool: MbtDbPool = std.hot.box_take<MbtDbPool>(sut.box)
+        let base: u64 = sut.rng_base * 100000u64
+        let result: Result<CryptoState, CryptoReplayErr> = crypto_pool_apply(pool, mut out, a, base)
+        std.hot.box_put<MbtDbPool>(sut.box, move pool)
+        match result {
+            Result.Ok(state) => {
+                sut.rt = out
+                sut.obs = state
+                sut.rng_base = sut.rng_base + 1u64
+                1u8
+            }
+            Result.Err(_) => fail verify.Refused {},
+        }
+    }
+
+    fn observe(sut: Self) -> CryptoState {
+        sut.obs
+    }
+}
+
+test "crypto rotation MBT: safety, liveness and mutation gate" {
+    let model: CryptoModel = CryptoModel { fault: CryptoFault.None }
+    let found = verify.explore<CryptoModel, CryptoState, CryptoAct>("crypto_rotation", model, verify.ExploreCfg.all())
+    assert match found.verdict {
+        verify.Proof.Proved { states, edges, .. } => states == 225u64 && edges == 705u64,
+        _ => false,
+    }
+    let live: verify.Proof<CryptoAct> = verify.verify_temporal<CryptoModel, CryptoState, CryptoAct, CryptoPred, CryptoLaw>(
+        "crypto_rotation", model, found.space,
+    )
+    assert live is verify.Proof.Proved { .. }
+
+    let mutant_aad: CryptoModel = CryptoModel { fault: CryptoFault.EmptyAadAllowsTransplant }
+    let bad_aad: verify.Proof<CryptoAct> = verify.explore<CryptoModel, CryptoState, CryptoAct>("crypto_rotation", mutant_aad, verify.ExploreCfg.all()).verdict
+    verify.assert_breaks("empty_aad_allows_transplant", bad_aad.clone())
+    verify.assert_breaks_id(
+        "empty_aad_allows_transplant",
+        "transplant",
+        Option<verify.FailureKind>.Some { value: verify.FailureKind.Custom("cross_workspace_transplant_accepted") },
+        bad_aad,
+    )
+
+    let mutant_wild: CryptoModel = CryptoModel { fault: CryptoFault.WildcardKeyFallback }
+    let bad_wild: verify.Proof<CryptoAct> = verify.explore<CryptoModel, CryptoState, CryptoAct>("crypto_rotation", mutant_wild, verify.ExploreCfg.all()).verdict
+    verify.assert_breaks("wildcard_key_fallback", bad_wild.clone())
+    verify.assert_breaks_id(
+        "wildcard_key_fallback",
+        "sync_w1",
+        Option<verify.FailureKind>.Some { value: verify.FailureKind.Custom("wildcard_key_fallback") },
+        bad_wild,
+    )
+}
+
+test "crypto rotation MBT: real-code conformance via conform_edges" {
+    let model: CryptoModel = CryptoModel { fault: CryptoFault.None }
+    let found = verify.explore<CryptoModel, CryptoState, CryptoAct>("crypto_rotation", model, verify.ExploreCfg.all())
+    let sut: CryptoReplaySut = crypto_make_sut()
+    let conformed: verify.Proof<CryptoAct> = verify.conform_edges<CryptoModel, CryptoReplaySut, CryptoState, CryptoAct, u8>(
+        "crypto_rotation", model, found.space, mut sut, verify.SweepMode.FirstFailure,
+    )
+    assert match conformed {
+        verify.Proof.Proved { states, edges, .. } => states == 225u64 && edges == 705u64,
+        _ => false,
+    }
+    let CryptoReplaySut { box, .. } = move sut
+    let pool: MbtDbPool = std.hot.box_into_inner<MbtDbPool>(box)
+    mbt_pool_close(move pool)
+}
+
+priv fn crypto_state_index(states: Vec<CryptoState>, s: CryptoState) -> i64 {
+    for i in 0u64..states.len() {
+        if states[i] == s {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn crypto_collect_edges() -> Vec<(Vec<CryptoAct>, CryptoState)> {
+    let model: CryptoModel = CryptoModel { fault: CryptoFault.None }
+    let inits: Vec<CryptoState> = []
+    verify.Model.init(model, mut inits)
+    let states: Vec<CryptoState> = []
+    let paths: Vec<Vec<CryptoAct>> = []
+    let edges: Vec<(Vec<CryptoAct>, CryptoState)> = []
+    if inits.len() == 0u64 { return edges }
+    states.push(inits[0u64])
+    paths.push([])
+    let mut head: u64 = 0u64
+    while head < states.len() {
+        let s: CryptoState = states[head]
+        let path: Vec<CryptoAct> = paths[head].clone()
+        let acts: Vec<CryptoAct> = []
+        verify.Model.actions(model, s, mut acts)
+        for i in 0u64..acts.len() {
+            match verify.Model.step(model, s, acts[i]) {
+                Option.Some(nxt) => {
+                    let mut next_path: Vec<CryptoAct> = path.clone()
+                    next_path.push(acts[i])
+                    edges.push((next_path.clone(), nxt))
+                    if crypto_state_index(states, nxt) < 0i64 {
+                        states.push(nxt)
+                        paths.push(next_path)
+                    }
+                }
+                Option.None => (),
+            }
+        }
+        head = head + 1u64
+    }
+    edges
+}
+
+test "crypto rotation MBT: real sql_sqlite.MemoryDb full-edge conformance" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                let init: Result<(), sql.SqlError> = try {
+                    init_schema_v2()?
+                    Result<(), sql.SqlError>.Ok { value: () }
+                } catch {
+                    e => Result<(), sql.SqlError>.Err { error: e },
+                }
+                assert init is Result.Ok { .. }
+                let edges: Vec<(Vec<CryptoAct>, CryptoState)> = crypto_collect_edges()
+                assert edges.len() == 705u64
+                for i in 0u64..edges.len() {
+                    assert crypto_clear_tables() is Result.Ok { .. }
+                    let hist: Vec<CryptoAct> = edges[i].0.clone()
+                    let want: CryptoState = edges[i].1
+                    let mut rt: CryptoRuntime = crypto_runtime_init()
+                    let mut ok: bool = true
+                    for j in 0u64..hist.len() {
+                        match crypto_apply_action(mut rt, hist[j]) {
+                            Result.Ok(_) => (),
+                            Result.Err(_) => {
+                                ok = false
+                                break
+                            }
+                        }
+                    }
+                    assert ok
+                    match crypto_observe_state(rt) {
+                        Result.Ok(got) => assert got == want,
+                        Result.Err(_) => assert false,
+                    }
+                }
+            }
+        }
+    }
+}

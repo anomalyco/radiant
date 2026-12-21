@@ -1,0 +1,237 @@
+namespace bsqlite
+
+/// A programmer-visible transaction can span catalog rebuilds. Use the
+/// physical schema rowid, not the position of the table in today's catalog.
+@derive(Copy, Eq)
+struct RuleKey { owner: ObjectRef, ordinal: u32 }
+struct Violation { rule: RuleKey, child: SavedKey, overridden: bool = false }
+enum DebtDelta { Open(Violation), Resolve(Violation) }
+@derive(Copy)
+struct DebtMark { at: LevelId, changes: u64 }
+struct ConstraintLog {
+    changes: Vec<DebtDelta> = [], marks: Vec<DebtMark> = [],
+    live: Map<Vec<u8>, u64> = Map.new(), retained: u64 = 0,
+}
+struct RuleState {
+    recursive: bool = false, cache: TriggerCache = TriggerCache {}, flow: TriggerFlow = .Continue,
+    schema_used: bool = false, foreign_keys: bool = false, defer_all: bool = false,
+    log: ConstraintLog = ConstraintLog {}, repair: bool = false, callbacks: bool = false,
+}
+@derive(Copy, Eq)
+enum CheckTime { Statement, Transaction }
+
+fn table_object(cat: Catalog, table: TableId) -> ObjectRef fails { BsError } {
+    let .Some(objects) = cat.objects else { fail BsError.Corrupt }
+    for entry in objects.order {
+        if entry.slot is .Table(t) && t == table { return entry.id }
+    }
+    fail BsError.Corrupt
+}
+
+fn object_table(cat: Catalog, id: ObjectRef) -> TableId fails { BsError } {
+    let .Some(objects) = cat.objects else { fail BsError.Corrupt }
+    for entry in objects.order {
+        if entry.id == id && entry.slot is .Table(t) { return t }
+    }
+    fail BsError.Corrupt
+}
+
+fn rule_key(cat: Catalog, rule: ReferenceRule) -> RuleKey fails { BsError } {
+    RuleKey { owner: table_object(cat, rule.owner)?, ordinal: rule.ordinal }
+}
+
+fn rule_by_key(objects: SqlObjects, key: RuleKey) -> view ReferenceRule from { objects } fails { BsError } {
+    let owner: Option<TableId> = .None
+    for entry in objects.order {
+        if entry.id == key.owner && entry.slot is .Table(t) { owner = .Some(t); break }
+    }
+    for i in 0..objects.references.len() {
+        let r = objects.references[i]
+        if owner == .Some(r.owner) && r.ordinal == key.ordinal { return objects.references[i] }
+    }
+    fail BsError.Corrupt
+}
+
+fn child_locator(primary: TreeSpec, row: WriteRow) -> SavedKey fails { BsError } {
+    if primary.kind is .Rowids { return .Rowid(row.id) }
+    let buf = std.bytes.Bytes.new()
+    mu_locator(primary, row, mut buf)?
+    .Record(move buf, primary.order.len().to_u32())
+}
+
+fn find_saved(mut p: Pager, primary: TreeSpec, saved: SavedKey, mut d: Decode) -> bool needs { std.sys.Fs } fails { BsError } {
+    match saved {
+        .Rowid(id) => mu_find(mut p, primary, .Rowid(id), mut d)?
+        .Record(b, n) => mu_find(mut p, primary, .Record(b.view_of(), n), mut d)?
+    }
+}
+
+fn current_child(mut p: Pager, cat: Catalog, table: TableId, saved: SavedKey,
+                 mut d: Decode) -> Option<WriteRow> needs { std.sys.Fs } fails { BsError } {
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    if !find_saved(mut p, primary, saved, mut d)? { return .None }
+    let id = if saved is .Rowid(n) { n } else { 0i64 }
+    let t = cat.schema.tables[table.raw]
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    .Some(mu_decode(primary, t, defaults.view_of(), id, mut d)?)
+}
+
+fn violation_key(v: Violation) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(v.rule.owner.rowid.to_u64())
+    b.push_u32_le(v.rule.ordinal)
+    match v.child {
+        .Rowid(id) => { b.push_u32_le(0); b.push_u64_le(id.to_u64()) }
+        .Record(raw, n) => { b.push_u32_le(n); b.push_bytes(raw.view_of()) }
+    }
+    b
+}
+
+fn debt_active(log: ConstraintLog, v: Violation) -> bool {
+    let b = violation_key(v)
+    (try log.live.index_of_slice(b.view_of())).ok() is .Some
+}
+
+/// Record only real transitions. The map indexes the surviving Open for
+/// each physical child. Resolve retains the identity needed for replay.
+fn set_debt(mut log: ConstraintLog, move v: Violation, missing: bool) fails { BsError } {
+    let b = violation_key(v)
+    let active = (try log.live.index_of_slice(b.view_of())).ok() is .Some
+    if active == missing { return }
+    charge(mut log.retained, 256 + b.len() * 2)?
+    if missing {
+        log.live.insert(b.into_vec(), log.changes.len())
+        log.changes.push(.Open(move v))
+    } else {
+        let _ = log.live.remove(b.into_vec())
+        log.changes.push(.Resolve(move v))
+    }
+}
+
+fn debt_mark(mut log: ConstraintLog, level: LevelId) {
+    log.marks.push(DebtMark { at: level, changes: log.changes.len() })
+}
+
+fn debt_point(log: ConstraintLog, level: LevelId) -> DebtMark fails { BsError } {
+    if level.raw.to_u64() >= log.marks.len() { fail BsError.Corrupt }
+    let mark = log.marks[level.raw]
+    if mark.at != level || mark.changes > log.changes.len() { fail BsError.Corrupt }
+    mark
+}
+
+fn debt_rewind(mut log: ConstraintLog, level: LevelId) fails { BsError } {
+    let mark = debt_point(log, level)?
+    log.marks.truncate(level.raw.to_u64() + 1)
+    if mark.changes == log.changes.len() { return }
+    log.changes.truncate(mark.changes)
+    log.live = Map.new()
+    log.retained = 0
+    for i in 0..log.changes.len() {
+        match log.changes[i] {
+            .Open(v) => {
+                let b = violation_key(v)
+                charge(mut log.retained, 256 + b.len() * 2)?
+                log.live.insert(b.into_vec(), i)
+            }
+            .Resolve(v) => {
+                let b = violation_key(v)
+                charge(mut log.retained, 256 + b.len() * 2)?
+                if log.live.remove(b.into_vec()) is .None { fail BsError.Corrupt }
+            }
+        }
+    }
+}
+
+/// The root baseline is always empty. Once it is the only mark, pairs
+/// which cancel can be dropped without changing any rollback destination.
+fn debt_release(mut log: ConstraintLog, level: LevelId) fails { BsError } {
+    let _ = debt_point(log, level)?
+    log.marks.truncate(level.raw.to_u64())
+    if log.marks.len() != 1 || log.changes.len() <= 2 * log.live.len() { return }
+    let active: Vec<bool> = []
+    for _ in log.changes { active.push(false) }
+    for i in log.live.values_view() { active[i] = true }
+    let old = move log.changes
+    log.changes = []
+    log.live = Map.new()
+    log.retained = 0
+    let i = 0u64
+    for delta in move old {
+        if active[i] {
+            let .Open(v) = move delta else { fail BsError.Corrupt }
+            set_debt(mut log, move v, true)?
+        }
+        i += 1
+    }
+}
+
+fn copy_violation(v: Violation) -> Violation {
+    let child: SavedKey = match v.child {
+        .Rowid(id) => .Rowid(id)
+        .Record(raw, n) => .Record(std.bytes.Bytes.from_vec(own_bytes(raw.view_of())), n)
+    }
+    Violation { rule: v.rule, child, overridden: v.overridden }
+}
+
+/// Turning defer_foreign_keys off explicitly clears even declared debt in
+/// SQLite. Keep this operation reversible across a savepoint nonetheless.
+fn clear_debt(mut log: ConstraintLog) fails { BsError } {
+    let from = log.changes.len()
+    let run = try {
+        while log.live.len() > 0 {
+            let at = log.live.values_view()[0]
+            let .Open(v) = log.changes[at] else { fail BsError.Corrupt }
+            let item = copy_violation(v)
+            set_debt(mut log, move item, false)?
+        }
+    }
+    if run is .Err(e) {
+        let level = LevelId { raw: log.marks.len().to_u32() }
+        log.marks.push(DebtMark { at: level, changes: from })
+        debt_rewind(mut log, level)?
+        debt_release(mut log, level)?
+        fail e
+    }
+}
+
+/// Never veto a transaction because an unrelated, pre-existing orphan is
+/// visible. Only the surviving transitions are re-read, against Current.
+fn check_debt(mut p: Pager, cat: Catalog, log: ConstraintLog, when: CheckTime) needs { std.sys.Fs } fails { BsError } {
+    if log.live.len() == 0 { return }
+    let d = decode_new()
+    let .Some(objects) = cat.objects else { fail BsError.Corrupt }
+    let facts = empty_evidence()
+    for at in log.live.values_view() {
+        let .Open(v) = log.changes[at] else { fail BsError.Corrupt }
+        let rule = rule_by_key(objects, v.rule)?
+        if when == .Statement && (v.overridden || rule.timing == .Deferred) { continue }
+        if current_child(mut p, cat, rule.owner, v.child, mut d)? is .Some(child) {
+            if foreign_missing(mut p, cat, rule, child, facts, mut d, true)? { fail_constraint(mut p, EXT_CONSTRAINT_FOREIGNKEY)? }
+        }
+        // A savepoint may have restored an overridden obligation while
+        // the connection flag stayed OFF. Only actions in its own timing
+        // channel can pay it (or an explicit OFF can clear the counter).
+        if v.overridden { fail_constraint(mut p, EXT_CONSTRAINT_FOREIGNKEY)? }
+    }
+}
+
+/// A parent write can pay multiple outstanding obligations, including in
+/// a self-referential multi-row INSERT. Fold those repairs once per SQL
+/// statement, not once per written row. Every resolution is rollbackable.
+fn reconcile_debt(mut p: Pager, cat: Catalog, facts: Evidence, mut state: RuleState) needs { std.sys.Fs } fails { BsError } {
+    if !state.repair { return }
+    state.repair = false
+    let .Some(objects) = cat.objects else { fail BsError.Corrupt }
+    let d = decode_new()
+    let positions: Vec<u64> = []
+    for i in state.log.live.values_view() { positions.push(i) }
+    for at in positions {
+        let .Open(v) = state.log.changes[at] else { fail BsError.Corrupt }
+        if v.overridden && !state.defer_all { continue }
+        let rule = rule_by_key(objects, v.rule)?
+        if current_child(mut p, cat, rule.owner, v.child, mut d)? is .Some(row) &&
+            foreign_missing(mut p, cat, rule, row, facts, mut d, true)? { continue }
+        let item = copy_violation(v)
+        set_debt(mut state.log, move item, false)?
+    }
+}

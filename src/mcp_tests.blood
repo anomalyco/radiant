@@ -1,0 +1,670 @@
+/// MCP JSON-RPC tests: initialize, tools/list (23 clean tools), and tools/call.
+namespace radiant.blood
+
+priv fn mcp_config() -> ServerConfig fails { AppError } {
+    let raw: [u8; 32] = [8; 32]
+    let crypto: CryptoKeys = CryptoKeys.from_b64(std.enc.base64_str(raw, std.enc.Base64.Standard), "v1", Option<str>.None, Option<str>.None)?
+    ServerConfig {
+        port: 0u16
+        db_path: ""
+        base_url: "http://localhost:8080"
+        plaid: PlaidConfig.sandbox("test-client", "test-secret")
+        crypto: crypto
+    }
+}
+
+priv fn mcp_auth(token: str) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    let value: str = "Bearer "
+    value.push(token.clone())
+    headers.push(("Authorization", value))
+    headers
+}
+
+priv fn mcp_call(cfg: ServerConfig, tok: str, body: str) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } {
+    dispatch(cfg, api_request(http.Method.Post, "/mcp", mcp_auth(tok), body))
+}
+
+priv fn mcp_tool_text(resp: http.Response) -> str fails { std.json.Bad, AppError } {
+    let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(resp.body))
+    let result: std.json.Cursor = root.field("result")?
+    let text: str = result.field("content")?.index(0u64)?.field("text")?.as_str()?
+    text
+}
+
+priv fn mcp_tx(plaid_id: str, account_id: str, amount: f64, name: str) -> PlaidTransaction {
+    PlaidTransaction {
+        transaction_id: plaid_id.clone()
+        account_id: account_id.clone()
+        amount: amount
+        date: "2026-01-02".clone()
+        name: name.clone()
+        pending: false
+        raw_json: "{}".clone()
+    }
+}
+
+test "MCP initialize, tools/list (23 tools), ping and tools/call over bearer API token" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        try { init_schema_v2()? } catch { _e => assert false }
+                        let cfg: ServerConfig = mcp_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "MCP WS", "mcp-ws", Currency.parse("USD")?)?
+                        let other_ws: V2Workspace = v2_create_workspace(owner.id, "MCP Other", "mcp-other", Currency.parse("USD")?)?
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "mcp", .Admin, Option<str>.None)?
+
+                        let init_resp: http.Response = mcp_call(cfg, tok.token, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+                        assert init_resp.status == 200u16
+                        let init_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(init_resp.body))
+                        let init_result: std.json.Cursor = init_root.field("result")?
+                        assert init_result.opt_str("protocolVersion")? is Option.Some { .. }
+
+                        let ping_resp: http.Response = mcp_call(cfg, tok.token, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+                        assert ping_resp.status == 200u16
+                        let ping_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(ping_resp.body))
+                        assert ping_root.get_field("result")? is Option.Some { .. }
+
+                        let list_resp: http.Response = mcp_call(cfg, tok.token, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+                        assert list_resp.status == 200u16
+                        let list_val: std.json.Value = std.json.decode<std.json.Value>(list_resp.body)?
+                        let result_val: std.json.Value = list_val.get("result")?
+                        let tools_val: std.json.Value = result_val.get("tools")?
+                        assert tools_val.len() == 23u64
+                        let listed: Vec<str> = []
+                        for i in 0..tools_val.len() {
+                            let item: std.json.Value = tools_val.at(i)?
+                            let name: str = item.get("name")?.as_str() ?? ""
+                            listed.push(name.clone())
+                            assert !name.contains("raw_feed")
+                            assert !name.starts_with("plaid_")
+                            assert !name.starts_with("ledger_")
+                            let props: std.json.Value = item.get("inputSchema")?.get("properties")?
+                            if name == "account_update" || name == "category_update" {
+                                assert props.get("parent_id")?.get("type")?.len() == 2u64
+                                assert props.get("parent_id")?.get("type")?.at(0u64)?.as_str() == Option.Some("string")
+                                assert props.get("parent_id")?.get("type")?.at(1u64)?.as_str() == Option.Some("null")
+                                assert props.get("description")?.get("type")?.len() == 2u64
+                                assert props.get("description")?.get("type")?.at(0u64)?.as_str() == Option.Some("string")
+                                assert props.get("description")?.get("type")?.at(1u64)?.as_str() == Option.Some("null")
+                            }
+                            if name == "transaction_update" {
+                                assert props.get("payee")?.get("type")?.len() == 2u64
+                                assert props.get("payee")?.get("type")?.at(0u64)?.as_str() == Option.Some("string")
+                                assert props.get("payee")?.get("type")?.at(1u64)?.as_str() == Option.Some("null")
+                                assert props.get("notes")?.get("type")?.len() == 2u64
+                                assert props.get("notes")?.get("type")?.at(0u64)?.as_str() == Option.Some("string")
+                                assert props.get("notes")?.get("type")?.at(1u64)?.as_str() == Option.Some("null")
+                            }
+                            if name == "transactions_batch_update" {
+                                let patch_props: std.json.Value = props.get("patch")?.get("properties")?
+                                assert patch_props.get("payee")?.get("type")?.len() == 2u64
+                                assert patch_props.get("payee")?.get("type")?.at(0u64)?.as_str() == Option.Some("string")
+                                assert patch_props.get("payee")?.get("type")?.at(1u64)?.as_str() == Option.Some("null")
+                                assert patch_props.get("notes")?.get("type")?.len() == 2u64
+                                assert patch_props.get("notes")?.get("type")?.at(0u64)?.as_str() == Option.Some("string")
+                                assert patch_props.get("notes")?.get("type")?.at(1u64)?.as_str() == Option.Some("null")
+                            }
+                        }
+                        assert listed.contains("workspaces_list")
+                        assert listed.contains("connections_list")
+                        assert listed.contains("connection_create_handoff")
+                        assert listed.contains("connection_sync")
+                        assert listed.contains("sync_runs_list")
+                        assert listed.contains("accounts_list")
+                        assert listed.contains("account_create")
+                        assert listed.contains("account_update")
+                        assert listed.contains("account_delete")
+                        assert listed.contains("categories_list")
+                        assert listed.contains("category_create")
+                        assert listed.contains("category_update")
+                        assert listed.contains("category_delete")
+                        assert listed.contains("transactions_list")
+                        assert listed.contains("transaction_get")
+                        assert listed.contains("transaction_create")
+                        assert listed.contains("transaction_update")
+                        assert listed.contains("transaction_split")
+                        assert listed.contains("transactions_batch_update")
+                        assert listed.contains("transfer_link")
+                        assert listed.contains("batch_undo")
+                        assert listed.contains("balances_summary")
+                        assert listed.contains("spending")
+
+                        let ws_resp: http.Response = mcp_call(cfg, tok.token, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspaces_list","arguments":{}}}"#)
+                        assert ws_resp.status == 200u16
+                        let ws_val: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(mcp_tool_text(ws_resp)?)?
+                        assert ws_val.len() == 1u64
+                        assert ws_val[0u64].get("id")?.as_str() == Option.Some(ws.id.raw.clone())
+                        assert ws_val[0u64].get("id")?.as_str() != Option.Some(other_ws.id.raw.clone())
+
+                        let handoff_resp: http.Response = mcp_call(cfg, tok.token, r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"connection_create_handoff","arguments":{"provider":"plaid","mode":"new"}}}"#)
+                        assert handoff_resp.status == 200u16
+                        let handoff_text: str = mcp_tool_text(handoff_resp)?
+                        assert handoff_text.contains("rdc2_")
+                        assert handoff_text.contains("/connect/")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "MCP rejects unknown tools and missing bearer token" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        try { init_schema_v2()? } catch { _e => assert false }
+                        let cfg: ServerConfig = mcp_config()?
+                        let no_auth: http.Response = dispatch(cfg, api_request(http.Method.Post, "/mcp", [], r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                        assert no_auth.status == 401u16
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "MCP Reject", "mcp-reject", Currency.parse("USD")?)?
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "mcp", .Admin, Option<str>.None)?
+                        let bad: http.Response = mcp_call(cfg, tok.token, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"raw_feed","arguments":{}}}"#)
+                        assert bad.status == 200u16
+                        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(bad.body))
+                        assert root.get_field("error")? is Option.Some { .. }
+                        let old_ledger: http.Response = mcp_call(cfg, tok.token, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ledger_accounts_list","arguments":{}}}"#)
+                        assert old_ledger.status == 200u16
+                        let old_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(old_ledger.body))
+                        let old_err: std.json.Cursor = old_root.field("error")?
+                        assert old_err.opt_i64("code")? == Option.Some(-32602i64)
+                        match old_err.opt_str("message")? {
+                            Option.Some(msg) => assert msg.contains("Unknown tool"),
+                            Option.None => assert false,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "MCP connection_sync populates accounts, transactions, sync runs and transaction_get" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        try { init_schema_v2()? } catch { _e => assert false }
+                        let cfg: ServerConfig = mcp_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "MCP Data", "mcp-data", Currency.parse("USD")?)?
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "mcp", .Admin, Option<str>.None)?
+                        let conn_id: str = v2_save_new_connection(
+                            ws.id.raw, owner.id.raw, .Plaid, "item-mcp", "ins-mcp", "MCP Bank",
+                            ProviderSecret.Plaid { access_token: "access-mcp".clone() }, "{}", cfg.crypto,
+                        )?
+                        PlaidClientStubCtrl.set_accounts(PlaidAccountsResponse {
+                            accounts: [PlaidAccount {
+                                account_id: "acc-mcp".clone()
+                                name: "Checking".clone()
+                                account_type: "depository".clone()
+                                balances: PlaidBalances { current: Option.Some(42.5), iso_currency_code: Option.Some("USD") }
+                            }]
+                            item: PlaidItemSummary { item_id: "item-mcp".clone(), institution_id: Option.Some("ins-mcp") }
+                        })
+                        PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse { institution_id: "ins-mcp", name: "MCP Bank" })
+                        PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse {
+                            added: [
+                                mcp_tx("tx-mcp-1", "acc-mcp", 9.99, "MCP Coffee"),
+                                mcp_tx("tx-mcp-2", "acc-mcp", -20.0, "MCP Refund"),
+                            ]
+                            modified: []
+                            removed: []
+                            next_cursor: "cur-mcp-1"
+                            has_more: false
+                        })
+
+                        let sync_body: str = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"connection_sync\",\"arguments\":{\"connection_id\":\"${conn_id}\"}}}"
+                        let sync_resp: http.Response = mcp_call(cfg, tok.token, sync_body)
+                        assert sync_resp.status == 200u16
+                        let sync_text: str = mcp_tool_text(sync_resp)?
+                        let sync_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(sync_text))
+                        assert sync_root.opt_str("connection_id")? == Option.Some(conn_id.clone())
+
+                        let conns_resp: http.Response = mcp_call(cfg, tok.token, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"connections_list","arguments":{}}}"#)
+                        let conns: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(mcp_tool_text(conns_resp)?)?
+                        assert conns.len() == 1u64
+                        assert conns[0u64].get("id")?.as_str() == Option.Some(conn_id.clone())
+
+                        let acc_resp: http.Response = mcp_call(cfg, tok.token, r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"accounts_list","arguments":{}}}"#)
+                        let acc_arr: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(mcp_tool_text(acc_resp)?)?
+                        assert acc_arr.len() == 1u64
+                        assert acc_arr[0u64].get("name")?.as_str() == Option.Some("Checking")
+
+                        let tx_resp: http.Response = mcp_call(cfg, tok.token, r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"transactions_list","arguments":{"limit":10}}}"#)
+                        let tx_arr: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(mcp_tool_text(tx_resp)?)?
+                        assert tx_arr.len() == 2u64
+                        let mut_one: i64 = 0i64
+                        let coffee_id: str = ""
+                        for i in 0u64..tx_arr.len() {
+                            let item: std.json.Value = tx_arr[i].clone()
+                            let tx_payee: str = item.get("payee")?.as_str() ?? ""
+                            let tx_amount: i64 = item.get("amount")?.as_i64() ?? 0i64
+                            if tx_payee == "MCP Coffee" {
+                                mut_one = tx_amount
+                                coffee_id = item.get("id")?.as_str() ?? ""
+                            }
+                        }
+                        assert mut_one == -999i64
+                        assert coffee_id.len() > 0u64
+
+                        let one_body: str = "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"transaction_get\",\"arguments\":{\"transaction_id\":\"${coffee_id}\"}}}"
+                        let one_resp: http.Response = mcp_call(cfg, tok.token, one_body)
+                        let one_root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(mcp_tool_text(one_resp)?))
+                        assert one_root.opt_str("payee")? == Option.Some("MCP Coffee")
+
+                        let runs_resp: http.Response = mcp_call(cfg, tok.token, r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"sync_runs_list","arguments":{}}}"#)
+                        let runs: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(mcp_tool_text(runs_resp)?)?
+                        assert runs.len() == 1u64
+                        assert runs[0u64].get("status")?.as_str() == Option.Some("succeeded")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn mcp_tool_is_error(resp: http.Response) -> bool fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(resp.body))
+    let result: std.json.Cursor = root.field("result")?
+    match result.opt_bool("isError")? {
+        Option.Some(v) => v,
+        Option.None => false,
+    }
+}
+
+priv fn mcp_call_tool(
+    cfg: ServerConfig,
+    tok: str,
+    id: u64,
+    name: str,
+    args_json: str,
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, std.sys.Clock, std.sys.Random } {
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args_json}}}"
+    mcp_call(cfg, tok, body)
+}
+
+test "MCP ledger tools create, patch, split, report and undo transactions" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        try { init_schema_v2()? } catch { _e => assert false }
+                        let cfg: ServerConfig = mcp_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "MCP Ledger", "mcp-ledger", Currency.parse("USD")?)?
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "mcp-ledger", .Admin, Option<str>.None)?
+
+                        let checking_resp: http.Response = mcp_call_tool(cfg, tok.token, 100u64, "account_create", r#"{"name":"Checking","kind":"asset","opening_balance":100000,"opening_date":"2026-01-01"}"#)
+                        assert !mcp_tool_is_error(checking_resp)?
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(checking_resp)?)?
+                        assert checking.book_balance == 100000i64
+                        let food_resp: http.Response = mcp_call_tool(cfg, tok.token, 101u64, "category_create", r#"{"name":"Food","kind":"expense"}"#)
+                        let food: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(food_resp)?)?
+                        let rent_resp: http.Response = mcp_call_tool(cfg, tok.token, 102u64, "category_create", r#"{"name":"Rent","kind":"expense"}"#)
+                        let rent: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(rent_resp)?)?
+
+                        let accounts_resp: http.Response = mcp_call_tool(cfg, tok.token, 103u64, "accounts_list", r#"{}"#)
+                        let accounts: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(mcp_tool_text(accounts_resp)?)?
+                        assert accounts.len() == 1u64
+                        assert accounts[0u64].id == checking.id
+                        let cats_resp: http.Response = mcp_call_tool(cfg, tok.token, 104u64, "categories_list", r#"{}"#)
+                        let cats: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(mcp_tool_text(cats_resp)?)?
+                        assert cats.len() == 2u64
+
+                        let create_tx_resp: http.Response = mcp_call_tool(cfg, tok.token, 105u64, "transaction_create", "{\"account_id\":\"${checking.id.raw.clone()}\",\"date\":\"2026-01-10\",\"amount\":-10000,\"payee\":\"Store\",\"category_id\":\"${food.id.raw.clone()}\",\"notes\":\"groceries\"}")
+                        assert !mcp_tool_is_error(create_tx_resp)?
+                        let created: LedgerWriteResult = std.json.decode<LedgerWriteResult>(mcp_tool_text(create_tx_resp)?)?
+                        let tx_id: str = created.transaction.id.raw.clone()
+                        let original: LedgerTransactionView = created.transaction.clone()
+
+                        let get_resp: http.Response = mcp_call_tool(cfg, tok.token, 106u64, "transaction_get", "{\"transaction_id\":\"${tx_id.clone()}\",\"include_postings\":true}")
+                        let got: LedgerTransactionView = std.json.decode<LedgerTransactionView>(mcp_tool_text(get_resp)?)?
+                        assert got.amount == -10000i64
+                        assert got.category_id == Option.Some(food.id.clone())
+                        let list_resp: http.Response = mcp_call_tool(cfg, tok.token, 107u64, "transactions_list", r#"{"limit":10}"#)
+                        let listed: Vec<LedgerTransactionView> = std.json.decode<Vec<LedgerTransactionView>>(mcp_tool_text(list_resp)?)?
+                        assert listed.len() == 2u64
+
+                        let summary_resp: http.Response = mcp_call_tool(cfg, tok.token, 108u64, "balances_summary", r#"{}"#)
+                        let summary: LedgerBalancesSummary = std.json.decode<LedgerBalancesSummary>(mcp_tool_text(summary_resp)?)?
+                        assert summary.assets == 90000i64
+                        assert summary.liabilities == 0i64
+                        assert summary.net_worth == 90000i64
+                        assert summary.in_transit == 0i64
+
+                        let spend_resp: http.Response = mcp_call_tool(cfg, tok.token, 109u64, "spending", r#"{"date_from":"2026-01-01","date_to":"2026-01-31"}"#)
+                        let spend: Vec<CategorySpendingRow> = std.json.decode<Vec<CategorySpendingRow>>(mcp_tool_text(spend_resp)?)?
+                        assert spend.len() == 1u64
+                        assert spend[0u64].name == "Food"
+                        assert spend[0u64].amount == 10000i64
+
+                        let patch_resp: http.Response = mcp_call_tool(cfg, tok.token, 110u64, "transaction_update", "{\"transaction_id\":\"${tx_id.clone()}\",\"date\":\"2026-01-11\",\"payee\":\"Cafe\",\"notes\":\"updated\",\"category_id\":\"${rent.id.raw.clone()}\",\"status\":\"cleared\"}")
+                        assert !mcp_tool_is_error(patch_resp)?
+                        let patched: LedgerWriteResult = std.json.decode<LedgerWriteResult>(mcp_tool_text(patch_resp)?)?
+                        assert patched.transaction.date.raw == "2026-01-11"
+                        assert patched.transaction.payee == Option.Some("Cafe")
+                        assert patched.transaction.notes == Option.Some("updated")
+                        assert patched.transaction.category_id == Option.Some(rent.id.clone())
+                        assert patched.transaction.status == Option.Some(PostingStatus.Cleared)
+
+                        let undo_resp: http.Response = mcp_call_tool(cfg, tok.token, 111u64, "batch_undo", "{\"batch_id\":\"${patched.batch_id.raw.clone()}\"}")
+                        assert !mcp_tool_is_error(undo_resp)?
+                        let undone: UndoBatchResult = std.json.decode<UndoBatchResult>(mcp_tool_text(undo_resp)?)?
+                        assert undone.undo_batch_id.raw != patched.batch_id.raw
+                        assert undone.transactions.len() == 1u64
+                        assert undone.transactions[0u64] == original
+
+                        let empty_split_resp: http.Response = mcp_call_tool(cfg, tok.token, 113u64, "transaction_split", "{\"transaction_id\":\"${tx_id.clone()}\",\"splits\":[{\"account_id\":\"\",\"amount\":-100}]}")
+                        assert mcp_tool_is_error(empty_split_resp)?
+                        assert mcp_tool_text(empty_split_resp)?.contains("split account_id must not be empty")
+                        let splits_resp: http.Response = mcp_call_tool(cfg, tok.token, 112u64, "transaction_split", "{\"transaction_id\":\"${tx_id.clone()}\",\"splits\":[{\"account_id\":\"${food.id.raw.clone()}\",\"amount\":-6000},{\"account_id\":\"${rent.id.raw.clone()}\",\"amount\":-4000}]}")
+                        assert !mcp_tool_is_error(splits_resp)?
+                        let split_res: LedgerWriteResult = std.json.decode<LedgerWriteResult>(mcp_tool_text(splits_resp)?)?
+                        let split_views: Vec<SplitView> = match split_res.transaction.splits.clone() {
+                            Option.Some(v) => v,
+                            Option.None => fail AppError.Internal { message: "missing splits" },
+                        }
+                        assert split_views.len() == 2u64
+                        assert split_views[0u64].account_id == food.id
+                        assert split_views[0u64].amount == -6000i64
+                        assert split_views[1u64].account_id == rent.id
+                        assert split_views[1u64].amount == -4000i64
+
+                        let expanded_resp: http.Response = mcp_call_tool(cfg, tok.token, 114u64, "transactions_list", "{\"category_id\":\"${food.id.raw.clone()}\",\"expand_splits\":true,\"limit\":10}")
+                        assert !mcp_tool_is_error(expanded_resp)?
+                        let expanded: Vec<LedgerTransactionView> = std.json.decode<Vec<LedgerTransactionView>>(mcp_tool_text(expanded_resp)?)?
+                        assert expanded.len() == 1u64
+                        assert expanded[0u64].payee == Option.Some("Store".clone())
+                        assert expanded[0u64].amount == -6000i64
+                        assert expanded[0u64].splits == Option.None
+                        match expanded[0u64].split_id.clone() {
+                            Option.Some(sid) => assert sid.raw.len() > 0u64,
+                            Option.None => assert false,
+                        }
+
+                        let spend_after_resp: http.Response = mcp_call_tool(cfg, tok.token, 113u64, "spending", r#"{"date_from":"2026-01-01","date_to":"2026-01-31"}"#)
+                        let spend_after: Vec<CategorySpendingRow> = std.json.decode<Vec<CategorySpendingRow>>(mcp_tool_text(spend_after_resp)?)?
+                        assert spend_after.len() == 2u64
+                        let food_spent: i64 = 0i64
+                        let rent_spent: i64 = 0i64
+                        for row in spend_after {
+                            if row.name == "Food" { food_spent = row.amount }
+                            if row.name == "Rent" { rent_spent = row.amount }
+                        }
+                        assert food_spent == 6000i64
+                        assert rent_spent == 4000i64
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "MCP ledger write tools reject Viewer API tokens while reads succeed" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        try { init_schema_v2()? } catch { _e => assert false }
+                        let cfg: ServerConfig = mcp_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "MCP RBAC", "mcp-rbac", Currency.parse("USD")?)?
+                        let viewer: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "mcp-viewer", .Viewer, Option<str>.None)?
+
+                        let read_resp: http.Response = mcp_call_tool(cfg, viewer.token, 200u64, "balances_summary", r#"{}"#)
+                        assert !mcp_tool_is_error(read_resp)?
+                        let summary: LedgerBalancesSummary = std.json.decode<LedgerBalancesSummary>(mcp_tool_text(read_resp)?)?
+                        assert summary.net_worth == 0i64
+                        let accounts_read: http.Response = mcp_call_tool(cfg, viewer.token, 201u64, "accounts_list", r#"{}"#)
+                        assert !mcp_tool_is_error(accounts_read)?
+                        let categories_read: http.Response = mcp_call_tool(cfg, viewer.token, 202u64, "categories_list", r#"{}"#)
+                        assert !mcp_tool_is_error(categories_read)?
+                        let txs_read: http.Response = mcp_call_tool(cfg, viewer.token, 203u64, "transactions_list", r#"{}"#)
+                        assert !mcp_tool_is_error(txs_read)?
+                        let spending_read: http.Response = mcp_call_tool(cfg, viewer.token, 204u64, "spending", r#"{}"#)
+                        assert !mcp_tool_is_error(spending_read)?
+
+                        let handoff_resp: http.Response = mcp_call_tool(cfg, viewer.token, 210u64, "connection_create_handoff", r#"{"provider":"plaid","mode":"new"}"#)
+                        assert mcp_tool_is_error(handoff_resp)?
+                        assert mcp_tool_text(handoff_resp)?.contains("forbidden")
+                        let sync_resp: http.Response = mcp_call_tool(cfg, viewer.token, 211u64, "connection_sync", r#"{"connection_id":"conn_x"}"#)
+                        assert mcp_tool_is_error(sync_resp)?
+                        assert mcp_tool_text(sync_resp)?.contains("forbidden")
+                        let account_resp: http.Response = mcp_call_tool(cfg, viewer.token, 212u64, "account_create", r#"{"name":"Blocked","kind":"asset"}"#)
+                        assert mcp_tool_is_error(account_resp)?
+                        assert mcp_tool_text(account_resp)?.contains("forbidden")
+                        let account_update_resp: http.Response = mcp_call_tool(cfg, viewer.token, 213u64, "account_update", r#"{"account_id":"acc_x","name":"Blocked"}"#)
+                        assert mcp_tool_is_error(account_update_resp)?
+                        assert mcp_tool_text(account_update_resp)?.contains("forbidden")
+                        let account_delete_resp: http.Response = mcp_call_tool(cfg, viewer.token, 214u64, "account_delete", r#"{"account_id":"acc_x"}"#)
+                        assert mcp_tool_is_error(account_delete_resp)?
+                        assert mcp_tool_text(account_delete_resp)?.contains("forbidden")
+                        let category_create_resp: http.Response = mcp_call_tool(cfg, viewer.token, 215u64, "category_create", r#"{"name":"Blocked","kind":"expense"}"#)
+                        assert mcp_tool_is_error(category_create_resp)?
+                        assert mcp_tool_text(category_create_resp)?.contains("forbidden")
+                        let category_update_resp: http.Response = mcp_call_tool(cfg, viewer.token, 216u64, "category_update", r#"{"category_id":"cat_x","name":"Blocked"}"#)
+                        assert mcp_tool_is_error(category_update_resp)?
+                        assert mcp_tool_text(category_update_resp)?.contains("forbidden")
+                        let category_delete_resp: http.Response = mcp_call_tool(cfg, viewer.token, 217u64, "category_delete", r#"{"category_id":"cat_x"}"#)
+                        assert mcp_tool_is_error(category_delete_resp)?
+                        assert mcp_tool_text(category_delete_resp)?.contains("forbidden")
+                        let tx_resp: http.Response = mcp_call_tool(cfg, viewer.token, 218u64, "transaction_create", r#"{"account_id":"acc_x","date":"2026-01-01","amount":-100}"#)
+                        assert mcp_tool_is_error(tx_resp)?
+                        assert mcp_tool_text(tx_resp)?.contains("forbidden")
+                        let patch_resp: http.Response = mcp_call_tool(cfg, viewer.token, 219u64, "transaction_update", r#"{"transaction_id":"tx_x","payee":"Nope"}"#)
+                        assert mcp_tool_is_error(patch_resp)?
+                        assert mcp_tool_text(patch_resp)?.contains("forbidden")
+                        let splits_resp: http.Response = mcp_call_tool(cfg, viewer.token, 220u64, "transaction_split", r#"{"transaction_id":"tx_x","splits":[]}"#)
+                        assert mcp_tool_is_error(splits_resp)?
+                        assert mcp_tool_text(splits_resp)?.contains("forbidden")
+                        let batch_resp: http.Response = mcp_call_tool(cfg, viewer.token, 221u64, "transactions_batch_update", r#"{"transaction_ids":["tx_x"],"patch":{"payee":"Nope"}}"#)
+                        assert mcp_tool_is_error(batch_resp)?
+                        assert mcp_tool_text(batch_resp)?.contains("forbidden")
+                        let link_resp: http.Response = mcp_call_tool(cfg, viewer.token, 222u64, "transfer_link", r#"{"from_transaction_id":"tx_x","to_transaction_id":"tx_y"}"#)
+                        assert mcp_tool_is_error(link_resp)?
+                        assert mcp_tool_text(link_resp)?.contains("forbidden")
+                        let undo_resp: http.Response = mcp_call_tool(cfg, viewer.token, 223u64, "batch_undo", r#"{"batch_id":"batch_x"}"#)
+                        assert mcp_tool_is_error(undo_resp)?
+                        assert mcp_tool_text(undo_resp)?.contains("forbidden")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "MCP account and category CRUD tools update, clear, close and delete" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        try { init_schema_v2()? } catch { _e => assert false }
+                        let cfg: ServerConfig = mcp_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "MCP CRUD", "mcp-crud", Currency.parse("USD")?)?
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "mcp-crud", .Admin, Option<str>.None)?
+
+                        let bad_account: http.Response = mcp_call_tool(cfg, tok.token, 300u64, "account_create", r#"{"name":"Bad","kind":"income"}"#)
+                        assert mcp_tool_is_error(bad_account)?
+                        assert mcp_tool_text(bad_account)?.contains("account kind must be asset or liability")
+                        let bad_category: http.Response = mcp_call_tool(cfg, tok.token, 301u64, "category_create", r#"{"name":"Bad","kind":"asset"}"#)
+                        assert mcp_tool_is_error(bad_category)?
+                        assert mcp_tool_text(bad_category)?.contains("category kind must be income or expense")
+
+                        let parent_resp: http.Response = mcp_call_tool(cfg, tok.token, 302u64, "account_create", r#"{"name":"Parent","kind":"asset"}"#)
+                        assert !mcp_tool_is_error(parent_resp)?
+                        let parent: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(parent_resp)?)?
+                        let checking_resp: http.Response = mcp_call_tool(cfg, tok.token, 303u64, "account_create", "{\"name\":\"Checking\",\"kind\":\"asset\",\"parent_id\":\"${parent.id.raw.clone()}\",\"description\":\"main\"}")
+                        assert !mcp_tool_is_error(checking_resp)?
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(checking_resp)?)?
+                        assert checking.parent_id == Option.Some(parent.id.clone())
+                        assert checking.description == Option.Some("main")
+
+                        let update_resp: http.Response = mcp_call_tool(cfg, tok.token, 304u64, "account_update", "{\"account_id\":\"${checking.id.raw.clone()}\",\"name\":\"Main Checking\",\"parent_id\":null,\"description\":null}")
+                        assert !mcp_tool_is_error(update_resp)?
+                        let updated: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(update_resp)?)?
+                        assert updated.name == "Main Checking"
+                        assert updated.parent_id == Option.None
+                        assert updated.description == Option.None
+
+                        let close_resp: http.Response = mcp_call_tool(cfg, tok.token, 305u64, "account_update", "{\"account_id\":\"${checking.id.raw.clone()}\",\"closed\":true}")
+                        assert !mcp_tool_is_error(close_resp)?
+                        let closed_account: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(close_resp)?)?
+                        assert closed_account.closed
+                        let accounts_default: http.Response = mcp_call_tool(cfg, tok.token, 306u64, "accounts_list", r#"{}"#)
+                        let open_accounts: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(mcp_tool_text(accounts_default)?)?
+                        assert open_accounts.len() == 1u64
+                        assert open_accounts[0u64].id == parent.id
+                        let accounts_all: http.Response = mcp_call_tool(cfg, tok.token, 307u64, "accounts_list", r#"{"include_closed":true}"#)
+                        let all_accounts: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(mcp_tool_text(accounts_all)?)?
+                        assert all_accounts.len() == 2u64
+
+                        let food_resp: http.Response = mcp_call_tool(cfg, tok.token, 308u64, "category_create", r#"{"name":"Food","kind":"expense","description":"meal"}"#)
+                        assert !mcp_tool_is_error(food_resp)?
+                        let food: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(food_resp)?)?
+                        assert food.description == Option.Some("meal")
+                        let bad_account_update: http.Response = mcp_call_tool(cfg, tok.token, 309u64, "account_update", "{\"account_id\":\"${food.id.raw.clone()}\",\"name\":\"Nope\"}")
+                        assert mcp_tool_is_error(bad_account_update)?
+                        assert mcp_tool_text(bad_account_update)?.contains("account must be asset or liability")
+                        let cat_update_resp: http.Response = mcp_call_tool(cfg, tok.token, 310u64, "category_update", "{\"category_id\":\"${food.id.raw.clone()}\",\"name\":\"Groceries\",\"description\":null}")
+                        assert !mcp_tool_is_error(cat_update_resp)?
+                        let cat_updated: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(cat_update_resp)?)?
+                        assert cat_updated.name == "Groceries"
+                        assert cat_updated.description == Option.None
+                        let cat_close_resp: http.Response = mcp_call_tool(cfg, tok.token, 311u64, "category_update", "{\"category_id\":\"${food.id.raw.clone()}\",\"closed\":true}")
+                        assert !mcp_tool_is_error(cat_close_resp)?
+                        let cat_closed: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(cat_close_resp)?)?
+                        assert cat_closed.closed
+                        let cats_default: http.Response = mcp_call_tool(cfg, tok.token, 312u64, "categories_list", r#"{}"#)
+                        let open_cats: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(mcp_tool_text(cats_default)?)?
+                        assert open_cats.len() == 0u64
+                        let cats_all: http.Response = mcp_call_tool(cfg, tok.token, 313u64, "categories_list", r#"{"include_closed":true}"#)
+                        let all_cats: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(mcp_tool_text(cats_all)?)?
+                        assert all_cats.len() == 1u64
+                        assert all_cats[0u64].id == food.id
+                        let bad_cat_update: http.Response = mcp_call_tool(cfg, tok.token, 314u64, "category_update", "{\"category_id\":\"${parent.id.raw.clone()}\",\"name\":\"Nope\"}")
+                        assert mcp_tool_is_error(bad_cat_update)?
+                        assert mcp_tool_text(bad_cat_update)?.contains("category must be income or expense")
+
+                        let old_resp: http.Response = mcp_call_tool(cfg, tok.token, 315u64, "account_create", r#"{"name":"Old","kind":"asset"}"#)
+                        let old_account: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(old_resp)?)?
+                        let old_del_resp: http.Response = mcp_call_tool(cfg, tok.token, 316u64, "account_delete", "{\"account_id\":\"${old_account.id.raw.clone()}\"}")
+                        assert !mcp_tool_is_error(old_del_resp)?
+                        let old_del: DeleteAccountResult = std.json.decode<DeleteAccountResult>(mcp_tool_text(old_del_resp)?)?
+                        assert old_del.deleted
+                        assert old_del.hard_deleted
+                        let bad_account_del: http.Response = mcp_call_tool(cfg, tok.token, 317u64, "account_delete", "{\"account_id\":\"${food.id.raw.clone()}\"}")
+                        assert mcp_tool_is_error(bad_account_del)?
+                        assert mcp_tool_text(bad_account_del)?.contains("account must be asset or liability")
+                        let cut_resp: http.Response = mcp_call_tool(cfg, tok.token, 318u64, "category_create", r#"{"name":"Cut","kind":"expense"}"#)
+                        let cut: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(cut_resp)?)?
+                        let cat_del_resp: http.Response = mcp_call_tool(cfg, tok.token, 319u64, "category_delete", "{\"category_id\":\"${cut.id.raw.clone()}\"}")
+                        assert !mcp_tool_is_error(cat_del_resp)?
+                        let cat_del: DeleteAccountResult = std.json.decode<DeleteAccountResult>(mcp_tool_text(cat_del_resp)?)?
+                        assert cat_del.deleted
+                        assert cat_del.hard_deleted
+                        let bad_cat_del: http.Response = mcp_call_tool(cfg, tok.token, 320u64, "category_delete", "{\"category_id\":\"${parent.id.raw.clone()}\"}")
+                        assert mcp_tool_is_error(bad_cat_del)?
+                        assert mcp_tool_text(bad_cat_del)?.contains("category must be income or expense")
+
+                        let dining_resp: http.Response = mcp_call_tool(cfg, tok.token, 321u64, "category_create", r#"{"name":"Dining","kind":"expense"}"#)
+                        let dining: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(dining_resp)?)?
+                        let takeout_resp: http.Response = mcp_call_tool(cfg, tok.token, 322u64, "category_create", r#"{"name":"Takeout","kind":"expense"}"#)
+                        let takeout: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(takeout_resp)?)?
+                        let bank_resp: http.Response = mcp_call_tool(cfg, tok.token, 323u64, "account_create", r#"{"name":"Bank","kind":"asset"}"#)
+                        let bank: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(bank_resp)?)?
+                        let tx_create_resp: http.Response = mcp_call_tool(cfg, tok.token, 324u64, "transaction_create", "{\"account_id\":\"${bank.id.raw.clone()}\",\"date\":\"2026-02-01\",\"amount\":-1200,\"payee\":\"Diner\",\"category_id\":\"${dining.id.raw.clone()}\"}")
+                        assert !mcp_tool_is_error(tx_create_resp)?
+                        let dining_tx: LedgerWriteResult = std.json.decode<LedgerWriteResult>(mcp_tool_text(tx_create_resp)?)?
+                        let reassign_resp: http.Response = mcp_call_tool(cfg, tok.token, 325u64, "category_delete", "{\"category_id\":\"${dining.id.raw.clone()}\",\"reassign_to\":\"${takeout.id.raw.clone()}\"}")
+                        assert !mcp_tool_is_error(reassign_resp)?
+                        let reassigned: DeleteAccountResult = std.json.decode<DeleteAccountResult>(mcp_tool_text(reassign_resp)?)?
+                        assert reassigned.deleted
+                        assert !reassigned.hard_deleted
+                        assert reassigned.reassigned_postings > 0u64
+                        let moved_resp: http.Response = mcp_call_tool(cfg, tok.token, 326u64, "transaction_get", "{\"transaction_id\":\"${dining_tx.transaction.id.raw.clone()}\"}")
+                        let moved: LedgerTransactionView = std.json.decode<LedgerTransactionView>(mcp_tool_text(moved_resp)?)?
+                        assert moved.category_id == Option.Some(takeout.id.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "MCP transactions_batch_update patches multiple transactions, clears nulls and undoes" {
+    provide { std.sys.MemFs } {
+        provide { sql_sqlite.MemoryDb } {
+            provide { RbTestEnv } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        try { init_schema_v2()? } catch { _e => assert false }
+                        let cfg: ServerConfig = mcp_config()?
+                        let owner: V2User = v2_upsert_user("iss", "1", "owner@example.com", Option.None)?
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "MCP Batch", "mcp-batch", Currency.parse("USD")?)?
+                        let tok: V2ApiTokenCreated = v2_create_api_token(ws.id, owner.id, "mcp-batch", .Admin, Option<str>.None)?
+
+                        let checking_resp: http.Response = mcp_call_tool(cfg, tok.token, 400u64, "account_create", r#"{"name":"Checking","kind":"asset"}"#)
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(checking_resp)?)?
+                        let food_resp: http.Response = mcp_call_tool(cfg, tok.token, 401u64, "category_create", r#"{"name":"Food","kind":"expense"}"#)
+                        let food: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(food_resp)?)?
+                        let rent_resp: http.Response = mcp_call_tool(cfg, tok.token, 402u64, "category_create", r#"{"name":"Rent","kind":"expense"}"#)
+                        let rent: LedgerAccountRow = std.json.decode<LedgerAccountRow>(mcp_tool_text(rent_resp)?)?
+
+                        let t1_resp: http.Response = mcp_call_tool(cfg, tok.token, 403u64, "transaction_create", "{\"account_id\":\"${checking.id.raw.clone()}\",\"date\":\"2026-04-01\",\"amount\":-100,\"payee\":\"P1\",\"category_id\":\"${food.id.raw.clone()}\",\"notes\":\"N1\"}")
+                        let t1: LedgerWriteResult = std.json.decode<LedgerWriteResult>(mcp_tool_text(t1_resp)?)?
+                        let t2_resp: http.Response = mcp_call_tool(cfg, tok.token, 404u64, "transaction_create", "{\"account_id\":\"${checking.id.raw.clone()}\",\"date\":\"2026-04-02\",\"amount\":-200,\"payee\":\"P2\",\"category_id\":\"${food.id.raw.clone()}\",\"notes\":\"N2\"}")
+                        let t2: LedgerWriteResult = std.json.decode<LedgerWriteResult>(mcp_tool_text(t2_resp)?)?
+                        let id1: str = t1.transaction.id.raw.clone()
+                        let id2: str = t2.transaction.id.raw.clone()
+
+                        let empty_ids_resp: http.Response = mcp_call_tool(cfg, tok.token, 409u64, "transactions_batch_update", r#"{"transaction_ids":[""],"patch":{"payee":"X"}}"#)
+                        assert mcp_tool_is_error(empty_ids_resp)?
+                        assert mcp_tool_text(empty_ids_resp)?.contains("transaction_ids must not contain empty strings")
+
+                        let batch_resp: http.Response = mcp_call_tool(cfg, tok.token, 405u64, "transactions_batch_update", "{\"transaction_ids\":[\"${id1.clone()}\",\"${id2.clone()}\"],\"patch\":{\"date\":\"2026-04-05\",\"payee\":null,\"notes\":null,\"category_id\":\"${rent.id.raw.clone()}\",\"status\":\"cleared\"}}")
+                        assert !mcp_tool_is_error(batch_resp)?
+                        let batch: BatchWriteResult = std.json.decode<BatchWriteResult>(mcp_tool_text(batch_resp)?)?
+                        assert batch.transactions.len() == 2u64
+                        for i in 0u64..batch.transactions.len() {
+                            let tx: LedgerTransactionView = batch.transactions[i].clone()
+                            assert tx.date.raw == "2026-04-05"
+                            assert tx.payee == Option.None
+                            assert tx.notes == Option.None
+                            assert tx.category_id == Option.Some(rent.id.clone())
+                            assert tx.status == Option.Some(PostingStatus.Cleared)
+                        }
+
+                        let undo_resp: http.Response = mcp_call_tool(cfg, tok.token, 406u64, "batch_undo", "{\"batch_id\":\"${batch.batch_id.raw.clone()}\"}")
+                        assert !mcp_tool_is_error(undo_resp)?
+                        let undo: UndoBatchResult = std.json.decode<UndoBatchResult>(mcp_tool_text(undo_resp)?)?
+                        assert undo.transactions.len() == 2u64
+                        let got1_resp: http.Response = mcp_call_tool(cfg, tok.token, 407u64, "transaction_get", "{\"transaction_id\":\"${id1.clone()}\"}")
+                        let got1: LedgerTransactionView = std.json.decode<LedgerTransactionView>(mcp_tool_text(got1_resp)?)?
+                        assert got1.date.raw == "2026-04-01"
+                        assert got1.payee == Option.Some("P1")
+                        assert got1.notes == Option.Some("N1")
+                        assert got1.category_id == Option.Some(food.id.clone())
+                        let got2_resp: http.Response = mcp_call_tool(cfg, tok.token, 408u64, "transaction_get", "{\"transaction_id\":\"${id2.clone()}\"}")
+                        let got2: LedgerTransactionView = std.json.decode<LedgerTransactionView>(mcp_tool_text(got2_resp)?)?
+                        assert got2.date.raw == "2026-04-02"
+                        assert got2.payee == Option.Some("P2")
+                        assert got2.notes == Option.Some("N2")
+                        assert got2.category_id == Option.Some(food.id.clone())
+                    }
+                }
+            }
+        }
+    }
+}

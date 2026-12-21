@@ -1,0 +1,1304 @@
+namespace bsqlite
+
+// A conflict target is a tree identity, not an index name or a predicate
+// to re-evaluate on the conflicting row. A missing identity is the final
+// catch-all clause only.
+enum UpsertEffect { Nothing, Assign(Vec<Target>, BoundTerms, Option<ExprId>) }
+struct UpsertArm {
+    unique: Option<TreeId>,
+    effect: UpsertEffect,
+    mentioned: Vec<str>,
+    indexes: Vec<TreeId> = [],
+    touches_pk: bool = false,
+    fast_terms: bool = false,
+}
+struct UpsertPlan { arms: Vec<UpsertArm>, order: Vec<TreeId>, reads_proposed_rowid: bool = false }
+struct UniqueHit { tree: TreeId, victim: SavedKey }
+enum UpsertChoice { Insert, Ignore, Update(WriteRow) }
+
+const UPSERT_ROW_CACHE_CAP: u64 = 4096
+
+@derive(Copy, Eq)
+enum RegisterSide { Target, Proposed, Old, New }
+@derive(Copy)
+struct RegisterRead { side: RegisterSide, target: Target }
+struct BoundTerms {
+    arena: Query, roots: Vec<ExprId>, reads: Vec<RegisterRead>,
+    affinities: Vec<Affinity>, rowid_alias: Option<u32>,
+}
+
+fn upsert_bytes(plan: UpsertPlan) -> u64 {
+    let n = plan.arms.len() * 1024 + plan.order.len() * 4
+    for arm in plan.arms {
+        n += arm.indexes.len() * 4
+        for name in arm.mentioned { n += name.len + 32 }
+        if arm.effect is .Assign(targets, terms, _) {
+            n += ss_query_bytes(terms.arena) + targets.len() * 16 + terms.reads.len() * 24
+            n += terms.arena.operands.len() * 8 + terms.arena.args.len() * 4
+            for src in terms.arena.sources { n += src.name.len }
+        }
+    }
+    n
+}
+
+fn tail_slots(src: Option<SlotSource>, stop: u64, ret: u64) -> SlotPlan {
+    let plan = SlotPlan { count: 0, uses: [] }
+    if src is .Some(s) {
+        for site in s.uses {
+            if site.at >= stop && site.at < ret {
+                plan.uses.push(SlotUse { at: site.at - stop, end: site.end - stop, slot: site.slot })
+                if site.slot.raw >= plan.count { plan.count = site.slot.raw + 1 }
+            }
+        }
+    }
+    plan
+}
+
+/// In INSERT SELECT, a trailing FROM term still permits an ON join
+/// constraint. SQLite shifts ON rather than reducing to an upsert.
+fn ambiguous_join(b: [u8]) -> bool {
+    let t = lex_at(b, 0)
+    let depth = 0u64
+    let open = false
+    while t.kind != TK_END && t.kind != TK_BAD {
+        if tok_punct(b, t, '(') { depth += 1 }
+        else if tok_punct(b, t, ')') && depth > 0 { depth -= 1 }
+        else if depth == 0 && t.kind == TK_IDENT {
+            if tok_is(b, t, "FROM") || tok_is(b, t, "JOIN") { open = true }
+            if tok_is(b, t, "SELECT") || tok_is(b, t, "WHERE") || tok_is(b, t, "GROUP") ||
+                tok_is(b, t, "ORDER") || tok_is(b, t, "LIMIT") || tok_is(b, t, "HAVING") ||
+                tok_is(b, t, "ON") || tok_is(b, t, "USING") { open = false }
+        }
+        t = lex_at(b, tok_after(t))
+    }
+    open
+}
+
+/// A rowid table checks its integer key first. Secondary UNIQUE indexes
+/// are linked newest first. The clustered primary occupies its original
+/// declaration position even though it has no sqlite_schema index row.
+fn unique_order(cat: Catalog, table: TableId) -> Vec<TreeId> {
+    let rules = cat.tables[table.raw]
+    let ids: Vec<TreeId> = []
+    let t = cat.schema.tables[table.raw]
+    let cluster: Option<u64> = if t.cluster is .Some(k) { k.number } else { .None }
+    if !t.without_rowid { ids.push(rules.primary) }
+    let remaining = rules.secondaries.len()
+    while remaining > 0 {
+        if t.without_rowid && cluster == .Some(remaining + 1) { ids.push(rules.primary) }
+        remaining -= 1
+        let id = rules.secondaries[remaining]
+        if cat.trees[id.raw].unique is .Terms { ids.push(id) }
+    }
+    if t.without_rowid && (cluster is .None || cluster == .Some(1)) { ids.push(rules.primary) }
+    ids
+}
+
+fn str_bytes_same(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    true
+}
+
+fn owned_same(a: OwnedVal, b: OwnedVal) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Int(x) => match b {
+            .Int(y) => x == y,
+            _ => false,
+        },
+        .Real(x) => match b {
+            .Real(y) => std.f64.to_bits(x) == std.f64.to_bits(y),
+            _ => false,
+        },
+        .Text(x) => match b {
+            .Text(y) => bytes_cmp(x.view_of(), y.view_of()) is .Equal,
+            _ => false,
+        },
+        .Blob(x) => match b {
+            .Blob(y) => bytes_cmp(x.view_of(), y.view_of()) is .Equal,
+            _ => false,
+        },
+    }
+}
+
+fn same_lit(a: Query, av: Val, b: Query, bv: Val) -> bool {
+    let abuf = Buf { row: b"", lits: a.lits.view_of(), agg: b"" }
+    let bbuf = Buf { row: b"", lits: b.lits.view_of(), agg: b"" }
+    owned_same(owned_of(av, abuf), owned_of(bv, bbuf))
+}
+
+fn same_arg(a: Query, ai: u32, b: Query, bi: u32) -> bool {
+    let ax = a.args[ai.to_u64()]
+    let bx = b.args[bi.to_u64()]
+    same_expr(a, ax, b, bx)
+}
+
+fn same_expr(a: Query, ae: ExprId, b: Query, be: ExprId) -> bool {
+    let x = a.exprs[ae.raw]
+    let y = b.exprs[be.raw]
+    if x.collate != y.collate { return false }
+    match x.kind {
+        .Lit(v) => match y.kind {
+            .Lit(w) => same_lit(a, v, b, w),
+            _ => false,
+        },
+        .Col(ci) => match y.kind {
+            .Col(cj) => ci == cj,
+            _ => false,
+        },
+        .Rowid => y.kind is .Rowid,
+        .Star => y.kind is .Star,
+        .Neg(e) => match y.kind {
+            .Neg(f) => same_expr(a, e, b, f),
+            _ => false,
+        },
+        .Not(e) => match y.kind {
+            .Not(f) => same_expr(a, e, b, f),
+            _ => false,
+        },
+        .Positive(e) => match y.kind {
+            .Positive(f) => same_expr(a, e, b, f),
+            _ => false,
+        },
+        .Alias(e) => match y.kind {
+            .Alias(f) => same_expr(a, e, b, f),
+            _ => false,
+        },
+        .Bin(xb) => match y.kind {
+            .Bin(yb) => xb.op == yb.op && same_expr(a, xb.lhs, b, yb.lhs) && same_expr(a, xb.rhs, b, yb.rhs),
+            _ => false,
+        },
+        .CmpCol(xc) => match y.kind {
+            .CmpCol(yc) => xc.col == yc.col && xc.op == yc.op &&
+                xc.aff == yc.aff && xc.coll == yc.coll && same_lit(a, xc.lit, b, yc.lit),
+            _ => false,
+        },
+        .And(l, r) => match y.kind {
+            .And(yl, yr) => same_expr(a, l, b, yl) && same_expr(a, r, b, yr),
+            _ => false,
+        },
+        .Or(l, r) => match y.kind {
+            .Or(yl, yr) => same_expr(a, l, b, yl) && same_expr(a, r, b, yr),
+            _ => false,
+        },
+        .IsNull(xa) => match y.kind {
+            .IsNull(ya) => xa.negated == ya.negated && same_expr(a, xa.operand, b, ya.operand),
+            _ => false,
+        },
+        .InList(xa) => match y.kind {
+            .InList(ya) => {
+                if xa.negated != ya.negated || xa.count != ya.count ||
+                    !same_expr(a, xa.operand, b, ya.operand) { return false }
+                for k in 0..xa.count.to_u64() {
+                    if !same_arg(a, xa.first + k.to_u32(), b, ya.first + k.to_u32()) { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Between(xa) => match y.kind {
+            .Between(ya) => xa.negated == ya.negated && same_expr(a, xa.operand, b, ya.operand) &&
+                same_expr(a, xa.lo, b, ya.lo) && same_expr(a, xa.hi, b, ya.hi),
+            _ => false,
+        },
+        .Like(xa) => match y.kind {
+            .Like(ya) => {
+                if xa.negated != ya.negated || !same_expr(a, xa.operand, b, ya.operand) ||
+                    !same_expr(a, xa.pattern, b, ya.pattern) { return false }
+                match xa.escape {
+                    .None => ya.escape is .None,
+                    .Some(xe) => match ya.escape {
+                        .Some(ye) => same_expr(a, xe, b, ye),
+                        .None => false,
+                    },
+                }
+            }
+            _ => false,
+        },
+        .Truth(xb) => match y.kind {
+            .Truth(yb) => xb == yb,
+            _ => false,
+        },
+        .Call(xc) => match y.kind {
+            .Call(yc) => {
+                if xc.func != yc.func || xc.count != yc.count { return false }
+                for k in 0..xc.count.to_u64() {
+                    if !same_arg(a, xc.first + k.to_u32(), b, yc.first + k.to_u32()) { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Name(xs) => match y.kind {
+            .Name(ys) => str_bytes_same(span_str(a.lits.view_of(), xs), span_str(b.lits.view_of(), ys)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn partial_target_matches(q: Query, spec: TreeSpec) -> bool {
+    match spec.partial {
+        .None => true,
+        .Some(pq) => match q.filter {
+            .None => false,
+            .Some(filter) => same_expr(pq, pq.cols[0].expr, q, filter),
+        },
+    }
+}
+
+fn matches_unique(q: Query, t: Table, spec: TreeSpec) -> bool {
+    if !partial_target_matches(q, spec) { return false }
+    if spec.kind is .Rowids {
+        if q.cols.len() != 1 { return false }
+        let node = q.exprs[q.cols[0].expr.raw]
+        return node.collate is .None && (node.kind is .Rowid ||
+            (node.kind is .Col(ci) && t.rowid_alias == .Some(ci)))
+    }
+    let n = if spec.unique is .Terms(k) { k.to_u64() } else { spec.order.len() }
+    if n == 0 || n != q.cols.len() { return false }
+    // An omitted COLLATE matches any collation. Consume explicitly
+    // collated terms first so a wildcard cannot starve a later term.
+    let used = Vec.filled(n, false)
+    for pass in 0..2 {
+        for col in q.cols {
+            let node = q.exprs[col.expr.raw]
+            if (node.collate is .None) != (pass == 1) { continue }
+            let .Col(ci) = node.kind else { return false }
+            let found = false
+            for j in 0..n {
+                if used[j] || spec.slots[j] != .Column(ColumnId { raw: ci }) { continue }
+                if node.collate is .Some(coll) && coll != spec.order[j].coll { continue }
+                used[j] = true
+                found = true
+                break
+            }
+            if !found { return false }
+        }
+    }
+    true
+}
+
+fn upsert_source(mut q: Query, alias: str) fails { BsError } {
+    if q.agg_args.len() != 0 || q.subqueries.len() != 0 { fail BsError.Unsupported }
+    q.sources.push(Source { name: alias.clone(), alias: .None, sql: "", join: .First, on: .None, using_cols: [], is_main_table: true })
+}
+
+fn conflict_target(mut p: Parser, cat: Catalog, table: TableId, alias: str, order: [TreeId]) -> TreeId fails { BsError } {
+    let q = empty_query()
+    p.expect_punct('(')?
+    loop {
+        let e = parse_expr(mut p, mut q, 0)?
+        q.cols.push(ProjCol { expr: e, alias: .None, is_star: false })
+        let _ = p.consume("ASC") || p.consume("DESC")
+        if !p.punct(',') { break }
+        p.pos += 1
+    }
+    p.expect_punct(')')?
+    q.projected = q.exprs.len()
+    // Resolve even a redundant predicate. A full unique key implies
+    // uniqueness over every subset, not just the named subset.
+    if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
+    let t = cat.schema.tables[table.raw]
+    upsert_source(mut q, alias)?
+    bind_query(mut q, writable_ref(t))?
+    for tree in order {
+        if matches_unique(q, t, cat.trees[tree.raw]) { return tree }
+    }
+    fail BsError.NotFound
+}
+
+fn register_id(mut reads: Vec<RegisterRead>, side: RegisterSide, target: Target) -> u64 {
+    for j in 0..reads.len() {
+        if reads[j].side == side && reads[j].target == target { return j }
+    }
+    reads.push(RegisterRead { side, target })
+    reads.len() - 1
+}
+
+/// Bind both scopes against real columns. Compute affinity and collation
+/// before substituting the register operand. In particular, do not let a
+/// comparison fast path turn excluded.c into a read of the stored row.
+fn bind_upsert(move q: Query, t: Table, alias: str, targets: [Target]) -> BoundTerms fails { BsError } {
+    upsert_source(mut q, alias)?
+    let tab = writable_ref(t)
+    let reads: Vec<RegisterRead> = []
+    for i in 0..q.exprs.len() {
+        let node = q.exprs[i]
+        let side = RegisterSide.Target
+        if node.kind is .Name(span) {
+            let name = span_str(q.lits.view_of(), span)
+            let qualifier = node.qualifier
+            if qualifier is .Some(a) && name_eq(span_str(q.lits.view_of(), a), "excluded") && !name_eq(alias, "excluded") {
+                if node.in_main { fail BsError.NotFound }
+                side = .Proposed
+                qualifier = .None
+            }
+            let .Some(kind) = resolve_name(q, tab, name, qualifier, node.in_main)? else { fail BsError.NotFound }
+            if side == .Proposed && kind is .Truth { fail BsError.NotFound }
+            // An actual column of a target named excluded wins a name
+            // collision. Its implicit rowid has lower priority.
+            if kind is .Rowid && qualifier is .Some && name_eq(alias, "excluded") && !node.in_main {
+                side = .Proposed
+            }
+            node.kind = kind
+        }
+        let facts = expression_facts(q, tab, node)?
+        q.facts.push(facts)
+        let target: Option<Target> = match node.kind {
+            .Col(ci) => .Some(.Column(ColumnId { raw: ci }))
+            .Rowid => .Some(.Rowid)
+            _ => .None
+        }
+        if target is .Some(dest) {
+            let id = q.operands.len() + register_id(mut reads, side, dest)
+            node.kind = .Extension(id.to_u32())
+        }
+        q.exprs[i] = node
+    }
+    let roots: Vec<ExprId> = []
+    let affinities: Vec<Affinity> = []
+    for i in 0..targets.len {
+        roots.push(q.cols[i].expr)
+        affinities.push(assignment_affinity(t, targets[i]))
+    }
+    BoundTerms { arena: move q, roots, reads, affinities, rowid_alias: t.rowid_alias }
+}
+
+fn plan_upsert(cat: Catalog, table: TableId, alias: str, tail: [u8], slots: SlotPlan) -> UpsertPlan fails { BsError } {
+    let p = Parser {
+        b: tail, toks: tokenize(tail)?, params: [], pos: 0,
+        slots: .Some(SlotSource { uses: slots.uses.view_of(), base: .Some(0) }),
+    }
+    let t = cat.schema.tables[table.raw]
+    let plan = UpsertPlan { arms: [], order: [] }
+    let order = unique_order(cat, table)
+    let bytes = 0u64
+    loop {
+        p.expect("ON")?
+        p.expect("CONFLICT")?
+        let unique: Option<TreeId> = if p.punct('(') {
+            .Some(conflict_target(mut p, cat, table, alias, order.view_of())?)
+        } else { .None }
+        p.expect("DO")?
+        charge(mut bytes, 1024)?
+        let mentioned: Vec<str> = []
+        let indexes: Vec<TreeId> = []
+        let touches_pk = false
+        let fast_terms = false
+        let effect: UpsertEffect = if p.consume("NOTHING") { .Nothing } else {
+            p.expect("UPDATE")?
+            let q = empty_query()
+            let targets: Vec<Target> = []
+            assignments(mut p, t, mut q, mut targets, mut mentioned)?
+            q.projected = q.exprs.len()
+            if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
+            let filter = q.filter
+            charge(mut bytes, ss_query_bytes(q) + alias.len)?
+            let terms = bind_upsert(move q, t, alias, targets.view_of())?
+            indexes = dependent_indexes(cat, table.raw.to_u64(), targets.view_of())?
+            charge(mut bytes, indexes.len() * 4)?
+            touches_pk = targets_touch_pk(t, cat.trees[cat.tables[table.raw].primary.raw], targets.view_of())
+            fast_terms = fast_terms_ok(t, terms, filter)
+            for read in terms.reads {
+                if read.side is .Proposed && (read.target is .Rowid ||
+                    (t.rowid_alias is .Some(ci) && read.target == .Column(ColumnId { raw: ci }))) {
+                    plan.reads_proposed_rowid = true
+                }
+            }
+            .Assign(move targets, move terms, filter)
+        }
+        plan.arms.push(UpsertArm { unique, effect, mentioned, indexes, touches_pk, fast_terms })
+        if unique is .None || p.peek().kind == TK_END { break }
+    }
+    end_statement(p)?
+    plan.order = move order
+    plan
+}
+
+fn targets_touch_pk(t: Table, primary: TreeSpec, targets: [Target]) -> bool {
+    if t.generated.len() != 0 { return true }
+    for target in targets {
+        match target {
+            .Rowid => return true,
+            .Column(c) => {
+                let ci = c.raw.to_u64()
+                if t.rowid_alias == .Some(c.raw) { return true }
+                if ci < t.cols.len() && t.cols[ci].pk { return true }
+                for j in 0..primary.order.len() {
+                    if primary.slots[j] == .Column(c) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn fast_expr_ok(q: Query, e: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
+    match q.exprs[e.raw].kind {
+        .Lit(v) => !(v is .Text | .Blob | .AggText | .AggBlob | .JsonText),
+        .Truth(_) => true,
+        .Extension(_) => true,
+        .Alias(inner) => fast_expr_ok(q, inner, depth + 1),
+        .Positive(inner) => fast_expr_ok(q, inner, depth + 1),
+        .Neg(inner) => fast_expr_ok(q, inner, depth + 1),
+        .Not(inner) => fast_expr_ok(q, inner, depth + 1),
+        .IsNull(x) => fast_expr_ok(q, x.operand, depth + 1),
+        .And(l, r) => fast_expr_ok(q, l, depth + 1) && fast_expr_ok(q, r, depth + 1),
+        .Or(l, r) => fast_expr_ok(q, l, depth + 1) && fast_expr_ok(q, r, depth + 1),
+        .Bin(x) => {
+            let ok = (x.op >= OP_ADD && x.op <= OP_MOD) ||
+                x.op == OP_AND || x.op == OP_OR || x.op == OP_SHL || x.op == OP_SHR ||
+                (x.op >= CMP_EQ && x.op <= CMP_GE) ||
+                x.op == CMP_IS || x.op == CMP_IS_NOT
+            ok && fast_expr_ok(q, x.lhs, depth + 1) && fast_expr_ok(q, x.rhs, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn fast_terms_ok(t: Table, terms: BoundTerms, filter: Option<ExprId>) -> bool {
+    let q = terms.arena
+    if q.bounds.len() != 0 || q.subqueries.len() != 0 || q.agg_args.len() != 0 { return false }
+    if q.facts.len() != q.exprs.len() { return false }
+    let n_ops = q.operands.len()
+    for i in 0..n_ops {
+        let site = q.operands[i]
+        if site.node.raw.to_u64() >= q.exprs.len() { return false }
+        if !(q.exprs[site.node.raw].kind is .Extension(id) && id.to_u64() == i) { return false }
+    }
+    for i in 0..q.exprs.len() {
+        if q.exprs[i].kind is .Extension(id) {
+            let k = id.to_u64()
+            if k < n_ops {
+                if q.operands[k].node.raw.to_u64() != i { return false }
+            } else if k - n_ops >= terms.reads.len() {
+                return false
+            }
+        }
+    }
+    for read in terms.reads {
+        if !(read.side is .Target | .Proposed) { return false }
+        if read.target is .Column(c) && c.raw.to_u64() >= t.cols.len() { return false }
+    }
+    if filter is .Some(e) && !fast_expr_ok(q, e, 0) { return false }
+    for root in terms.roots {
+        if !fast_expr_ok(q, root, 0) { return false }
+    }
+    true
+}
+
+fn select_upsert_tree(plan: UpsertPlan, tree: TreeId) -> Option<u32> {
+    for i in 0..plan.arms.len() {
+        let unique = plan.arms[i].unique
+        if unique is .None || unique == .Some(tree) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+fn select_upsert(plan: UpsertPlan, hits: [UniqueHit]) -> Option<u32> {
+    if hits.len == 0 { return .None }
+    for i in 0..plan.arms.len() {
+        let unique = plan.arms[i].unique
+        if unique is .None { return .Some(i.to_u32()) }
+        for hit in hits { if unique == .Some(hit.tree) { return .Some(i.to_u32()) } }
+    }
+    .None
+}
+
+@inline
+fn arm_beats(best: Option<u32>, cand: u32) -> bool {
+    match best { .None => true, .Some(cur) => cand < cur }
+}
+
+fn upsert_row_bytes(row: WriteRow) -> u64 {
+    let cols = row.vals.len()
+    if cols > MAX_RETAINED / 32 { return MAX_RETAINED }
+    let n = cols * 32
+    for val in row.vals {
+        let b = binding_bytes(val)
+        if b > MAX_RETAINED - n { return MAX_RETAINED }
+        n += b
+    }
+    n
+}
+
+@inline
+fn trim_upsert_cache(bytes: u64, mut best_row: Option<WriteRow>, mut best_bytes: u64,
+                     mut saved_idx: Option<u64>, mut saved_payload: std.bytes.Bytes) {
+    let room = MAX_RETAINED - bytes
+    if best_bytes > room { best_row = .None; best_bytes = 0 }
+    if saved_payload.len() > room { saved_idx = .None; saved_payload.clear() }
+}
+
+fn cache_upsert_winner(plan: UpsertPlan, tree: TreeId, idx: u64, bytes: u64,
+                       move candidate: WriteRow, mut best_arm: Option<u32>,
+                       mut best_hit: u64, mut best_row: Option<WriteRow>,
+                       mut best_bytes: u64) -> bool {
+    let .Some(a) = select_upsert_tree(plan, tree) else { return false }
+    if !arm_beats(best_arm, a) { return false }
+    best_arm = .Some(a)
+    best_hit = idx
+    if plan.arms[a].effect is .Assign {
+        let rb = upsert_row_bytes(candidate)
+        if rb <= UPSERT_ROW_CACHE_CAP && rb <= MAX_RETAINED - bytes {
+            best_row = .Some(move candidate)
+            best_bytes = rb
+            return true
+        }
+    }
+    best_row = .None
+    best_bytes = 0
+    true
+}
+
+fn register_value(row: WriteRow, target: Target, mut data: std.bytes.Bytes) -> Val fails { BsError } {
+    match target {
+        .Rowid => .Int(row.id)
+        .Column(c) => lend_owned(row.vals[c.raw], .Row, mut data)?
+    }
+}
+
+@inline
+fn owned_norm_val(v: OwnedVal, aff: Affinity) -> OwnedVal {
+    match v {
+        .Null => .Null,
+        .Int(n) => if aff is .Real { .Real(n.to_f64()) } else { .Int(n) },
+        .Real(f) => if std.f64.is_nan(f) { .Null } else { .Real(f) },
+        .Text(b) => .Text(b.clone()),
+        .Blob(b) => .Blob(b.clone()),
+    }
+}
+
+@inline
+fn fast_lend(v: OwnedVal, mut scratch: std.bytes.Bytes) -> Option<Val> {
+    match v {
+        .Null => .Some(Val.Null),
+        .Int(n) => .Some(Val.Int(n)),
+        .Real(f) => .Some(number_result(f)),
+        .Text(b) => {
+            let at = scratch.len()
+            if b.len() > MAX_BUFFERED_RECORD - at { return .None }
+            scratch.push_bytes(b.view_of())
+            .Some(Val.Text { off: at.to_u32(), len: b.len().to_u32() })
+        }
+        .Blob(b) => {
+            let at = scratch.len()
+            if b.len() > MAX_BUFFERED_RECORD - at { return .None }
+            scratch.push_bytes(b.view_of())
+            .Some(Val.Blob { off: at.to_u32(), len: b.len().to_u32() })
+        }
+    }
+}
+
+fn fast_eval_bin(terms: BoundTerms, stored: WriteRow, proposed: WriteRow, bindings: [OwnedVal],
+                 x: ExprBin, mut scratch: std.bytes.Bytes) -> Option<Val> {
+    let q = terms.arena
+    let .Some(a) = fast_eval_val(terms, stored, proposed, bindings, x.lhs, mut scratch) else { return .None }
+    let .Some(b) = fast_eval_val(terms, stored, proposed, bindings, x.rhs, mut scratch) else { return .None }
+    let buf = Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" }
+    if x.op >= OP_ADD && x.op <= OP_MOD { return .Some(arith(x.op, a, b, buf)) }
+    if x.op == OP_AND || x.op == OP_OR || x.op == OP_SHL || x.op == OP_SHR {
+        return .Some(bitwise(x.op, a, b, buf))
+    }
+    let coll = comparison_coll(q, x.lhs, x.rhs)
+    let ord = compare(a, q.facts[x.lhs.raw].aff, b, q.facts[x.rhs.raw].aff, coll, buf)
+    if x.op == CMP_IS || x.op == CMP_IS_NOT {
+        let same: bool = if expr_truth_literal(q, x.rhs) is .Some(want) {
+            let tr = truth(a, buf)
+            !(tr is .Unknown) && (tr is .True) == want
+        } else if ord is .Some(o) { o is .Equal }
+        else { a is .Null && b is .Null }
+        return .Some(truth_int(same == (x.op == CMP_IS)))
+    }
+    .Some(cmp_result(x.op, ord))
+}
+
+fn fast_eval_val(terms: BoundTerms, stored: WriteRow, proposed: WriteRow, bindings: [OwnedVal],
+                 e: ExprId, mut scratch: std.bytes.Bytes) -> Option<Val> {
+    let q = terms.arena
+    match q.exprs[e.raw].kind {
+        .Lit(v) => .Some(v),
+        .Truth(b) => .Some(truth_int(b)),
+        .Extension(id) => {
+            let k = id.to_u64()
+            let n_ops = q.operands.len()
+            if k < n_ops {
+                return fast_lend(bindings[q.operands[k].slot.raw], mut scratch)
+            }
+            let read = terms.reads[k - n_ops]
+            let raw: Val = match read.target {
+                .Rowid => Val.Int(if read.side is .Target { stored.id } else { proposed.id }),
+                .Column(c) => {
+                    let .Some(lv) = (if read.side is .Target { fast_lend(stored.vals[c.raw], mut scratch) }
+                        else { fast_lend(proposed.vals[c.raw], mut scratch) }) else { return .None }
+                    lv
+                }
+            }
+            .Some(real_affinity(raw, q.facts[e.raw].aff))
+        }
+        .Alias(inner) => fast_eval_val(terms, stored, proposed, bindings, inner, mut scratch),
+        .Positive(inner) => fast_eval_val(terms, stored, proposed, bindings, inner, mut scratch),
+        .Neg(inner) => {
+            let .Some(v) = fast_eval_val(terms, stored, proposed, bindings, inner, mut scratch) else { return .None }
+            .Some(arith_neg(v, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" }))
+        }
+        .Not(inner) => {
+            let .Some(v) = fast_eval_val(terms, stored, proposed, bindings, inner, mut scratch) else { return .None }
+            let tr = truth(v, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" })
+            .Some(match tr { .True => Val.Int(0), .False => Val.Int(1), .Unknown => Val.Null })
+        }
+        .IsNull(x) => {
+            let .Some(v) = fast_eval_val(terms, stored, proposed, bindings, x.operand, mut scratch) else { return .None }
+            .Some(truth_int((v is .Null) != x.negated))
+        }
+        .And(l, r) => {
+            let .Some(lv) = fast_eval_val(terms, stored, proposed, bindings, l, mut scratch) else { return .None }
+            let a = truth(lv, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" })
+            if a is .False { return .Some(Val.Int(0)) }
+            let .Some(rv) = fast_eval_val(terms, stored, proposed, bindings, r, mut scratch) else { return .None }
+            let b = truth(rv, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" })
+            .Some(tri_value(and_tri(a, b)))
+        }
+        .Or(l, r) => {
+            let .Some(lv) = fast_eval_val(terms, stored, proposed, bindings, l, mut scratch) else { return .None }
+            let a = truth(lv, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" })
+            if a is .True { return .Some(Val.Int(1)) }
+            let .Some(rv) = fast_eval_val(terms, stored, proposed, bindings, r, mut scratch) else { return .None }
+            let b = truth(rv, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" })
+            .Some(tri_value(or_tri(a, b)))
+        }
+        .Bin(x) => fast_eval_bin(terms, stored, proposed, bindings, x, mut scratch),
+        _ => .None,
+    }
+}
+
+fn apply_upsert_fast(t: Table, targets: [Target], terms: BoundTerms, filter: Option<ExprId>,
+                     stored: WriteRow, proposed: WriteRow, bindings: [OwnedVal], sql: SqlState,
+                     mut scratch: std.bytes.Bytes) -> Option<UpsertChoice> fails { BsError } {
+    let q = terms.arena
+    let n_ops = q.operands.len()
+    let op_bytes = q.lits.len()
+    if op_bytes > MAX_BUFFERED_RECORD { return .None }
+    for i in 0..n_ops {
+        let n = q.operands[i].slot.raw.to_u64()
+        if n >= bindings.len { fail BsError.Corrupt }
+        let b = binding_bytes(bindings[n])
+        if b > MAX_BUFFERED_RECORD - op_bytes { return .None }
+        op_bytes += b
+    }
+    let read_bytes = 0u64
+    for read in terms.reads {
+        let b: u64 = match read.target {
+            .Rowid => 0,
+            .Column(c) => if read.side is .Target { binding_bytes(stored.vals[c.raw]) }
+                else { binding_bytes(proposed.vals[c.raw]) },
+        }
+        if b > MAX_BUFFERED_RECORD - read_bytes { return .None }
+        read_bytes += b
+    }
+    if filter is .Some(fe) {
+        scratch.clear()
+        let .Some(fv) = fast_eval_val(terms, stored, proposed, bindings, fe, mut scratch) else { return .None }
+        let buf = Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" }
+        if !(truth(fv, buf) is .True) { return .Some(.Ignore) }
+    }
+    // Simultaneous assignment: every RHS sees the same old registers.
+    let next = WriteRow { id: stored.id, vals: stored.vals.clone() }
+    let data = 0u64
+    for i in 0..targets.len {
+        let root = terms.roots[i]
+        let value: OwnedVal = match q.exprs[root.raw].kind {
+            .Lit(v) => owned_of(v, Buf { row: b"", lits: q.lits.view_of(), agg: b"" }),
+            .Truth(b) => if b { .Int(1) } else { .Int(0) },
+            .Extension(id) => {
+                let k = id.to_u64()
+                if k < n_ops {
+                    owned_norm_val(bindings[q.operands[k].slot.raw], .None)
+                } else {
+                    let read = terms.reads[k - n_ops]
+                    let aff = q.facts[root.raw].aff
+                    match read.target {
+                        .Rowid => {
+                            let rid = if read.side is .Target { stored.id } else { proposed.id }
+                            if aff is .Real { .Real(rid.to_f64()) } else { .Int(rid) }
+                        }
+                        .Column(c) => if read.side is .Target {
+                            owned_norm_val(stored.vals[c.raw], aff)
+                        } else {
+                            owned_norm_val(proposed.vals[c.raw], aff)
+                        },
+                    }
+                }
+            }
+            _ => {
+                scratch.clear()
+                let .Some(v) = fast_eval_val(terms, stored, proposed, bindings, root, mut scratch) else { return .None }
+                owned_of(v, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" })
+            }
+        }
+        mu_assign(mut next, targets[i], move value, terms.affinities[i], terms.rowid_alias, true, mut data)?
+    }
+    if t.generated_order.len() != 0 {
+        scratch.clear()
+        compute_generated_row(t, mut next, mut scratch, sql)?
+    }
+    .Some(.Update(move next))
+}
+
+fn apply_upsert(t: Table, arm: UpsertArm, stored: WriteRow, proposed: WriteRow, bindings: [OwnedVal], sql: SqlState) -> UpsertChoice fails { BsError } {
+    let scratch = std.bytes.Bytes.new()
+    apply_upsert_into(t, arm, stored, proposed, bindings, sql, mut scratch)?
+}
+
+fn apply_upsert_into(t: Table, arm: UpsertArm, stored: WriteRow, proposed: WriteRow, bindings: [OwnedVal],
+                     sql: SqlState, mut scratch: std.bytes.Bytes) -> UpsertChoice fails { BsError } {
+    let .Assign(targets, terms, filter) = arm.effect else { return .Ignore }
+    if arm.fast_terms {
+        if apply_upsert_fast(t, targets.view_of(), terms, filter, stored, proposed, bindings, sql, mut scratch)? is .Some(choice) {
+            return choice
+        }
+    }
+    let q = terms.arena.clone()
+    resolve_operands(mut q, bindings)?
+    let tuple = Tuple { values: [], bytes: std.bytes.Bytes.new(), key: std.bytes.Bytes.new() }
+    for read in terms.reads {
+        let v = match read.side {
+            .Target => register_value(stored, read.target, mut tuple.bytes)?
+            .Proposed => register_value(proposed, read.target, mut tuple.bytes)?
+            .Old | .New => fail BsError.Corrupt
+        }
+        tuple.values.push(v)
+    }
+    for i in 0..q.exprs.len() {
+        if q.exprs[i].kind is .Extension(id) {
+            if id.to_u64() < q.operands.len() { fail BsError.Corrupt }
+            let slot = id.to_u64() - q.operands.len()
+            if slot >= tuple.values.len() { fail BsError.Corrupt }
+            q.exprs[i].kind = .Lit(real_affinity(tuple.values[slot], q.facts[i].aff))
+        }
+    }
+    let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
+    let row = mu_view(tab, tuple, stored.id, [], sql)
+    scratch.clear()
+    if filter is .Some(e) && !(predicate(q, row, e, mut scratch)? is .True) { return .Ignore }
+    // Simultaneous assignment: every RHS sees the same old registers.
+    let next = WriteRow { id: stored.id, vals: stored.vals.clone() }
+    let data = 0u64
+    for i in 0..targets.len() {
+        scratch.clear()
+        let v = eval_expr(q, row, terms.roots[i], mut scratch)?
+        let value = owned_of(v, row.buf(q, scratch))
+        mu_assign(mut next, targets[i], move value, terms.affinities[i], terms.rowid_alias, true, mut data)?
+    }
+    if t.generated_order.len() != 0 {
+        scratch.clear()
+        compute_generated_row(t, mut next, mut scratch, sql)?
+    }
+    .Update(move next)
+}
+
+fn simple_default(c: ColSpec) -> Option<OwnedVal> {
+    match c.dflt {
+        .None => .Some(.Null),
+        .Null => .Some(.Null),
+        .Unsupported => .Some(.Null),
+        .Int(n) => if c.affinity is .Real { .Some(.Real(n.to_f64())) }
+            else if c.affinity is .Text { .None }
+            else { .Some(.Int(n)) },
+        .Real(f) => if c.affinity is .Text { .None }
+            else if c.affinity is .Integer | .Numeric {
+                if affinity_integer(f, .Real) is .Some(i) { .Some(.Int(i)) } else { .Some(.Real(f)) }
+            } else { .Some(.Real(f)) },
+        _ => .None,
+    }
+}
+
+fn decode_upsert_bytes(primary: TreeSpec, t: Table, id: i64, now_ns: i64,
+                       payload: [u8], mut rec: Rec) -> WriteRow fails { BsError } {
+    let vals: Vec<OwnedVal> = Vec.with_capacity(t.cols.len())
+    let ok = true
+    for c in t.cols {
+        if simple_default(c) is .Some(v) {
+            vals.push(move v)
+        } else {
+            ok = false
+            break
+        }
+    }
+    if ok {
+        rec_fill(payload, primary.slots.len(), mut rec)?
+        let buf = Buf { row: payload, lits: b"", agg: b"" }
+        for i in 0..primary.slots.len() {
+            match primary.slots[i] {
+                .Column(c) => {
+                    if c.raw.to_u64() >= vals.len() { fail BsError.Corrupt }
+                    if i < rec.types.len() { vals[c.raw] = owned_of(rec_val(payload, rec, i)?, buf) }
+                }
+                .NullAlias => {
+                    if t.rowid_alias is .Some(a) { vals[a] = .Int(id) }
+                }
+                .Rowid => fail BsError.Corrupt
+            }
+        }
+    } else {
+        let defaults = ss_defaults_at(t, now_ns)?
+        ss_row_values(primary, t, defaults.view_of(), payload, id, mut rec, mut vals)?
+    }
+    let row = WriteRow { id, vals }
+    if t.generated_order.len() != 0 {
+        let gtmp = std.bytes.Bytes.new()
+        compute_virtual_row(t, mut row, mut gtmp, SqlState {})?
+    }
+    row
+}
+
+fn save_key(locator: Key) -> SavedKey {
+    match locator {
+        .Rowid(id) => .Rowid(id),
+        .Record(b, n) => {
+            let saved = std.bytes.Bytes.new()
+            saved.push_bytes(b)
+            .Record(move saved, n)
+        }
+    }
+}
+
+fn save_hit(primary: TreeSpec, tree: TreeId, old: Option<Key>, buf: [u8], mut d: Decode,
+            mut hits: Vec<UniqueHit>, mut bytes: u64) fails { BsError } {
+    let locator = mu_key(primary, buf)?
+    if old is .Some(own) && mu_same(primary, locator, own, mut d)? { return }
+    charge(mut bytes, buf.len + 64)?
+    hits.push(UniqueHit { tree, victim: save_key(locator) })
+}
+
+fn primary_conflict(mut p: Pager, primary: TreeSpec, bytes: [u8], mut d: Decode) -> bool needs { std.sys.Fs } fails { BsError } {
+    mu_find(mut p, primary, mu_key(primary, bytes)?, mut d)?
+}
+
+/// Collect every exact hit, including its physical primary key (which can
+/// compare equal without being byte-identical). Never keep a cursor or a
+/// decode buffer live across a second lookup or an edit.
+fn probe_uniques(mut p: Pager, cat: Catalog, table: TableId, order: [TreeId], proposed: WriteRow, old: Option<Key>,
+                 facts: Evidence, mut d: Decode, mut hits: Vec<UniqueHit>) needs { std.sys.Fs } fails { BsError } {
+    let t = cat.schema.tables[table.raw]
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let buf = std.bytes.Bytes.new()
+    let bytes = 0u64
+    hits.clear()
+    for tree in order {
+        let spec = cat.trees[tree.raw]
+        if tree == primary.id {
+            if primary.kind is .Rowids {
+                if !mu_find(mut p, primary, .Rowid(proposed.id), mut d)? { continue }
+                if old is .Some(own) && mu_same(primary, .Rowid(proposed.id), own, mut d)? { continue }
+                charge(mut bytes, 72)?
+                hits.push(UniqueHit { tree, victim: .Rowid(proposed.id) })
+                continue
+            }
+            mu_locator(primary, proposed, mut buf)?
+            if !primary_conflict(mut p, primary, buf.view_of(), mut d)? { continue }
+            let stored = decode_upsert_bytes(primary, t, 0, p.sql.now_ns, d.bytes.view_of(), mut d.left)?
+            mu_locator(primary, stored, mut buf)?
+        } else {
+            let .Some(row) = mu_unique_hit(mut p, cat, table, spec, facts, proposed, mut d, mut buf)? else { continue }
+            if primary.kind is .Rowids {
+                if old is .Some(own) && mu_same(primary, .Rowid(row.id), own, mut d)? { continue }
+                charge(mut bytes, 72)?
+                hits.push(UniqueHit { tree, victim: .Rowid(row.id) })
+                continue
+            }
+            mu_locator(primary, row, mut buf)?
+        }
+        save_hit(primary, tree, old, buf.view_of(), mut d, mut hits, mut bytes)?
+    }
+}
+
+enum Arbitration { Insert, Rejected(i32), Ignore, Update(WriteRow, WriteRow, u32) }
+enum UpsertOutcome { CleanInsert, ConflictInsert, Rejected(i32), Ignore, Update(WriteRow, WriteRow, u32) }
+@derive(Copy, Eq)
+enum RowidAssign { Eager, Deferred }
+
+fn decode_upsert_payload(mut p: Pager, primary: TreeSpec, t: Table, id: i64,
+                         data: Payload, ticket: Ticket, mut d: Decode) -> WriteRow needs { std.sys.Fs } fails { BsError } {
+    let stepped = p.stepped
+    let now_ns = p.sql.now_ns
+    if data.first is .None {
+        if stepped && data.total > MAX_BUFFERED_RECORD { fail BsError.ResourceLimit }
+        let page = page_view(p, ticket)?
+        let off = data.off.to_u64()
+        let len = data.local.to_u64()
+        if off > page.len || len > page.len - off { fail BsError.Corrupt }
+        return decode_upsert_bytes(primary, t, id, now_ns, page[off..off + len], mut d.left)?
+    }
+    load_payload(mut p, .Current, data, mut d.bytes)?
+    decode_upsert_bytes(primary, t, id, now_ns, d.bytes.view_of(), mut d.left)?
+}
+
+fn upsert_unique_hit(mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec, facts: Evidence,
+                     row: WriteRow, want_hint: bool, mut tmp: TreeWork, mut buf: std.bytes.Bytes,
+                     mut out_hint: Option<ChangeHint>) -> Option<WriteRow> needs { std.sys.Fs } fails { BsError } {
+    out_hint = .None
+    let .Terms(n) = ix.unique else { return .None }
+    if n == 0 || n.to_u64() > ix.slots.len() { fail BsError.Corrupt }
+    let t = cat.schema.tables[table.raw]
+    if ix.partial is .Some {
+        let pbuf = std.bytes.Bytes.new()
+        if !partial_match(ix, t, row, mut pbuf)? { return .None }
+    }
+    let prefix = ix.slots.view_of()[0..n.to_u64()]
+    for field in prefix {
+        let .Column(col) = field else { fail BsError.Corrupt }
+        if row.vals[col.raw] is .Null { return .None }
+    }
+    put_record(row.vals.view_of(), row.id, prefix, mut buf)?
+    let (hit, node, ticket) = tr_find_record(mut p, ix, buf.view_of(), n, mut tmp)?
+    if !hit {
+        mu_verify_miss(mut p, cat, table, ix, n, facts, row, buf.view_of(), mut tmp.decode)?
+        if want_hint && tr_order_is_prefix(ix, n) {
+            out_hint = tr_record_hint_of(p, ix, false, node, ticket, tmp.path.view_of())
+        }
+        return .None
+    }
+    let depth = tmp.path.len() - 1
+    let at = tmp.path[depth].page
+    let slot = tmp.path[depth].child
+    let (_, data) = tr_cell_view(p, ticket, at, node, slot)?
+    let .Some(d) = data else { fail BsError.Corrupt }
+    if d.first is .None {
+        let stepped = p.stepped
+        if stepped && d.total > MAX_BUFFERED_RECORD { fail BsError.ResourceLimit }
+        let page = page_view(p, ticket)?
+        let off = d.off.to_u64()
+        let len = d.local.to_u64()
+        if off > page.len || len > page.len - off { fail BsError.Corrupt }
+        buf.clear()
+        buf.push_bytes(page[off..off + len])
+    } else {
+        load_payload(mut p, .Current, d, mut buf)?
+    }
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    if primary.kind is .Rowids {
+        checked_record(buf.view_of(), buf.len(), mut tmp.decode.left)?
+        if tmp.decode.left.types.len() != ix.slots.len() { fail BsError.Corrupt }
+        let last = ix.slots.len() - 1
+        if !(ix.slots[last] is .Rowid) { fail BsError.Corrupt }
+        let .Int(id) = rec_val(buf.view_of(), tmp.decode.left, last)? else { fail BsError.Corrupt }
+        let (found, pnode, pticket) = tr_rowid_hit(mut p, primary, id, mut tmp.path)?
+        let .Some((pdata, pcell)) = found else { fail BsError.Corrupt }
+        let victim = decode_upsert_payload(mut p, primary, t, id, pdata, pticket, mut tmp.decode)?
+        put_record(victim.vals.view_of(), victim.id, ix.slots.view_of(), mut tmp.decode.aux)?
+        let entry = buf.view_of()
+        let expected = tmp.decode.aux.view_of()
+        if !mu_bytes(entry, expected) &&
+            !mu_certify_entry_eq(t, ix, expected, entry, mut tmp.decode.left, mut tmp.decode.right)? {
+            fail BsError.Corrupt
+        }
+        if want_hint {
+            out_hint = tr_rowid_hit_hint(p, primary, id, pnode, pticket, pdata, pcell, tmp.path.view_of())
+        }
+        return .Some(move victim)
+    }
+    let victim = mu_resolve(mut p, primary, t, ix, buf.view_of(), mut tmp.decode)?
+    .Some(move victim)
+}
+
+fn arbitrate_upsert(mut p: Pager, cat: Catalog, table: TableId, plan: UpsertPlan,
+                    row: WriteRow, bindings: [OwnedVal], mut facts: Evidence,
+                    mut tmp: TreeWork) -> Arbitration needs { std.sys.Fs } fails { BsError } {
+    let key_buf = std.bytes.Bytes.new()
+    let hint: Option<ChangeHint> = .None
+    match arbitrate_upsert_inner(mut p, cat, table, plan, row, bindings, false, mut facts, mut tmp, mut key_buf, mut hint)? {
+        .CleanInsert => .Insert,
+        .ConflictInsert => .Insert,
+        .Rejected(rej) => .Rejected(rej),
+        .Ignore => .Ignore,
+        .Update(stored, next, i) => .Update(move stored, move next, i),
+    }
+}
+
+fn arbitrate_upsert_inner(mut p: Pager, cat: Catalog, table: TableId, plan: UpsertPlan,
+                          row: WriteRow, bindings: [OwnedVal], defer_id: bool,
+                          mut facts: Evidence, mut tmp: TreeWork, mut key_buf: std.bytes.Bytes,
+                          mut hint: Option<ChangeHint>) -> UpsertOutcome needs { std.sys.Fs } fails { BsError } {
+    hint = .None
+    let t = cat.schema.tables[table.raw]
+    let rules = cat.tables[table.raw]
+    let rej = mu_accepts(mut p, t, rules, row, live_sql(p))?
+    if rej != 0 { return .Rejected(rej) }
+    // A hit, including one which suppresses a write, must not rely on a
+    // missing, extra or misdirected index entry. Prove untrusted keys once
+    // per evidence epoch; subsequent edits advance the same proof.
+    if rules.secondaries.len() != 0 {
+        mu_batch(mut p, cat, table, .All, mut facts, mut tmp)?
+    }
+    let primary = cat.trees[rules.primary.raw]
+    if plan.order.len() == 1 && plan.order[0] == rules.primary {
+        if primary.kind is .Rowids {
+            if defer_id { return .CleanInsert }
+            let (found, node, ticket) = tr_rowid_hit(mut p, primary, row.id, mut tmp.path)?
+            let .Some((data, cell)) = found else {
+                hint = tr_rowid_miss_hint(p, primary, row.id, node, ticket, tmp.path.view_of())
+                return .CleanInsert
+            }
+            let .Some(i) = select_upsert_tree(plan, primary.id) else { return .ConflictInsert }
+            let arm = plan.arms[i]
+            if arm.effect is .Nothing { return .Ignore }
+            let stored = if p.fast_paths {
+                decode_upsert_payload(mut p, primary, t, row.id, data, ticket, mut tmp.decode)?
+            } else {
+                load_payload(mut p, .Current, data, mut tmp.decode.bytes)?
+                decode_upsert_bytes(primary, t, row.id, p.sql.now_ns, tmp.decode.bytes.view_of(), mut tmp.decode.left)?
+            }
+            let choice = apply_upsert_into(t, arm, stored, row, bindings, live_sql(p), mut tmp.cell)?
+            if choice is .Ignore { return .Ignore }
+            let .Update(next) = move choice else { fail BsError.Corrupt }
+            if stored.id == next.id && arm.indexes.len() == 0 {
+                hint = tr_rowid_hit_hint(p, primary, row.id, node, ticket, data, cell, tmp.path.view_of())
+            }
+            return .Update(move stored, move next, i)
+        }
+        if p.fast_paths {
+            let terms = primary.order.len().to_u32()
+            mu_locator(primary, row, mut key_buf)?
+            let (found, node, ticket) = tr_find_record(mut p, primary, key_buf.view_of(), terms, mut tmp)?
+            if !found {
+                hint = tr_record_hint_of(p, primary, false, node, ticket, tmp.path.view_of())
+                return .CleanInsert
+            }
+            let .Some(i) = select_upsert_tree(plan, primary.id) else { return .ConflictInsert }
+            let arm = plan.arms[i]
+            if arm.effect is .Nothing { return .Ignore }
+            let depth = tmp.path.len() - 1
+            let top = tmp.path[depth]
+            let (_, data) = tr_cell_view(p, ticket, top.page, node, top.child)?
+            let .Some(d) = data else { fail BsError.Corrupt }
+            let stored = decode_upsert_payload(mut p, primary, t, 0, d, ticket, mut tmp.decode)?
+            if d.total > MAX_RETAINED - 64 {
+                mu_locator(primary, stored, mut tmp.cell)?
+                let bytes = 0u64
+                charge(mut bytes, tmp.cell.len() + 64)?
+            }
+            let choice = apply_upsert_into(t, arm, stored, row, bindings, live_sql(p), mut tmp.cell)?
+            if choice is .Ignore { return .Ignore }
+            let .Update(next) = move choice else { fail BsError.Corrupt }
+            if !arm.touches_pk && arm.indexes.len() == 0 {
+                hint = tr_record_hint_of(p, primary, true, node, ticket, tmp.path.view_of())
+            }
+            return .Update(move stored, move next, i)
+        }
+        mu_locator(primary, row, mut tmp.cell)?
+        let key = mu_key(primary, tmp.cell.view_of())?
+        if !mu_find(mut p, primary, key, mut tmp.decode)? { return .CleanInsert }
+        let .Some(i) = select_upsert_tree(plan, primary.id) else { return .ConflictInsert }
+        let arm = plan.arms[i]
+        if arm.effect is .Nothing { return .Ignore }
+        let stored = decode_upsert_bytes(primary, t, 0, p.sql.now_ns, tmp.decode.bytes.view_of(), mut tmp.decode.left)?
+        if tmp.decode.bytes.len() > MAX_RETAINED - 64 {
+            mu_locator(primary, stored, mut tmp.cell)?
+            let bytes = 0u64
+            charge(mut bytes, tmp.cell.len() + 64)?
+        }
+        let choice = apply_upsert_into(t, arm, stored, row, bindings, live_sql(p), mut tmp.cell)?
+        if choice is .Ignore { return .Ignore }
+        let .Update(next) = move choice else { fail BsError.Corrupt }
+        return .Update(move stored, move next, i)
+    }
+    let hits: Vec<UniqueHit> = []
+    let bytes = 0u64
+    let live_primary: Option<u64> = .None
+    let saved_idx: Option<u64> = .None
+    let saved_payload = std.bytes.Bytes.new()
+    // Retain at most one decoded row for the earliest-arm, first-order winner (<= 4 KiB).
+    let best_arm: Option<u32> = .None
+    let best_hit = 0u64
+    let best_row: Option<WriteRow> = .None
+    let best_bytes = 0u64
+    for oi in 0..plan.order.len() {
+        let tree = plan.order[oi]
+        let spec = cat.trees[tree.raw]
+        let is_last = oi + 1 == plan.order.len()
+        live_primary = .None
+        if tree == primary.id {
+            if primary.kind is .Rowids {
+                if defer_id { continue }
+                let .Some(data) = tr_rowid_path(mut p, primary, row.id, mut tmp.path)? else { continue }
+                charge(mut bytes, 72)?
+                trim_upsert_cache(bytes, mut best_row, mut best_bytes, mut saved_idx, mut saved_payload)
+                let idx = hits.len()
+                hits.push(UniqueHit { tree, victim: .Rowid(row.id) })
+                if select_upsert_tree(plan, tree) is .Some(a) && arm_beats(best_arm, a) {
+                    best_arm = .Some(a)
+                    best_hit = idx
+                    best_row = .None
+                    best_bytes = 0
+                    saved_idx = .None
+                    saved_payload.clear()
+                    if plan.arms[a].effect is .Assign {
+                        if is_last {
+                            load_payload(mut p, .Current, data, mut tmp.decode.bytes)?
+                            live_primary = .Some(idx)
+                        } else if data.total <= UPSERT_ROW_CACHE_CAP && data.total <= MAX_RETAINED - bytes {
+                            load_payload(mut p, .Current, data, mut saved_payload)?
+                            saved_idx = .Some(idx)
+                        }
+                    }
+                }
+            } else {
+                mu_locator(primary, row, mut tmp.cell)?
+                let key = mu_key(primary, tmp.cell.view_of())?
+                if !mu_find(mut p, primary, key, mut tmp.decode)? { continue }
+                let stored = decode_upsert_bytes(primary, t, 0, p.sql.now_ns, tmp.decode.bytes.view_of(), mut tmp.decode.left)?
+                mu_locator(primary, stored, mut tmp.cell)?
+                let loc = mu_key(primary, tmp.cell.view_of())?
+                charge(mut bytes, tmp.cell.len() + 64)?
+                trim_upsert_cache(bytes, mut best_row, mut best_bytes, mut saved_idx, mut saved_payload)
+                let idx = hits.len()
+                hits.push(UniqueHit { tree, victim: save_key(loc) })
+                let _ = cache_upsert_winner(plan, tree, idx, bytes, move stored, mut best_arm, mut best_hit, mut best_row, mut best_bytes)
+            }
+            hint = .None
+        } else {
+            let cand_hint: Option<ChangeHint> = .None
+            let found_opt = if p.fast_paths {
+                upsert_unique_hit(mut p, cat, table, spec, facts, row, is_last, mut tmp, mut key_buf, mut cand_hint)?
+            } else {
+                mu_unique_hit(mut p, cat, table, spec, facts, row, mut tmp.decode, mut tmp.cell)?
+            }
+            let .Some(found) = move found_opt else {
+                if is_last && hits.len() == 0 { hint = move cand_hint }
+                continue
+            }
+            let idx = hits.len()
+            if primary.kind is .Rowids {
+                charge(mut bytes, 72)?
+                trim_upsert_cache(bytes, mut best_row, mut best_bytes, mut saved_idx, mut saved_payload)
+                hits.push(UniqueHit { tree, victim: .Rowid(found.id) })
+                if cache_upsert_winner(plan, tree, idx, bytes, move found, mut best_arm, mut best_hit, mut best_row, mut best_bytes) {
+                    saved_idx = .None
+                    saved_payload.clear()
+                    hint = if is_last { move cand_hint } else { .None }
+                } else {
+                    hint = .None
+                }
+            } else {
+                mu_locator(primary, found, mut tmp.cell)?
+                let loc = mu_key(primary, tmp.cell.view_of())?
+                charge(mut bytes, tmp.cell.len() + 64)?
+                trim_upsert_cache(bytes, mut best_row, mut best_bytes, mut saved_idx, mut saved_payload)
+                hits.push(UniqueHit { tree, victim: save_key(loc) })
+                let _ = cache_upsert_winner(plan, tree, idx, bytes, move found, mut best_arm, mut best_hit, mut best_row, mut best_bytes)
+                hint = .None
+            }
+        }
+    }
+    if hits.len() == 0 { return .CleanInsert }
+    let .Some(i) = select_upsert(plan, hits.view_of()) else { hint = .None; return .ConflictInsert }
+    let arm = plan.arms[i]
+    if arm.effect is .Nothing { hint = .None; return .Ignore }
+    let pick_opt: Option<u64> = .None
+    for j in 0..hits.len() {
+        if arm.unique is .Some(id) && id != hits[j].tree { continue }
+        pick_opt = .Some(j)
+        break
+    }
+    let .Some(pick) = pick_opt else { fail BsError.Corrupt }
+    if !(best_arm == .Some(i) && best_hit == pick) {
+        best_row = .None
+        hint = .None
+    }
+    if best_row is .None { hint = .None }
+    let stored = match move best_row {
+        .Some(r) => move r,
+        .None => match hits[pick].victim {
+            .Rowid(n) => if live_primary == .Some(pick) {
+                decode_upsert_bytes(primary, t, n, p.sql.now_ns, tmp.decode.bytes.view_of(), mut tmp.decode.left)?
+            } else if saved_idx == .Some(pick) {
+                decode_upsert_bytes(primary, t, n, p.sql.now_ns, saved_payload.view_of(), mut tmp.decode.left)?
+            } else {
+                mu_load(mut p, primary, t, .Rowid(n), mut tmp.decode)?
+            },
+            .Record(b, n) => mu_load(mut p, primary, t, .Record(b.view_of(), n), mut tmp.decode)?,
+        },
+    }
+    let choice = apply_upsert_into(t, arm, stored, row, bindings, live_sql(p), mut tmp.cell)?
+    if choice is .Ignore { hint = .None; return .Ignore }
+    let .Update(next) = move choice else { fail BsError.Corrupt }
+    if !(primary.kind is .Rowids && stored.id == next.id && arm.indexes.len() == 0) { hint = .None }
+    .Update(move stored, move next, i)
+}
+
+fn submit_upsert_checked(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet,
+                         returning: Option<Query>, move change: RowChange, hint: Option<ChangeHint>,
+                         mut facts: Evidence, mut work: StatementWork, mut tmp: TreeWork, header: bool,
+                         mut out: Output) needs { std.sys.Fs } fails { BsError } {
+    work.conflicts.clear()
+    if cat.epoch != p.schema_epoch { fail BsError.Corrupt }
+    let inserted: bool = change is .Insert
+    let inserted_id: i64 = if change is .Insert(r) { r.id } else { 0 }
+    let t = cat.schema.tables[table.raw]
+    if returning is .Some(q) {
+        if header && work.affected == 0 { put_header(q, mut out)? }
+        match change {
+            .Insert(r) => {
+                note_live_last(mut p, t, r.id)
+                mu_return(mut p.work, t, q, r, mut work.val_buf.bytes, mut out, live_sql(p))?
+            }
+            .Update(_, r) => mu_return(mut p.work, t, q, r, mut work.val_buf.bytes, mut out, live_sql(p))?
+            .Delete(r) => mu_return(mut p.work, t, q, r, mut work.val_buf.bytes, mut out, live_sql(p))?
+        }
+    }
+    apply_checked_hinted(mut p, cat, table, indexes, mut facts, change, hint, false, mut work, mut tmp)?
+    if inserted { note_live_last(mut p, t, inserted_id) }
+}
+
+fn mu_upsert(mut p: Pager, cat: Catalog, table: TableId, plan: UpsertPlan, mode: Conflict, returning: Option<Query>,
+             move row: WriteRow, assign: RowidAssign, src: DmlInput, mut facts: Evidence, mut work: StatementWork,
+             mut tmp: TreeWork, header: bool, mut out: Output) needs { std.sys.Fs } fails { BsError } {
+    let defer_id = assign is .Deferred
+    let bindings: [OwnedVal] = match src { .Script => [], .Prepared(values, _) => values }
+    let hint: Option<ChangeHint> = .None
+    let action = arbitrate_upsert_inner(mut p, cat, table, plan, row, bindings, defer_id, mut facts, mut tmp, mut work.key_buf.bytes, mut hint)?
+    match move action {
+        .Rejected(rej) => { if mode != .Ignore { fail_constraint(mut p, rej)? }; p.err_ext = 0 }
+        .Ignore => { p.err_ext = 0 }
+        .CleanInsert => {
+            if defer_id {
+                let rules = cat.tables[table.raw]
+                row.id = mu_next_id(mut p, cat.trees[rules.primary.raw], cat.schema.tables[table.raw].name, mut tmp.decode)?
+                if src is .Prepared { write_budget(cat, rules, row, .All)? }
+            }
+            submit_upsert_checked(mut p, cat, table, .All, returning, .Insert(move row), hint, mut facts, mut work, mut tmp, header, mut out)?
+        }
+        .ConflictInsert => {
+            if defer_id {
+                let rules = cat.tables[table.raw]
+                row.id = mu_next_id(mut p, cat.trees[rules.primary.raw], cat.schema.tables[table.raw].name, mut tmp.decode)?
+                if src is .Prepared { write_budget(cat, rules, row, .All)? }
+            }
+            mu_submit(mut p, cat, table, .All, mode, returning, .Insert(move row), mut facts, mut work, mut tmp, header, mut out)?
+        }
+        .Update(stored, next, i) => {
+            let arm = plan.arms[i]
+            let rules = cat.tables[table.raw]
+            let indexes: IndexSet = .Selected(arm.indexes.view_of())
+            if src is .Prepared { write_budget(cat, rules, next, .All)? }
+            let primary = cat.trees[rules.primary.raw]
+            let same_pk = if primary.kind is .Rowids { stored.id == next.id } else { !arm.touches_pk }
+            if arm.indexes.len() == 0 && same_pk {
+                work.conflicts.clear()
+                if cat.epoch != p.schema_epoch { fail BsError.Corrupt }
+                let rej = mu_accepts(mut p, cat.schema.tables[table.raw], rules, next, live_sql(p))?
+                if rej != 0 { fail_constraint(mut p, rej)? }
+                submit_upsert_checked(mut p, cat, table, indexes, returning, .Update(move stored, move next), hint, mut facts, mut work, mut tmp, header, mut out)?
+            } else {
+                // DO UPDATE always uses statement ABORT, irrespective of the enclosing INSERT.
+                mu_submit(mut p, cat, table, indexes, .Abort, returning, .Update(move stored, move next), mut facts, mut work, mut tmp, header, mut out)?
+            }
+        }
+    }
+}

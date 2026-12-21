@@ -1,0 +1,494 @@
+/// The HTTP/1.1 client's plain half: `parse_url` reads a URL into scheme, host, port and target,
+/// `request_text` writes the request bytes, and `parse_reply` frames a response by
+/// `Content-Length`, `Transfer-Encoding: chunked` or the close of the connection. Parsing opens no
+/// socket, so every byte a peer sends is a value a test can hand in, and `parse_reply_bounded`
+/// refuses a reply that grows past its cap before it is held.
+namespace http
+
+/// The most response-head bytes `parse_reply` accepts before `BadReply`. A head is a few lines;
+/// reading a megabyte of header, or waiting for one, is a peer's choice this client does not take.
+pub const http.MAX_REPLY_HEAD: u64 = 1048576;
+
+/// The most header lines accepted in one response; more is `BadReply`.
+pub const http.MAX_REPLY_HEADERS: u64 = 1024;
+
+/// The most body bytes one reply may carry (64 MiB), whatever its framing: a peer that never stops sending is refused.
+pub const http.MAX_REPLY_BODY: u64 = 67108864;
+
+/// The scheme a request goes over. This client speaks cleartext HTTP only, so `request_text`
+/// refuses an `https` `Url` (`http.NoTls`) rather than write bytes a caller would dial at `:443`
+/// with; `parse_url` still reads the scheme, so `Host`'s port rule and that refusal are the
+/// enum's. Everything after the parse — the port `Host` leaves out, the `Accept` the SSE client
+/// sets — reads the enum, never the text.
+@derive(std.Eq, std.Show, Copy)
+pub enum http.Scheme {
+    Http,
+    Https,
+}
+
+/// A URL `request_text` can send to: its scheme, a host, the port (the scheme's own unless the URL
+/// gives one), and the request target (`/` when the URL has no path).
+pub struct http.Url {
+    scheme: Scheme,
+    host: str,
+    port: u16,
+    target: str,
+}
+
+/// A URL `request_text` can't use: not `http://` or `https://`, no host, or a bad port.
+pub struct http.BadUrl {
+    url: str,
+}
+
+/// A URL this client cannot fetch: it has no TLS, so an `https` URL is refused here instead of
+/// being sent as cleartext HTTP to the scheme's `:443`. `host` and `port` are the endpoint a TLS
+/// client would need, so the refusal names what was asked for.
+@derive(std.Eq, std.Show)
+pub struct http.NoTls {
+    host: str,
+    port: u16,
+}
+
+/// A response that isn't HTTP/1.x, or whose framing doesn't hold together: `at` is the byte
+/// offset where it stopped making sense.
+@derive(Copy)
+pub struct http.BadReply {
+    at: u64,
+}
+
+/// A body larger than the cap its reader was given: `len` is the size the framing asks for (decoded for chunked).
+@derive(Copy)
+pub struct http.BodyTooLarge {
+    len: u64,
+    max: u64,
+}
+
+/// A response: its status, its header lines as sent (`Name: value\r\n` each), and its body.
+pub struct http.Reply {
+    status: u16,
+    headers: str,
+    body: Vec<u8>,
+    trailers: str = "",
+}
+
+/// Whether `url`'s authority holds `@` (userinfo, deprecated by RFC 9110 §4.2.4), including an
+/// empty userinfo prefix (`http://@host/`) where `Url.userinfo` is `""`.
+priv fn authority_has_at(url: str) -> bool {
+    let scheme_end: u64 = url.find("://") ?? return false
+    loop (i: u64 = scheme_end + 3) {
+        if i >= url.len { break false }
+        let b: u8 = url.byte(i)
+        if b == '/' || b == '?' || b == '#' { break false }
+        if b == '@' { break true }
+        continue(i + 1)
+    }
+}
+
+/// Splits `url` into scheme, host, port and target: `std.url.parse` reads the parts, the scheme
+/// text becomes the `Scheme` it names, and the default port is that scheme's. The fragment
+/// stays behind (a request never carries one) and a query joins the target (keeping a bare `?`).
+/// A host or target carrying a control byte or space, userinfo, or an explicit `:0` port is
+/// `BadUrl`. An `https` URL parses like any other and comes back as `Scheme.Https`; `request_text`
+/// refuses it (`NoTls`) rather than let a caller speak cleartext to `:443`.
+pub fn http.parse_url(url: str) -> http.Url fails { http.BadUrl } {
+    let u: std.url.Url = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { at: _ } => fail http.BadUrl { url: url.clone() },
+    }
+    let scheme: Scheme = if u.scheme == "https" {
+        Scheme.Https
+    } else if u.scheme == "http" {
+        Scheme.Http
+    } else {
+        fail http.BadUrl { url: url.clone() }
+    }
+    if u.host.len == 0 || u.host == "[]" || u.userinfo.len > 0 || authority_has_at(url) {
+        fail http.BadUrl { url: url.clone() }
+    }
+    let port: u16 = match u.port {
+        .Some(p) => {
+            if p == 0 { fail http.BadUrl { url: url.clone() } }
+            p
+        },
+        .None => http.default_port(scheme),
+    }
+    let host: str = u.host.clone()
+    let target: str = match u.query {
+        .Some(q) => "${u.path}?$q",
+        .None => u.path.clone(),
+    }
+    if !host_ok(host) || !request_line_ok(target) {
+        fail http.BadUrl { url: url.clone() }
+    }
+    http.Url { scheme, host, port, target }
+}
+
+/// The port a URL with none means: `443` for `https`, `80` for `http`. `parse_url` fills it in
+/// and `request_text` leaves it out of `Host`, by this one rule.
+pub fn http.default_port(s: Scheme) -> u16 {
+    match s {
+        Scheme.Http => 80,
+        Scheme.Https => 443,
+    }
+}
+
+/// Whether `s` may stand on a request line (the target or `Host`): no space, CR, LF or other
+/// control byte, so it cannot end its line and start a header of its own.
+priv fn http.request_line_ok(s: str) -> bool {
+    s.len > 0 && uri_bytes_ok(s, 0, s.len)
+}
+
+/// Whether `host` may stand in `Host:`: a strict RFC 4291 bracketed IPv6 literal or an RFC 3986
+/// `reg-name` (no whitespace, controls, port colon, brackets, or invalid delimiters/escapes).
+priv fn http.host_ok(host: str) -> bool {
+    if host.len == 0 { return false }
+    if host.byte(0) == 91 {
+        host.len > 2 && host.byte(host.len - 1) == 93 && ipv6_literal_ok(host, 1, host.len - 1)
+    } else {
+        reg_name_bad_at(host, 0, host.len) == host.len
+    }
+}
+
+/// Whether `target` is valid on an HTTP/1.1 request line (RFC 9112 §3.2): origin-form starting
+/// with `/` (or `*` for `OPTIONS`), visible ASCII only, and never carrying a `#` fragment.
+priv fn http.request_target_ok(method: http.Method, target: str) -> bool {
+    if !request_line_ok(target) { return false }
+    target.byte(0) == 47 || (method is http.Method.Options && target == "*")
+}
+
+/// Whether `headers` is zero or more header lines, each `Name: value\r\n` with a token name and
+/// no byte in the value outside a field value. A caller's string that means one header cannot
+/// hide a second one in it: CR, LF and every other control byte are refused, and a line that
+/// does not end `\r\n` is refused too.
+priv fn http.headers_ok(headers: str) -> bool {
+    let hlen: u64 = headers.len
+    loop (at: u64 = 0) {
+        if at == hlen {
+            break true
+        }
+        let colon: u64 = http.token_end(headers, at, hlen)
+        if colon == at || colon >= hlen || headers.byte(colon) != 58 { break false }
+        let eol: u64 = http.field_value_end(headers, colon + 1, hlen)
+        if eol + 1 >= hlen || headers.byte(eol) != 13 || headers.byte(eol + 1) != 10 { break false }
+        let nlen: u64 = colon - at
+        if nlen == 10 && headers[at..colon].eq_ignore_ascii_case("connection")
+            && !connection_value_ok(headers, colon + 1, eol) { break false }
+        if (nlen == 4 && headers[at..colon].eq_ignore_ascii_case("host"))
+            || (nlen == 14 && headers[at..colon].eq_ignore_ascii_case("content-length"))
+            || (nlen == 17 && headers[at..colon].eq_ignore_ascii_case("transfer-encoding")) {
+            break false
+        }
+        continue(eol + 2)
+    }
+}
+
+/// The request bytes: request line, `Host`, the caller's `headers` (whole lines, each ending
+/// `\r\n`), `Content-Length` when there is a body or the method carries one, then the body.
+/// `Accept: */*` is written only when the caller's `headers` name no `Accept` (any case), so a
+/// caller that sets its own never sends two.
+pub fn http.request_text(method: http.Method, u: http.Url, headers: str, body: str) -> str fails { http.BadUrl, http.NoTls } {
+    http.request_text_accept(method, u, "*/*", headers, body)?
+}
+
+/// `request_text` with `accept` as the `Accept` value. A host or target that could end the request
+/// line, or an `accept` or `headers` that is not whole header lines, is `BadUrl`, even in a hand-built
+/// `Url`; an `https` `Url` is `NoTls`, since this client writes cleartext HTTP only.
+pub fn http.request_text_accept(method: http.Method, u: http.Url, accept: str, headers: str, body: str) -> str fails { http.BadUrl, http.NoTls } {
+    if u.scheme is Scheme.Https { fail http.NoTls { host: u.host.clone(), port: u.port } }
+    request_text_body(method, u, accept, headers, body)?
+}
+
+/// The request bytes for an `https` `Url`, which `fetch.blood` seals under TLS: every check the
+/// cleartext writer makes (no CRLF/control bytes, no caller framing headers), without `NoTls`.
+pub fn http.request_text_tls(method: http.Method, u: http.Url, headers: str, body: str) -> str fails { http.BadUrl } {
+    request_text_body(method, u, "*/*", headers, body)?
+}
+
+/// Validates host, target, `accept` and `headers`, then formats the HTTP/1.1 request head through
+/// the blank line (normalizing `u.port == 0` to the scheme default).
+pub fn http.format_request_head(method: http.Method, u: http.Url, accept: str, headers: str, body_len: u64, keep_alive: bool) -> str fails { http.BadUrl } {
+    request_wire_head(method, u, accept, headers, .Length(body_len), keep_alive)?
+}
+
+priv fn request_wire_head(method: Method, u: Url, accept: str, headers: str, framing: HeadFraming, keep_alive: bool) -> str fails { BadUrl } {
+    if !host_ok(u.host) || !request_target_ok(method, u.target) || http.field_value_end(accept, 0, accept.len) < accept.len
+        || !headers_ok(headers) || (framing is .Length(0) && headers_have(headers, "expect")) {
+        fail http.BadUrl { url: "${u.host}${u.target}" }
+    }
+    let mname: str = http.method_name(method)
+    let port: u16 = if u.port == 0 { http.default_port(u.scheme) } else { u.port }
+    let out: str = std.text.with_capacity(mname.len + u.target.len + u.host.len + accept.len + headers.len + 112)
+    out.push(mname)
+    out.push(" ")
+    out.push(u.target)
+    out.push(" HTTP/1.1\r\nHost: ")
+    out.push(u.host)
+    if port != http.default_port(u.scheme) {
+        out.push(":")
+        out.push_u64(port.to_u64())
+    }
+    out.push("\r\nUser-Agent: blood\r\n")
+    if !headers_have(headers, "accept") {
+        out.push("Accept: ")
+        out.push(accept)
+        out.push("\r\n")
+    }
+    if !headers_have(headers, "connection") {
+        out.push(if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
+    }
+    if headers.len > 0 { out.push(headers) }
+    if framing is .Chunked {
+        out.push("Transfer-Encoding: chunked\r\n")
+    } else if framing is .Length(n) {
+        if n > 0 || method is .Post | .Put | .Patch {
+            out.push("Content-Length: ")
+            out.push_u64(n)
+            out.push("\r\n")
+        }
+    }
+    out.push("\r\n")
+    out
+}
+
+/// Shared writer for HTTP and HTTPS requests: validates and writes the closing head, then `body`.
+priv fn request_text_body(method: http.Method, u: http.Url, accept: str, headers: str, body: str) -> str fails { http.BadUrl } {
+    let out: str = http.format_request_head(method, u, accept, headers, body.len, false)?
+    out.push(body)
+    out
+}
+
+/// Whether `headers` already carries a header named `name` (ASCII case-insensitive). `headers`
+/// holds whole `Name: value\r\n` lines, already validated by `headers_ok`.
+priv fn http.headers_have(headers: str, name: str) -> bool {
+    let hlen: u64 = headers.len
+    let nlen: u64 = name.len
+    loop (at: u64 = 0) {
+        if at >= hlen { break false }
+        let colon: u64 = http.token_end(headers, at, hlen)
+        if colon == at || colon >= hlen || headers.byte(colon) != 58 { break false }
+        if colon - at == nlen && headers[at..colon].eq_ignore_ascii_case(name) { break true }
+        let eol: u64 = http.field_value_end(headers, colon + 1, hlen)
+        continue(eol + 2)
+    }
+}
+
+/// The value of the first header named `name` (any case), trimmed.
+pub fn http.reply_header(r: http.Reply, name: str) -> str fails { std.NotFound } {
+    let hs: str = r.headers
+    let hlen: u64 = hs.len
+    let nlen: u64 = name.len
+    let simple: bool = nlen > 0 && std.text.find_byte_in(name, 0, nlen, 58) == nlen
+    let out: str = ""
+    loop (at: u64 = 0) {
+        if at >= hlen { fail std.NotFound {} }
+        let end: u64 = line_end_of(hs, at, hlen)
+        let hit_colon: u64 = end
+        if simple && at < end && hs.byte(at) > 32 {
+            let fc: u64 = at + nlen
+            if fc < end && hs.byte(fc) == 58 {
+                if std.bytes.eq_ignore_ascii_case(hs, at, fc, name) {
+                    hit_colon = fc
+                }
+            } else if fc < end && hs.byte(fc) <= 32 {
+                let c: u64 = http.colon_in(hs, fc, end)
+                if c < end && hs[at..c].trim().eq_ignore_ascii_case(name) { hit_colon = c }
+            }
+        } else {
+            let c: u64 = http.colon_in(hs, at, end)
+            if c < end && hs[at..c].trim().eq_ignore_ascii_case(name) { hit_colon = c }
+        }
+        if hit_colon < end {
+            let v0: u64 = loop (j: u64 = hit_colon + 1) {
+                if j < end && http.is_ows(hs.byte(j)) { continue(j + 1) } else { break j }
+            }
+            let v1: u64 = loop (j: u64 = end) {
+                if j > v0 && http.is_ows(hs.byte(j - 1)) { continue(j - 1) } else { break j }
+            }
+            out.push(hs[v0..v1])
+            break
+        }
+        continue(end + 2)
+    }
+    out
+}
+
+/// The body as text; `Malformed` when it isn't UTF-8.
+pub fn http.body_text(r: http.Reply) -> str fails { std.Malformed } {
+    let out: str = ""
+    out.push(std.bytes.to_str(r.body.view_of())?)
+    out
+}
+
+/// Whether `rx[from..to]` is exactly one transfer-coding, `lit`, with optional surrounding
+/// whitespace. This client decodes chunked framing and nothing else: a list such as
+/// `gzip, chunked` would leave gzip-compressed bytes in the body, so any coding before the final
+/// one is refused rather than silently returned as the payload.
+priv fn final_coding_ci(rx: [u8], from: u64, to: u64, lit: str) -> bool requires from <= to && to <= rx.len {
+    let s: u64 = loop (i: u64 = from) { if i < to && http.is_ows(rx[i]) { continue(i + 1) } else { break i } }
+    let e: u64 = loop (j: u64 = to) { if j > s && http.is_ows(rx[j - 1]) { continue(j - 1) } else { break j } }
+    if e == s || e - s != lit.len { return false }
+    if !std.bytes.eq_ignore_ascii_case(rx, s, e, lit) { return false }
+    http.token_end(rx, s, e) == e
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum http.BodyFraming { Empty, Chunked, Sized { len: u64 }, UntilClose }
+
+/// A parsed HTTP/1.x response head: status, HTTP/1 minor version (`0` or `1`), header lines, framing, and body start offset.
+pub struct http.ReplyHead { status: u16, minor: u8 = 1, headers: str, framing: http.BodyFraming, body_start: u64 }
+
+/// Borrow-friendly parsed HTTP/1.x response head referencing `rx[head_start..head_end]` directly
+/// (already validated as UTF-8) without allocating an owned header `str`.
+@derive(Copy)
+pub struct http.ReplyHeadSpan { status: u16, minor: u8 = 1, head_start: u64, head_end: u64, framing: http.BodyFraming, body_start: u64 }
+
+/// Parses an HTTP/1.x response head (status line through blank line) and validates/reads its
+/// framing headers (`Transfer-Encoding`, `Content-Length`) and UTF-8 header bytes in one pass
+/// without copying headers into an owned `str`.
+pub fn http.parse_reply_head_span(rx: [u8], head_only: bool) -> http.ReplyHeadSpan fails { http.BadReply } {
+    let capped: bool = rx.len > http.MAX_REPLY_HEAD + 2
+    let limit: u64 = if capped { http.MAX_REPLY_HEAD + 2 } else { rx.len }
+    let status_end: u64 = line_end_of(rx, 0, limit)
+    if status_end < 12 || std.bytes.load_u32_le(rx, 0) != 0x5054_5448 || rx[4] != 47 || rx[5] != 49 || rx[6] != 46 || rx[7] < 48 || rx[7] > 49 || rx[8] != 32 { fail http.BadReply { at: 0 } }
+    if status_end == limit { fail http.BadReply { at: if capped { http.MAX_REPLY_HEAD } else { limit } } }
+    let minor: u8 = rx[7] - 48
+    let d0: u64 = std.num.digit_value(rx[9]).to_u64()
+    let d1: u64 = std.num.digit_value(rx[10]).to_u64()
+    let d2: u64 = std.num.digit_value(rx[11]).to_u64()
+    if d0 > 9 || d1 > 9 || d2 > 9 || status_end == 12 || rx[12] != 32 { fail http.BadReply { at: 9 } }
+    let code: u64 = d0 * 100 + d1 * 10 + d2
+    if code < 100 || code > 599 { fail http.BadReply { at: 9 } }
+    let bad_reason: u64 = http.field_value_end(rx, 12, status_end)
+    if bad_reason < status_end { fail http.BadReply { at: bad_reason } }
+    let status: u16 = code.to_u16()
+    let head_start: u64 = status_end + 2
+    let seen_framing: HeadFraming = HeadFraming.None
+    let count: u64 = 0
+    let head_end: u64 = loop (at: u64 = head_start) {
+        if at + 1 >= limit { fail http.BadReply { at: if capped { http.MAX_REPLY_HEAD } else { at } } }
+        if rx[at] == 13 && rx[at + 1] == 10 { break at }
+        if count >= http.MAX_REPLY_HEADERS { fail http.BadReply { at } }
+        count = count + 1
+        let tok: u64 = http.token_end(rx, at, limit)
+        let cr: u64 = if tok > at && tok < limit && rx[tok] == 58 {
+            http.field_value_end(rx, tok + 1, limit)
+        } else {
+            if tok >= limit { fail http.BadReply { at: if capped { http.MAX_REPLY_HEAD } else { at } } }
+            let eol: u64 = line_end_of(rx, at, limit)
+            if eol == limit { fail http.BadReply { at: if capped { http.MAX_REPLY_HEAD } else { at } } }
+            let c: u64 = std.bytes.find_byte(rx, at, eol, 58)
+            fail http.BadReply { at: if c == at || c >= eol { at } else { tok } }
+        }
+        if cr + 1 >= limit { fail http.BadReply { at: if capped { http.MAX_REPLY_HEAD } else { at } } }
+        if rx[cr] != 13 || rx[cr + 1] != 10 { fail http.BadReply { at: cr } }
+        match tok - at {
+            10 => {
+                if header_is_8(rx, at, tok, HDR_CONNECTI, "on") {
+                    let tokens = ConnTokens { close: false, keep_alive: false, upgrade: false }
+                    let bad = scan_connection_tokens(rx, tok + 1, cr, mut tokens)
+                    if bad != cr { fail BadReply { at: bad } }
+                }
+            },
+            14 => {
+                if header_is_8(rx, at, tok, HDR_CONTENT_, "length") {
+                    let v0: u64 = loop (j: u64 = tok + 1) {
+                        if j < cr && http.is_ows(rx[j]) { continue(j + 1) } else { break j }
+                    }
+                    let v1: u64 = loop (j: u64 = cr) {
+                        if j > v0 && http.is_ows(rx[j - 1]) { continue(j - 1) } else { break j }
+                    }
+                    let n: u64 = try { http.content_length(rx, v0, v1)? } catch {
+                        std.Malformed { at: bad } => fail http.BadReply { at: bad },
+                        std.Overflow {} => fail http.BadReply { at: v0 },
+                    }
+                    match seen_framing {
+                        HeadFraming.Chunked => fail http.BadReply { at: head_start },
+                        HeadFraming.Length { len } => { if len != n { fail http.BadReply { at: v0 } } },
+                        HeadFraming.None => seen_framing = HeadFraming.Length { len: n },
+                    }
+                }
+            },
+            17 => {
+                if std.bytes.eq_ignore_ascii_case(rx, at, tok, "transfer-encoding") {
+                    if minor == 0 || !final_coding_ci(rx, tok + 1, cr, "chunked") { fail http.BadReply { at: tok + 1 } }
+                    match seen_framing {
+                        HeadFraming.Chunked => fail http.BadReply { at: tok + 1 },
+                        HeadFraming.Length { .. } => fail http.BadReply { at: head_start },
+                        HeadFraming.None => seen_framing = HeadFraming.Chunked,
+                    }
+                }
+            },
+            _ => (),
+        }
+        continue(cr + 2)
+    }
+    // RFC 9110 §8.6 prohibits Content-Length even when the stated length is zero.
+    if (status < 200 || status == 204) && !(seen_framing is HeadFraming.None) {
+        fail BadReply { at: head_start }
+    }
+    if status == 205 && seen_framing is .Length(n) && n != 0 { fail BadReply { at: head_start } }
+    try { std.bytes.validate_utf8(rx[head_start..head_end])? } catch { std.Malformed { at } => fail http.BadReply { at } }
+    let bodiless: bool = head_only || status == 204 || status == 304 || (status >= 100 && status < 200)
+    let framing: http.BodyFraming = if bodiless {
+        http.BodyFraming.Empty
+    } else {
+        match seen_framing {
+            HeadFraming.Chunked => http.BodyFraming.Chunked,
+            HeadFraming.Length { len } => http.BodyFraming.Sized { len },
+            HeadFraming.None => http.BodyFraming.UntilClose,
+        }
+    }
+    http.ReplyHeadSpan { status, minor, head_start, head_end, framing, body_start: head_end + 2 }
+}
+
+/// Parses an HTTP/1.x response head and copies its validated header block into an owned `str`.
+pub fn http.parse_reply_head(rx: [u8], head_only: bool) -> http.ReplyHead fails { http.BadReply } {
+    let sp: http.ReplyHeadSpan = http.parse_reply_head_span(rx, head_only)?
+    let headers: str = try { http.text(rx, sp.head_start, sp.head_end)? } catch { std.Malformed { at } => fail http.BadReply { at } }
+    http.ReplyHead { status: sp.status, minor: sp.minor, headers, framing: sp.framing, body_start: sp.body_start }
+}
+
+/// Parses a whole HTTP/1.x response: status line, headers, and framed body, up to `MAX_REPLY_BODY`.
+pub fn http.parse_reply(rx: [u8], head_only: bool) -> http.Reply fails { http.BadReply, http.BodyTooLarge } {
+    http.parse_reply_bounded(rx, head_only, http.MAX_REPLY_BODY)?
+}
+
+/// `parse_reply` under a caller's own cap: a body past `max_body` is `BodyTooLarge`, refused before it is copied out.
+pub fn http.parse_reply_bounded(rx: [u8], head_only: bool, max_body: u64) -> http.Reply fails { http.BadReply, http.BodyTooLarge } {
+    let head: http.ReplyHead = http.parse_reply_head(rx, head_only)?
+    let trailers: str = ""
+    let body: Vec<u8> = match head.framing {
+        http.BodyFraming.Empty => Vec.new(),
+        http.BodyFraming.Chunked => {
+            let d: http.ChunkedDecoder = http.ChunkedDecoder { offset: head.body_start }
+            let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+            { let _ = d.feed_bounded(rx[head.body_start..rx.len], mut joined, max_body)?; d.finish()?; () }
+            trailers = reply_trailers(rx, d.offset, d.trailer_len)?
+            joined.into_vec()
+        },
+        http.BodyFraming.Sized { len } => {
+            if len > max_body { fail http.BodyTooLarge { len: len, max: max_body } }
+            if head.body_start > rx.len || len > rx.len - head.body_start { fail http.BadReply { at: rx.len } }
+            let out: Vec<u8> = Vec.with_capacity(len)
+            out.push_bytes(rx[head.body_start..head.body_start + len])
+            out
+        },
+        http.BodyFraming.UntilClose => {
+            let len: u64 = rx.len - head.body_start
+            if len > max_body { fail http.BodyTooLarge { len: len, max: max_body } }
+            let out: Vec<u8> = Vec.with_capacity(len)
+            out.push_bytes(rx[head.body_start..rx.len])
+            out
+        },
+    }
+    if head.status == 205 && body.len() > 0 { fail BadReply { at: head.body_start } }
+    http.Reply { status: head.status, headers: head.headers, body, trailers }
+}
+
+priv fn reply_trailers(rx: [u8], end: u64, n: u64) -> str fails { BadReply } {
+    if n == 0 { return "" }
+    if end > rx.len() || end < 2 || n > end - 2 { fail BadReply { at: end } }
+    let at = end - 2 - n
+    text(rx, at, end - 2) ?? fail BadReply { at }
+}
