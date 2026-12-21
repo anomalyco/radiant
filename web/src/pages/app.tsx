@@ -10,11 +10,13 @@ import { Frame } from "../ui/frame"
 import { Accounts } from "./accounts"
 import { Activity } from "./activity"
 import { Settings } from "./settings"
+import { Transactions } from "./transactions"
 
 type Props = { boot: Extract<Boot, { page: "app" }> }
 
 const LABELS: Record<Tab, string> = {
   accounts: "Accounts",
+  transactions: "Transactions",
   activity: "Activity",
   settings: "Settings",
 }
@@ -43,9 +45,17 @@ export function App(props: Props) {
     const current = route()
     return current.kind === "workspace" ? workspaces().find((candidate) => candidate.slug === current.slug || candidate.id === current.slug) : undefined
   }
+  const devMode = () => props.boot.devMode ?? false
+  const visibleTabs = () => (devMode() ? TABS : TABS.filter((t) => t !== "transactions"))
   const tab = () => {
     const current = route()
-    return current.kind === "workspace" ? current.tab : "accounts"
+    if (current.kind !== "workspace") return "accounts"
+    if (current.tab === "transactions" && !devMode()) return "accounts"
+    return current.tab
+  }
+  const selectedAccountId = () => {
+    const current = route()
+    return current.kind === "workspace" && current.tab === "accounts" && devMode() ? current.accountId : undefined
   }
 
   return (
@@ -74,7 +84,7 @@ export function App(props: Props) {
         <Show when={workspace()}>
           {(current) => (
             <nav class="nav-tabs" aria-label="Workspace">
-              <For each={TABS}>
+              <For each={visibleTabs()}>
                 {(name) => {
                   const target = () => ({ kind: "workspace" as const, slug: current().slug, tab: name })
                   return (
@@ -110,8 +120,14 @@ export function App(props: Props) {
         <Match when={workspace()}>
           {(current) => (
             <Switch>
+              <Match when={tab() === "accounts" && selectedAccountId()}>
+                {(accId) => <Transactions workspace={current()} accountId={accId()} />}
+              </Match>
               <Match when={tab() === "accounts"}>
-                <Accounts workspace={current()} devMode={props.boot.devMode ?? false} />
+                <Accounts workspace={current()} devMode={devMode()} />
+              </Match>
+              <Match when={tab() === "transactions"}>
+                <Transactions workspace={current()} />
               </Match>
               <Match when={tab() === "activity"}>
                 <Activity workspace={current()} />

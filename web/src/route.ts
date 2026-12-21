@@ -1,29 +1,38 @@
 import { createSignal } from "solid-js"
 import { boot } from "./state"
 
-// The app covers setup and history: accounts, activity and access.
-export const TABS = ["accounts", "activity", "settings"] as const
+// Transactions themselves are read and edited over MCP; the app covers setup: accounts, history and access.
+// "transactions" is only exposed in dev mode for quick inspection.
+export const TABS = ["accounts", "transactions", "activity", "settings"] as const
 export type Tab = (typeof TABS)[number]
 
-export type Route = { readonly kind: "home" } | { readonly kind: "workspace"; readonly slug: string; readonly tab: Tab }
+export type Route =
+  | { readonly kind: "home" }
+  | { readonly kind: "workspace"; readonly slug: string; readonly tab: Tab; readonly accountId?: string }
 
-function parse(pathname: string): Route {
+function parse(pathname: string, search: string): Route {
   const path = pathname.startsWith(boot.basePath) ? pathname.slice(boot.basePath.length) : pathname
   const parts = path.split("/").filter(Boolean)
   if (parts[0] === "w" && parts[1]) {
     const tab = TABS.find((candidate) => candidate === parts[2]) ?? "accounts"
-    return { kind: "workspace", slug: decodeURIComponent(parts[1]), tab }
+    const params = new URLSearchParams(search)
+    const accountId = tab === "accounts" ? params.get("account") || undefined : undefined
+    return { kind: "workspace", slug: decodeURIComponent(parts[1]), tab, accountId }
   }
   return { kind: "home" }
 }
 
-const [route, setRoute] = createSignal(parse(location.pathname))
+const [route, setRoute] = createSignal(parse(location.pathname, location.search))
 export { route }
 
-export const hrefFor = (next: Route) =>
-  next.kind === "home"
-    ? `${boot.basePath}/`
-    : `${boot.basePath}/w/${encodeURIComponent(next.slug)}${next.tab === "accounts" ? "" : `/${next.tab}`}`
+export const hrefFor = (next: Route) => {
+  if (next.kind === "home") return `${boot.basePath}/`
+  const base = `${boot.basePath}/w/${encodeURIComponent(next.slug)}${next.tab === "accounts" && !next.accountId ? "" : `/${next.tab}`}`
+  if (next.tab === "accounts" && next.accountId) {
+    return `${base}?account=${encodeURIComponent(next.accountId)}`
+  }
+  return base
+}
 
 export function navigate(next: Route, options: { replace?: boolean } = {}) {
   const href = hrefFor(next)
@@ -40,4 +49,4 @@ export const follow = (next: Route) => (event: MouseEvent) => {
   navigate(next)
 }
 
-window.addEventListener("popstate", () => setRoute(parse(location.pathname)))
+window.addEventListener("popstate", () => setRoute(parse(location.pathname, location.search)))
