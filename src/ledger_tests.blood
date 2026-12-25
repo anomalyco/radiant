@@ -181,9 +181,11 @@ test "ledger enum string forms and JSON round-trip" {
     assert BatchSource.Import.as_str() == "import"
     assert BatchSource.User.as_str() == "user"
     assert BatchSource.Undo.as_str() == "undo"
+    assert BatchSource.System.as_str() == "system"
     assert BatchSource.parse("import")? == BatchSource.Import
     assert BatchSource.parse("user")? == BatchSource.User
     assert BatchSource.parse("undo")? == BatchSource.Undo
+    assert BatchSource.parse("system")? == BatchSource.System
     assert try { let _ = BatchSource.parse("bogus")?; false } catch { _e => true }
 
     let kinds: Vec<AccountKind> = [AccountKind.Asset, AccountKind.Liability, AccountKind.Income, AccountKind.Expense, AccountKind.Equity]
@@ -212,7 +214,7 @@ test "ledger enum string forms and JSON round-trip" {
         let decoded: PostingStatus = std.json.decode<PostingStatus>(encoded)?
         assert decoded == statuses[i]
     }
-    let sources: Vec<BatchSource> = [BatchSource.Import, BatchSource.User, BatchSource.Undo]
+    let sources: Vec<BatchSource> = [BatchSource.Import, BatchSource.User, BatchSource.Undo, BatchSource.System]
     for i in 0u64..sources.len() {
         let encoded: str = std.json.encode<BatchSource>(sources[i].clone())
         let decoded: BatchSource = std.json.decode<BatchSource>(encoded)?
@@ -1778,3 +1780,575 @@ test "H-4 CreateTransaction with zero primary postings is rejected" {
     assert rejected
 }
 
+// ---------------------------------------------------------------------------
+// Account event-log tests
+// ---------------------------------------------------------------------------
+
+priv fn sa_id(s: str) -> Id<AccountTag> {
+    Id.new<AccountTag>(s)
+}
+
+priv fn achg(
+    index: i64,
+    acc: str,
+    batch: str,
+    source: BatchSource,
+    op: AccountOp,
+    created_at: str,
+) -> AccountChange {
+    AccountChange {
+        id: index,
+        account_id: a_id(acc),
+        batch_id: b_id(batch),
+        batch_source: source.clone(),
+        op: op.clone(),
+        created_at: created_at.clone(),
+    }
+}
+
+priv fn append_account_ops(
+    changes: Vec<AccountChange>,
+    acc: str,
+    batch: str,
+    source: BatchSource,
+    ops: Vec<AccountOp>,
+    start_index: i64,
+    created_at: str,
+) -> Vec<AccountChange> {
+    let out: Vec<AccountChange> = []
+    for i in 0u64..changes.len() {
+        out.push(changes[i].clone())
+    }
+    for i in 0u64..ops.len() {
+        out.push(achg(start_index + i.to_i64(), acc, batch, source.clone(), ops[i].clone(), created_at))
+    }
+    out
+}
+
+test "ledger account EntityType as_str parse and json round-trip" {
+    assert EntityType.as_str(EntityType.Transaction) == "transaction"
+    assert EntityType.as_str(EntityType.Account) == "account"
+    assert EntityType.parse("transaction")? == EntityType.Transaction
+    assert EntityType.parse("account")? == EntityType.Account
+
+    let bad_parse: bool = try {
+        let _ = EntityType.parse("other")?
+        false
+    } catch {
+        LedgerError.InvalidInput { message } => message == "invalid entity type",
+        _ => false,
+    }
+    assert bad_parse
+
+    let tx_json: str = std.json.encode<EntityType>(EntityType.Transaction)
+    let acc_json: str = std.json.encode<EntityType>(EntityType.Account)
+    assert tx_json == "\"transaction\""
+    assert acc_json == "\"account\""
+    let tx_dec: EntityType = std.json.decode<EntityType>(tx_json)?
+    let acc_dec: EntityType = std.json.decode<EntityType>(acc_json)?
+    assert tx_dec == EntityType.Transaction
+    assert acc_dec == EntityType.Account
+
+    let bad_json: bool = try {
+        let _ = std.json.decode<EntityType>("\"unknown\"")?
+        false
+    } catch {
+        _e => true,
+    }
+    assert bad_json
+}
+
+test "ledger account AccountOp json round-trip and invalid rejected" {
+    let ops: Vec<AccountOp> = [
+        AccountOp.CreateAccount {
+            parent_id: Option.Some(a_id("acc_parent")),
+            name: "Checking",
+            kind: AccountKind.Asset,
+            source_account_id: Option.Some(sa_id("src_1")),
+            system_kind: Option<SystemAccountKind>.None,
+            description: Option.Some("Main checking"),
+            created_at: "2026-01-01T00:00:00Z",
+        },
+        AccountOp.CreateAccount {
+            parent_id: Option<Id<LedgerAccountTag>>.None,
+            name: "Uncategorized",
+            kind: AccountKind.Expense,
+            source_account_id: Option<Id<AccountTag>>.None,
+            system_kind: Option.Some(SystemAccountKind.Uncategorized),
+            description: Option<str>.None,
+            created_at: "2026-01-01T00:00:00Z",
+        },
+        AccountOp.SetName { name: "Savings" },
+        AccountOp.SetParent { parent_id: Option.Some(a_id("acc_p2")) },
+        AccountOp.SetParent { parent_id: Option<Id<LedgerAccountTag>>.None },
+        AccountOp.SetDescription { description: Option.Some("Updated") },
+        AccountOp.SetDescription { description: Option<str>.None },
+        AccountOp.SetClosed { closed: true },
+        AccountOp.SetSourceAccount { source_account_id: Option.Some(sa_id("src_2")) },
+        AccountOp.SetSourceAccount { source_account_id: Option<Id<AccountTag>>.None },
+        AccountOp.SetDeleted { deleted_at: Option.Some("2026-02-01T00:00:00Z") },
+        AccountOp.SetDeleted { deleted_at: Option<str>.None },
+    ]
+    for i in 0u64..ops.len() {
+        let encoded: str = encode_account_op(ops[i].clone())
+        let decoded: AccountOp = decode_account_op(encoded)?
+        assert decoded == ops[i]
+    }
+
+    let bad_syntax: bool = try {
+        let _ = decode_account_op("not json")?
+        false
+    } catch {
+        LedgerError.InvalidInput { message } => message == "invalid account op json",
+        _ => false,
+    }
+    assert bad_syntax
+
+    let bad_variant: bool = try {
+        let _ = decode_account_op("{\"Nope\":{}}")?
+        false
+    } catch {
+        LedgerError.InvalidInput { message } => message == "invalid account op json",
+        _ => false,
+    }
+    assert bad_variant
+}
+
+test "ledger account reduce_account errors filtering and timestamps" {
+    let empty: Vec<AccountChange> = []
+    let is_empty: bool = try {
+        let _ = reduce_account(a_id("acc_1"), empty)?
+        false
+    } catch {
+        LedgerError.EmptyChanges => true,
+        _ => false,
+    }
+    assert is_empty
+
+    let other_only: Vec<AccountChange> = [
+        achg(1i64, "acc_other", "b1", BatchSource.User, AccountOp.SetName { name: "Other" }, "2026-01-01T00:00:00Z"),
+    ]
+    let is_empty_filtered: bool = try {
+        let _ = reduce_account(a_id("acc_1"), other_only)?
+        false
+    } catch {
+        LedgerError.EmptyChanges => true,
+        _ => false,
+    }
+    assert is_empty_filtered
+
+    let missing_create: Vec<AccountChange> = [
+        achg(1i64, "acc_1", "b1", BatchSource.User, AccountOp.SetName { name: "NoCreate" }, "2026-01-01T00:00:00Z"),
+    ]
+    let is_missing: bool = try {
+        let _ = reduce_account(a_id("acc_1"), missing_create)?
+        false
+    } catch {
+        LedgerError.MissingCreate => true,
+        _ => false,
+    }
+    assert is_missing
+
+    let create_op: AccountOp = AccountOp.CreateAccount {
+        parent_id: Option<Id<LedgerAccountTag>>.None,
+        name: "Checking",
+        kind: AccountKind.Asset,
+        source_account_id: Option.Some(sa_id("src_1")),
+        system_kind: Option<SystemAccountKind>.None,
+        description: Option<str>.None,
+        created_at: "2026-01-01T00:00:00Z",
+    }
+    let dup_create: Vec<AccountChange> = [
+        achg(1i64, "acc_1", "b1", BatchSource.User, create_op.clone(), "2026-01-01T00:00:00Z"),
+        achg(2i64, "acc_1", "b2", BatchSource.User, create_op.clone(), "2026-01-02T00:00:00Z"),
+    ]
+    let is_dup: bool = try {
+        let _ = reduce_account(a_id("acc_1"), dup_create)?
+        false
+    } catch {
+        LedgerError.InvalidInput { message } => message == "CreateAccount must be the first change",
+        _ => false,
+    }
+    assert is_dup
+
+    let mixed: Vec<AccountChange> = [
+        achg(1i64, "acc_other", "b0", BatchSource.User, AccountOp.SetName { name: "IgnoreMe" }, "2026-01-09T00:00:00Z"),
+        achg(2i64, "acc_1", "b1", BatchSource.User, create_op, "2026-01-01T00:00:00Z"),
+        achg(3i64, "acc_1", "b2", BatchSource.User, AccountOp.SetName { name: "Everyday" }, "2026-01-02T10:00:00Z"),
+        achg(4i64, "acc_other", "b3", BatchSource.User, AccountOp.SetClosed { closed: true }, "2026-01-10T00:00:00Z"),
+        achg(5i64, "acc_1", "b4", BatchSource.User, AccountOp.SetParent { parent_id: Option.Some(a_id("acc_assets")) }, "2026-01-03T10:00:00Z"),
+        achg(6i64, "acc_1", "b5", BatchSource.User, AccountOp.SetDescription { description: Option.Some("Primary") }, ""),
+        achg(7i64, "acc_1", "b6", BatchSource.User, AccountOp.SetSourceAccount { source_account_id: Option.Some(sa_id("src_2")) }, ""),
+    ]
+    let r: ReducedAccount = reduce_account(a_id("acc_1"), mixed)?
+    assert r.id == a_id("acc_1")
+    assert r.name == "Everyday"
+    assert r.kind == AccountKind.Asset
+    assert r.parent_id == Option.Some(a_id("acc_assets"))
+    assert r.description == Option.Some("Primary")
+    assert r.source_account_id == Option.Some(sa_id("src_2"))
+    assert !r.closed
+    assert r.deleted_at is Option.None
+    assert r.created_at == "2026-01-01T00:00:00Z"
+    assert r.updated_at == "2026-01-03T10:00:00Z"
+}
+
+test "ledger account decide_create_account trims name and rejects blank" {
+    let ops: Vec<AccountOp> = decide_create_account(
+        "  Checking  ",
+        AccountKind.Asset,
+        Option.Some(a_id("acc_parent")),
+        Option.Some(sa_id("src_1")),
+        Option<SystemAccountKind>.None,
+        Option.Some("Daily"),
+        "2026-01-01T00:00:00Z",
+    )?
+    assert ops.len() == 1u64
+    let r: ReducedAccount = reduce_account(
+        a_id("acc_1"),
+        [achg(1i64, "acc_1", "b1", BatchSource.User, ops[0u64].clone(), "2026-01-01T00:00:00Z")],
+    )?
+    assert r.name == "Checking"
+    assert r.parent_id == Option.Some(a_id("acc_parent"))
+    assert r.source_account_id == Option.Some(sa_id("src_1"))
+    assert r.description == Option.Some("Daily")
+
+    let empty_rejected: bool = try {
+        let _ = decide_create_account(
+            "",
+            AccountKind.Expense,
+            Option<Id<LedgerAccountTag>>.None,
+            Option<Id<AccountTag>>.None,
+            Option<SystemAccountKind>.None,
+            Option<str>.None,
+            "2026-01-01T00:00:00Z",
+        )?
+        false
+    } catch {
+        LedgerError.InvalidInput { message } => message == "account name is required",
+        _ => false,
+    }
+    assert empty_rejected
+
+    let spaces_rejected: bool = try {
+        let _ = decide_create_account(
+            "   ",
+            AccountKind.Expense,
+            Option<Id<LedgerAccountTag>>.None,
+            Option<Id<AccountTag>>.None,
+            Option<SystemAccountKind>.None,
+            Option<str>.None,
+            "2026-01-01T00:00:00Z",
+        )?
+        false
+    } catch {
+        LedgerError.InvalidInput { message } => message == "account name is required",
+        _ => false,
+    }
+    assert spaces_rejected
+}
+
+test "ledger account decide_update_account diffs clears and validates" {
+    let base: ReducedAccount = ReducedAccount {
+        id: a_id("acc_1"),
+        parent_id: Option.Some(a_id("acc_parent")),
+        name: "Checking",
+        kind: AccountKind.Asset,
+        source_account_id: Option.Some(sa_id("src_1")),
+        system_kind: Option<SystemAccountKind>.None,
+        description: Option.Some("Main"),
+        closed: false,
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+        deleted_at: Option<str>.None,
+    }
+
+    // Unset fields and identical values are no-ops.
+    let noop1: Vec<AccountOp> = decide_update_account(
+        base.clone(),
+        Option<str>.None,
+        false,
+        Option<Id<LedgerAccountTag>>.None,
+        false,
+        Option<str>.None,
+        Option<bool>.None,
+    )?
+    assert noop1.len() == 0u64
+
+    let noop2: Vec<AccountOp> = decide_update_account(
+        base.clone(),
+        Option.Some("  Checking "),
+        true,
+        Option.Some(a_id("acc_parent")),
+        true,
+        Option.Some("Main"),
+        Option.Some(false),
+    )?
+    assert noop2.len() == 0u64
+
+    // Clear parent_id and description to None.
+    let cleared: Vec<AccountOp> = decide_update_account(
+        base.clone(),
+        Option.Some("  New Name  "),
+        true,
+        Option<Id<LedgerAccountTag>>.None,
+        true,
+        Option<str>.None,
+        Option.Some(true),
+    )?
+    assert cleared.len() == 4u64
+    assert cleared[0u64] == AccountOp.SetName { name: "New Name" }
+    assert cleared[1u64] == AccountOp.SetParent { parent_id: Option<Id<LedgerAccountTag>>.None }
+    assert cleared[2u64] == AccountOp.SetDescription { description: Option<str>.None }
+    assert cleared[3u64] == AccountOp.SetClosed { closed: true }
+
+    // Reject self-parent.
+    let self_parent: bool = try {
+        let _ = decide_update_account(
+            base.clone(),
+            Option<str>.None,
+            true,
+            Option.Some(a_id("acc_1")),
+            false,
+            Option<str>.None,
+            Option<bool>.None,
+        )?
+        false
+    } catch {
+        LedgerError.InvalidInput { message } => message == "account cannot be its own parent",
+        _ => false,
+    }
+    assert self_parent
+
+    // Reject blank name.
+    let blank_name: bool = try {
+        let _ = decide_update_account(
+            base.clone(),
+            Option.Some("   "),
+            false,
+            Option<Id<LedgerAccountTag>>.None,
+            false,
+            Option<str>.None,
+            Option<bool>.None,
+        )?
+        false
+    } catch {
+        LedgerError.InvalidInput { message } => message == "account name is required",
+        _ => false,
+    }
+    assert blank_name
+
+    // Reject closing system account.
+    let sys: ReducedAccount = base.clone()
+    sys.system_kind = Option.Some(SystemAccountKind.Uncategorized)
+    let sys_close: bool = try {
+        let _ = decide_update_account(
+            sys.clone(),
+            Option<str>.None,
+            false,
+            Option<Id<LedgerAccountTag>>.None,
+            false,
+            Option<str>.None,
+            Option.Some(true),
+        )?
+        false
+    } catch {
+        LedgerError.SystemAccountProtected => true,
+        _ => false,
+    }
+    assert sys_close
+
+    // Reject updating deleted account.
+    let deleted: ReducedAccount = base.clone()
+    deleted.deleted_at = Option.Some("2026-01-05T00:00:00Z")
+    let upd_deleted: bool = try {
+        let _ = decide_update_account(
+            deleted,
+            Option.Some("Nope"),
+            false,
+            Option<Id<LedgerAccountTag>>.None,
+            false,
+            Option<str>.None,
+            Option<bool>.None,
+        )?
+        false
+    } catch {
+        LedgerError.InvalidInput { message } => message == "cannot update deleted account",
+        _ => false,
+    }
+    assert upd_deleted
+}
+
+test "ledger account decide_delete_account soft-deletes preserves source and validates" {
+    let create_ops: Vec<AccountOp> = decide_create_account(
+        "Checking",
+        AccountKind.Asset,
+        Option<Id<LedgerAccountTag>>.None,
+        Option.Some(sa_id("src_keep")),
+        Option<SystemAccountKind>.None,
+        Option<str>.None,
+        "2026-01-01T00:00:00Z",
+    )?
+    let changes: Vec<AccountChange> = append_account_ops([], "acc_1", "b1", BatchSource.User, create_ops, 1i64, "2026-01-01T00:00:00Z")
+    let open_acc: ReducedAccount = reduce_account(a_id("acc_1"), changes.clone())?
+
+    let del_ops: Vec<AccountOp> = decide_delete_account(open_acc, "2026-02-01T00:00:00Z")?
+    assert del_ops.len() == 2u64
+    assert del_ops[0u64] == AccountOp.SetClosed { closed: true }
+    assert del_ops[1u64] == AccountOp.SetDeleted { deleted_at: Option.Some("2026-02-01T00:00:00Z") }
+
+    let after_changes: Vec<AccountChange> = append_account_ops(changes, "acc_1", "b2", BatchSource.User, del_ops, 2i64, "2026-02-01T00:00:00Z")
+    let deleted_acc: ReducedAccount = reduce_account(a_id("acc_1"), after_changes)?
+    assert deleted_acc.closed
+    assert deleted_acc.deleted_at == Option.Some("2026-02-01T00:00:00Z")
+    assert deleted_acc.source_account_id == Option.Some(sa_id("src_keep"))
+
+    // Idempotent on already-deleted.
+    let again: Vec<AccountOp> = decide_delete_account(deleted_acc, "2026-02-02T00:00:00Z")?
+    assert again.len() == 0u64
+
+    // Rejects system account.
+    let sys_acc: ReducedAccount = ReducedAccount {
+        id: a_id("acc_sys"),
+        parent_id: Option<Id<LedgerAccountTag>>.None,
+        name: "Opening Balances",
+        kind: AccountKind.Equity,
+        source_account_id: Option<Id<AccountTag>>.None,
+        system_kind: Option.Some(SystemAccountKind.OpeningBalances),
+        description: Option<str>.None,
+        closed: false,
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+        deleted_at: Option<str>.None,
+    }
+    let sys_rejected: bool = try {
+        let _ = decide_delete_account(sys_acc, "2026-02-01T00:00:00Z")?
+        false
+    } catch {
+        LedgerError.SystemAccountProtected => true,
+        _ => false,
+    }
+    assert sys_rejected
+}
+
+test "ledger account decide_undo_account field edits latest and out-of-order" {
+    let create_ops: Vec<AccountOp> = decide_create_account(
+        "Checking",
+        AccountKind.Asset,
+        Option.Some(a_id("p1")),
+        Option<Id<AccountTag>>.None,
+        Option<SystemAccountKind>.None,
+        Option.Some("orig"),
+        "2026-01-01T00:00:00Z",
+    )?
+    let c0: Vec<AccountChange> = append_account_ops([], "acc_1", "b_create", BatchSource.User, create_ops, 1i64, "2026-01-01T00:00:00Z")
+    let c1: Vec<AccountChange> = append_account_ops(c0, "acc_1", "b_rename", BatchSource.User, [AccountOp.SetName { name: "Renamed" }], 2i64, "2026-01-02T00:00:00Z")
+    let c2: Vec<AccountChange> = append_account_ops(c1, "acc_1", "b_parent", BatchSource.User, [AccountOp.SetParent { parent_id: Option.Some(a_id("p2")) }], 3i64, "2026-01-03T00:00:00Z")
+    let c3: Vec<AccountChange> = append_account_ops(c2, "acc_1", "b_desc", BatchSource.User, [AccountOp.SetDescription { description: Option.Some("new desc") }], 4i64, "2026-01-04T00:00:00Z")
+    let c4: Vec<AccountChange> = append_account_ops(c3, "acc_1", "b_close", BatchSource.User, [AccountOp.SetClosed { closed: true }], 5i64, "2026-01-05T00:00:00Z")
+
+    // Unrelated batch returns [].
+    let unrelated: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), c4.clone(), b_id("b_missing"), "2026-01-09T00:00:00Z")?
+    assert unrelated.len() == 0u64
+
+    // Undo latest (close).
+    let undo_close: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), c4.clone(), b_id("b_close"), "2026-01-06T00:00:00Z")?
+    assert undo_close == [AccountOp.SetClosed { closed: false }]
+
+    // Out-of-order undo where later batches edited different fields.
+    let undo_rename: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), c4.clone(), b_id("b_rename"), "2026-01-06T00:00:00Z")?
+    assert undo_rename == [AccountOp.SetName { name: "Checking" }]
+    let undo_parent: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), c4.clone(), b_id("b_parent"), "2026-01-06T00:00:00Z")?
+    assert undo_parent == [AccountOp.SetParent { parent_id: Option.Some(a_id("p1")) }]
+    let undo_desc: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), c4.clone(), b_id("b_desc"), "2026-01-06T00:00:00Z")?
+    assert undo_desc == [AccountOp.SetDescription { description: Option.Some("orig") }]
+
+    // Out-of-order undo where a later batch edited the same field -> no-op.
+    let c5: Vec<AccountChange> = append_account_ops(c4, "acc_1", "b_rename2", BatchSource.User, [AccountOp.SetName { name: "Final" }], 6i64, "2026-01-06T00:00:00Z")
+    let undo_superseded: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), c5.clone(), b_id("b_rename"), "2026-01-07T00:00:00Z")?
+    assert undo_superseded.len() == 0u64
+
+    // Undoing the later rename restores the earlier rename.
+    let undo_rename2: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), c5, b_id("b_rename2"), "2026-01-07T00:00:00Z")?
+    assert undo_rename2 == [AccountOp.SetName { name: "Renamed" }]
+}
+
+test "ledger account decide_undo_account delete create and system account" {
+    let create_ops: Vec<AccountOp> = decide_create_account(
+        "Checking",
+        AccountKind.Asset,
+        Option<Id<LedgerAccountTag>>.None,
+        Option.Some(sa_id("src_1")),
+        Option<SystemAccountKind>.None,
+        Option<str>.None,
+        "2026-01-01T00:00:00Z",
+    )?
+    let c0: Vec<AccountChange> = append_account_ops([], "acc_1", "b_create", BatchSource.User, create_ops.clone(), 1i64, "2026-01-01T00:00:00Z")
+
+    // Undo delete of open account restores deleted_at: None, closed: false, and source_account_id.
+    let open_acc: ReducedAccount = reduce_account(a_id("acc_1"), c0.clone())?
+    let del_ops: Vec<AccountOp> = decide_delete_account(open_acc, "2026-01-02T00:00:00Z")?
+    let c_del: Vec<AccountChange> = append_account_ops(c0.clone(), "acc_1", "b_del", BatchSource.User, del_ops, 2i64, "2026-01-02T00:00:00Z")
+    let undo_del: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), c_del.clone(), b_id("b_del"), "2026-01-03T00:00:00Z")?
+    let c_restored: Vec<AccountChange> = append_account_ops(c_del, "acc_1", "b_undo_del", BatchSource.Undo, undo_del, 4i64, "2026-01-03T00:00:00Z")
+    let restored: ReducedAccount = reduce_account(a_id("acc_1"), c_restored)?
+    assert restored.deleted_at is Option.None
+    assert !restored.closed
+    assert restored.source_account_id == Option.Some(sa_id("src_1"))
+
+    // Undo delete of an already-closed account keeps closed: true.
+    let c_closed: Vec<AccountChange> = append_account_ops(c0.clone(), "acc_1", "b_close", BatchSource.User, [AccountOp.SetClosed { closed: true }], 2i64, "2026-01-02T00:00:00Z")
+    let closed_acc: ReducedAccount = reduce_account(a_id("acc_1"), c_closed.clone())?
+    let del_closed_ops: Vec<AccountOp> = decide_delete_account(closed_acc, "2026-01-03T00:00:00Z")?
+    assert del_closed_ops == [AccountOp.SetDeleted { deleted_at: Option.Some("2026-01-03T00:00:00Z") }]
+    let c_closed_del: Vec<AccountChange> = append_account_ops(c_closed, "acc_1", "b_del", BatchSource.User, del_closed_ops, 3i64, "2026-01-03T00:00:00Z")
+    let undo_closed_del: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), c_closed_del.clone(), b_id("b_del"), "2026-01-04T00:00:00Z")?
+    let c_closed_restored: Vec<AccountChange> = append_account_ops(c_closed_del, "acc_1", "b_undo", BatchSource.Undo, undo_closed_del, 4i64, "2026-01-04T00:00:00Z")
+    let closed_restored: ReducedAccount = reduce_account(a_id("acc_1"), c_closed_restored)?
+    assert closed_restored.deleted_at is Option.None
+    assert closed_restored.closed
+
+    // Undo create soft-deletes.
+    let undo_create: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), c0.clone(), b_id("b_create"), "2026-01-05T00:00:00Z")?
+    assert undo_create == [
+        AccountOp.SetClosed { closed: true },
+        AccountOp.SetDeleted { deleted_at: Option.Some("2026-01-05T00:00:00Z") },
+    ]
+
+    // Undo create after a later rename still soft-deletes.
+    let c_renamed: Vec<AccountChange> = append_account_ops(c0, "acc_1", "b_rename", BatchSource.User, [AccountOp.SetName { name: "Later" }], 2i64, "2026-01-02T00:00:00Z")
+    let undo_create_after: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), c_renamed.clone(), b_id("b_create"), "2026-01-05T00:00:00Z")?
+    assert undo_create_after == [
+        AccountOp.SetClosed { closed: true },
+        AccountOp.SetDeleted { deleted_at: Option.Some("2026-01-05T00:00:00Z") },
+    ]
+    let c_after_undo: Vec<AccountChange> = append_account_ops(c_renamed, "acc_1", "b_undo_create", BatchSource.Undo, undo_create_after, 3i64, "2026-01-05T00:00:00Z")
+    let after_undo_acc: ReducedAccount = reduce_account(a_id("acc_1"), c_after_undo.clone())?
+    assert after_undo_acc.closed
+    assert after_undo_acc.deleted_at == Option.Some("2026-01-05T00:00:00Z")
+    assert after_undo_acc.name == "Later"
+
+    // Undo create when already deleted returns [].
+    let undo_create_again: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), c_after_undo, b_id("b_create"), "2026-01-06T00:00:00Z")?
+    assert undo_create_again.len() == 0u64
+
+    // Undo system account rejected.
+    let sys_create: Vec<AccountOp> = decide_create_account(
+        "Uncategorized",
+        AccountKind.Expense,
+        Option<Id<LedgerAccountTag>>.None,
+        Option<Id<AccountTag>>.None,
+        Option.Some(SystemAccountKind.Uncategorized),
+        Option<str>.None,
+        "2026-01-01T00:00:00Z",
+    )?
+    let sys_changes: Vec<AccountChange> = append_account_ops([], "acc_sys", "b_sys", BatchSource.User, sys_create, 1i64, "2026-01-01T00:00:00Z")
+    let sys_rejected: bool = try {
+        let _ = decide_undo_account(a_id("acc_sys"), sys_changes, b_id("b_sys"), "2026-01-02T00:00:00Z")?
+        false
+    } catch {
+        LedgerError.SystemAccountProtected => true,
+        _ => false,
+    }
+    assert sys_rejected
+}
