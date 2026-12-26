@@ -59,7 +59,7 @@ export function Activity(props: Props) {
                     <strong>{batch.source}</strong>
                   </td>
                   <td>{batch.summary ?? <span class="faint">—</span>}</td>
-                  <td class="num muted">{batch.transaction_count}</td>
+                  <td class="num muted">{(batch.transaction_count ?? 0) + (batch.account_count ?? 0)}</td>
                   <td class="num hide-narrow muted nowrap">{batch.created_at ? formatAgo(batch.created_at) : <span class="faint">—</span>}</td>
                   <td class="end">
                     <Show when={!viewer()}>

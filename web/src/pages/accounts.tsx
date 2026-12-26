@@ -12,7 +12,7 @@ import { openPlaid } from "../ui/plaid"
 
 type Props = { workspace: BootWorkspace; devMode?: boolean }
 
-interface RawAccountRef {
+interface SourceAccountRef {
   readonly id: string
   readonly connection_id: string
 }
@@ -63,17 +63,17 @@ export function Accounts(props: Props) {
   const [accounts, { refetch: refetchAccounts }] = createResource(ws, (id) =>
     wsRead<ReadonlyArray<Account>>(id, "/accounts?include_closed=true"),
   )
-  const [rawAccounts, { refetch: refetchRawAccounts }] = createResource(ws, (id) =>
-    wsRead<ReadonlyArray<RawAccountRef>>(id, "/raw/accounts"),
+  const [sourceAccounts, { refetch: refetchSourceAccounts }] = createResource(ws, (id) =>
+    wsRead<ReadonlyArray<SourceAccountRef>>(id, "/source/accounts"),
   )
   const [busy, setBusy] = createSignal<string | null>(null)
   const [statusMessage, setStatusMessage] = createSignal<string | null>(null)
   const [syncingIds, setSyncingIds] = createSignal<ReadonlySet<string>>(new Set())
   const admin = () => canEdit(props.workspace.role)
 
-  const rawToConnection = createMemo(() => {
+  const sourceToConnection = createMemo(() => {
     const map = new Map<string, string>()
-    for (const raw of rawAccounts.error ? [] : rawAccounts.latest ?? []) {
+    for (const raw of sourceAccounts.error ? [] : sourceAccounts.latest ?? []) {
       map.set(raw.id, raw.connection_id)
     }
     return map
@@ -82,9 +82,9 @@ export function Accounts(props: Props) {
   const isConnectionSyncing = (connection: Connection) => syncingIds().has(connection.id) || isLeasedNow(connection)
 
   const isAccountSyncing = (account: Account) => {
-    if (!account.raw_account_id) return false
+    if (!account.source_account_id) return false
     const active = syncingIds()
-    const connId = rawToConnection().get(account.raw_account_id)
+    const connId = sourceToConnection().get(account.source_account_id)
     if (!connId) return false
     if (active.has(connId)) return true
     const conn = (connections.error ? [] : connections.latest ?? []).find((c) => c.id === connId)
@@ -92,7 +92,7 @@ export function Accounts(props: Props) {
   }
 
   const refresh = async () => {
-    await Promise.all([refetchConnections(), refetchAccounts(), refetchRawAccounts()])
+    await Promise.all([refetchConnections(), refetchAccounts(), refetchSourceAccounts()])
   }
 
   const connect = async (mode: "new" | "update", connectionId?: string) => {
