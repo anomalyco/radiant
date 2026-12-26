@@ -2,9 +2,9 @@
 
 Items deliberately postponed so the core bank-syncing server stays small and clean.
 
-## 1. Downstream client syncing (`seq` + `/raw-feed`)
+## 1. Downstream client syncing (`seq` + `/source-feed`)
 - **Status:** Deferred (design later).
-- **What it covers:** A monotonic workspace sequence counter (`seq`) across `raw_item`, `raw_account`, and `source_transaction` plus a cursor-based `GET /raw-feed?since_seq=N` endpoint so downstream apps (Cost, local SQLite mirrors) can incrementally mirror changes without timestamp ties or missed rows.
+- **What it covers:** A monotonic workspace sequence counter (`seq`) across `connection`, `source_account`, and `source_transaction` plus a cursor-based `GET /source-feed?since_seq=N` endpoint so downstream apps (Cost, local SQLite mirrors) can incrementally mirror changes without timestamp ties or missed rows.
 - **Why deferred:** Keep the initial `radiant-blood` server focused on bank connections, Plaid syncing, and direct read queries; design the downstream client-sync protocol separately once the core is settled.
 
 ## 2. Additional bank providers (MX, SimpleFIN, Teller)

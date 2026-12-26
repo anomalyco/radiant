@@ -105,6 +105,7 @@ pub enum BatchSource {
     Import
     User
     Undo
+    System
 }
 
 pub fn BatchSource.as_str(source: BatchSource) -> str {
@@ -112,6 +113,7 @@ pub fn BatchSource.as_str(source: BatchSource) -> str {
         .Import => "import",
         .User => "user",
         .Undo => "undo",
+        .System => "system",
     }
 }
 
@@ -119,7 +121,27 @@ pub fn BatchSource.parse(s: str) -> BatchSource fails { LedgerError } {
     if s == "import" { .Import }
     else if s == "user" { .User }
     else if s == "undo" { .Undo }
+    else if s == "system" { .System }
     else { fail .InvalidInput { message: "invalid batch source" } }
+}
+
+@derive(Eq, Show)
+pub enum EntityType {
+    Transaction
+    Account
+}
+
+pub fn EntityType.as_str(t: EntityType) -> str {
+    match t {
+        .Transaction => "transaction",
+        .Account => "account",
+    }
+}
+
+pub fn EntityType.parse(s: str) -> EntityType fails { LedgerError } {
+    if s == "transaction" { .Transaction }
+    else if s == "account" { .Account }
+    else { fail .InvalidInput { message: "invalid entity type" } }
 }
 
 priv fn json_decode_enum_str(bytes: [u8], mut at: u64, depth: Option<u64>) -> str fails { std.json.Bad } {
@@ -215,6 +237,26 @@ impl std.Json for BatchSource {
     }
     fn absent() -> BatchSource fails { std.json.Bad } {
         fail std.json.Bad { at: 0u64, field: Option<str>.None, expected: "batch source", found: std.json.Token.Missing }
+    }
+}
+
+impl std.Json for EntityType {
+    fn to_json(x: EntityType, mut out: [u8], mut at: u64) {
+        let s: str = EntityType.as_str(x)
+        std.json.put_str(mut out, mut at, s)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EntityType fails { std.json.Bad } {
+        let start: u64 = at
+        let raw: str = json_decode_enum_str(bytes, mut at, Option<u64>.None)?
+        try { EntityType.parse(raw)? } catch { _e => fail json_bad_enum(start, "entity type") }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> EntityType fails { std.json.Bad } {
+        let start: u64 = at
+        let raw: str = json_decode_enum_str(bytes, mut at, Option.Some(depth))?
+        try { EntityType.parse(raw)? } catch { _e => fail json_bad_enum(start, "entity type") }
+    }
+    fn absent() -> EntityType fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: Option<str>.None, expected: "entity type", found: std.json.Token.Missing }
     }
 }
 
@@ -1420,4 +1462,314 @@ pub fn decide_undo_transaction(
         ops.push(ChangeOp.SetVoided { voided: before_state.voided })
     }
     ops
+}
+
+// ---------------------------------------------------------------------------
+// Account event-log types, reduction, and decision functions
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct ReducedAccount {
+    pub id: Id<LedgerAccountTag>,
+    pub parent_id: Option<Id<LedgerAccountTag>>,
+    pub name: str,
+    pub kind: AccountKind,
+    pub source_account_id: Option<Id<AccountTag>>,
+    pub system_kind: Option<SystemAccountKind>,
+    pub description: Option<str>,
+    pub closed: bool,
+    pub created_at: str,
+    pub updated_at: str,
+    pub deleted_at: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum AccountOp {
+    CreateAccount {
+        parent_id: Option<Id<LedgerAccountTag>>,
+        name: str,
+        kind: AccountKind,
+        source_account_id: Option<Id<AccountTag>>,
+        system_kind: Option<SystemAccountKind>,
+        description: Option<str>,
+        created_at: str,
+    }
+    SetName { name: str }
+    SetParent { parent_id: Option<Id<LedgerAccountTag>> }
+    SetDescription { description: Option<str> }
+    SetClosed { closed: bool }
+    SetSourceAccount { source_account_id: Option<Id<AccountTag>> }
+    SetDeleted { deleted_at: Option<str> }
+}
+
+pub fn encode_account_op(op: AccountOp) -> str {
+    std.json.encode<AccountOp>(op)
+}
+
+pub fn decode_account_op(raw: str) -> AccountOp fails { LedgerError } {
+    let op: AccountOp = try {
+        std.json.decode<AccountOp>(raw)?
+    } catch {
+        _e => fail .InvalidInput { message: "invalid account op json" }
+    }
+    op
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AccountChange {
+    pub id: i64,
+    pub account_id: Id<LedgerAccountTag>,
+    pub batch_id: Id<BatchTag>,
+    pub batch_source: BatchSource,
+    pub op: AccountOp,
+    pub created_at: str,
+}
+
+priv fn opt_ledger_account_id_eq(a: Option<Id<LedgerAccountTag>>, b: Option<Id<LedgerAccountTag>>) -> bool {
+    match a.clone() {
+        Option.Some(x) => match b.clone() {
+            Option.Some(y) => x.raw == y.raw,
+            Option.None => false,
+        },
+        Option.None => match b {
+            Option.None => true,
+            Option.Some(_) => false,
+        },
+    }
+}
+
+priv fn opt_source_account_id_eq(a: Option<Id<AccountTag>>, b: Option<Id<AccountTag>>) -> bool {
+    match a.clone() {
+        Option.Some(x) => match b.clone() {
+            Option.Some(y) => x.raw == y.raw,
+            Option.None => false,
+        },
+        Option.None => match b {
+            Option.None => true,
+            Option.Some(_) => false,
+        },
+    }
+}
+
+priv fn account_changes(changes: Vec<AccountChange>, account_id: Id<LedgerAccountTag>) -> Vec<AccountChange> {
+    let out: Vec<AccountChange> = []
+    for i in 0u64..changes.len() {
+        if changes[i].account_id.raw == account_id.raw {
+            out.push(changes[i].clone())
+        }
+    }
+    out
+}
+
+pub fn reduce_account(account_id: Id<LedgerAccountTag>, changes: Vec<AccountChange>) -> ReducedAccount fails { LedgerError } {
+    let filtered: Vec<AccountChange> = account_changes(changes, account_id.clone())
+    if filtered.len() == 0u64 {
+        fail .EmptyChanges
+    }
+    let first: AccountChange = filtered[0u64].clone()
+    let acc: ReducedAccount = match first.op.clone() {
+        AccountOp.CreateAccount {
+            parent_id,
+            name,
+            kind,
+            source_account_id,
+            system_kind,
+            description,
+            created_at,
+        } => ReducedAccount {
+            id: account_id.clone(),
+            parent_id: parent_id.clone(),
+            name: name.clone(),
+            kind: kind.clone(),
+            source_account_id: source_account_id.clone(),
+            system_kind: system_kind.clone(),
+            description: description.clone(),
+            closed: false,
+            created_at: created_at.clone(),
+            updated_at: created_at.clone(),
+            deleted_at: Option<str>.None,
+        },
+        _ => fail .MissingCreate,
+    }
+    for i in 1u64..filtered.len() {
+        let ch: AccountChange = filtered[i].clone()
+        match ch.op.clone() {
+            AccountOp.CreateAccount { .. } => fail .InvalidInput { message: "CreateAccount must be the first change" },
+            AccountOp.SetName { name } => { acc.name = name.clone() }
+            AccountOp.SetParent { parent_id } => { acc.parent_id = parent_id.clone() }
+            AccountOp.SetDescription { description } => { acc.description = description.clone() }
+            AccountOp.SetClosed { closed } => { acc.closed = closed }
+            AccountOp.SetSourceAccount { source_account_id } => { acc.source_account_id = source_account_id.clone() }
+            AccountOp.SetDeleted { deleted_at } => { acc.deleted_at = deleted_at.clone() }
+        }
+        if ch.created_at.len() > 0u64 {
+            acc.updated_at = ch.created_at.clone()
+        }
+    }
+    acc
+}
+
+pub fn decide_create_account(
+    name: str,
+    kind: AccountKind,
+    parent_id: Option<Id<LedgerAccountTag>>,
+    source_account_id: Option<Id<AccountTag>>,
+    system_kind: Option<SystemAccountKind>,
+    description: Option<str>,
+    created_at: str,
+) -> Vec<AccountOp> fails { LedgerError } {
+    let trimmed: str = std.text.trim(name).clone()
+    if trimmed.len() == 0u64 {
+        fail .InvalidInput { message: "account name is required" }
+    }
+    let ops: Vec<AccountOp> = [
+        AccountOp.CreateAccount {
+            parent_id: parent_id.clone(),
+            name: trimmed,
+            kind: kind.clone(),
+            source_account_id: source_account_id.clone(),
+            system_kind: system_kind.clone(),
+            description: description.clone(),
+            created_at: created_at.clone(),
+        },
+    ]
+    ops
+}
+
+pub fn decide_update_account(
+    reduced: ReducedAccount,
+    name: Option<str>,
+    parent_id_set: bool,
+    parent_id: Option<Id<LedgerAccountTag>>,
+    description_set: bool,
+    description: Option<str>,
+    closed: Option<bool>,
+) -> Vec<AccountOp> fails { LedgerError } {
+    if reduced.deleted_at is Option.Some {
+        fail .InvalidInput { message: "cannot update deleted account" }
+    }
+    let ops: Vec<AccountOp> = []
+    match name.clone() {
+        Option.Some(n) => {
+            let trimmed: str = std.text.trim(n).clone()
+            if trimmed.len() == 0u64 {
+                fail .InvalidInput { message: "account name is required" }
+            }
+            if trimmed != reduced.name {
+                ops.push(AccountOp.SetName { name: trimmed })
+            }
+        }
+        Option.None => (),
+    }
+    if parent_id_set {
+        match parent_id.clone() {
+            Option.Some(pid) => {
+                if pid.raw == reduced.id.raw {
+                    fail .InvalidInput { message: "account cannot be its own parent" }
+                }
+            }
+            Option.None => (),
+        }
+        if !opt_ledger_account_id_eq(parent_id.clone(), reduced.parent_id.clone()) {
+            ops.push(AccountOp.SetParent { parent_id: parent_id.clone() })
+        }
+    }
+    if description_set {
+        if !opt_str_eq(description.clone(), reduced.description.clone()) {
+            ops.push(AccountOp.SetDescription { description: description.clone() })
+        }
+    }
+    match closed {
+        Option.Some(c) => {
+            if c && (reduced.system_kind is Option.Some) {
+                fail .SystemAccountProtected
+            }
+            if c != reduced.closed {
+                ops.push(AccountOp.SetClosed { closed: c })
+            }
+        }
+        Option.None => (),
+    }
+    ops
+}
+
+pub fn decide_delete_account(reduced: ReducedAccount, now: str) -> Vec<AccountOp> fails { LedgerError } {
+    if reduced.system_kind is Option.Some {
+        fail .SystemAccountProtected
+    }
+    let ops: Vec<AccountOp> = []
+    if reduced.deleted_at is Option.Some {
+        return ops
+    }
+    if !reduced.closed {
+        ops.push(AccountOp.SetClosed { closed: true })
+    }
+    ops.push(AccountOp.SetDeleted { deleted_at: Option.Some(now.clone()) })
+    ops
+}
+
+pub fn diff_account_ops(current: ReducedAccount, target: ReducedAccount) -> Vec<AccountOp> {
+    let ops: Vec<AccountOp> = []
+    if current.name != target.name {
+        ops.push(AccountOp.SetName { name: target.name.clone() })
+    }
+    if !opt_ledger_account_id_eq(current.parent_id.clone(), target.parent_id.clone()) {
+        ops.push(AccountOp.SetParent { parent_id: target.parent_id.clone() })
+    }
+    if !opt_str_eq(current.description.clone(), target.description.clone()) {
+        ops.push(AccountOp.SetDescription { description: target.description.clone() })
+    }
+    if current.closed != target.closed {
+        ops.push(AccountOp.SetClosed { closed: target.closed })
+    }
+    if !opt_source_account_id_eq(current.source_account_id.clone(), target.source_account_id.clone()) {
+        ops.push(AccountOp.SetSourceAccount { source_account_id: target.source_account_id.clone() })
+    }
+    if !opt_str_eq(current.deleted_at.clone(), target.deleted_at.clone()) {
+        ops.push(AccountOp.SetDeleted { deleted_at: target.deleted_at.clone() })
+    }
+    ops
+}
+
+pub fn decide_undo_account(
+    account_id: Id<LedgerAccountTag>,
+    all_changes: Vec<AccountChange>,
+    target_batch_id: Id<BatchTag>,
+    now: str,
+) -> Vec<AccountOp> fails { LedgerError } {
+    let filtered: Vec<AccountChange> = account_changes(all_changes, account_id.clone())
+    let without_batch: Vec<AccountChange> = []
+    let found_target: bool = false
+    for i in 0u64..filtered.len() {
+        if filtered[i].batch_id.raw == target_batch_id.raw {
+            found_target = true
+        } else {
+            without_batch.push(filtered[i].clone())
+        }
+    }
+    if !found_target {
+        let empty: Vec<AccountOp> = []
+        return empty
+    }
+    let current: ReducedAccount = reduce_account(account_id.clone(), filtered)?
+    if current.system_kind is Option.Some {
+        fail .SystemAccountProtected
+    }
+    let starts_with_create: bool = if without_batch.len() == 0u64 {
+        false
+    } else {
+        match without_batch[0u64].op.clone() {
+            AccountOp.CreateAccount { .. } => true,
+            _ => false,
+        }
+    }
+    if !starts_with_create {
+        if current.deleted_at is Option.Some {
+            let empty: Vec<AccountOp> = []
+            return empty
+        }
+        return decide_delete_account(current, now)?
+    }
+    let before: ReducedAccount = reduce_account(account_id, without_batch)?
+    diff_account_ops(current, before)
 }

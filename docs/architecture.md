@@ -1,6 +1,6 @@
 # radiant-blood architecture
 
-`radiant-blood` is a Blood 0.0.17, provider-neutral bank-sync server. It is a lossless raw
+`radiant-blood` is a Blood 0.0.21, provider-neutral bank-sync server. It is a typed source
 mirror of provider data (Plaid today) with OIDC sign-in against `account.anoma.ly`, slim
 browser sessions, workspace API tokens, MCP OAuth 2.1 authorization, RFC 8628 Device Flow,
 RBAC, encrypted provider credentials, an atomic lease-based sync engine, typed read queries,
@@ -41,33 +41,50 @@ and creates exactly these 21 tables and their indexes:
 
 - `connect_token` — one-time provider connect handoff tokens (`new` or `update` mode).
 - `provider_credential` — encrypted provider secrets keyed by
-  `(workspace_id, provider, external_item_id)`, with `key_version` and `revoked_at`. Never
+  `(workspace_id, provider, external_connection_id)`, with `key_version` and `revoked_at`. Never
   exposed through query or MCP surfaces.
 
-### Raw mirror and sync (5)
+### Source mirror and sync (5)
 
-- `raw_item` — one row per connection/provider item: institution, status JSON, sync cursor,
-  dirty flag, lease timestamp, cursor/error state, and raw JSON.
-- `raw_account` — normalized account records keyed by `(workspace_id, provider,
-  external_account_id)`, with balances and raw JSON. `current_balance` is a signed minor-unit
-  integer: negative for liabilities (`credit`/`loan`) and positive for asset accounts;
-  `available_balance` and `credit_limit` are positive magnitudes.
-- `raw_balance_snapshot` — change-only time-series balance captures per account.
-- `source_transaction` — the existing bank-sync mirror table (renamed from
-  `raw_transaction`), with normalized transactions keyed by `(workspace_id, provider,
-  external_tx_id)`. `amount` is normalized `+inflow / -outflow` (the native Plaid sign is
-  preserved in `raw_json`), with typed status JSON (pending/posted/superseded/removed).
+Only entities customized by the user carry the `source_` prefix: `source_account` and
+`source_transaction`.
+
+- `connection` — one row per connection/provider item: `external_connection_id`, institution,
+  status JSON, sync cursor, dirty flag, lease timestamp, cursor/error state, and
+  `consent_expires_at`.
+- `source_account` — normalized account records keyed by `(workspace_id, provider,
+  external_account_id)`, with `persistent_account_id`, `holder_category`, `apy`, and
+  balances. `current_balance` is a signed minor-unit integer: negative for liabilities
+  (`credit`/`loan`) and positive for asset accounts; `available_balance` and `credit_limit`
+  are positive magnitudes. Deduplication checks `external_account_id`, then
+  `persistent_account_id`, then `(institution_id, mask, type)`.
+- `balance_snapshot` — change-only time-series balance captures per account.
+- `source_transaction` — normalized bank-sync mirror transactions keyed by `(workspace_id,
+  provider, external_tx_id)`. `amount` is normalized
+  `+inflow / -outflow`, with typed status JSON (pending/posted/superseded/removed),
+  `original_description`, `category_primary`, `category_detailed`, `external_merchant_id`,
+  `merchant_category_code`, `transaction_code`, `check_number`, `merchant_logo_url`,
+  `merchant_website`, and nullable typed `meta_json` (`payment_channel`, `counterparties`,
+  `location`, and `payment_meta` with `reference_number`, `payment_method`,
+  `payment_processor`).
 - `sync_run` — audit record for each connection sync: trigger, status, counts, cursor range,
   error, and timestamps.
 
 ### Double-entry ledger (4)
 
-- `account` — unified chart of accounts with kind `asset | liability | income | expense |
-  equity`, optional `raw_account_id`, optional `system_kind`, `closed`, and `deleted_at`
-  (soft-deleted when referenced by postings/change history, hard-deleted when unused).
-  Categories also keep `closed`.
-- `change` — insert-only per-transaction event log enforced by SQLite triggers, recording
-  `transaction_id`, `batch_id`, `batch_source`, and `op_json`.
+- `account` — rebuildable unified chart of accounts projected from `change`, with kind
+  `asset | liability | income | expense | equity`, optional `source_account_id` (unique only
+  on active rows where `deleted_at IS NULL`; MySQL uses a virtual generated column
+  `active_source_account_id`), optional `system_kind`, `closed`, and `deleted_at`. Categories
+  also keep `closed`. Account and category deletes are always soft (`deleted_at` via `change`)
+  and always undoable (including unused accounts); deleting a used account reassigns active
+  postings, clears child `parent_id`s, and marks the account deleted in one atomic batch.
+- `change` — unified insert-only event log enforced by SQLite triggers, recording
+  `(entity_type, entity_id)` (indexed on `(workspace_id, entity_type, entity_id, id)`),
+  `batch_id`, `batch_source`, and `op_json`. Covers `transaction` (projects to `"transaction"`
+  and `posting`) and `account` (projects to `account`). `batch_source` is
+  `import | user | undo | system`; `system` seeds the four system accounts, is hidden from
+  `GET /batches`, and cannot be undone.
 - `"transaction"` — rebuildable header projection with `id`, optional
   `source_transaction_id`, `date`, `payee`, `notes`, `pending`, and `voided`; there
   is no `refund_of` column and no `source_txn` table.
@@ -76,8 +93,16 @@ and creates exactly these 21 tables and their indexes:
   index `WHERE "primary" = 1`), and optional `transfer_id`. There is no `line_no`;
   `id` and `account_id` are never `NULL`; and `SUM(amount) == 0` per transaction.
 
-Each workspace has four system accounts: `Uncategorized`, `Transfers in transit`,
-`Opening balances`, and `Reconciliation differences`.
+`rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` from `change`.
+
+Each workspace has four system accounts (seeded under `batch_source = system`):
+`Uncategorized`, `Transfers in transit`, `Opening balances`, and
+`Reconciliation differences`.
+
+Re-link semantics: routine syncs skip `source_account`s whose linked `account` was deleted;
+an explicit `Initial` sync on a re-linked connection creates a fresh `account` (new ID)
+linked to that `source_account_id`. Undoing an old delete while a newer active account owns
+that `source_account_id` restores the old account unlinked (`source_account_id = NULL`).
 
 The legacy eight-table overlay/rule/materialized layer is dropped, and there is no invite
 table (multi-user workspace invites remain deferred). There are no v1 `schema.blood`,
@@ -129,7 +154,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/sync.blood` — pure sync planner, connection handoff/save, linear `SyncLease` lifecycle
   (`acquire_sync_lease`, `commit_sync`, `fail_sync`, `v2_disconnect_connection`), webhook/cron
   dirty helpers, `run_sync`, and `drain_dirty_connections`.
-- `src/queries.blood` — typed v2 read queries for connections, sync runs, raw mirror
+- `src/queries.blood` — typed v2 read queries for connections, sync runs, source mirror
   accounts/balances/transactions, and ledger views.
 - `src/http_api.blood` — v2 HTTP routes, bearer/cookie/OAuth token auth, workspace RBAC,
   OIDC login, OAuth consent/device pages, Plaid webhook intake (which only marks dirty/reauth
@@ -138,7 +163,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   (`radiant-boot`), `/__RADIANT_BASE__` rewriting, Markdown negotiation/agent quickstart
   (`/index.md`), and security headers.
 - `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 23 clean, unprefixed tools
-  (no `ledger_` prefix, no raw mirror reads): sync (5), accounts (4), categories (4),
+  (no `ledger_` prefix, no source mirror reads): sync (5), accounts (4), categories (4),
   transactions (6), and transfers/undo/reports (4).
 - `src/main.blood` — native entrypoint wiring `SqlitePool`, `ClientFetch`, `PlaidClientLive`,
   OIDC client, `PlaidWebhookCacheLive`, schema init, and `http.serve_service` serving both
@@ -163,19 +188,21 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `GET /api/v1/workspaces/{ws}/sync-runs`.
 - Ergonomic personal-finance API under `/api/v1/workspaces/{ws}/`:
   `/accounts`, `/categories`, `/transactions`, `/transactions/{id}/splits`,
-  `/transactions/{id}/journal`, `/transfers/link`, `/batches` (undoable batch history),
-  `/batches/{batch_id}/undo`, `/balances/summary`, and `/spending`.
+  `/transactions/{id}/journal`, `/transfers/link`, `/batches` (undoable batch history;
+  `system` batches are hidden and cannot be undone), `/batches/{batch_id}/undo`,
+  `/balances/summary`, and `/spending`.
   `DELETE /accounts/{id}` and
-  `DELETE /categories/{id}` accept optional `?reassign_to=<id>` (defaulting to
-  `Uncategorized`) and refuse system accounts and reconciled postings.
+  `DELETE /categories/{id}` always soft-delete via `change` in an undoable atomic batch,
+  accept optional `?reassign_to=<id>` (defaulting to `Uncategorized`), and refuse system
+  accounts and reconciled postings.
   `POST /transactions/batch` applies an atomic multi-transaction patch under one undoable
   `batch_id`. Transaction endpoints accept optional `?include=postings`.
   `GET /transactions` (and MCP `transactions_list`) accepts `?expand_splits=true`
   (default `false`) to expand split transactions into one flat row per matching non-primary
   posting, setting `split_id` on expanded split slices and `splits: null`.
-- Raw mirror reads under `/api/v1/workspaces/{ws}/raw/`: `GET /raw/accounts`,
-  `GET /raw/balances/summary`, `GET /raw/balances/history`, `GET /raw/transactions`,
-  and `GET /raw/transactions/{tx_id}`.
+- Source mirror reads under `/api/v1/workspaces/{ws}/source/`: `GET /source/accounts`,
+  `GET /source/balances/summary`, `GET /source/balances/history`, `GET /source/transactions`,
+  and `GET /source/transactions/{tx_id}`.
 - Auth and OAuth:
   - OIDC sign-in with `account.anoma.ly` (discovery, state/nonce/browser binding, ES256
     verification, user upsert and personal workspace provisioning).
@@ -217,18 +244,15 @@ Pages cover the landing page, workspace app (Accounts, Activity, Settings), one-
 
 ## Package wiring
 
-Blood 0.0.17 resolves first-party packages lockstep with the active toolchain via
-`Dep { source: .Blood }` and the official package repository
-(`BLOOD_PKG_OFFICIAL_REPO=https://github.com/anomalyco/blood-private.git`). `workspace.blood`
-lists only `["."]`; there is no vendored `pkg/` directory. `blood pkg lock` pins the exact
+Blood 0.0.21 resolves first-party packages lockstep with the active toolchain via
+`Dep { source: .Blood }` from `https://github.com/anomalyco/blood.git` (`v0.0.21`) via
+`package.lock`. `workspace.blood` lists only `["."]`; the `vendor` directory is completely
+removed (there is no vendored `pkg/` or `vendor` directory). `blood pkg lock` pins the exact
 official package trees in `package.lock` and `blood pkg fetch` materializes them under
 `.blood/pkgs/` for `blood check`, `blood test`, and `blood build`.
 
-`sql`, `http`, `tls`, `tls.io`, and test dependency `verify` resolve
-through `.Blood`/`package.lock`; the root grants `http` `.Net` and `sql`/`bsqlite`
+All 8 dependencies (`sql`, `sql.sqlite`, `bsqlite`, `http`, `tls`, `tls.io`, `schedule`, and
+`verify`) resolve via `source: .Blood` from `https://github.com/anomalyco/blood.git`
+(`v0.0.21`) in `package.lock`; the root grants `http` `.Net` and `sql`/`bsqlite`
 `.Clock`/`.Fs` with `bsqlite` `allow_ffi: true` and its `bsqlite_*` callbacks
-approved; `http` pulls `schedule`, `tls`, and `tls.io` transitively. In this
-toolchain release, the pure-Blood `bsqlite` package's `@export` C-ABI callbacks are entry
-roots only for local workspace members (external callbacks may not wire host layers), so
-`vendor/bsqlite` and `vendor/sql.sqlite` carry local workspace copies of those two
-official v0.0.17 package trees; all other first-party packages come from `.Blood` pins.
+approved; `http` pulls `schedule`, `tls`, and `tls.io` transitively.
