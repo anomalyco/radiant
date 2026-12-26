@@ -4,7 +4,7 @@ export interface Connection {
   readonly workspace_id: string
   readonly id: string
   readonly provider: string
-  readonly external_connection_id: string
+  readonly external_id: string
   readonly institution_id: string
   readonly institution_name: string
   readonly status: unknown
