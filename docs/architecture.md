@@ -18,7 +18,7 @@ and creates exactly these 21 tables and their indexes:
 
 ### Identity and access (5)
 
-- `user` — external identity keyed by `(issuer, external_sub)`, with profile and disabled state.
+- `user` — external identity keyed by `(issuer, sub)`, with profile and disabled state.
 - `session` — browser sessions keyed by hashed bearer token, with expiry and revocation.
 - `api_token` — workspace-scoped hashed `rdt1_*` bearer tokens with role, expiry, and revocation.
   Verification is strictly read-only.
@@ -49,20 +49,22 @@ and creates exactly these 21 tables and their indexes:
 Only entities customized by the user carry the `source_` prefix: `source_account` and
 `source_transaction`.
 
-- `connection` — one row per connection/provider item: `external_connection_id`, institution,
+- `connection` — one row per connection/provider item: `external_id`, institution,
   status JSON, sync cursor, dirty flag, lease timestamp, cursor/error state, and
   `consent_expires_at`.
 - `source_account` — normalized account records keyed by `(workspace_id, provider,
-  external_account_id)`, with `persistent_account_id`, `holder_category`, `apy`, and
+  external_id)`, with `persistent_account_id`, `holder_category`, `apy`, and
   balances. `current_balance` is a signed minor-unit integer: negative for liabilities
   (`credit`/`loan`) and positive for asset accounts; `available_balance` and `credit_limit`
-  are positive magnitudes. Deduplication checks `external_account_id`, then
+  are positive magnitudes. Deduplication checks `external_id`, then
   `persistent_account_id`, then `(institution_id, mask, type)`.
 - `balance_snapshot` — change-only time-series balance captures per account.
 - `source_transaction` — normalized bank-sync mirror transactions keyed by `(workspace_id,
-  provider, external_tx_id)`. `amount` is normalized
+  provider, external_id)`. `amount` is normalized
   `+inflow / -outflow`, with typed status JSON (pending/posted/superseded/removed),
-  `original_description`, `category_primary`, `category_detailed`, `external_merchant_id`,
+  `merchant_name`, `merchant_name_raw` (no legacy `name` column; prefers provider
+  `original_description` and falls back to provider `name`), `category_primary`,
+  `category_detailed`, `merchant_id`,
   `merchant_category_code`, `transaction_code`, `check_number`, `merchant_logo_url`,
   `merchant_website`, and nullable typed `meta_json` (`payment_channel`, `counterparties`,
   `location`, and `payment_meta` with `reference_number`, `payment_method`,
