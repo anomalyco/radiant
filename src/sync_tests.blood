@@ -995,3 +995,125 @@ test "sync dedups account by persistent_account_id across relink when external_a
         }
     }
 }
+
+test "sync does not merge same mask with different persistent_account_id and preserves existing on None" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let conn1: str = v2_save_new_connection(
+                    "ws_m7", "usr_m7", .Plaid, "ext_m7_1", "ins_m7", "Mask Bank",
+                    ProviderSecret.Plaid { access_token: "tok-m7-1".clone() }, Option<str>.None, keys,
+                )?
+                let acc1: NormAccount = st_account(
+                    "ext_1", "ins_m7", "Checking 1", "1234", "depository", "checking",
+                    Option.Some(1000i64), Option.Some(1000i64), Option<i64>.None,
+                )
+                acc1.persistent_account_id = Option.Some("p1".clone())
+                let acc2: NormAccount = st_account(
+                    "ext_2", "ins_m7", "Checking 2", "1234", "depository", "checking",
+                    Option.Some(2000i64), Option.Some(2000i64), Option<i64>.None,
+                )
+                acc2.persistent_account_id = Option.Some("p2".clone())
+                let lease1: SyncLease = acquire_sync_lease("ws_m7", conn1.clone(), .Initial, 60000u64, keys)?
+                let _ = commit_sync(move lease1, SyncBatch {
+                    accounts: [acc1, acc2]
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c1".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM source_account WHERE workspace_id = 'ws_m7'", [])? == 2i64
+
+                // Subsequent sync with persistent_account_id: None preserves "p1".
+                let acc1_upd: NormAccount = st_account(
+                    "ext_1", "ins_m7", "Checking 1", "1234", "depository", "checking",
+                    Option.Some(1500i64), Option.Some(1500i64), Option<i64>.None,
+                )
+                acc1_upd.persistent_account_id = Option<str>.None
+                let lease2: SyncLease = acquire_sync_lease("ws_m7", conn1, .Manual, 60000u64, keys)?
+                let _ = commit_sync(move lease2, SyncBatch {
+                    accounts: [acc1_upd]
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c2".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM source_account WHERE workspace_id = 'ws_m7'", [])? == 2i64
+                assert sql.scalar<str>("SELECT persistent_account_id FROM source_account WHERE workspace_id = 'ws_m7' AND external_id = 'ext_1'", [])? == "p1"
+            }
+        }
+    }
+}
+
+test "sync first successful manual sync relinks previously deleted ledger account" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let ws: Id<WorkspaceTag> = Id.new<WorkspaceTag>("ws_m10")
+                let conn1: str = v2_save_new_connection(
+                    "ws_m10", "usr_m10", .Plaid, "ext_m10_1", "ins_m10", "Retry Bank",
+                    ProviderSecret.Plaid { access_token: "tok-m10-1".clone() }, Option<str>.None, keys,
+                )?
+                let acc1: NormAccount = st_account(
+                    "ext_acc_1", "ins_m10", "Checking", "4321", "depository", "checking",
+                    Option.Some(5000i64), Option.Some(5000i64), Option<i64>.None,
+                )
+                acc1.persistent_account_id = Option.Some("pm10".clone())
+                let lease1: SyncLease = acquire_sync_lease("ws_m10", conn1, .Initial, 60000u64, keys)?
+                let _ = commit_sync(move lease1, SyncBatch {
+                    accounts: [acc1]
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c1".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                let sa_id: str = sql.scalar<str>(
+                    "SELECT id FROM source_account WHERE workspace_id = 'ws_m10' AND external_id = 'ext_acc_1'",
+                    [],
+                )?
+                let first_ledger_id: str = "acc_src_${sa_id.clone()}"
+                let _ = ledger_delete_account(ws.clone(), Id.new<LedgerAccountTag>(first_ledger_id.clone()), Option.None)?
+                assert ledger_list_accounts(ws.clone(), false, true)?.len() == 0u64
+
+                // New connection (last_synced_at IS NULL) whose first successful sync uses .Manual (retry after failed .Initial).
+                let conn2: str = v2_save_new_connection(
+                    "ws_m10", "usr_m10", .Plaid, "ext_m10_2", "ins_m10", "Retry Bank",
+                    ProviderSecret.Plaid { access_token: "tok-m10-2".clone() }, Option<str>.None, keys,
+                )?
+                let acc2: NormAccount = st_account(
+                    "ext_acc_2", "ins_m10", "Checking", "4321", "depository", "checking",
+                    Option.Some(5500i64), Option.Some(5500i64), Option<i64>.None,
+                )
+                acc2.persistent_account_id = Option.Some("pm10".clone())
+                let lease2: SyncLease = acquire_sync_lease("ws_m10", conn2.clone(), .Manual, 60000u64, keys)?
+                let _ = commit_sync(move lease2, SyncBatch {
+                    accounts: [acc2.clone()]
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c2".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                let accs: Vec<LedgerAccountRow> = ledger_list_accounts(ws.clone(), false, true)?
+                assert accs.len() == 1u64
+                assert accs[0u64].id.raw != first_ledger_id
+                assert accs[0u64].source_account_id == Option.Some(Id.new<AccountTag>(sa_id))
+
+                // Once last_synced_at IS NOT NULL, a subsequent .Manual sync does NOT re-link.
+                let _ = ledger_delete_account(ws.clone(), accs[0u64].id.clone(), Option.None)?
+                let lease3: SyncLease = acquire_sync_lease("ws_m10", conn2, .Manual, 60000u64, keys)?
+                let _ = commit_sync(move lease3, SyncBatch {
+                    accounts: [acc2]
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c3".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                assert ledger_list_accounts(ws, false, true)?.len() == 0u64
+            }
+        }
+    }
+}

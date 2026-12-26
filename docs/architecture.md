@@ -255,6 +255,9 @@ official package trees in `package.lock` and `blood pkg fetch` materializes them
 
 All 8 dependencies (`sql`, `sql.sqlite`, `bsqlite`, `http`, `tls`, `tls.io`, `schedule`, and
 `verify`) resolve via `source: .Blood` from `https://github.com/anomalyco/blood.git`
-(`v0.0.21`) in `package.lock`; the root grants `http` `.Net` and `sql`/`bsqlite`
-`.Clock`/`.Fs` with `bsqlite` `allow_ffi: true` and its `bsqlite_*` callbacks
-approved; `http` pulls `schedule`, `tls`, and `tls.io` transitively.
+(`v0.0.21`) in `package.lock`. In `package.blood`, `deps` declares `sql` (`[.Clock]`),
+`sql.sqlite` and `bsqlite` (`[.Clock, .Fs, .Stdio]`), `http`
+(`[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`), `tls` (`[.Fs]`), and `tls.io`
+(`[.Fs, .Net]`), `grants` declares `Grant { via: ["http", "schedule"], caps: [.Clock] }` for
+`http`'s transitive `schedule` dependency, and `test_deps` declares `verify` (with no
+capabilities).
