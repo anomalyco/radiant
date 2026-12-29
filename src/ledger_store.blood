@@ -297,11 +297,12 @@ priv struct LgExpandedSplitRow {
 @derive(sql.Row, Eq, Show)
 priv struct LgSourceTxRow {
     id: str,
-    account_id: str,
+    source_account_id: str,
     provider: str,
     external_id: str,
     status_json: str,
     amount: i64,
+    currency: str,
     date: str,
     merchant_name: Option<str>,
     merchant_name_raw: Option<str>,
@@ -313,6 +314,7 @@ priv struct LgSourceAccountSyncRow {
     connection_id: str,
     name: str,
     account_type: str,
+    currency: str,
     removed_at: Option<str>,
 }
 
@@ -3275,6 +3277,14 @@ priv fn lg_source_payee(src: LgSourceTxRow) -> Option<str> {
     }
 }
 
+priv fn lg_strip_prefix(id: str, prefix: str) -> str {
+    if id.starts_with(prefix) {
+        id[prefix.len()..id.len()].clone()
+    } else {
+        id.clone()
+    }
+}
+
 priv fn lg_linked_account_id(ws_raw: str, source_account_id: str) -> Id<LedgerAccountTag> needs { sql.Db } fails { AppError } {
     let found: Option<str> = lg_scalar_opt_str(
         "SELECT id AS val FROM account WHERE workspace_id = ? AND source_account_id = ? AND deleted_at IS NULL LIMIT 1",
@@ -3282,7 +3292,10 @@ priv fn lg_linked_account_id(ws_raw: str, source_account_id: str) -> Id<LedgerAc
     )?
     match found {
         Option.Some(v) => Id.new<LedgerAccountTag>(v),
-        Option.None => Id.new<LedgerAccountTag>("acc_src_${source_account_id}"),
+        Option.None => {
+            let stem: str = lg_strip_prefix(source_account_id.clone(), "sacc_")
+            Id.new<LedgerAccountTag>("acc_${stem}")
+        }
     }
 }
 
@@ -3457,15 +3470,16 @@ priv fn lg_sync_bank_tx_core(
             1u64
         }
         Option.None => {
-            let linked_account: Id<LedgerAccountTag> = lg_linked_account_id(ws_raw.clone(), src.account_id.clone())?
-            let tx_raw: str = "tx_src_${src.id.clone()}"
+            let linked_account: Id<LedgerAccountTag> = lg_linked_account_id(ws_raw.clone(), src.source_account_id.clone())?
+            let stem: str = lg_strip_prefix(src.id.clone(), "stx_")
+            let tx_raw: str = "tx_${stem.clone()}"
             let tx_id: Id<TransactionTag> = Id.new<TransactionTag>(tx_raw.clone())
             let existing_count: i64 = lg_change_count(ws_raw.clone(), tx_raw.clone())?
             if existing_count > 0i64 {
                 return 0u64
             }
-            let p_src: Id<PostingTag> = Id.new<PostingTag>("p_src_${src.id.clone()}")
-            let p_ctr: Id<PostingTag> = Id.new<PostingTag>("p_ctr_${src.id.clone()}")
+            let p_src: Id<PostingTag> = Id.new<PostingTag>("p_${stem.clone()}_1")
+            let p_ctr: Id<PostingTag> = Id.new<PostingTag>("p_${stem.clone()}_2")
             let pstatus: PostingStatus = if is_pending {
                 PostingStatus.Uncleared
             } else {
@@ -3591,21 +3605,22 @@ priv fn lg_pick_source_account_id(
     source_account_id: str,
     force_suffix: bool,
 ) -> str needs { sql.Db } fails { AppError } {
+    let stem: str = lg_strip_prefix(source_account_id.clone(), "sacc_")
     if !force_suffix {
-        let base: str = "acc_src_${source_account_id.clone()}"
+        let base: str = "acc_${stem.clone()}"
         if !lg_account_id_taken(ws_raw.clone(), used_ids.clone(), base.clone())? {
             return base
         }
     }
     let n: u64 = 2u64
     while true {
-        let candidate: str = "acc_src_${source_account_id.clone()}_${n}"
+        let candidate: str = "acc_${stem.clone()}_${n}"
         if !lg_account_id_taken(ws_raw.clone(), used_ids.clone(), candidate.clone())? {
             return candidate
         }
         n += 1u64
     }
-    "acc_src_${source_account_id}_2"
+    "acc_${stem}_2"
 }
 
 priv fn lg_plan_sync_batch(
@@ -3614,8 +3629,16 @@ priv fn lg_plan_sync_batch(
     relink_connection_id: Option<str>,
     now: str,
 ) -> LgSyncPlan needs { sql.Db } fails { AppError } {
+    let ws_currency_opt: Option<str> = lg_scalar_opt_str(
+        "SELECT currency AS val FROM workspace WHERE id = ? LIMIT 1",
+        [sql.text(ws_raw.clone())],
+    )?
+    let ws_currency: str = match ws_currency_opt {
+        Option.Some(c) => if c.len() > 0u64 { c } else { "USD".clone() },
+        Option.None => "USD".clone(),
+    }
     let source_accounts: Vec<LgSourceAccountSyncRow> = lg_query_as<LgSourceAccountSyncRow>(
-        "SELECT id, connection_id, name, type AS account_type, removed_at FROM source_account WHERE workspace_id = ? ORDER BY id ASC",
+        "SELECT id, connection_id, name, type AS account_type, currency, removed_at FROM source_account WHERE workspace_id = ? ORDER BY id ASC",
         [sql.text(ws_raw.clone())],
     )?
     let account_rows: Vec<LgAccountSyncStateRow> = lg_query_as<LgAccountSyncStateRow>(
@@ -3630,6 +3653,10 @@ priv fn lg_plan_sync_batch(
     let new_accounts: Vec<LgPlannedAccountCreate> = []
     for i in 0u64..source_accounts.len() {
         let ra: LgSourceAccountSyncRow = source_accounts[i].clone()
+        if ra.currency != ws_currency {
+            suppressed_source_accounts.push(ra.id.clone())
+            continue
+        }
         let has_active: bool = false
         let has_deleted: bool = false
         for j in 0u64..account_rows.len() {
@@ -3707,13 +3734,16 @@ priv fn lg_plan_sync_batch(
         }
     }
     let source_rows: Vec<LgSourceTxRow> = lg_query_as<LgSourceTxRow>(
-        "SELECT id, account_id, provider, external_id, status_json, amount, date, merchant_name, merchant_name_raw FROM source_transaction WHERE workspace_id = ? ORDER BY id ASC",
+        "SELECT id, source_account_id, provider, external_id, status_json, amount, currency, date, merchant_name, merchant_name_raw FROM source_transaction WHERE workspace_id = ? ORDER BY id ASC",
         [sql.text(ws_raw.clone())],
     )?
     let work_rows: Vec<(LgSourceTxRow, TxStatus)> = []
     for i in 0u64..source_rows.len() {
         let src: LgSourceTxRow = source_rows[i].clone()
-        if lg_vec_contains(suppressed_source_accounts.clone(), src.account_id.clone()) {
+        if src.currency != ws_currency {
+            continue
+        }
+        if lg_vec_contains(suppressed_source_accounts.clone(), src.source_account_id.clone()) {
             continue
         }
         let status: TxStatus = try {
