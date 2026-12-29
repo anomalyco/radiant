@@ -9,7 +9,8 @@ surfaces. The database is SQLite; all application code talks to it through `sql.
 the SQLite adapter or `bsqlite` directly.
 
 Deferred work (downstream incremental feeds, additional providers, production SQL adapter,
-and multi-user workspace invites) lives in [docs/deferred.md](deferred.md).
+multi-user workspace invites, and multi-currency ledger & FX) lives in
+[docs/deferred.md](deferred.md).
 
 ## Database: 21 provider-neutral tables
 
@@ -41,7 +42,7 @@ and creates exactly these 21 tables and their indexes:
 
 - `connect_token` — one-time provider connect handoff tokens (`new` or `update` mode).
 - `provider_credential` — encrypted provider secrets keyed by
-  `(workspace_id, provider, external_connection_id)`, with `key_version` and `revoked_at`. Never
+  `(workspace_id, connection_id)`, with `key_version` and `revoked_at`. Never
   exposed through query or MCP surfaces.
 
 ### Source mirror and sync (5)
@@ -51,16 +52,19 @@ Only entities customized by the user carry the `source_` prefix: `source_account
 
 - `connection` — one row per connection/provider item: `external_id`, institution,
   status JSON, sync cursor, dirty flag, lease timestamp, cursor/error state, and
-  `consent_expires_at`.
+  `consent_expires_at`. `uq_connection_ext` is globally unique on `(provider, external_id)`
+  so two workspaces cannot claim the same provider connection.
 - `source_account` — normalized account records keyed by `(workspace_id, provider,
   external_id)`, with `persistent_account_id`, `holder_category`, `apy`, and
   balances. `current_balance` is a signed minor-unit integer: negative for liabilities
   (`credit`/`loan`) and positive for asset accounts; `available_balance` and `credit_limit`
   are positive magnitudes. Deduplication checks `external_id`, then
   `persistent_account_id`, then `(institution_id, mask, type)`.
-- `balance_snapshot` — change-only time-series balance captures per account.
+- `balance_snapshot` — change-only time-series balance captures per `source_account_id`
+  (matching `account.source_account_id`).
 - `source_transaction` — normalized bank-sync mirror transactions keyed by `(workspace_id,
-  provider, external_id)`. `amount` is normalized
+  provider, external_id)`, linked to `source_account` via `source_account_id`. `amount` is
+  normalized
   `+inflow / -outflow`, with typed status JSON (pending/posted/superseded/removed),
   `merchant_name`, `merchant_name_raw` (no legacy `name` column; prefers provider
   `original_description` and falls back to provider `name`), `category_primary`,
@@ -90,8 +94,9 @@ Only entities customized by the user carry the `source_` prefix: `source_account
 - `"transaction"` — rebuildable header projection with `id`, optional
   `source_transaction_id`, `date`, `payee`, `notes`, `pending`, and `voided`; there
   is no `refund_of` column and no `source_txn` table.
-- `posting` — rebuildable balanced postings with `id`, `transaction_id`, `account_id`,
-  `amount`, `status`, `date`, `pending`, `primary` (boolean `0 | 1`, partial unique
+- `posting` — rebuildable balanced postings with `id`, `transaction_id`, `account_id`
+  (pointing to ledger `account.id`), `amount`, `status`, `date`, `pending`, `primary`
+  (boolean `0 | 1`, partial unique
   index `WHERE "primary" = 1`), and optional `transfer_id`. There is no `line_no`;
   `id` and `account_id` are never `NULL`; and `SUM(amount) == 0` per transaction.
 
@@ -100,6 +105,15 @@ Only entities customized by the user carry the `source_` prefix: `source_account
 Each workspace has four system accounts (seeded under `batch_source = system`):
 `Uncategorized`, `Transfers in transit`, `Opening balances`, and
 `Reconciliation differences`.
+
+ID prefixes: source rows use 24-hex deterministic hashes with distinct prefixes (`sacc_`,
+`stx_`, `snp_`); bridged ledger rows use clean `acc_`, `tx_`, and `p_<stem>_1`/`p_<stem>_2`
+prefixes (no double-prefixing).
+
+Currency boundary: the v1 ledger is single-currency per workspace (`workspace.currency`).
+`sync_source_to_ledger_batch` skips `source_account` and `source_transaction` rows whose
+`currency` differs from `workspace.currency`, leaving them preserved in the source tables so
+balances and spending never mix currencies.
 
 Re-link semantics: routine syncs skip `source_account`s whose linked `account` was deleted;
 an explicit `Initial` sync on a re-linked connection creates a fresh `account` (new ID)
