@@ -1622,3 +1622,128 @@ test "sync deleted ledger account same_connection external_id rotation stays sup
         }
     }
 }
+
+test "sync 120-transaction multi-chunk batch commit, modify, supersede, and remove" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let ws_raw: str = "ws_batch_120"
+                let ws: Id<WorkspaceTag> = Id.new<WorkspaceTag>(ws_raw.clone())
+                let conn: str = v2_save_new_connection(
+                    ws_raw.clone(), "usr_b", .Plaid, "ext_item_b120", "ins_b", "Batch Bank",
+                    ProviderSecret.Plaid { access_token: "tok-b120".clone() }, Option<str>.None, keys,
+                )?
+                let acc1: NormAccount = st_account(
+                    "ext_acc_1", "ins_b", "Checking", "1111", "depository", "checking",
+                    Option.Some(100000i64), Option.Some(95000i64), Option<i64>.None,
+                )
+                let acc2: NormAccount = st_account(
+                    "ext_acc_2", "ins_b", "Savings", "2222", "depository", "savings",
+                    Option.Some(250000i64), Option.Some(250000i64), Option<i64>.None,
+                )
+                let up1: Vec<NormTx> = []
+                for i in 0u64..120u64 {
+                    let ext_id: str = "ext_${i}"
+                    let amt: i64 = -((i.to_i64() + 1i64) * 100i64)
+                    let status: TxStatus = if i < 5u64 {
+                        TxStatus.Pending
+                    } else if i < 10u64 {
+                        TxStatus.Posted { replaces_pending_ext_id: Option.Some("prior_p_${i}") }
+                    } else {
+                        TxStatus.Posted { replaces_pending_ext_id: Option<str>.None }
+                    }
+                    up1.push(st_tx(ext_id, "ext_acc_1", status, amt, "2026-03-01", "MERCH_${i}"))
+                }
+                let lease1: SyncLease = acquire_sync_lease(ws_raw.clone(), conn.clone(), .Initial, 60000u64, keys)?
+                let sum1: V2SyncRunSummary = commit_sync(move lease1, SyncBatch {
+                    accounts: [acc1.clone(), acc2.clone()]
+                    upserted: up1
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-1".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                assert sum1.added == 120u64
+                assert sum1.modified == 0u64
+                assert sum1.removed == 0u64
+                assert sql.scalar<i64>("SELECT count(*) FROM balance_snapshot WHERE workspace_id = ?", [sql.text(ws_raw.clone())])? == 2i64
+                assert sql.scalar<i64>("SELECT count(*) FROM source_transaction WHERE workspace_id = ?", [sql.text(ws_raw.clone())])? == 120i64
+                assert sql.scalar<i64>("SELECT count(*) FROM \"transaction\" WHERE workspace_id = ?", [sql.text(ws_raw.clone())])? == 120i64
+                assert sql.scalar<i64>("SELECT count(*) FROM posting WHERE workspace_id = ?", [sql.text(ws_raw.clone())])? == 240i64
+                assert sql.scalar<i64>("SELECT count(*) FROM \"change\" WHERE workspace_id = ?", [sql.text(ws_raw.clone())])? == 0i64
+                assert sql.scalar<i64>("SELECT count(*) FROM batch WHERE workspace_id = ?", [sql.text(ws_raw.clone())])? == 0i64
+
+                // Second sync: modify 40 (ext_10..ext_49), supersede 5 (ext_0..ext_4), remove 5 (ext_5..ext_9).
+                let acc1_u: NormAccount = st_account(
+                    "ext_acc_1", "ins_b", "Checking", "1111", "depository", "checking",
+                    Option.Some(99000i64), Option.Some(94000i64), Option<i64>.None,
+                )
+                let up2: Vec<NormTx> = []
+                for i in 10u64..50u64 {
+                    let amt: i64 = -((i.to_i64() + 1i64) * 100i64 + 50i64)
+                    up2.push(st_tx(
+                        "ext_${i}", "ext_acc_1",
+                        TxStatus.Posted { replaces_pending_ext_id: Option<str>.None },
+                        amt, "2026-03-02", "MOD_${i}",
+                    ))
+                }
+                for i in 0u64..5u64 {
+                    let amt: i64 = -((i.to_i64() + 1i64) * 100i64 + 25i64)
+                    up2.push(st_tx(
+                        "ext_post_${i}", "ext_acc_1",
+                        TxStatus.Posted { replaces_pending_ext_id: Option.Some("ext_${i}") },
+                        amt, "2026-03-02", "POSTED_${i}",
+                    ))
+                }
+                let rem2: Vec<str> = []
+                for i in 5u64..10u64 {
+                    rem2.push("ext_${i}")
+                }
+                let lease2: SyncLease = acquire_sync_lease(ws_raw.clone(), conn.clone(), .Manual, 60000u64, keys)?
+                let sum2: V2SyncRunSummary = commit_sync(move lease2, SyncBatch {
+                    accounts: [acc1_u, acc2]
+                    upserted: up2
+                    removed: rem2
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-2".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                assert sum2.added == 5u64
+                assert sum2.modified == 40u64
+                assert sum2.removed == 5u64
+                assert sql.scalar<i64>("SELECT count(*) FROM balance_snapshot WHERE workspace_id = ?", [sql.text(ws_raw.clone())])? == 3i64
+                assert sql.scalar<i64>("SELECT count(*) FROM source_transaction WHERE workspace_id = ?", [sql.text(ws_raw.clone())])? == 125i64
+
+                for i in 0u64..5u64 {
+                    let sj: str = sql.scalar<str>(
+                        "SELECT status_json FROM source_transaction WHERE workspace_id = ? AND external_id = ?",
+                        [sql.text(ws_raw.clone()), sql.text("ext_${i}")],
+                    )?
+                    let st: TxStatus = std.json.decode<TxStatus>(sj)?
+                    assert st is TxStatus.Superseded
+                }
+                for i in 5u64..10u64 {
+                    let sj: str = sql.scalar<str>(
+                        "SELECT status_json FROM source_transaction WHERE workspace_id = ? AND external_id = ?",
+                        [sql.text(ws_raw.clone()), sql.text("ext_${i}")],
+                    )?
+                    let st: TxStatus = std.json.decode<TxStatus>(sj)?
+                    let want_rep: Option<str> = Option.Some("prior_p_${i}")
+                    match st {
+                        TxStatus.Removed { at: _, replaces_pending_ext_id } => assert replaces_pending_ext_id == want_rep,
+                        _ => assert false,
+                    }
+                }
+                let mod10_id: Id<TransactionTag> = Id.new<TransactionTag>(ledger_tx_id_for_source("plaid", "ext_10", Option<str>.None))
+                let mod49_id: Id<TransactionTag> = Id.new<TransactionTag>(ledger_tx_id_for_source("plaid", "ext_49", Option<str>.None))
+                assert ledger_get_transaction(ws.clone(), mod10_id, false)?.amount == -1150i64
+                assert ledger_get_transaction(ws.clone(), mod49_id, false)?.amount == -5050i64
+                assert sql.scalar<i64>("SELECT count(*) FROM \"transaction\" WHERE workspace_id = ?", [sql.text(ws_raw.clone())])? == 120i64
+                assert sql.scalar<i64>("SELECT count(*) FROM \"transaction\" WHERE workspace_id = ? AND voided = 1", [sql.text(ws_raw.clone())])? == 5i64
+                assert sql.scalar<i64>("SELECT count(*) FROM posting WHERE workspace_id = ?", [sql.text(ws_raw.clone())])? == 230i64
+                assert sql.scalar<i64>("SELECT count(*) FROM \"change\" WHERE workspace_id = ?", [sql.text(ws_raw.clone())])? == 0i64
+                assert sql.scalar<i64>("SELECT count(*) FROM batch WHERE workspace_id = ?", [sql.text(ws_raw.clone())])? == 0i64
+            }
+        }
+    }
+}

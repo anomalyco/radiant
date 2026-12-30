@@ -373,3 +373,65 @@ test "planetscale mysql exec_script splits statements and rejects returning" {
         }
     }
 }
+
+test "ps_translate_sql and ps_format_sql handle batched multi-row and CASE statements" {
+    let snap_q: str = ps_translate_sql(
+        "INSERT OR IGNORE INTO balance_snapshot (workspace_id, id, current_balance) VALUES (?, ?, ?), (?, ?, ?)",
+    )
+    assert snap_q == "INSERT IGNORE INTO balance_snapshot (workspace_id, id, current_balance) VALUES (?, ?, ?), (?, ?, ?)"
+    assert ps_format_sql(snap_q, [
+        sql.text("ws1"), sql.text("s1"), sql.int(100i64),
+        sql.text("ws1"), sql.text("s2"), sql.null(),
+    ])? == "INSERT IGNORE INTO balance_snapshot (workspace_id, id, current_balance) VALUES ('ws1', 's1', 100), ('ws1', 's2', NULL)"
+
+    let tx_q: str = ps_translate_sql(
+        "INSERT INTO \"transaction\" (workspace_id, id, pending) VALUES (?, ?, ?), (?, ?, ?) ON DUPLICATE KEY UPDATE pending = VALUES(pending)",
+    )
+    assert tx_q == "INSERT INTO `transaction` (workspace_id, id, pending) VALUES (?, ?, ?), (?, ?, ?) ON DUPLICATE KEY UPDATE pending = VALUES(pending)"
+    assert ps_format_sql(tx_q, [
+        sql.text("ws1"), sql.text("t1"), sql.bool(true),
+        sql.text("ws1"), sql.text("t2"), sql.bool(false),
+    ])? == "INSERT INTO `transaction` (workspace_id, id, pending) VALUES ('ws1', 't1', 1), ('ws1', 't2', 0) ON DUPLICATE KEY UPDATE pending = VALUES(pending)"
+
+    let post_q: str = ps_translate_sql(
+        "INSERT INTO posting (workspace_id, id, \"primary\") VALUES (?, ?, ?), (?, ?, ?)",
+    )
+    assert post_q == "INSERT INTO posting (workspace_id, id, `primary`) VALUES (?, ?, ?), (?, ?, ?)"
+    assert ps_format_sql(post_q, [
+        sql.text("ws1"), sql.text("p1"), sql.bool(true),
+        sql.text("ws1"), sql.text("p2"), sql.bool(false),
+    ])? == "INSERT INTO posting (workspace_id, id, `primary`) VALUES ('ws1', 'p1', 1), ('ws1', 'p2', 0)"
+
+    let case_q: str = ps_translate_sql(
+        "UPDATE source_transaction SET status_json = CASE id WHEN ? THEN ? WHEN ? THEN ? END, updated_at = ? WHERE workspace_id = ? AND id IN (?, ?)",
+    )
+    assert ps_format_sql(case_q, [
+        sql.text("stx1"), sql.text("{\"Superseded\":{\"by_tx_id\":\"p1\"}}"),
+        sql.text("stx2"), sql.text("\"Pending\""),
+        sql.text("2026-01-01T00:00:00Z"), sql.text("ws1"),
+        sql.text("stx1"), sql.text("stx2"),
+    ])? == r#"UPDATE source_transaction SET status_json = CASE id WHEN 'stx1' THEN '{\"Superseded\":{\"by_tx_id\":\"p1\"}}' WHEN 'stx2' THEN '\"Pending\"' END, updated_at = '2026-01-01T00:00:00Z' WHERE workspace_id = 'ws1' AND id IN ('stx1', 'stx2')"#
+
+    let cfg: PlanetScaleConfig = PlanetScaleConfig.from_url("http://alice:s3cr%40t@127.0.0.1:33061")?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { PlanetScaleMySql(cfg) } {
+            ps_test_respond(409u16, r#"{"error":{"code":"1205","message":"Lock wait timeout exceeded"}}"#)
+            let e_lock: Option<sql.Error> = try {
+                let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "UPDATE t SET v = 1", [], 0u64)?
+                Option.None
+            } catch {
+                err => Option.Some(err)
+            }
+            assert e_lock == Option.Some(sql.Error.Busy)
+
+            ps_test_respond(409u16, r#"{"error":{"code":"1213","message":"Deadlock found when trying to get lock"}}"#)
+            let e_dead: Option<sql.Error> = try {
+                let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, "UPDATE t SET v = 2", [], 0u64)?
+                Option.None
+            } catch {
+                err => Option.Some(err)
+            }
+            assert e_dead == Option.Some(sql.Error.Busy)
+        }
+    }
+}
