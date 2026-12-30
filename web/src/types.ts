@@ -64,11 +64,14 @@ export interface Transaction {
 
 export interface Batch {
   readonly id: string
+  readonly seq: number
   readonly source: string
-  readonly created_at?: string
-  readonly transaction_count: number
-  readonly account_count?: number
   readonly summary?: string | null
+  readonly reverts_batch_id?: string | null
+  readonly undone_by_batch_id?: string | null
+  readonly entity_count: number
+  readonly op_count: number
+  readonly created_at?: string
 }
 
 export interface Member {

@@ -14,7 +14,7 @@ type Props = { workspace: BootWorkspace; devMode?: boolean }
 
 interface SourceAccountRef {
   readonly id: string
-  readonly connection_id: string | null
+  readonly connection_id: string
 }
 
 interface SyncSummary {
@@ -74,7 +74,7 @@ export function Accounts(props: Props) {
   const sourceToConnection = createMemo(() => {
     const map = new Map<string, string>()
     for (const raw of sourceAccounts.error ? [] : sourceAccounts.latest ?? []) {
-      if (raw.connection_id !== null) map.set(raw.id, raw.connection_id)
+      map.set(raw.id, raw.connection_id)
     }
     return map
   })

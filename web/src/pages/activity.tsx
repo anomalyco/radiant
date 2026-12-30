@@ -20,7 +20,7 @@ export function Activity(props: Props) {
     setBusy(batch.id)
     const ok = await attempt(
       () => wsApi(props.workspace.id, `/batches/${encodeURIComponent(batch.id)}/undo`, { method: "POST" }),
-      "Undone",
+      batch.source === "undo" ? "Redone" : "Undone",
     )
     setBusy(null)
     if (ok) void refetch()
@@ -32,7 +32,7 @@ export function Activity(props: Props) {
         <h1 class="page-title">Activity</h1>
       </div>
       <p class="page-lede" style={{ "margin-bottom": "20px" }}>
-        Every edit and sync, by you or an agent. Undo any of them, in any order; the bank's data is never touched.
+        Every edit, by you or an agent. Undo any of them, in any order; the bank's data is never touched.
       </p>
       <div class="table-scroll">
         <table class="data-table">
@@ -59,18 +59,23 @@ export function Activity(props: Props) {
                     <strong>{batch.source}</strong>
                   </td>
                   <td>{batch.summary ?? <span class="faint">—</span>}</td>
-                  <td class="num muted">{(batch.transaction_count ?? 0) + (batch.account_count ?? 0)}</td>
+                  <td class="num muted">{batch.entity_count}</td>
                   <td class="num hide-narrow muted nowrap">{batch.created_at ? formatAgo(batch.created_at) : <span class="faint">—</span>}</td>
                   <td class="end">
                     <Show when={!viewer()}>
-                      <Button
-                        variant={busy() === batch.id ? "loading" : "ghost-muted"}
-                        size="small"
-                        disabled={busy() !== null}
-                        onClick={() => void undo(batch)}
+                      <Show
+                        when={!batch.undone_by_batch_id}
+                        fallback={<span class="faint">Undone</span>}
                       >
-                        Undo
-                      </Button>
+                        <Button
+                          variant={busy() === batch.id ? "loading" : "ghost-muted"}
+                          size="small"
+                          disabled={busy() !== null}
+                          onClick={() => void undo(batch)}
+                        >
+                          {batch.source === "undo" ? "Redo" : "Undo"}
+                        </Button>
+                      </Show>
                     </Show>
                   </td>
                 </tr>
