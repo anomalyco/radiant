@@ -298,6 +298,7 @@ pub struct ReducedTransaction {
     pub voided: bool,
     pub postings: Vec<Posting>,
     pub manual: bool = false,
+    pub hidden_posting_ids: Vec<Id<PostingTag>> = [],
 }
 
 @derive(Eq, Show, std.Json)
@@ -409,6 +410,7 @@ priv struct FinalizedState {
     pending: bool,
     voided: bool,
     postings: Vec<Posting>,
+    hidden_posting_ids: Vec<Id<PostingTag>> = [],
 }
 
 priv fn find_lock(locks: Vec<PostingLock>, posting_id: str) -> Option<PostingLock> {
@@ -458,6 +460,26 @@ priv fn postings_sum(postings: Vec<Posting>) -> i64 {
     let total: i64 = 0i64
     for i in 0u64..postings.len() {
         total += postings[i].amount
+    }
+    total
+}
+
+priv fn locked_postings_sum(postings: Vec<Posting>, locks: Vec<PostingLock>) -> i64 {
+    let total: i64 = 0i64
+    for i in 0u64..postings.len() {
+        let p: Posting = postings[i].clone()
+        let amt: i64 = if p.status == PostingStatus.Reconciled {
+            match find_lock(locks.clone(), p.id.raw.clone()) {
+                Option.Some(lk) => match lk.amount {
+                    Option.Some(la) => la,
+                    Option.None => p.amount,
+                },
+                Option.None => p.amount,
+            }
+        } else {
+            p.amount
+        }
+        total += amt
     }
     total
 }
@@ -606,13 +628,13 @@ priv fn ensure_posting_or_materialize_delta(
     posting_id: Id<PostingTag>,
     source: SourceTxBase,
     stem: str,
-) -> (ReduceState, u64) fails { LedgerError } {
+) -> (ReduceState, u64, bool) fails { LedgerError } {
     let s: ReduceState = state.clone()
     match posting_index(s.postings.clone(), posting_id.clone()) {
-        Option.Some(idx) => (s, idx),
+        Option.Some(idx) => (s, idx, false),
         Option.None => {
             if is_delta_posting_id(posting_id.clone(), stem) {
-                let amt: i64 = -postings_sum(s.postings.clone())
+                let amt: i64 = -locked_postings_sum(s.postings.clone(), s.locks.clone())
                 s.postings.push(Posting {
                     id: posting_id.clone(),
                     account_id: source.uncategorized_account_id.clone(),
@@ -622,7 +644,7 @@ priv fn ensure_posting_or_materialize_delta(
                     primary: false,
                 })
                 let idx: u64 = s.postings.len() - 1u64
-                (s, idx)
+                (s, idx, true)
             } else {
                 fail .PostingNotFound { posting_id: posting_id.raw.clone() }
             }
@@ -667,26 +689,39 @@ priv fn apply_op(
                 }
             }
             s.postings.push(posting.clone())
+            if posting.status == PostingStatus.Reconciled {
+                s.locks = upsert_lock(s.locks.clone(), PostingLock {
+                    posting_id: posting.id.raw.clone(),
+                    amount: Option.Some(posting.amount),
+                    date: Option.Some(s.date.clone()),
+                })
+            }
             s
         }
         ChangeOp.SetPostingAccount { posting_id, account_id } => {
-            let (next_s, idx) = ensure_posting_or_materialize_delta(s, posting_id, source, stem)?
+            let (next_s, idx, _) = ensure_posting_or_materialize_delta(s, posting_id, source, stem)?
             let s2: ReduceState = next_s
             s2.postings[idx].account_id = account_id.clone()
             s2
         }
         ChangeOp.SetPostingAmount { posting_id, amount } => {
             validate_amount(amount)?
-            let (next_s, idx) = ensure_posting_or_materialize_delta(s, posting_id, source, stem)?
+            let (next_s, idx, _) = ensure_posting_or_materialize_delta(s, posting_id, source, stem)?
             let s2: ReduceState = next_s
             s2.postings[idx].amount = amount
             s2
         }
         ChangeOp.SetPostingStatus { posting_id, status, locked_amount, locked_date } => {
-            let (next_s, idx) = ensure_posting_or_materialize_delta(s, posting_id.clone(), source, stem)?
+            let (next_s, idx, materialized) = ensure_posting_or_materialize_delta(s, posting_id.clone(), source, stem)?
             let s2: ReduceState = next_s
             s2.postings[idx].status = status.clone()
             if status == PostingStatus.Reconciled {
+                if materialized {
+                    match locked_amount {
+                        Option.Some(la) => { s2.postings[idx].amount = la }
+                        Option.None => (),
+                    }
+                }
                 s2.locks = upsert_lock(s2.locks.clone(), PostingLock {
                     posting_id: posting_id.raw.clone(),
                     amount: locked_amount.clone(),
@@ -698,7 +733,7 @@ priv fn apply_op(
             s2
         }
         ChangeOp.SetPostingTransfer { posting_id, transfer_id } => {
-            let (next_s, idx) = ensure_posting_or_materialize_delta(s, posting_id, source, stem)?
+            let (next_s, idx, _) = ensure_posting_or_materialize_delta(s, posting_id, source, stem)?
             let s2: ReduceState = next_s
             s2.postings[idx].transfer_id = transfer_id.clone()
             s2
@@ -809,6 +844,7 @@ priv fn reduce_state(
     let effective_voided: bool = current.user_voided || src_removed
 
     // Auto-balance when at least one posting exists.
+    let hidden: Vec<Id<PostingTag>> = []
     if posts.len() >= 1u64 {
         let sum: i64 = postings_sum(posts.clone())
         if sum != 0i64 {
@@ -843,6 +879,7 @@ priv fn reduce_state(
                     Option.Some(j) => {
                         let next_amt: i64 = posts[j].amount + delta
                         if next_amt == 0i64 && posts.len() > 2u64 {
+                            hidden.push(posts[j].id.clone())
                             posts = remove_at(posts.clone(), j)
                         } else {
                             posts[j].amount = next_amt
@@ -892,6 +929,7 @@ priv fn reduce_state(
         pending: effective_pending,
         voided: effective_voided,
         postings: posts,
+        hidden_posting_ids: hidden,
     }
 }
 
@@ -903,6 +941,7 @@ pub fn reduce_transaction(
     let is_manual: bool = source.manual
     let st: FinalizedState = reduce_state(transaction_id.clone(), source, changes)?
     let visible: Vec<Posting> = if st.voided { [] } else { st.postings.clone() }
+    let hidden: Vec<Id<PostingTag>> = if st.voided { [] } else { st.hidden_posting_ids.clone() }
     ReducedTransaction {
         id: transaction_id.clone(),
         source_transaction_id: st.raw.source_transaction_id.clone(),
@@ -913,6 +952,7 @@ pub fn reduce_transaction(
         voided: st.voided,
         postings: visible,
         manual: is_manual,
+        hidden_posting_ids: hidden,
     }
 }
 
@@ -948,15 +988,28 @@ priv fn set_field_diffs(
     target: Posting,
     target_date: Option<IsoDate>,
     target_locks: Vec<PostingLock>,
+    pin_delta_stem: Option<str>,
 ) -> Vec<ChangeOp> {
     let out: Vec<ChangeOp> = ops.clone()
-    if current.account_id.raw != target.account_id.raw {
+    let acct_changed: bool = current.account_id.raw != target.account_id.raw
+    let status_changed: bool = current.status.as_str() != target.status.as_str()
+    let transfer_changed: bool = !opt_transfer_eq(current.transfer_id.clone(), target.transfer_id.clone())
+    if acct_changed {
         out.push(ChangeOp.SetPostingAccount { posting_id: target.id.clone(), account_id: target.account_id.clone() })
     }
     if current.amount != target.amount {
         out.push(ChangeOp.SetPostingAmount { posting_id: target.id.clone(), amount: target.amount })
+    } else if acct_changed || status_changed || transfer_changed {
+        match pin_delta_stem {
+            Option.Some(stem) => {
+                if is_delta_posting_id(target.id.clone(), stem) {
+                    out.push(ChangeOp.SetPostingAmount { posting_id: target.id.clone(), amount: target.amount })
+                }
+            }
+            Option.None => (),
+        }
     }
-    if current.status.as_str() != target.status.as_str() {
+    if status_changed {
         if target.status == PostingStatus.Reconciled {
             let (la, ld) = match find_lock(target_locks.clone(), target.id.raw.clone()) {
                 Option.Some(lk) => (lk.amount.clone(), lk.date.clone()),
@@ -977,7 +1030,7 @@ priv fn set_field_diffs(
             })
         }
     }
-    if !opt_transfer_eq(current.transfer_id.clone(), target.transfer_id.clone()) {
+    if transfer_changed {
         out.push(ChangeOp.SetPostingTransfer { posting_id: target.id.clone(), transfer_id: target.transfer_id.clone() })
     }
     out
@@ -990,6 +1043,7 @@ priv fn diff_posting_ops(
     target_date: Option<IsoDate>,
     target_locks: Vec<PostingLock>,
     allow_status_unlock: bool,
+    pin_delta_stem: Option<str>,
 ) -> Vec<ChangeOp> fails { LedgerError } {
     // Locked reconciled postings may not be removed or modified (except status-only unlock when allowed).
     for i in 0u64..current.len() {
@@ -1116,7 +1170,7 @@ priv fn diff_posting_ops(
     for j in 0u64..first_add_idx {
         match posting_index(current.clone(), target[j].id.clone()) {
             Option.Some(i) => {
-                let next = set_field_diffs(ops.clone(), current[i].clone(), target[j].clone(), target_date.clone(), target_locks.clone())
+                let next = set_field_diffs(ops.clone(), current[i].clone(), target[j].clone(), target_date.clone(), target_locks.clone(), pin_delta_stem.clone())
                 ops = next
             }
             Option.None => (),
@@ -1124,6 +1178,18 @@ priv fn diff_posting_ops(
     }
     for j in first_add_idx..target.len() {
         ops.push(ChangeOp.AddPosting { posting: target[j].clone() })
+        if target[j].status == PostingStatus.Reconciled {
+            let (la, ld) = match find_lock(target_locks.clone(), target[j].id.raw.clone()) {
+                Option.Some(lk) => (lk.amount.clone(), lk.date.clone()),
+                Option.None => (Option.Some(target[j].amount), target_date.clone()),
+            }
+            ops.push(ChangeOp.SetPostingStatus {
+                posting_id: target[j].id.clone(),
+                status: PostingStatus.Reconciled,
+                locked_amount: la,
+                locked_date: ld,
+            })
+        }
     }
     ops
 }
@@ -1178,10 +1244,19 @@ pub fn decide_categorize(
         if posts[cidx].status == PostingStatus.Reconciled {
             fail .ReconciledLocked { posting_id: posts[cidx].id.raw.clone() }
         }
+        for i in 0u64..reduced.hidden_posting_ids.len() {
+            ops.push(ChangeOp.RemovePosting { posting_id: reduced.hidden_posting_ids[i].clone() })
+        }
         ops.push(ChangeOp.SetPostingAccount {
             posting_id: posts[cidx].id.clone(),
             account_id: category_account_id.clone(),
         })
+        if posts[cidx].transfer_id is Option.Some {
+            ops.push(ChangeOp.SetPostingTransfer {
+                posting_id: posts[cidx].id.clone(),
+                transfer_id: Option<Id<TransferTag>>.None,
+            })
+        }
         ops
     } else {
         for i in 0u64..posts.len() {
@@ -1196,6 +1271,9 @@ pub fn decide_categorize(
             if i != pidx {
                 ops.push(ChangeOp.RemovePosting { posting_id: posts[i].id.clone() })
             }
+        }
+        for i in 0u64..reduced.hidden_posting_ids.len() {
+            ops.push(ChangeOp.RemovePosting { posting_id: reduced.hidden_posting_ids[i].clone() })
         }
         ops.push(ChangeOp.AddPosting {
             posting: Posting {
@@ -1266,6 +1344,9 @@ pub fn decide_set_splits(
             ops.push(ChangeOp.RemovePosting { posting_id: posts[i].id.clone() })
         }
     }
+    for i in 0u64..reduced.hidden_posting_ids.len() {
+        ops.push(ChangeOp.RemovePosting { posting_id: reduced.hidden_posting_ids[i].clone() })
+    }
     for i in 0u64..splits.len() {
         ops.push(ChangeOp.AddPosting {
             posting: Posting {
@@ -1301,6 +1382,7 @@ pub fn decide_set_status(
     if reduced.pending && (status == PostingStatus.Cleared || status == PostingStatus.Reconciled) {
         fail .InvalidInput { message: "pending transactions must remain uncleared" }
     }
+    let stem: str = tx_id_stem(reduced.id.clone())
     let ops: Vec<ChangeOp> = []
     match posting_id.clone() {
         Option.Some(pid) => {
@@ -1308,7 +1390,11 @@ pub fn decide_set_status(
                 Option.Some(i) => i,
                 Option.None => fail .PostingNotFound { posting_id: pid.raw.clone() },
             }
-            let la: Option<i64> = if status == PostingStatus.Reconciled { Option.Some(reduced.postings[idx].amount) } else { Option<i64>.None }
+            let p: Posting = reduced.postings[idx].clone()
+            if p.status != status && is_delta_posting_id(p.id.clone(), stem) {
+                ops.push(ChangeOp.SetPostingAmount { posting_id: p.id.clone(), amount: p.amount })
+            }
+            let la: Option<i64> = if status == PostingStatus.Reconciled { Option.Some(p.amount) } else { Option<i64>.None }
             let ld: Option<IsoDate> = if status == PostingStatus.Reconciled { Option.Some(reduced.date.clone()) } else { Option<IsoDate>.None }
             ops.push(ChangeOp.SetPostingStatus {
                 posting_id: pid.clone(),
@@ -1319,10 +1405,14 @@ pub fn decide_set_status(
         }
         Option.None => {
             for i in 0u64..reduced.postings.len() {
-                let la: Option<i64> = if status == PostingStatus.Reconciled { Option.Some(reduced.postings[i].amount) } else { Option<i64>.None }
+                let p: Posting = reduced.postings[i].clone()
+                if p.status != status && is_delta_posting_id(p.id.clone(), stem.clone()) {
+                    ops.push(ChangeOp.SetPostingAmount { posting_id: p.id.clone(), amount: p.amount })
+                }
+                let la: Option<i64> = if status == PostingStatus.Reconciled { Option.Some(p.amount) } else { Option<i64>.None }
                 let ld: Option<IsoDate> = if status == PostingStatus.Reconciled { Option.Some(reduced.date.clone()) } else { Option<IsoDate>.None }
                 ops.push(ChangeOp.SetPostingStatus {
-                    posting_id: reduced.postings[i].id.clone(),
+                    posting_id: p.id.clone(),
                     status: status.clone(),
                     locked_amount: la,
                     locked_date: ld,
@@ -1406,6 +1496,15 @@ pub fn decide_journal(reduced: ReducedTransaction, postings: Vec<Posting>) -> Ve
                         if !target.primary || target.account_id.raw != orig.account_id.raw || target.amount != orig.amount {
                             fail .InvalidInput { message: "cannot modify source posting account, amount, or primary flag" }
                         }
+                        if target_idx != 0u64 {
+                            let reordered: Vec<Posting> = [target.clone()]
+                            for k in 0u64..normalized.len() {
+                                if k != target_idx {
+                                    reordered.push(normalized[k].clone())
+                                }
+                            }
+                            normalized = reordered
+                        }
                     }
                     Option.None => fail .CannotRemoveSourcePosting,
                 }
@@ -1414,7 +1513,27 @@ pub fn decide_journal(reduced: ReducedTransaction, postings: Vec<Posting>) -> Ve
         }
     }
     ensure_exactly_one_primary(normalized.clone())?
-    diff_posting_ops(reduced.postings.clone(), normalized, preserve_primary, Option.Some(reduced.date.clone()), [], false)?
+    let diff_ops: Vec<ChangeOp> = diff_posting_ops(
+        reduced.postings.clone(),
+        normalized,
+        preserve_primary,
+        Option.Some(reduced.date.clone()),
+        [],
+        false,
+        Option.Some(tx_id_stem(reduced.id.clone())),
+    )?
+    if reduced.hidden_posting_ids.len() == 0u64 {
+        diff_ops
+    } else {
+        let ops: Vec<ChangeOp> = []
+        for i in 0u64..reduced.hidden_posting_ids.len() {
+            ops.push(ChangeOp.RemovePosting { posting_id: reduced.hidden_posting_ids[i].clone() })
+        }
+        for i in 0u64..diff_ops.len() {
+            ops.push(diff_ops[i].clone())
+        }
+        ops
+    }
 }
 
 pub fn decide_link_transfer(
@@ -1468,6 +1587,9 @@ pub fn decide_link_transfer(
             from_ops.push(ChangeOp.RemovePosting { posting_id: from_posts[i].id.clone() })
         }
     }
+    for i in 0u64..from_reduced.hidden_posting_ids.len() {
+        from_ops.push(ChangeOp.RemovePosting { posting_id: from_reduced.hidden_posting_ids[i].clone() })
+    }
     from_ops.push(ChangeOp.AddPosting {
         posting: Posting {
             id: new_from_pid.clone(),
@@ -1483,6 +1605,9 @@ pub fn decide_link_transfer(
         if i != tidx {
             to_ops.push(ChangeOp.RemovePosting { posting_id: to_posts[i].id.clone() })
         }
+    }
+    for i in 0u64..to_reduced.hidden_posting_ids.len() {
+        to_ops.push(ChangeOp.RemovePosting { posting_id: to_reduced.hidden_posting_ids[i].clone() })
     }
     to_ops.push(ChangeOp.AddPosting {
         posting: Posting {
@@ -1521,22 +1646,6 @@ pub fn decide_undo_transaction(
     let before: FinalizedState = reduce_state(transaction_id.clone(), source.clone(), without_batch)?
     let ops: Vec<ChangeOp> = []
 
-    if current.raw.date.raw != before.raw.date.raw {
-        match first_reconciled(current.postings.clone()) {
-            Option.Some(pid) => fail .ReconciledLocked { posting_id: pid },
-            Option.None => (),
-        }
-        ops.push(ChangeOp.SetDate { date: before.raw.date.clone() })
-    }
-
-    if !opt_str_eq(current.raw.payee.clone(), before.raw.payee.clone()) {
-        ops.push(ChangeOp.SetPayee { payee: before.raw.payee.clone() })
-    }
-
-    if !opt_str_eq(current.raw.notes.clone(), before.raw.notes.clone()) {
-        ops.push(ChangeOp.SetNotes { notes: before.raw.notes.clone() })
-    }
-
     let preserve_primary: Option<Id<PostingTag>> = Option<Id<PostingTag>>.None
     if !source.manual {
         match find_primary_idx(before.raw.postings.clone()) {
@@ -1553,14 +1662,41 @@ pub fn decide_undo_transaction(
         Option.Some(before.date.clone()),
         before.raw.locks.clone(),
         true,
+        Option<str>.None,
     )?
     for i in 0u64..posting_ops.len() {
         ops.push(posting_ops[i].clone())
     }
 
+    if current.raw.date.raw != before.raw.date.raw {
+        match first_reconciled(current.postings.clone()) {
+            Option.Some(_) => {
+                match first_reconciled(before.postings.clone()) {
+                    Option.Some(pid) => fail .ReconciledLocked { posting_id: pid },
+                    Option.None => (),
+                }
+            }
+            Option.None => (),
+        }
+        ops.push(ChangeOp.SetDate { date: before.raw.date.clone() })
+    }
+
+    if !opt_str_eq(current.raw.payee.clone(), before.raw.payee.clone()) {
+        ops.push(ChangeOp.SetPayee { payee: before.raw.payee.clone() })
+    }
+
+    if !opt_str_eq(current.raw.notes.clone(), before.raw.notes.clone()) {
+        ops.push(ChangeOp.SetNotes { notes: before.raw.notes.clone() })
+    }
+
     if current.raw.user_voided != before.raw.user_voided {
         match first_reconciled(current.postings.clone()) {
-            Option.Some(pid) => fail .ReconciledLocked { posting_id: pid },
+            Option.Some(_) => {
+                match first_reconciled(before.postings.clone()) {
+                    Option.Some(pid) => fail .ReconciledLocked { posting_id: pid },
+                    Option.None => (),
+                }
+            }
             Option.None => (),
         }
         ops.push(ChangeOp.SetVoided { voided: before.raw.user_voided })
