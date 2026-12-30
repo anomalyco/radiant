@@ -1010,6 +1010,42 @@ pub fn acquire_sync_lease(
     }
 }
 
+priv fn sync_batch_update_tx_status(
+    tx: sql.Tx,
+    ws_id: str,
+    now: str,
+    updates: Vec<(str, str)>,
+) -> () needs { sql.Db } fails { sql.Error } {
+    if updates.len() == 0u64 {
+        return ()
+    }
+    let chunk_size: u64 = 100u64
+    let start: u64 = 0u64
+    while start < updates.len() {
+        let end: u64 = if start + chunk_size < updates.len() { start + chunk_size } else { updates.len() }
+        let stmt: str = "UPDATE source_transaction SET status_json = CASE id"
+        let params: Vec<sql.Val> = []
+        for i in start..end {
+            stmt.push(" WHEN ? THEN ?")
+            params.push(sql.text(updates[i].0.clone()))
+            params.push(sql.text(updates[i].1.clone()))
+        }
+        stmt.push(" END, updated_at = ? WHERE workspace_id = ? AND id IN (")
+        params.push(sql.text(now.clone()))
+        params.push(sql.text(ws_id.clone()))
+        for i in start..end {
+            if i > start {
+                stmt.push(", ")
+            }
+            stmt.push("?")
+            params.push(sql.text(updates[i].0.clone()))
+        }
+        stmt.push(")")
+        let _ = rb_tx_exec(tx, stmt, params.view_of())?
+        start = end
+    }
+}
+
 pub fn commit_sync(
     move lease: SyncLease,
     batch: SyncBatch,
@@ -1131,69 +1167,93 @@ pub fn commit_sync(
                     )?
                 }
             }
-            for i in 0u64..plan.snapshots.len() {
-                let snap: PlannedBalance = plan.snapshots[i].clone()
-                let _ = rb_tx_exec(tx, 
-                    "INSERT OR IGNORE INTO balance_snapshot (workspace_id, id, source_account_id, captured_at, currency, current_balance, available_balance, credit_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    [
-                        sql.text(ws_id.clone()), sql.text(snap.snapshot_id.clone()),
-                        sql.text(snap.account_id.clone()), sql.text(snap.captured_at.clone()),
-                        sql.text(snap.currency.clone()), rb_opt_int(snap.current_balance.clone()),
-                        rb_opt_int(snap.available_balance.clone()), rb_opt_int(snap.credit_limit.clone()),
-                    ],
-                )?
+            let is_mysql: bool = sql.Db.dialect() == sql.Dialect.Mysql
+            let snap_chunk: u64 = 100u64
+            let snap_start: u64 = 0u64
+            while snap_start < plan.snapshots.len() {
+                let snap_end: u64 = if snap_start + snap_chunk < plan.snapshots.len() { snap_start + snap_chunk } else { plan.snapshots.len() }
+                let snap_sql: str = "INSERT OR IGNORE INTO balance_snapshot (workspace_id, id, source_account_id, captured_at, currency, current_balance, available_balance, credit_limit) VALUES "
+                let snap_params: Vec<sql.Val> = []
+                for i in snap_start..snap_end {
+                    if i > snap_start {
+                        snap_sql.push(", ")
+                    }
+                    snap_sql.push("(?, ?, ?, ?, ?, ?, ?, ?)")
+                    let snap: PlannedBalance = plan.snapshots[i].clone()
+                    snap_params.push(sql.text(ws_id.clone()))
+                    snap_params.push(sql.text(snap.snapshot_id.clone()))
+                    snap_params.push(sql.text(snap.account_id.clone()))
+                    snap_params.push(sql.text(snap.captured_at.clone()))
+                    snap_params.push(sql.text(snap.currency.clone()))
+                    snap_params.push(rb_opt_int(snap.current_balance.clone()))
+                    snap_params.push(rb_opt_int(snap.available_balance.clone()))
+                    snap_params.push(rb_opt_int(snap.credit_limit.clone()))
+                }
+                let _ = rb_tx_exec(tx, snap_sql, snap_params.view_of())?
+                snap_start = snap_end
             }
-            for i in 0u64..plan.transactions.len() {
-                let txu: PlannedTxUpsert = plan.transactions[i].clone()
-                let tx_item: NormTx = txu.tx.clone()
-                let status_json: str = std.json.encode<TxStatus>(tx_item.status.clone())
-                let authorized_date: Option<str> = match tx_item.authorized_date.clone() {
-                    Option.Some(d) => Option.Some(d.raw.clone()),
-                    Option.None => Option.None,
+            let tx_chunk: u64 = if is_mysql { 100u64 } else { 35u64 }
+            let tx_start: u64 = 0u64
+            while tx_start < plan.transactions.len() {
+                let tx_end: u64 = if tx_start + tx_chunk < plan.transactions.len() { tx_start + tx_chunk } else { plan.transactions.len() }
+                let source_tx_upsert_sql: str = "INSERT INTO source_transaction (workspace_id, id, source_account_id, connection_id, provider, external_id, status_json, amount, currency, date, authorized_date, merchant_name, merchant_name_raw, category_primary, category_detailed, merchant_id, merchant_category_code, merchant_logo_url, merchant_website, transaction_code, check_number, meta_json, created_at, updated_at) VALUES "
+                let tx_params: Vec<sql.Val> = []
+                for i in tx_start..tx_end {
+                    if i > tx_start {
+                        source_tx_upsert_sql.push(", ")
+                    }
+                    source_tx_upsert_sql.push("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                    let txu: PlannedTxUpsert = plan.transactions[i].clone()
+                    let tx_item: NormTx = txu.tx.clone()
+                    let status_json: str = std.json.encode<TxStatus>(tx_item.status.clone())
+                    let authorized_date: Option<str> = match tx_item.authorized_date.clone() {
+                        Option.Some(d) => Option.Some(d.raw.clone()),
+                        Option.None => Option.None,
+                    }
+                    let meta_json: Option<str> = match tx_item.meta.clone() {
+                        Option.Some(m) => Option.Some(std.json.encode<SourceTxMeta>(m)),
+                        Option.None => Option.None,
+                    }
+                    tx_params.push(sql.text(ws_id.clone()))
+                    tx_params.push(sql.text(txu.tx_id.clone()))
+                    tx_params.push(sql.text(txu.account_id.clone()))
+                    tx_params.push(sql.text(conn_id.clone()))
+                    tx_params.push(sql.text(provider_str.clone()))
+                    tx_params.push(sql.text(tx_item.external_id.clone()))
+                    tx_params.push(sql.text(status_json))
+                    tx_params.push(sql.int(tx_item.amount.amount))
+                    tx_params.push(sql.text(tx_item.amount.currency.code.clone()))
+                    tx_params.push(sql.text(tx_item.date.raw.clone()))
+                    tx_params.push(rb_opt_text(authorized_date))
+                    tx_params.push(rb_opt_text(tx_item.merchant_name.clone()))
+                    tx_params.push(rb_opt_text(tx_item.merchant_name_raw.clone()))
+                    tx_params.push(rb_opt_text(tx_item.category_primary.clone()))
+                    tx_params.push(rb_opt_text(tx_item.category_detailed.clone()))
+                    tx_params.push(rb_opt_text(tx_item.merchant_id.clone()))
+                    tx_params.push(rb_opt_text(tx_item.merchant_category_code.clone()))
+                    tx_params.push(rb_opt_text(tx_item.merchant_logo_url.clone()))
+                    tx_params.push(rb_opt_text(tx_item.merchant_website.clone()))
+                    tx_params.push(rb_opt_text(tx_item.transaction_code.clone()))
+                    tx_params.push(rb_opt_text(tx_item.check_number.clone()))
+                    tx_params.push(rb_opt_text(meta_json))
+                    tx_params.push(sql.text(now.clone()))
+                    tx_params.push(sql.text(now.clone()))
                 }
-                let meta_json: Option<str> = match tx_item.meta.clone() {
-                    Option.Some(m) => Option.Some(std.json.encode<SourceTxMeta>(m)),
-                    Option.None => Option.None,
-                }
-                let source_tx_upsert_sql: str = if sql.Db.dialect() == sql.Dialect.Mysql {
-                    "INSERT INTO source_transaction (workspace_id, id, source_account_id, connection_id, provider, external_id, status_json, amount, currency, date, authorized_date, merchant_name, merchant_name_raw, category_primary, category_detailed, merchant_id, merchant_category_code, merchant_logo_url, merchant_website, transaction_code, check_number, meta_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE source_account_id = VALUES(source_account_id), connection_id = VALUES(connection_id), status_json = VALUES(status_json), amount = VALUES(amount), currency = VALUES(currency), date = VALUES(date), authorized_date = VALUES(authorized_date), merchant_name = VALUES(merchant_name), merchant_name_raw = VALUES(merchant_name_raw), category_primary = VALUES(category_primary), category_detailed = VALUES(category_detailed), merchant_id = VALUES(merchant_id), merchant_category_code = VALUES(merchant_category_code), merchant_logo_url = VALUES(merchant_logo_url), merchant_website = VALUES(merchant_website), transaction_code = VALUES(transaction_code), check_number = VALUES(check_number), meta_json = VALUES(meta_json), updated_at = VALUES(updated_at)"
+                if is_mysql {
+                    source_tx_upsert_sql.push(" ON DUPLICATE KEY UPDATE source_account_id = VALUES(source_account_id), connection_id = VALUES(connection_id), status_json = VALUES(status_json), amount = VALUES(amount), currency = VALUES(currency), date = VALUES(date), authorized_date = VALUES(authorized_date), merchant_name = VALUES(merchant_name), merchant_name_raw = VALUES(merchant_name_raw), category_primary = VALUES(category_primary), category_detailed = VALUES(category_detailed), merchant_id = VALUES(merchant_id), merchant_category_code = VALUES(merchant_category_code), merchant_logo_url = VALUES(merchant_logo_url), merchant_website = VALUES(merchant_website), transaction_code = VALUES(transaction_code), check_number = VALUES(check_number), meta_json = VALUES(meta_json), updated_at = VALUES(updated_at)")
                 } else {
-                    "INSERT INTO source_transaction (workspace_id, id, source_account_id, connection_id, provider, external_id, status_json, amount, currency, date, authorized_date, merchant_name, merchant_name_raw, category_primary, category_detailed, merchant_id, merchant_category_code, merchant_logo_url, merchant_website, transaction_code, check_number, meta_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workspace_id, id) DO UPDATE SET source_account_id = excluded.source_account_id, connection_id = excluded.connection_id, status_json = excluded.status_json, amount = excluded.amount, currency = excluded.currency, date = excluded.date, authorized_date = excluded.authorized_date, merchant_name = excluded.merchant_name, merchant_name_raw = excluded.merchant_name_raw, category_primary = excluded.category_primary, category_detailed = excluded.category_detailed, merchant_id = excluded.merchant_id, merchant_category_code = excluded.merchant_category_code, merchant_logo_url = excluded.merchant_logo_url, merchant_website = excluded.merchant_website, transaction_code = excluded.transaction_code, check_number = excluded.check_number, meta_json = excluded.meta_json, updated_at = excluded.updated_at"
+                    source_tx_upsert_sql.push(" ON CONFLICT(workspace_id, id) DO UPDATE SET source_account_id = excluded.source_account_id, connection_id = excluded.connection_id, status_json = excluded.status_json, amount = excluded.amount, currency = excluded.currency, date = excluded.date, authorized_date = excluded.authorized_date, merchant_name = excluded.merchant_name, merchant_name_raw = excluded.merchant_name_raw, category_primary = excluded.category_primary, category_detailed = excluded.category_detailed, merchant_id = excluded.merchant_id, merchant_category_code = excluded.merchant_category_code, merchant_logo_url = excluded.merchant_logo_url, merchant_website = excluded.merchant_website, transaction_code = excluded.transaction_code, check_number = excluded.check_number, meta_json = excluded.meta_json, updated_at = excluded.updated_at")
                 }
-                let _ = rb_tx_exec(tx, 
-                    source_tx_upsert_sql,
-                    [
-                        sql.text(ws_id.clone()), sql.text(txu.tx_id.clone()), sql.text(txu.account_id.clone()),
-                        sql.text(conn_id.clone()), sql.text(provider_str.clone()),
-                        sql.text(tx_item.external_id.clone()), sql.text(status_json),
-                        sql.int(tx_item.amount.amount), sql.text(tx_item.amount.currency.code.clone()),
-                        sql.text(tx_item.date.raw.clone()), rb_opt_text(authorized_date),
-                        rb_opt_text(tx_item.merchant_name.clone()),
-                        rb_opt_text(tx_item.merchant_name_raw.clone()),
-                        rb_opt_text(tx_item.category_primary.clone()),
-                        rb_opt_text(tx_item.category_detailed.clone()),
-                        rb_opt_text(tx_item.merchant_id.clone()),
-                        rb_opt_text(tx_item.merchant_category_code.clone()),
-                        rb_opt_text(tx_item.merchant_logo_url.clone()),
-                        rb_opt_text(tx_item.merchant_website.clone()),
-                        rb_opt_text(tx_item.transaction_code.clone()),
-                        rb_opt_text(tx_item.check_number.clone()),
-                        rb_opt_text(meta_json),
-                        sql.text(now.clone()), sql.text(now.clone()),
-                    ],
-                )?
+                let _ = rb_tx_exec(tx, source_tx_upsert_sql, tx_params.view_of())?
+                tx_start = tx_end
             }
+            let sup_updates: Vec<(str, str)> = []
             for i in 0u64..plan.superseded.len() {
                 let sup: PlannedSuperseded = plan.superseded[i].clone()
                 let status_json: str = std.json.encode<TxStatus>(sup.status)
-                let _ = rb_tx_exec(tx, 
-                    "UPDATE source_transaction SET status_json = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
-                    [
-                        sql.text(status_json), sql.text(now.clone()),
-                        sql.text(ws_id.clone()), sql.text(sup.pending_tx_id),
-                    ],
-                )?
+                sup_updates.push((sup.pending_tx_id, status_json))
             }
+            sync_batch_update_tx_status(tx, ws_id.clone(), now.clone(), sup_updates)?
             let incoming_pending: Vec<PlannedTxUpsert> = []
             for i in 0u64..plan.transactions.len() {
                 if plan.transactions[i].tx.status is TxStatus.Pending {
@@ -1227,6 +1287,7 @@ pub fn commit_sync(
                         _ => ()
                     }
                 }
+                let late_updates: Vec<(str, str)> = []
                 for i in 0u64..incoming_pending.len() {
                     let ptx: PlannedTxUpsert = incoming_pending[i].clone()
                     for j in 0u64..posted_replaces.len() {
@@ -1234,24 +1295,31 @@ pub fn commit_sync(
                             let sup_json: str = std.json.encode<TxStatus>(TxStatus.Superseded {
                                 by_tx_id: posted_replaces[j].id.clone()
                             })
-                            let _ = rb_tx_exec(tx,
-                                "UPDATE source_transaction SET status_json = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
-                                [
-                                    sql.text(sup_json), sql.text(now.clone()),
-                                    sql.text(ws_id.clone()), sql.text(ptx.tx_id.clone()),
-                                ],
-                            )?
+                            late_updates.push((ptx.tx_id.clone(), sup_json))
                             break
                         }
                     }
                 }
+                sync_batch_update_tx_status(tx, ws_id.clone(), now.clone(), late_updates)?
             }
-            for i in 0u64..plan.removed.len() {
-                let rem: PlannedRemoved = plan.removed[i].clone()
-                let rem_rows: Vec<SyncRemRow> = rb_tx_query_as<SyncRemRow>(tx,
-                    "SELECT id, status_json FROM source_transaction WHERE workspace_id = ? AND provider = ? AND external_id = ?",
-                    [sql.text(ws_id.clone()), sql.text(provider_str.clone()), sql.text(rem.external_tx_id)],
-                )?
+            let rem_updates: Vec<(str, str)> = []
+            let rem_chunk: u64 = 200u64
+            let rem_start: u64 = 0u64
+            while rem_start < plan.removed.len() {
+                let rem_end: u64 = if rem_start + rem_chunk < plan.removed.len() { rem_start + rem_chunk } else { plan.removed.len() }
+                let rem_sql: str = "SELECT id, status_json FROM source_transaction WHERE workspace_id = ? AND provider = ? AND external_id IN ("
+                let rem_params: Vec<sql.Val> = []
+                rem_params.push(sql.text(ws_id.clone()))
+                rem_params.push(sql.text(provider_str.clone()))
+                for i in rem_start..rem_end {
+                    if i > rem_start {
+                        rem_sql.push(", ")
+                    }
+                    rem_sql.push("?")
+                    rem_params.push(sql.text(plan.removed[i].external_tx_id.clone()))
+                }
+                rem_sql.push(")")
+                let rem_rows: Vec<SyncRemRow> = rb_tx_query_as<SyncRemRow>(tx, rem_sql, rem_params.view_of())?
                 for j in 0u64..rem_rows.len() {
                     let row: SyncRemRow = rem_rows[j].clone()
                     let decoded_opt: Option<TxStatus> = try {
@@ -1281,18 +1349,14 @@ pub fn commit_sync(
                     match new_status_opt {
                         Option.Some(new_status) => {
                             let status_json: str = std.json.encode<TxStatus>(new_status)
-                            let _ = rb_tx_exec(tx,
-                                "UPDATE source_transaction SET status_json = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
-                                [
-                                    sql.text(status_json), sql.text(now.clone()),
-                                    sql.text(ws_id.clone()), sql.text(row.id),
-                                ],
-                            )?
+                            rem_updates.push((row.id, status_json))
                         }
                         Option.None => ()
                     }
                 }
+                rem_start = rem_end
             }
+            sync_batch_update_tx_status(tx, ws_id.clone(), now.clone(), rem_updates)?
             let added: u64 = 0u64
             let modified: u64 = 0u64
             for i in 0u64..plan.transactions.len() {
