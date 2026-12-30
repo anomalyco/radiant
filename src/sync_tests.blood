@@ -446,6 +446,11 @@ test "commit_sync atomically writes accounts balances transactions cursor and cl
                 assert sql.scalar<i64>("SELECT available_balance FROM source_account WHERE workspace_id = 'ws_s' AND external_id = 'ext_acc_chk'", [])? == 9500i64
                 assert sql.scalar<i64>("SELECT credit_limit FROM source_account WHERE workspace_id = 'ws_s' AND external_id = 'ext_acc_cc'", [])? == 250000i64
                 assert sql.scalar<str>("SELECT currency FROM source_account WHERE workspace_id = 'ws_s' AND external_id = 'ext_acc_chk'", [])? == "USD"
+                let expected_batch1: str = "batch_sync_${summary1.sync_run_id.clone()}"
+                assert sql.scalar<str>("SELECT batch_id FROM source_account WHERE workspace_id = 'ws_s' AND external_id = 'ext_acc_chk'", [])? == expected_batch1
+                assert sql.scalar<str>("SELECT batch_id FROM source_account WHERE workspace_id = 'ws_s' AND external_id = 'ext_acc_cc'", [])? == expected_batch1
+                assert sql.scalar<str>("SELECT batch_id FROM source_transaction WHERE workspace_id = 'ws_s' AND external_id = 'ext_tx_payroll'", [])? == expected_batch1
+                assert sql.scalar<str>("SELECT batch_id FROM source_transaction WHERE workspace_id = 'ws_s' AND external_id = 'ext_tx_coffee'", [])? == expected_batch1
                 assert sql.scalar<i64>("SELECT COUNT(*) FROM balance_snapshot WHERE workspace_id = 'ws_s'", [])? == 2i64
                 assert sql.scalar<i64>("SELECT COUNT(*) FROM source_transaction WHERE workspace_id = 'ws_s' AND provider = 'plaid' AND connection_id = ?", [sql.text(conn_id.clone())])? == 3i64
                 assert sql.scalar<i64>("SELECT amount FROM source_transaction WHERE workspace_id = 'ws_s' AND external_id = 'ext_tx_payroll'", [])? == -500000i64
@@ -505,6 +510,11 @@ test "commit_sync atomically writes accounts balances transactions cursor and cl
                 assert sql.scalar<i64>("SELECT COUNT(*) FROM balance_snapshot WHERE workspace_id = 'ws_s'", [])? == 3i64
                 assert sql.scalar<i64>("SELECT current_balance FROM source_account WHERE workspace_id = 'ws_s' AND external_id = 'ext_acc_cc'", [])? == -3000i64
                 assert sql.scalar<str>("SELECT merchant_name_raw FROM source_transaction WHERE workspace_id = 'ws_s' AND external_id = 'ext_tx_payroll'", [])? == "PAYROLL CORRECTED"
+                let expected_batch2: str = "batch_sync_${summary2.sync_run_id.clone()}"
+                assert expected_batch2 != expected_batch1
+                assert sql.scalar<str>("SELECT batch_id FROM source_account WHERE workspace_id = 'ws_s' AND external_id = 'ext_acc_cc'", [])? == expected_batch1
+                assert sql.scalar<str>("SELECT batch_id FROM source_transaction WHERE workspace_id = 'ws_s' AND external_id = 'ext_tx_payroll'", [])? == expected_batch1
+                assert sql.scalar<str>("SELECT batch_id FROM source_transaction WHERE workspace_id = 'ws_s' AND external_id = 'ext_tx_posted'", [])? == expected_batch2
                 let posted_id: str = sql.scalar<str>("SELECT id FROM source_transaction WHERE workspace_id = 'ws_s' AND external_id = 'ext_tx_posted'", [])?
                 let coffee_status: TxStatus = std.json.decode<TxStatus>(sql.scalar<str>("SELECT status_json FROM source_transaction WHERE workspace_id = 'ws_s' AND external_id = 'ext_tx_coffee'", [])?)?
                 match coffee_status {
@@ -1306,9 +1316,9 @@ test "commit_sync supersedes late pending arriving in a separate sync" {
                 })?
 
                 let late_pending: NormTx = st_tx("p1", "ext_acc_lp", TxStatus.Pending, 500i64, "2026-01-02", "PENDING")
-                let lease2: SyncLease = acquire_sync_lease("ws_lp", conn_id, .Manual, 60000u64, keys)?
+                let lease2: SyncLease = acquire_sync_lease("ws_lp", conn_id.clone(), .Manual, 60000u64, keys)?
                 let _ = commit_sync(move lease2, SyncBatch {
-                    accounts: [acc]
+                    accounts: [acc.clone()]
                     upserted: [late_pending]
                     removed: []
                     next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-lp-2".clone()) }
@@ -1330,6 +1340,26 @@ test "commit_sync supersedes late pending arriving in a separate sync" {
                     TxStatus.Posted { replaces_pending_ext_id } => assert replaces_pending_ext_id == Option.Some("p1".clone())
                     _ => assert false
                 }
+
+                let lease3: SyncLease = acquire_sync_lease("ws_lp", conn_id, .Manual, 60000u64, keys)?
+                let _ = commit_sync(move lease3, SyncBatch {
+                    accounts: [acc]
+                    upserted: []
+                    removed: ["p1".clone(), "p2".clone()]
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-lp-3".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                let p1_after_rm: TxStatus = std.json.decode<TxStatus>(
+                    sql.scalar<str>("SELECT status_json FROM source_transaction WHERE workspace_id = 'ws_lp' AND external_id = 'p1'", [])?,
+                )?
+                match p1_after_rm {
+                    TxStatus.Superseded { by_tx_id } => assert by_tx_id == stx_p2
+                    _ => assert false
+                }
+                let p2_after_rm: TxStatus = std.json.decode<TxStatus>(
+                    sql.scalar<str>("SELECT status_json FROM source_transaction WHERE workspace_id = 'ws_lp' AND external_id = 'p2'", [])?,
+                )?
+                assert p2_after_rm is TxStatus.Removed { .. }
             }
         }
     }
@@ -1344,4 +1374,12 @@ test "sync ledger_tx_id_for_source is arrival-order-independent" {
     assert from_pending != from_posted_standalone
     assert from_posted_empty == from_posted_standalone
     assert from_pending.starts_with("tx_")
+
+    let mstx1: str = manual_source_tx_id("sacc_1", "row-1")
+    let mstx2: str = manual_source_tx_id("sacc_2", "row-1")
+    let mtx1: str = manual_ledger_tx_id("sacc_1", "row-1")
+    assert mstx1 != mstx2
+    assert mstx1.starts_with("stx_") && mstx1.len() == 28u64
+    assert mtx1.starts_with("tx_") && mtx1.len() == 27u64
+    assert mstx1[4u64..28u64] == mtx1[3u64..27u64]
 }

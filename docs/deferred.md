@@ -22,3 +22,7 @@ Items deliberately postponed so the core bank-syncing server stays small and cle
 ## 5. Multi-currency ledger & FX
 - **Status:** Deferred.
 - **What's kept now:** v1 is single-currency per workspace (`workspace.currency`). Source rows whose currency differs from `workspace.currency` remain preserved in `source_account` and `source_transaction` and are skipped by the ledger bridge (`sync_source_to_ledger_batch`).
+
+## 6. Bulk manual transaction import
+- **Status:** Deferred.
+- **What it covers:** `POST /transactions/import` (e.g. CSV or batch of manual transactions sharing one `batch_id`). Single-transaction `POST /transactions` with required per-account `external_id` is live.
