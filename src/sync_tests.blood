@@ -155,7 +155,7 @@ test "sync planner change-only snapshots, relink dedup, pending superseding, and
     assert plan.removed.len() == 1u64
     assert plan.removed[0u64].external_tx_id == "ext_removed"
     match plan.removed[0u64].status.clone() {
-        TxStatus.Removed { at } => assert at == now
+        TxStatus.Removed { at, .. } => assert at == now
         _ => assert false
     }
 
@@ -523,7 +523,7 @@ test "commit_sync atomically writes accounts balances transactions cursor and cl
                 }
                 let old_status: TxStatus = std.json.decode<TxStatus>(sql.scalar<str>("SELECT status_json FROM source_transaction WHERE workspace_id = 'ws_s' AND external_id = 'ext_tx_old'", [])?)?
                 match old_status {
-                    TxStatus.Removed { at } => assert at.len() > 0u64
+                    TxStatus.Removed { at, .. } => assert at.len() > 0u64
                     _ => assert false
                 }
                 assert sql.scalar<i64>("SELECT sync_dirty FROM connection WHERE workspace_id = 'ws_s' AND id = ?", [sql.text(conn_id.clone())])? == 0i64
@@ -1382,4 +1382,267 @@ test "sync ledger_tx_id_for_source is arrival-order-independent" {
     assert mstx1.starts_with("stx_") && mstx1.len() == 28u64
     assert mtx1.starts_with("tx_") && mtx1.len() == 27u64
     assert mstx1[4u64..28u64] == mtx1[3u64..27u64]
+}
+
+test "commit_sync removing posted tx preserves replaces_pending_ext_id when pending never synced" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let conn_id: str = v2_save_new_connection(
+                    "ws_rm_rep", "usr_rm_rep", .Plaid, "ext_item_rm_rep", "ins_rm_rep", "Remove Bank",
+                    ProviderSecret.Plaid { access_token: "tok-rm-rep".clone() }, Option<str>.None, keys,
+                )?
+                let acc: NormAccount = st_account(
+                    "ext_acc_rm", "ins_rm_rep", "Checking", "5555", "depository", "checking",
+                    Option.Some(1000i64), Option<i64>.None, Option<i64>.None,
+                )
+                let posted: NormTx = st_tx(
+                    "ext_post_1", "ext_acc_rm",
+                    TxStatus.Posted { replaces_pending_ext_id: Option.Some("ext_pend_1".clone()) },
+                    500i64, "2026-01-03", "POSTED ONLY",
+                )
+                let lease1: SyncLease = acquire_sync_lease("ws_rm_rep", conn_id.clone(), .Initial, 60000u64, keys)?
+                let _ = commit_sync(move lease1, SyncBatch {
+                    accounts: [acc.clone()]
+                    upserted: [posted]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c1".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+
+                let lease2: SyncLease = acquire_sync_lease("ws_rm_rep", conn_id.clone(), .Manual, 60000u64, keys)?
+                let _ = commit_sync(move lease2, SyncBatch {
+                    accounts: [acc.clone()]
+                    upserted: []
+                    removed: ["ext_post_1".clone()]
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c2".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+
+                let st_after: TxStatus = std.json.decode<TxStatus>(
+                    sql.scalar<str>("SELECT status_json FROM source_transaction WHERE workspace_id = 'ws_rm_rep' AND external_id = 'ext_post_1'", [])?,
+                )?
+                match st_after {
+                    TxStatus.Removed { at, replaces_pending_ext_id } => {
+                        assert at.len() > 0u64
+                        assert replaces_pending_ext_id == Option.Some("ext_pend_1".clone())
+                    }
+                    _ => assert false
+                }
+
+                // Removing an already-removed row keeps replaces_pending_ext_id intact.
+                let lease3: SyncLease = acquire_sync_lease("ws_rm_rep", conn_id, .Manual, 60000u64, keys)?
+                let _ = commit_sync(move lease3, SyncBatch {
+                    accounts: [acc]
+                    upserted: []
+                    removed: ["ext_post_1".clone()]
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c3".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                let st_after2: TxStatus = std.json.decode<TxStatus>(
+                    sql.scalar<str>("SELECT status_json FROM source_transaction WHERE workspace_id = 'ws_rm_rep' AND external_id = 'ext_post_1'", [])?,
+                )?
+                match st_after2 {
+                    TxStatus.Removed { at, replaces_pending_ext_id } => {
+                        assert at.len() > 0u64
+                        assert replaces_pending_ext_id == Option.Some("ext_pend_1".clone())
+                    }
+                    _ => assert false
+                }
+            }
+        }
+    }
+}
+
+test "commit_sync upserts same external_id onto new source_account and preserves batch_id" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let ws: Id<WorkspaceTag> = Id.new<WorkspaceTag>("ws_tx_move")
+                let conn1: str = v2_save_new_connection(
+                    "ws_tx_move", "usr_tx_move", .Plaid, "ext_item_mv_1", "ins_mv", "Move Bank",
+                    ProviderSecret.Plaid { access_token: "tok-mv-1".clone() }, Option<str>.None, keys,
+                )?
+                let acc1: NormAccount = st_account(
+                    "ext_acc_1", "ins_mv", "Checking", "1111", "depository", "checking",
+                    Option.Some(1000i64), Option.Some(1000i64), Option<i64>.None,
+                )
+                let tx1: NormTx = st_tx(
+                    "ext_tx_1", "ext_acc_1",
+                    TxStatus.Posted { replaces_pending_ext_id: Option<str>.None },
+                    -250i64, "2026-01-04", "COFFEE",
+                )
+                let lease1: SyncLease = acquire_sync_lease("ws_tx_move", conn1, .Initial, 60000u64, keys)?
+                let sum1: V2SyncRunSummary = commit_sync(move lease1, SyncBatch {
+                    accounts: [acc1]
+                    upserted: [tx1]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c1".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                let sacc_1: str = sql.scalar<str>(
+                    "SELECT id FROM source_account WHERE workspace_id = 'ws_tx_move' AND external_id = 'ext_acc_1'",
+                    [],
+                )?
+                let orig_batch: str = sql.scalar<str>(
+                    "SELECT batch_id FROM source_transaction WHERE workspace_id = 'ws_tx_move' AND external_id = 'ext_tx_1'",
+                    [],
+                )?
+                assert orig_batch == "batch_sync_${sum1.sync_run_id}"
+
+                let acc_1: str = "acc_${sacc_1[5u64..sacc_1.len()]}"
+                let _ = ledger_delete_account(ws, Id.new<LedgerAccountTag>(acc_1), Option.None)?
+
+                let conn2: str = v2_save_new_connection(
+                    "ws_tx_move", "usr_tx_move", .Plaid, "ext_item_mv_2", "ins_mv", "Move Bank",
+                    ProviderSecret.Plaid { access_token: "tok-mv-2".clone() }, Option<str>.None, keys,
+                )?
+                let acc2: NormAccount = st_account(
+                    "ext_acc_2", "ins_mv", "Checking", "1111", "depository", "checking",
+                    Option.Some(1000i64), Option.Some(1000i64), Option<i64>.None,
+                )
+                let tx1_moved: NormTx = st_tx(
+                    "ext_tx_1", "ext_acc_2",
+                    TxStatus.Posted { replaces_pending_ext_id: Option<str>.None },
+                    -250i64, "2026-01-04", "COFFEE",
+                )
+                let lease2: SyncLease = acquire_sync_lease("ws_tx_move", conn2, .Initial, 60000u64, keys)?
+                let _ = commit_sync(move lease2, SyncBatch {
+                    accounts: [acc2]
+                    upserted: [tx1_moved]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c2".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+
+                let sacc_2: str = sql.scalar<str>(
+                    "SELECT id FROM source_account WHERE workspace_id = 'ws_tx_move' AND external_id = 'ext_acc_2'",
+                    [],
+                )?
+                assert sacc_2 != sacc_1
+                assert sql.scalar<i64>("SELECT count(*) FROM source_transaction WHERE workspace_id = 'ws_tx_move' AND external_id = 'ext_tx_1'", [])? == 1i64
+                assert sql.scalar<str>("SELECT source_account_id FROM source_transaction WHERE workspace_id = 'ws_tx_move' AND external_id = 'ext_tx_1'", [])? == sacc_2
+                assert sql.scalar<str>("SELECT batch_id FROM source_transaction WHERE workspace_id = 'ws_tx_move' AND external_id = 'ext_tx_1'", [])? == orig_batch
+            }
+        }
+    }
+}
+
+test "sync deleted ledger account same_connection external_id rotation stays suppressed" {
+    let now: str = "2026-01-02T03:04:05Z"
+    let del_same_conn: ExistingAccount = st_existing(
+        "sacc_1", "ext_1", "ins_rot", "1111", "depository",
+        Option.Some(1000i64), Option.Some(1000i64), Option<i64>.None,
+    )
+    del_same_conn.persistent_account_id = Option.Some("p_rot".clone())
+    del_same_conn.ledger_deleted = true
+    del_same_conn.same_connection = true
+
+    let del_other_conn: ExistingAccount = del_same_conn.clone()
+    del_other_conn.same_connection = false
+
+    let rot_pid: NormAccount = st_account(
+        "ext_2_pid", "ins_rot", "Checking", "9999", "depository", "checking",
+        Option.Some(1200i64), Option.Some(1200i64), Option<i64>.None,
+    )
+    rot_pid.persistent_account_id = Option.Some("p_rot".clone())
+
+    let rot_mask: NormAccount = st_account(
+        "ext_2_mask", "ins_rot", "Checking", "1111", "depository", "checking",
+        Option.Some(1200i64), Option.Some(1200i64), Option<i64>.None,
+    )
+
+    // Same connection: both persistent_account_id and mask match existing deleted sacc_1.
+    let plan_same_pid: SyncPlan = plan_sync(.Plaid, [del_same_conn.clone()], [], SyncBatch {
+        accounts: [rot_pid.clone()]
+        upserted: []
+        removed: []
+        next_cursor: SyncCursor.Plaid { cursor: Option.None }
+        status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+    }, now.clone())
+    assert !plan_same_pid.accounts[0u64].is_new
+    assert plan_same_pid.accounts[0u64].account_id == "sacc_1"
+
+    let plan_same_mask: SyncPlan = plan_sync(.Plaid, [del_same_conn], [], SyncBatch {
+        accounts: [rot_mask.clone()]
+        upserted: []
+        removed: []
+        next_cursor: SyncCursor.Plaid { cursor: Option.None }
+        status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+    }, now.clone())
+    assert !plan_same_mask.accounts[0u64].is_new
+    assert plan_same_mask.accounts[0u64].account_id == "sacc_1"
+
+    // New connection: skips deleted sacc_1 and creates sacc_2.
+    let plan_other_pid: SyncPlan = plan_sync(.Plaid, [del_other_conn.clone()], [], SyncBatch {
+        accounts: [rot_pid]
+        upserted: []
+        removed: []
+        next_cursor: SyncCursor.Plaid { cursor: Option.None }
+        status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+    }, now.clone())
+    assert plan_other_pid.accounts[0u64].is_new
+    assert plan_other_pid.accounts[0u64].account_id != "sacc_1"
+
+    let plan_other_mask: SyncPlan = plan_sync(.Plaid, [del_other_conn], [], SyncBatch {
+        accounts: [rot_mask]
+        upserted: []
+        removed: []
+        next_cursor: SyncCursor.Plaid { cursor: Option.None }
+        status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+    }, now)
+    assert plan_other_mask.accounts[0u64].is_new
+    assert plan_other_mask.accounts[0u64].account_id != "sacc_1"
+
+    // End-to-end via commit_sync: rotation on same connection reuses sacc_1 and keeps ledger account deleted.
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let ws: Id<WorkspaceTag> = Id.new<WorkspaceTag>("ws_rot")
+                let conn1: str = v2_save_new_connection(
+                    "ws_rot", "usr_rot", .Plaid, "ext_item_rot_1", "ins_rot", "Rot Bank",
+                    ProviderSecret.Plaid { access_token: "tok-rot-1".clone() }, Option<str>.None, keys,
+                )?
+                let acc1: NormAccount = st_account(
+                    "ext_1", "ins_rot", "Checking", "1111", "depository", "checking",
+                    Option.Some(1000i64), Option.Some(1000i64), Option<i64>.None,
+                )
+                acc1.persistent_account_id = Option.Some("p_rot".clone())
+                let lease1: SyncLease = acquire_sync_lease("ws_rot", conn1.clone(), .Initial, 60000u64, keys)?
+                let _ = commit_sync(move lease1, SyncBatch {
+                    accounts: [acc1]
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c1".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                let sacc_1: str = sql.scalar<str>("SELECT id FROM source_account WHERE workspace_id = 'ws_rot' AND external_id = 'ext_1'", [])?
+                let acc_1: str = "acc_${sacc_1[5u64..sacc_1.len()]}"
+                let _ = ledger_delete_account(ws.clone(), Id.new<LedgerAccountTag>(acc_1), Option.None)?
+
+                let acc1_rot: NormAccount = st_account(
+                    "ext_1_rotated", "ins_rot", "Checking", "1111", "depository", "checking",
+                    Option.Some(1300i64), Option.Some(1300i64), Option<i64>.None,
+                )
+                acc1_rot.persistent_account_id = Option.Some("p_rot".clone())
+                let lease2: SyncLease = acquire_sync_lease("ws_rot", conn1, .Manual, 60000u64, keys)?
+                let _ = commit_sync(move lease2, SyncBatch {
+                    accounts: [acc1_rot]
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("c2".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                assert sql.scalar<i64>("SELECT count(*) FROM source_account WHERE workspace_id = 'ws_rot'", [])? == 1i64
+                assert sql.scalar<str>("SELECT id FROM source_account WHERE workspace_id = 'ws_rot' AND external_id = 'ext_1_rotated'", [])? == sacc_1
+                assert ledger_list_accounts(ws, false, true)?.len() == 0u64
+            }
+        }
+    }
 }

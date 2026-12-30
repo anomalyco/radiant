@@ -251,8 +251,12 @@ priv struct LgPlannedAccountUndo {
 @derive(Eq, Show)
 priv struct LgPlannedTxUndo {
     id: Id<TransactionTag>,
+    source: SourceTxBase,
+    changes: Vec<LedgerChange>,
+    current: ReducedTransaction,
     ops: Vec<ChangeOp>,
     next: ReducedTransaction,
+    primary_account: Option<str>,
 }
 
 @derive(Eq, Show)
@@ -655,6 +659,26 @@ priv fn lg_reduce_primary_account(
         e => fail lg_map_ledger(e)
     }
     res
+}
+
+priv fn lg_remap_deleted_non_primary(
+    reduced: ReducedTransaction,
+    active_account_ids: Vec<str>,
+    uncat_id: Id<LedgerAccountTag>,
+) -> ReducedTransaction {
+    if reduced.voided {
+        return reduced.clone()
+    }
+    let out: ReducedTransaction = reduced.clone()
+    for i in 0u64..out.postings.len() {
+        if !out.postings[i].primary && !lg_vec_contains(active_account_ids.clone(), out.postings[i].account_id.raw.clone()) {
+            let p: Posting = out.postings[i].clone()
+            p.account_id = uncat_id.clone()
+            p.transfer_id = Option<Id<TransferTag>>.None
+            out.postings[i] = p
+        }
+    }
+    out
 }
 
 priv fn lg_append_tx_ops(
@@ -1745,7 +1769,7 @@ pub fn rebuild_workspace_ledger(ws_id: Id<WorkspaceTag>) -> u64 needs { sql.Db }
                             if skip_tx {
                                 continue
                             }
-                            rebuilt_txs.push(lg_reduce(tx_in, base, changes)?)
+                            rebuilt_txs.push(lg_remap_deleted_non_primary(lg_reduce(tx_in, base, changes)?, active_account_ids.clone(), uncat_id.clone()))
                         }
                         (rebuilt_accs, rebuilt_txs)
                     }
@@ -2296,6 +2320,45 @@ priv fn lg_create_manual_tx_in_tx(
         "SELECT batch_id AS val FROM source_transaction WHERE workspace_id = ? AND id = ? LIMIT 1",
         [sql.text(ws_raw.clone()), sql.text(stx_id.clone())],
     )?
+    let is_reimport: bool = existing_batch_id is Option.Some
+    if is_reimport {
+        let old_row_opt: Option<LgSourceTxRow> = lg_opt<LgSourceTxRow>(
+            "SELECT id, source_account_id, provider, external_id, status_json, amount, currency, date, merchant_name, merchant_name_raw, batch_id, created_at, updated_at FROM source_transaction WHERE workspace_id = ? AND id = ? LIMIT 1",
+            [sql.text(ws_raw.clone()), sql.text(stx_id.clone())],
+        )?
+        match old_row_opt {
+            Option.Some(old_row) => {
+                let old_status: TxStatus = lg_decode_tx_status(old_row.status_json.clone())?
+                let old_base: SourceTxBase = lg_source_tx_base(old_row, old_status, uncat_id.clone())
+                let old_existing: Vec<LedgerChange> = ledger_load_changes(ws_raw.clone(), tx_id.clone())?
+                let primary_acc: Option<Id<LedgerAccountTag>> = lg_reduce_primary_account(tx_id.clone(), old_base.clone(), old_existing.clone())?
+                match primary_acc {
+                    Option.Some(aid) => {
+                        let active_cnt: i64 = lg_scalar_i64(
+                            "SELECT COUNT(*) FROM account WHERE workspace_id = ? AND id = ? AND deleted_at IS NULL",
+                            [sql.text(ws_raw.clone()), sql.text(aid.raw)],
+                        )?
+                        if active_cnt == 0i64 {
+                            fail .Conflict { message: "transaction belongs to a deleted account" }
+                        }
+                    }
+                    Option.None => (),
+                }
+                let old_reduced: ReducedTransaction = lg_reduce(tx_id.clone(), old_base.clone(), old_existing)?
+                let has_reconciled: bool = false
+                for i in 0u64..old_reduced.postings.len() {
+                    if old_reduced.postings[i].status == PostingStatus.Reconciled {
+                        has_reconciled = true
+                        break
+                    }
+                }
+                if has_reconciled && (amount != old_base.amount || date.raw != old_base.date.raw || !lg_opt_str_eq(clean_payee.clone(), old_base.payee.clone())) {
+                    fail .Conflict { message: "cannot modify reconciled manual transaction on re-import" }
+                }
+            }
+            Option.None => (),
+        }
+    }
     let upsert_sql: str = if sql.Db.dialect() == sql.Dialect.Mysql {
         "INSERT INTO source_transaction (workspace_id, id, source_account_id, connection_id, provider, external_id, status_json, amount, currency, date, merchant_name_raw, batch_id, created_at, updated_at) VALUES (?, ?, ?, NULL, 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE status_json = VALUES(status_json), amount = VALUES(amount), currency = VALUES(currency), date = VALUES(date), merchant_name_raw = VALUES(merchant_name_raw), updated_at = VALUES(updated_at)"
     } else {
@@ -2328,18 +2391,34 @@ priv fn lg_create_manual_tx_in_tx(
     let ops: Vec<ChangeOp> = []
     match category_id.clone() {
         Option.Some(cid) => {
-            let already_cat: bool = if current.postings.len() == 2u64 {
-                match find_primary_idx(current.postings.clone()) {
-                    Option.Some(pidx) => {
-                        let cidx: u64 = if pidx == 0u64 { 1u64 } else { 0u64 }
-                        current.postings[cidx].account_id.raw == cid.raw
+            let should_cat: bool = if is_reimport {
+                if !current.voided && current.postings.len() == 2u64 {
+                    match find_primary_idx(current.postings.clone()) {
+                        Option.Some(pidx) => {
+                            let cidx: u64 = if pidx == 0u64 { 1u64 } else { 0u64 }
+                            let cp: Posting = current.postings[cidx].clone()
+                            (cp.transfer_id is Option.None) && (cp.status != PostingStatus.Reconciled) && (cp.account_id.raw == uncat_id.raw) && (cp.account_id.raw != cid.raw)
+                        }
+                        Option.None => false,
                     }
-                    Option.None => false,
+                } else {
+                    false
                 }
             } else {
-                false
+                let already_cat: bool = if current.postings.len() == 2u64 {
+                    match find_primary_idx(current.postings.clone()) {
+                        Option.Some(pidx) => {
+                            let cidx: u64 = if pidx == 0u64 { 1u64 } else { 0u64 }
+                            current.postings[cidx].account_id.raw == cid.raw
+                        }
+                        Option.None => false,
+                    }
+                } else {
+                    false
+                }
+                !already_cat
             }
-            if !already_cat {
+            if should_cat {
                 let cat_ops: Vec<ChangeOp> = try {
                     decide_categorize(current.clone(), cid, new_pid)?
                 } catch {
@@ -2356,7 +2435,12 @@ priv fn lg_create_manual_tx_in_tx(
     }
     match notes.clone() {
         Option.Some(n) => {
-            if !lg_opt_str_eq(current.notes.clone(), Option.Some(n.clone())) {
+            let should_note: bool = if is_reimport {
+                current.notes is Option.None
+            } else {
+                !lg_opt_str_eq(current.notes.clone(), Option.Some(n.clone()))
+            }
+            if should_note {
                 let note_ops: Vec<ChangeOp> = try {
                     decide_edit_header(current.clone(), Option<IsoDate>.None, false, Option<str>.None, true, Option.Some(n))?
                 } catch {
@@ -2370,6 +2454,17 @@ priv fn lg_create_manual_tx_in_tx(
             }
         }
         Option.None => (),
+    }
+    if !current.voided {
+        let active_acc_rows: Vec<LgTextRow> = lg_query_as<LgTextRow>(
+            "SELECT id AS val FROM account WHERE workspace_id = ? AND deleted_at IS NULL",
+            [sql.text(ws_raw.clone())],
+        )?
+        let active_account_ids: Vec<str> = []
+        for i in 0u64..active_acc_rows.len() {
+            active_account_ids.push(active_acc_rows[i].val.clone())
+        }
+        current = lg_remap_deleted_non_primary(current, active_account_ids, uncat_id.clone())
     }
     let effective_batch_id: Id<BatchTag> = if ops.len() > 0u64 {
         let _ = try {
@@ -2405,6 +2500,9 @@ pub fn ledger_create_manual_transaction(
     let clean_ext: str = std.text.trim(external_id).clone()
     if clean_ext.len() == 0u64 {
         fail .BadRequest { message: "external_id is required" }
+    }
+    if clean_ext.len() > 191u64 {
+        fail .BadRequest { message: "external_id must be at most 191 characters" }
     }
     if amount <= -9223372036854775807i64 {
         fail .BadRequest { message: "amount out of range" }
@@ -3235,6 +3333,26 @@ pub fn ledger_set_journal(
             Option.None => ()
         }
     }
+    let primary_idxs: Vec<u64> = []
+    for i in 0u64..postings.len() {
+        if postings[i].primary {
+            primary_idxs.push(i)
+        }
+    }
+    if reduced.manual && primary_idxs.len() == 0u64 && postings.len() > 0u64 {
+        primary_idxs.push(0u64)
+    }
+    for i in 0u64..primary_idxs.len() {
+        let pidx: u64 = primary_idxs[i]
+        let pacc: LedgerAccountRow = match lg_get_account_row(ws_id.clone(), postings[pidx].account_id.clone())? {
+            Option.Some(r) => r,
+            Option.None => fail .NotFound { resource: "account" },
+        }
+        let is_bs: bool = (pacc.kind is AccountKind.Asset) || (pacc.kind is AccountKind.Liability)
+        if !is_bs || !(pacc.system_kind is Option.None) {
+            fail .BadRequest { message: "primary posting must reference a non-system asset or liability account" }
+        }
+    }
     let ops: Vec<ChangeOp> = try {
         decide_journal(reduced, postings)?
     } catch {
@@ -3384,7 +3502,7 @@ priv fn lg_plan_undo_batch(
             Option.None => fail .NotFound { resource: "transaction" },
         }
         let changes: Vec<LedgerChange> = ledger_load_changes(ws_raw.clone(), tx_id.clone())?
-        let _current_tx: ReducedTransaction = lg_reduce(tx_id.clone(), src.clone(), changes.clone())?
+        let current_tx: ReducedTransaction = lg_reduce(tx_id.clone(), src.clone(), changes.clone())?
         let ops: Vec<ChangeOp> = if lg_vec_contains(change_tx_ids.clone(), tid_raw.clone()) {
             try {
                 decide_undo_transaction(tx_id.clone(), src.clone(), changes.clone(), target_batch_id.clone())?
@@ -3406,22 +3524,26 @@ priv fn lg_plan_undo_batch(
             for k in 0u64..void_ops.len() {
                 ops.push(void_ops[k].clone())
             }
-            prov = lg_append_tx_ops(changes, tx_id.clone(), undo_batch_id.clone(), BatchSource.Undo, ops.clone())
+            prov = lg_append_tx_ops(changes.clone(), tx_id.clone(), undo_batch_id.clone(), BatchSource.Undo, ops.clone())
             next_tx = lg_reduce(tx_id.clone(), src.clone(), prov.clone())?
         }
+        let pacc: Option<Id<LedgerAccountTag>> = lg_reduce_primary_account(tx_id.clone(), src.clone(), prov)?
+        let pacc_raw: Option<str> = match pacc {
+            Option.Some(aid) => Option.Some(aid.raw),
+            Option.None => Option<str>.None,
+        }
         if is_created {
-            let pacc: Option<Id<LedgerAccountTag>> = lg_reduce_primary_account(tx_id.clone(), src, prov)?
-            let pacc_raw: Option<str> = match pacc {
-                Option.Some(aid) => Option.Some(aid.raw),
-                Option.None => Option<str>.None,
-            }
-            created_tx_primaries.push((tid_raw.clone(), pacc_raw))
+            created_tx_primaries.push((tid_raw.clone(), pacc_raw.clone()))
         }
         planned_tx_ids.push(tid_raw)
         planned_txs.push(LgPlannedTxUndo {
             id: tx_id
+            source: src
+            changes: changes
+            current: current_tx
             ops: ops
             next: next_tx
+            primary_account: pacc_raw
         })
     }
     // Plan account undos: first change_acc_ids, then created_source_accs.
@@ -3450,6 +3572,7 @@ priv fn lg_plan_undo_batch(
         })
     }
     let drop_tx_ids: Vec<str> = []
+    let skipped_referenced_sync_acc: bool = false
     for i in 0u64..created_source_accs.len() {
         let sa: LgSourceAccountUndoRow = created_source_accs[i].clone()
         let acc_id: Id<LedgerAccountTag> = lg_account_id_for_source(sa.id.clone())
@@ -3562,6 +3685,8 @@ priv fn lg_plan_undo_batch(
                 }
             } else if sa.provider == "manual" {
                 fail .Conflict { message: "cannot undo account creation while postings still reference it" }
+            } else {
+                skipped_referenced_sync_acc = true
             }
         }
     }
@@ -3719,6 +3844,182 @@ priv fn lg_plan_undo_batch(
                         }
                     }
                 }
+                let voided_rows: Vec<LgTextRow> = lg_query_as<LgTextRow>(
+                    "SELECT id AS val FROM \"transaction\" WHERE workspace_id = ? AND voided = 1 ORDER BY id ASC",
+                    [sql.text(ws_raw.clone())],
+                )?
+                for k in 0u64..voided_rows.len() {
+                    let vid: str = voided_rows[k].val.clone()
+                    if lg_vec_contains(drop_tx_ids.clone(), vid.clone()) {
+                        continue
+                    }
+                    let vtid: Id<TransactionTag> = Id.new<TransactionTag>(vid.clone())
+                    match lg_load_tx_source(ws_raw.clone(), vtid.clone(), uncat_id.clone())? {
+                        Option.Some(vsrc) => {
+                            let vchgs: Vec<LedgerChange> = ledger_load_changes(ws_raw.clone(), vtid.clone())?
+                            match lg_reduce_primary_account(vtid, vsrc, vchgs)? {
+                                Option.Some(aid) => {
+                                    if aid.raw == pa.id.raw {
+                                        drop_tx_ids.push(vid)
+                                    }
+                                }
+                                Option.None => (),
+                            }
+                        }
+                        Option.None => (),
+                    }
+                }
+            }
+        }
+    }
+    // Keep voided planned_txs whose primary account is deleted post-undo out of "transaction".
+    for i in 0u64..planned_txs.len() {
+        let pt: LgPlannedTxUndo = planned_txs[i].clone()
+        if pt.next.voided {
+            match pt.primary_account {
+                Option.Some(aid_raw) => {
+                    if !lg_is_account_active_post_undo(ws_raw.clone(), planned_accs.clone(), aid_raw)? {
+                        if !lg_vec_contains(drop_tx_ids.clone(), pt.id.raw.clone()) {
+                            drop_tx_ids.push(pt.id.raw)
+                        }
+                    }
+                }
+                Option.None => (),
+            }
+        }
+    }
+    // Unlink transfer counterparts of dropped or newly-voided transactions; reject reconciled counterparts.
+    let affected_transfer_ids: Vec<str> = []
+    for i in 0u64..drop_tx_ids.len() {
+        let did: str = drop_tx_ids[i].clone()
+        let tr_rows: Vec<LgTextRow> = lg_query_as<LgTextRow>(
+            "SELECT transfer_id AS val FROM posting WHERE workspace_id = ? AND transaction_id = ? AND transfer_id IS NOT NULL ORDER BY transfer_id ASC",
+            [sql.text(ws_raw.clone()), sql.text(did)],
+        )?
+        for k in 0u64..tr_rows.len() {
+            let tid: str = tr_rows[k].val.clone()
+            if !lg_vec_contains(affected_transfer_ids.clone(), tid.clone()) {
+                affected_transfer_ids.push(tid)
+            }
+        }
+    }
+    for i in 0u64..planned_txs.len() {
+        let pt: LgPlannedTxUndo = planned_txs[i].clone()
+        if !pt.current.voided && pt.next.voided {
+            for p in 0u64..pt.current.postings.len() {
+                match pt.current.postings[p].transfer_id.clone() {
+                    Option.Some(tr) => {
+                        if !lg_vec_contains(affected_transfer_ids.clone(), tr.raw.clone()) {
+                            affected_transfer_ids.push(tr.raw)
+                        }
+                    }
+                    Option.None => (),
+                }
+            }
+        }
+    }
+    for i in 0u64..affected_transfer_ids.len() {
+        let tid: str = affected_transfer_ids[i].clone()
+        let counter_rows: Vec<LgCounterPostingRow> = lg_query_as<LgCounterPostingRow>(
+            "SELECT id, transaction_id, status FROM posting WHERE workspace_id = ? AND transfer_id = ? ORDER BY transaction_id ASC, id ASC",
+            [sql.text(ws_raw.clone()), sql.text(tid.clone())],
+        )?
+        for k in 0u64..counter_rows.len() {
+            let crow: LgCounterPostingRow = counter_rows[k].clone()
+            if lg_vec_contains(drop_tx_ids.clone(), crow.transaction_id.clone()) {
+                continue
+            }
+            let found_pi: Option<u64> = Option<u64>.None
+            for j in 0u64..planned_txs.len() {
+                if planned_txs[j].id.raw == crow.transaction_id {
+                    found_pi = Option.Some(j)
+                    break
+                }
+            }
+            match found_pi {
+                Option.Some(pi) => {
+                    let pt: LgPlannedTxUndo = planned_txs[pi].clone()
+                    if !pt.next.voided {
+                        let matched_post: Option<Posting> = Option<Posting>.None
+                        for p in 0u64..pt.next.postings.len() {
+                            match pt.next.postings[p].transfer_id.clone() {
+                                Option.Some(tr) => {
+                                    if tr.raw == tid {
+                                        matched_post = Option.Some(pt.next.postings[p].clone())
+                                        break
+                                    }
+                                }
+                                Option.None => (),
+                            }
+                        }
+                        match matched_post {
+                            Option.None => (),
+                            Option.Some(mp) => {
+                                if mp.status == PostingStatus.Reconciled {
+                                    fail .Conflict { message: "cannot undo while linked transfer counterpart is reconciled" }
+                                }
+                                let new_ops: Vec<ChangeOp> = pt.ops.clone()
+                                new_ops.push(ChangeOp.SetPostingTransfer {
+                                    posting_id: mp.id.clone(),
+                                    transfer_id: Option<Id<TransferTag>>.None,
+                                })
+                                new_ops.push(ChangeOp.SetPostingAccount {
+                                    posting_id: mp.id,
+                                    account_id: uncat_id.clone(),
+                                })
+                                let prov: Vec<LedgerChange> = lg_append_tx_ops(pt.changes.clone(), pt.id.clone(), undo_batch_id.clone(), BatchSource.Undo, new_ops.clone())
+                                let new_next: ReducedTransaction = lg_reduce(pt.id.clone(), pt.source.clone(), prov)?
+                                planned_txs[pi] = LgPlannedTxUndo {
+                                    id: pt.id
+                                    source: pt.source
+                                    changes: pt.changes
+                                    current: pt.current
+                                    ops: new_ops
+                                    next: new_next
+                                    primary_account: pt.primary_account
+                                }
+                            }
+                        }
+                    }
+                }
+                Option.None => {
+                    if crow.status == "reconciled" {
+                        fail .Conflict { message: "cannot undo while linked transfer counterpart is reconciled" }
+                    }
+                    let c_tx_id: Id<TransactionTag> = Id.new<TransactionTag>(crow.transaction_id.clone())
+                    let c_src: SourceTxBase = match lg_load_tx_source(ws_raw.clone(), c_tx_id.clone(), uncat_id.clone())? {
+                        Option.Some(s) => s,
+                        Option.None => fail .NotFound { resource: "transaction" },
+                    }
+                    let c_changes: Vec<LedgerChange> = ledger_load_changes(ws_raw.clone(), c_tx_id.clone())?
+                    let c_cur: ReducedTransaction = lg_reduce(c_tx_id.clone(), c_src.clone(), c_changes.clone())?
+                    let unlink_ops: Vec<ChangeOp> = [
+                        ChangeOp.SetPostingTransfer {
+                            posting_id: Id.new<PostingTag>(crow.id.clone()),
+                            transfer_id: Option<Id<TransferTag>>.None,
+                        },
+                        ChangeOp.SetPostingAccount {
+                            posting_id: Id.new<PostingTag>(crow.id),
+                            account_id: uncat_id.clone(),
+                        },
+                    ]
+                    let c_prov: Vec<LedgerChange> = lg_append_tx_ops(c_changes.clone(), c_tx_id.clone(), undo_batch_id.clone(), BatchSource.Undo, unlink_ops.clone())
+                    let c_nxt: ReducedTransaction = lg_reduce(c_tx_id.clone(), c_src.clone(), c_prov.clone())?
+                    let c_pacc: Option<str> = match lg_reduce_primary_account(c_tx_id.clone(), c_src.clone(), c_prov)? {
+                        Option.Some(aid) => Option.Some(aid.raw),
+                        Option.None => Option<str>.None,
+                    }
+                    planned_tx_ids.push(crow.transaction_id)
+                    planned_txs.push(LgPlannedTxUndo {
+                        id: c_tx_id
+                        source: c_src
+                        changes: c_changes
+                        current: c_cur
+                        ops: unlink_ops
+                        next: c_nxt
+                        primary_account: c_pacc
+                    })
+                }
             }
         }
     }
@@ -3734,17 +4035,58 @@ priv fn lg_plan_undo_batch(
             }
         }
     }
+    let kept_reproject_txs: Vec<ReducedTransaction> = []
     for i in 0u64..reproject_txs.len() {
         let rt: ReducedTransaction = reproject_txs[i].clone()
+        let remap_ops: Vec<ChangeOp> = []
         if !rt.voided {
             for p in 0u64..rt.postings.len() {
-                let acc_raw: str = rt.postings[p].account_id.raw.clone()
+                let post: Posting = rt.postings[p].clone()
+                let acc_raw: str = post.account_id.raw.clone()
                 if !lg_is_account_active_post_undo(ws_raw.clone(), planned_accs.clone(), acc_raw)? {
-                    fail .Conflict { message: "cannot undo transaction referencing deleted account" }
+                    if post.primary || post.status == PostingStatus.Reconciled {
+                        fail .Conflict { message: "cannot undo transaction referencing deleted account" }
+                    }
+                    remap_ops.push(ChangeOp.SetPostingAccount {
+                        posting_id: post.id.clone(),
+                        account_id: uncat_id.clone(),
+                    })
+                    if post.transfer_id is Option.Some {
+                        remap_ops.push(ChangeOp.SetPostingTransfer {
+                            posting_id: post.id,
+                            transfer_id: Option<Id<TransferTag>>.None,
+                        })
+                    }
                 }
             }
         }
+        if remap_ops.len() > 0u64 {
+            let r_src: SourceTxBase = match lg_load_tx_source(ws_raw.clone(), rt.id.clone(), uncat_id.clone())? {
+                Option.Some(s) => s,
+                Option.None => fail .NotFound { resource: "transaction" },
+            }
+            let r_changes: Vec<LedgerChange> = ledger_load_changes(ws_raw.clone(), rt.id.clone())?
+            let r_prov: Vec<LedgerChange> = lg_append_tx_ops(r_changes.clone(), rt.id.clone(), undo_batch_id.clone(), BatchSource.Undo, remap_ops.clone())
+            let r_nxt: ReducedTransaction = lg_reduce(rt.id.clone(), r_src.clone(), r_prov.clone())?
+            let r_pacc: Option<str> = match lg_reduce_primary_account(rt.id.clone(), r_src.clone(), r_prov)? {
+                Option.Some(aid) => Option.Some(aid.raw),
+                Option.None => Option<str>.None,
+            }
+            planned_tx_ids.push(rt.id.raw.clone())
+            planned_txs.push(LgPlannedTxUndo {
+                id: rt.id.clone()
+                source: r_src
+                changes: r_changes
+                current: rt
+                ops: remap_ops
+                next: r_nxt
+                primary_account: r_pacc
+            })
+        } else {
+            kept_reproject_txs.push(rt)
+        }
     }
+    reproject_txs = kept_reproject_txs
     // Parent invariant: clear parent_id on active planned accounts whose parent is deleted post-undo.
     for i in 0u64..planned_accs.len() {
         let pa: LgPlannedAccountUndo = planned_accs[i].clone()
@@ -3801,6 +4143,26 @@ priv fn lg_plan_undo_batch(
                     })
                 }
             }
+        }
+    }
+    if skipped_referenced_sync_acc && reproject_txs.len() == 0u64 && drop_tx_ids.len() == 0u64 {
+        let has_any_op: bool = false
+        for i in 0u64..planned_accs.len() {
+            if planned_accs[i].ops.len() > 0u64 {
+                has_any_op = true
+                break
+            }
+        }
+        if !has_any_op {
+            for i in 0u64..planned_txs.len() {
+                if planned_txs[i].ops.len() > 0u64 {
+                    has_any_op = true
+                    break
+                }
+            }
+        }
+        if !has_any_op {
+            fail .Conflict { message: "cannot undo account creation while postings still reference it" }
         }
     }
     LgUndoPlan {
@@ -4365,7 +4727,7 @@ priv fn lg_source_tx_beats(
     if cand_rank != cur_rank {
         return cand_rank > cur_rank
     }
-    let upd_cmp: i64 = lg_str_cmp(cand_row.updated_at, cur_row.updated_at)
+    let upd_cmp: i64 = lg_ts_cmp(cand_row.updated_at, cur_row.updated_at)
     if upd_cmp != 0i64 {
         return upd_cmp > 0i64
     }
@@ -4394,12 +4756,17 @@ priv fn lg_pick_winning_source_txs(rows: Vec<LgSourceTxRow>) -> Vec<(str, LgSour
         }
         let replaces: Option<str> = match status.clone() {
             TxStatus.Posted { replaces_pending_ext_id } => replaces_pending_ext_id,
-            TxStatus.Removed { .. } => {
-                let found_rep: Option<str> = Option<str>.None
-                for s in 0u64..superseded_by.len() {
-                    if superseded_by[s].0 == row.id {
-                        found_rep = Option.Some(superseded_by[s].1.clone())
-                        break
+            TxStatus.Removed { replaces_pending_ext_id, .. } => {
+                let found_rep: Option<str> = match replaces_pending_ext_id {
+                    Option.Some(p) => if p.len() > 0u64 { Option.Some(p) } else { Option<str>.None },
+                    Option.None => Option<str>.None,
+                }
+                if found_rep is Option.None {
+                    for s in 0u64..superseded_by.len() {
+                        if superseded_by[s].0 == row.id {
+                            found_rep = Option.Some(superseded_by[s].1.clone())
+                            break
+                        }
                     }
                 }
                 found_rep
@@ -4468,12 +4835,17 @@ priv fn lg_initial_batch_by_tx(rows: Vec<LgSourceTxRow>) -> Vec<(str, str, str, 
         let status: TxStatus = decoded[i].clone()
         let replaces: Option<str> = match status.clone() {
             TxStatus.Posted { replaces_pending_ext_id } => replaces_pending_ext_id,
-            TxStatus.Removed { .. } => {
-                let found_rep: Option<str> = Option<str>.None
-                for s in 0u64..superseded_by.len() {
-                    if superseded_by[s].0 == row.id {
-                        found_rep = Option.Some(superseded_by[s].1.clone())
-                        break
+            TxStatus.Removed { replaces_pending_ext_id, .. } => {
+                let found_rep: Option<str> = match replaces_pending_ext_id {
+                    Option.Some(p) => if p.len() > 0u64 { Option.Some(p) } else { Option<str>.None },
+                    Option.None => Option<str>.None,
+                }
+                if found_rep is Option.None {
+                    for s in 0u64..superseded_by.len() {
+                        if superseded_by[s].0 == row.id {
+                            found_rep = Option.Some(superseded_by[s].1.clone())
+                            break
+                        }
                     }
                 }
                 found_rep
@@ -4609,6 +4981,30 @@ priv fn lg_plan_sync(
         }
         planned_accounts.push(reduced_acc)
     }
+    let active_acc_rows: Vec<LgTextRow> = lg_query_as<LgTextRow>(
+        "SELECT id AS val FROM account WHERE workspace_id = ? AND deleted_at IS NULL",
+        [sql.text(ws_raw.clone())],
+    )?
+    let active_account_ids: Vec<str> = []
+    for i in 0u64..active_acc_rows.len() {
+        active_account_ids.push(active_acc_rows[i].val.clone())
+    }
+    for i in 0u64..planned_accounts.len() {
+        let paid: str = planned_accounts[i].id.raw.clone()
+        if planned_accounts[i].deleted_at is Option.None {
+            if !lg_vec_contains(active_account_ids.clone(), paid.clone()) {
+                active_account_ids.push(paid)
+            }
+        } else {
+            let filtered: Vec<str> = []
+            for k in 0u64..active_account_ids.len() {
+                if active_account_ids[k] != paid {
+                    filtered.push(active_account_ids[k].clone())
+                }
+            }
+            active_account_ids = filtered
+        }
+    }
     let rows: Vec<LgSourceTxRow> = lg_load_source_tx_rows_for_currency(ws_raw.clone(), ws_currency)?
     let winners: Vec<(str, LgSourceTxRow, TxStatus)> = lg_pick_winning_source_txs(rows)?
     let planned_txs: Vec<ReducedTransaction> = []
@@ -4646,7 +5042,7 @@ priv fn lg_plan_sync(
                     delete_tx_ids.push(tx_id_raw)
                     continue
                 }
-                planned_txs.push(lg_reduce(tx_id, base, tx_changes)?)
+                planned_txs.push(lg_remap_deleted_non_primary(lg_reduce(tx_id, base, tx_changes)?, active_account_ids.clone(), uncat_id.clone()))
                 continue
             }
             if !lg_vec_contains(active_source_accounts.clone(), row.source_account_id.clone()) {
@@ -4654,7 +5050,7 @@ priv fn lg_plan_sync(
                 continue
             }
             let base: SourceTxBase = lg_source_tx_base(row, status, uncat_id.clone())
-            planned_txs.push(lg_reduce(tx_id, base, tx_changes)?)
+            planned_txs.push(lg_remap_deleted_non_primary(lg_reduce(tx_id, base, tx_changes)?, active_account_ids.clone(), uncat_id.clone()))
             continue
         }
         if !lg_vec_contains(active_source_accounts.clone(), row.source_account_id.clone()) {
@@ -4665,7 +5061,7 @@ priv fn lg_plan_sync(
         let base: SourceTxBase = lg_source_tx_base(row, status, uncat_id.clone())
         let tx_changes: Vec<LedgerChange> = ledger_load_changes(ws_raw.clone(), tx_id.clone())?
         let reduced: ReducedTransaction = lg_reduce(tx_id, base, tx_changes)?
-        planned_txs.push(reduced)
+        planned_txs.push(lg_remap_deleted_non_primary(reduced, active_account_ids.clone(), uncat_id.clone()))
     }
     LgSyncPlan {
         accounts: planned_accounts,

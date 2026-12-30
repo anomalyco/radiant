@@ -143,7 +143,7 @@ later sync, marked `Superseded`); `Removed` only voids when no active `Posted`/`
 remains; split amount deltas route to `Uncategorized`.
 
 Currency boundary: the v1 ledger is single-currency per workspace (`workspace.currency`).
-`sync_source_to_ledger_batch` skips `source_account` and `source_transaction` rows whose
+`sync_source_to_ledger` skips `source_account` and `source_transaction` rows whose
 `currency` differs from `workspace.currency`, leaving them preserved in the source tables so
 balances and spending never mix currencies.
 
