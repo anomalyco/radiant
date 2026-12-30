@@ -32,7 +32,7 @@ export function Activity(props: Props) {
         <h1 class="page-title">Activity</h1>
       </div>
       <p class="page-lede" style={{ "margin-bottom": "20px" }}>
-        Every edit and sync, by you or an agent. Undo any of them, in any order; the bank's data is never touched.
+        Every edit, by you or an agent. Undo any of them, in any order; the bank's data is never touched.
       </p>
       <div class="table-scroll">
         <table class="data-table">

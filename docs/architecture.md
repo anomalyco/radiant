@@ -78,19 +78,26 @@ Only entities customized by the user carry the `source_` prefix: `source_account
 
 ### Double-entry ledger (4)
 
-- `account` — rebuildable unified chart of accounts projected from `change`, with kind
-  `asset | liability | income | expense | equity`, optional `source_account_id` (unique only
-  on active rows where `deleted_at IS NULL`; MySQL uses a virtual generated column
-  `active_source_account_id`), optional `system_kind`, `closed`, and `deleted_at`. Categories
-  also keep `closed`. Account and category deletes are always soft (`deleted_at` via `change`)
-  and always undoable (including unused accounts); deleting a used account reassigns active
-  postings, clears child `parent_id`s, and marks the account deleted in one atomic batch.
+Ledger projections follow `reduce(source?, changes)`: `source_account` and `source_transaction`
+are the root of imported entities, and `change` holds **only** user and undo edits on top of
+them (plus `CreateTransaction` / `CreateAccount` for manual rows with no source). Untouched
+imported rows have 0 rows in `change`. Bank sync history lives in `sync_run`.
+
+- `account` — rebuildable unified chart of accounts projected via `reduce(source?, changes)`,
+  with kind `asset | liability | income | expense | equity`, optional `source_account_id`
+  (strict 1-to-1 with `source_account` via plain `uq_account_source (workspace_id,
+  source_account_id)`, no MySQL virtual column, no `acc_<stem>_2` suffixing, and no
+  restore-unlinked logic), optional `system_kind`, `closed`, and `deleted_at`. Categories also
+  keep `closed`.
 - `change` — unified insert-only event log enforced by SQLite triggers, recording
   `(entity_type, entity_id)` (indexed on `(workspace_id, entity_type, entity_id, id)`),
   `batch_id`, `batch_source`, and `op_json`. Covers `transaction` (projects to `"transaction"`
-  and `posting`) and `account` (projects to `account`). `batch_source` is
-  `import | user | undo | system`; `system` seeds the four system accounts, is hidden from
-  `GET /batches`, and cannot be undone.
+  and `posting`) and `account` (projects to `account`). `batch_source` is `user | undo` (no
+  `import`, no `system`). There are no bank-update or source-account-relink ops; `ResetDate`,
+  `ResetPayee`, and `ResetName` let undo revert an override back to tracking the source value.
+  `SetPostingStatus` pins `locked_amount` and `locked_date` when marking `reconciled` (and
+  ignores source `Removed` while reconciled); unreconciling un-pins back to
+  `source_transaction`.
 - `"transaction"` — rebuildable header projection with `id`, optional
   `source_transaction_id`, `date`, `payee`, `notes`, `pending`, and `voided`; there
   is no `refund_of` column and no `source_txn` table.
@@ -100,25 +107,39 @@ Only entities customized by the user carry the `source_` prefix: `source_account
   index `WHERE "primary" = 1`), and optional `transfer_id`. There is no `line_no`;
   `id` and `account_id` are never `NULL`; and `SUM(amount) == 0` per transaction.
 
-`rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` from `change`.
+`rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` from
+`source_account` + `source_transaction` + `change` (plus the 4 system accounts).
 
-Each workspace has four system accounts (seeded under `batch_source = system`):
-`Uncategorized`, `Transfers in transit`, `Opening balances`, and
+Each workspace has four system accounts, seeded directly with 0 `change` rows unless renamed or
+edited: `Uncategorized`, `Transfers in transit`, `Opening balances`, and
 `Reconciliation differences`.
 
-ID prefixes: source rows use 24-hex deterministic hashes with distinct prefixes (`sacc_`,
-`stx_`, `snp_`); bridged ledger rows use clean `acc_`, `tx_`, and `p_<stem>_1`/`p_<stem>_2`
-prefixes (no double-prefixing).
+ID prefixes and order-independent pending → posted: source rows use 24-hex deterministic hashes
+with distinct prefixes (`sacc_`, `stx_`, `snp_`); bridged ledger rows use clean `acc_`, `tx_`,
+and `p_<stem>_1`/`p_<stem>_2` prefixes (no double-prefixing). `transaction.id` is derived from
+`replaces_pending_ext_id ?? external_id` (`tx_<24-hex>`), with initial postings `p_<stem>_1`
+and `p_<stem>_2`. `Posted` always beats `Pending` (including a late `Pending` arriving in a
+later sync, marked `Superseded`); `Removed` only voids when no active `Posted`/`Pending` row
+remains; split amount deltas route to `Uncategorized`.
 
 Currency boundary: the v1 ledger is single-currency per workspace (`workspace.currency`).
 `sync_source_to_ledger_batch` skips `source_account` and `source_transaction` rows whose
 `currency` differs from `workspace.currency`, leaving them preserved in the source tables so
 balances and spending never mix currencies.
 
-Re-link semantics: routine syncs skip `source_account`s whose linked `account` was deleted;
-an explicit `Initial` sync on a re-linked connection creates a fresh `account` (new ID)
-linked to that `source_account_id`. Undoing an old delete while a newer active account owns
-that `source_account_id` restores the old account unlinked (`source_account_id = NULL`).
+Account delete vs. category delete (both soft-delete via `SetDeleted`, undoable in one atomic
+batch, and return `409` if any posting is reconciled):
+- Deleting an `asset`/`liability` account writes `SetDeleted` on the account, deletes its
+  primary transactions directly from `"transaction"` and `posting` (no `SetVoided` spam;
+  re-projected on undo), unlinks any transfer counterpart legs back to `Uncategorized`, and
+  reassigns non-primary split legs to `Uncategorized` (or `?reassign_to=`).
+- Deleting an `income`/`expense` category reassigns all its postings to `Uncategorized` (or
+  `?reassign_to=`) without deleting transactions.
+
+Re-link semantics (strict 1-to-1 `source_account` ↔ `account`): `sync_find_account` step 1
+(`external_id`) still matches deleted accounts, keeping same-connection syncs suppressed; steps
+2 and 3 (`persistent_account_id`, `mask`) skip deleted accounts so a new connection creates a
+fresh `sacc_2` → `acc_2`.
 
 The legacy eight-table overlay/rule/materialized layer is dropped, and there is no invite
 table (multi-user workspace invites remain deferred). There are no v1 `schema.blood`,
@@ -204,13 +225,13 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `GET /api/v1/workspaces/{ws}/sync-runs`.
 - Ergonomic personal-finance API under `/api/v1/workspaces/{ws}/`:
   `/accounts`, `/categories`, `/transactions`, `/transactions/{id}/splits`,
-  `/transactions/{id}/journal`, `/transfers/link`, `/batches` (undoable batch history;
-  `system` batches are hidden and cannot be undone), `/batches/{batch_id}/undo`,
+  `/transactions/{id}/journal`, `/transfers/link`, `/batches` (undoable `user | undo` batch
+  history; bank sync history lives in `/sync-runs`), `/batches/{batch_id}/undo`,
   `/balances/summary`, and `/spending`.
   `DELETE /accounts/{id}` and
-  `DELETE /categories/{id}` always soft-delete via `change` in an undoable atomic batch,
-  accept optional `?reassign_to=<id>` (defaulting to `Uncategorized`), and refuse system
-  accounts and reconciled postings.
+  `DELETE /categories/{id}` soft-delete via `SetDeleted` in one undoable atomic batch, accept
+  optional `?reassign_to=<id>` (defaulting to `Uncategorized`), and refuse system accounts and
+  reconciled postings (`409`).
   `POST /transactions/batch` applies an atomic multi-transaction patch under one undoable
   `batch_id`. Transaction endpoints accept optional `?include=postings`.
   `GET /transactions` (and MCP `transactions_list`) accepts `?expand_splits=true`
