@@ -12,10 +12,10 @@ Deferred work (downstream incremental feeds, additional providers, production SQ
 multi-user workspace invites, multi-currency ledger & FX, and bulk manual transaction import)
 lives in [docs/deferred.md](deferred.md).
 
-## Database: 21 provider-neutral tables
+## Database: 22 provider-neutral tables
 
 All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
-and creates exactly these 21 tables and their indexes:
+and creates exactly these 22 tables and 39 indexes:
 
 ### Identity and access (5)
 
@@ -54,22 +54,20 @@ Only entities customized by the user carry the `source_` prefix: `source_account
   status JSON, sync cursor, dirty flag, lease timestamp, cursor/error state, and
   `consent_expires_at`. `uq_connection_ext` is globally unique on `(provider, external_id)`
   so two workspaces cannot claim the same provider connection.
-- `source_account` — normalized account records keyed by `(workspace_id, provider,
-  external_id)`, with `persistent_account_id`, `holder_category`, `apy`, `batch_id` (indexed
-  via `idx_source_account_batch`, set on `INSERT` only and never overwritten on update), and
-  balances. Manual `asset`/`liability` accounts also get a `source_account` row with
-  `provider = 'manual'` and nullable `connection_id`, `institution_id`, and `institution_name`.
+- `source_account` — pure bank-sync account records keyed by `(workspace_id, provider,
+  external_id)`, with `NOT NULL` `connection_id`, `institution_id`, and `institution_name`
+  (no `provider = 'manual'`, no `batch_id`), plus `persistent_account_id`, `holder_category`,
+  `apy`, and balances.
   `current_balance` is a signed minor-unit integer: negative for liabilities
   (`credit`/`loan`) and positive for asset accounts; `available_balance` and `credit_limit`
   are positive magnitudes. Deduplication checks `external_id`, then
   `persistent_account_id`, then `(institution_id, mask, type)`.
 - `balance_snapshot` — change-only time-series balance captures per `source_account_id`
   (matching `account.source_account_id`).
-- `source_transaction` — normalized root transactions (both bank-synced and manual, with
-  nullable `connection_id` for `provider = 'manual'`) keyed uniquely per account by
-  `uq_source_tx_ext (workspace_id, provider, source_account_id, external_id)`, linked to
-  `source_account` via `source_account_id`, and stamped with `batch_id` (indexed via
-  `idx_source_tx_batch`, set on `INSERT` only and never overwritten on upsert). `amount` is
+- `source_transaction` — pure bank-sync transactions (`connection_id` is `NOT NULL`; no
+  `provider = 'manual'`, no `batch_id`) keyed uniquely by
+  `uq_source_tx_ext (workspace_id, provider, external_id)` and linked to `source_account` via
+  `source_account_id`. `amount` is
   normalized
   `+inflow / -outflow`, with typed status JSON (pending/posted/superseded/removed),
   `merchant_name`, `merchant_name_raw` (no legacy `name` column; prefers provider
@@ -82,53 +80,57 @@ Only entities customized by the user carry the `source_` prefix: `source_account
 - `sync_run` — audit record for each connection sync: trigger, status, counts, cursor range,
   error, and timestamps.
 
-### Double-entry ledger (4)
+### Double-entry ledger (5)
 
-Every transaction (bank-synced and manual) has a `source_transaction` root, projected via
-`reduce_transaction(id, source, changes)` (no `Option`). Accounts follow
-`reduce(source?, changes)`: both synced and manual `asset`/`liability` accounts are rooted in
-`source_account`, while only categories (`income`/`expense`/`equity`) use
-`AccountOp.CreateAccount` in `change` (and the 4 system accounts are seeded directly). `change`
-holds **only** user and undo edits (plus category `CreateAccount`); untouched synced rows still
-have **0** rows in `change`.
+Both transactions and accounts follow a unified `change` log + `reduce(source?, changes)`:
+- **Synced entities** have `source = Some(row)` and `0..N` edit ops in `change` (never
+  `Create*`); untouched synced rows have **0** rows in `change`.
+- **User-created entities** (manual transactions, manual `asset`/`liability` accounts,
+  categories, and future non-synced types like `rules`) have `source = None` and
+  `changes[0] = Create*`. The 4 system accounts are seeded directly.
 
-Batch tracking and undo span both `source_*` and `change`: `source_account.batch_id` and
-`source_transaction.batch_id` are set on `INSERT` only (never overwritten on update/upsert).
-Backend syncs stamp `batch_sync_<run_id>` with 0 rows in `change`; manual creates stamp their
-`batch_id` (shared with any `category_id`, `notes`, or `opening_balance` ops). `batch_undo`
-reverts `change` rows **and** voids (`SetVoided(true)`) transactions whose initial
-`source_transaction` belongs to that `batch_id`, and soft-deletes `source_account`s created in
-that batch when no other active transactions remain (`409` if any posting is reconciled).
-Undoing a sync does not rewind Plaid's cursor or revert in-place bank edits.
+**Bank syncs are NOT undoable** and never write to `batch` or `change` (sync history lives in
+`sync_run`). Only user, agent, and undo mutations write to `batch` and `change`. Every batch
+can be undone at most once (`409` on double-undo); redo is undoing the undo batch.
 
-- `account` — rebuildable unified chart of accounts projected via `reduce(source?, changes)`,
-  with kind `asset | liability | income | expense | equity`, optional `source_account_id`
-  (present for all synced and manual `asset`/`liability` accounts; strict 1-to-1 with
-  `source_account` via plain `uq_account_source (workspace_id, source_account_id)`, no MySQL
-  virtual column, no `acc_<stem>_2` suffixing, and no restore-unlinked logic), optional
-  `system_kind`, `closed`, and `deleted_at`. Categories also keep `closed`.
+- `batch` — header table with 1 row per user/agent/undo mutation that writes `>= 1` `change`
+  row: `workspace_id`, `id`, `seq`, `source` (`user | undo`), `summary`, `reverts_batch_id`,
+  `undone_by_batch_id`, `entity_count`, `op_count`, and `created_at`. Indexed by
+  `idx_batch_seq (workspace_id, seq)` and unique `uq_batch_reverts (workspace_id,
+  reverts_batch_id)`.
 - `change` — unified insert-only event log enforced by SQLite triggers, recording
   `(entity_type, entity_id)` (indexed on `(workspace_id, entity_type, entity_id, id)`),
   `batch_id`, `batch_source`, and `op_json`. Covers `transaction` (projects to `"transaction"`
-  and `posting`) and `account` (projects to `account`). `batch_source` in `change` is
-  `user | undo` (no `import`, no `system`). `ChangeOp.CreateTransaction` is removed so
-  `ChangeOp` has **11** variants; `AccountOp` has 6 (`CreateAccount` is for categories only).
-  There are no bank-update or source-account-relink ops; undoing a `date`, `payee`, or account
-  `name` edit emits `SetDate`, `SetPayee`, or `SetName` with the prior reduced value (matching
-  Cost). `SetPostingStatus` pins `locked_amount` and `locked_date` when marking `reconciled`
-  (and ignores source `Removed` while reconciled); unreconciling un-pins back to
-  `source_transaction`.
-- `"transaction"` — rebuildable header projection with `id`, `source_transaction_id`
-  (`NOT NULL`), `date`, `payee`, `notes`, `pending`, and `voided`; there
-  is no `refund_of` column and no `source_txn` table.
+  and `posting`) and `account` (projects to `account`). `BatchSource` is `user | undo` only
+  (no `import`, no `system`). `ChangeOp` has **12** variants (includes `CreateTransaction`);
+  `AccountOp` has **6** variants (includes `CreateAccount`, for manual `asset`/`liability`
+  accounts and categories). There are no bank-update or source-account-relink ops; undoing a
+  `date`, `payee`, or account `name` edit emits `SetDate`, `SetPayee`, or `SetName` with the
+  prior reduced value (matching Cost). `SetPostingStatus` pins `locked_amount` and
+  `locked_date` when marking `reconciled` (and ignores source `Removed` while reconciled);
+  unreconciling un-pins back to `source_transaction`.
+- `account` — rebuildable unified chart of accounts projected via `reduce(source?, changes)`,
+  with kind `asset | liability | income | expense | equity`, optional `source_account_id`
+  (present for synced bank accounts, `NULL` for manual, category, and system accounts; strict
+  1-to-1 with `source_account` via plain `uq_account_source (workspace_id, source_account_id)`,
+  no MySQL virtual column, no `acc_<stem>_2` suffixing, and no restore-unlinked logic),
+  optional `system_kind`, `closed`, and `deleted_at`. Categories also keep `closed`.
+- `"transaction"` — rebuildable header projection with `id`, nullable `source_transaction_id`
+  (`NULL` for manual transactions), nullable `external_account_id` and `external_id` (projected
+  from `CreateTransaction` for manual transactions, unique per `(workspace_id,
+  external_account_id, external_id)` for active `voided = 0` rows via
+  `uq_transaction_manual_ext`; MySQL uses virtual column `active_external_id`), `date`,
+  `payee`, `notes`, `pending`, and `voided`; there is no `refund_of` column and no `source_txn`
+  table.
 - `posting` — rebuildable balanced postings with `id`, `transaction_id`, `account_id`
   (pointing to ledger `account.id`), `amount`, `status`, `date`, `pending`, `primary`
   (boolean `0 | 1`, partial unique
   index `WHERE "primary" = 1`), and optional `transfer_id`. There is no `line_no`;
   `id` and `account_id` are never `NULL`; and `SUM(amount) == 0` per transaction.
 
-`rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` from
-`source_account` + `source_transaction` + `change` (plus the 4 system accounts).
+`rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` (plus the 4
+system accounts) in 2 passes: all `source_*` winners first, then `change` entity IDs not in
+`seen`.
 
 Each workspace has four system accounts, seeded directly with 0 `change` rows unless renamed or
 edited: `Uncategorized`, `Transfers in transit`, `Opening balances`, and
@@ -198,7 +200,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/types.blood` — shared `WorkspaceRole`, `SyncTrigger`, `SyncRunStatus`, `ConnectMode`,
   `AppError`, and prefixed UUIDv7 `new_id`.
 - `src/domain.blood` — typed provider-neutral domain core and normalized sync records.
-- `src/schema_v2.blood` — 21-table idempotent SQLite DDL (`init_schema_v2`).
+- `src/schema_v2.blood` — 22-table idempotent SQLite DDL (`init_schema_v2`).
 - `src/crypto.blood` — hashing, AES-256-GCM sealing/opening, and versioned `CryptoKeys`.
 - `src/auth_v2.blood` — users, sessions, read-only API token verification, workspaces
   (including rename), members, connect-token peek, and RBAC.
@@ -245,13 +247,17 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `GET /api/v1/workspaces/{ws}/sync-runs`.
 - Ergonomic personal-finance API under `/api/v1/workspaces/{ws}/`:
   `/accounts`, `/categories`, `/transactions`, `/transactions/{id}/splits`,
-  `/transactions/{id}/journal`, `/transfers/link`, `/batches` (merges `source_*` and `change`
-  batches: `import | user | undo`; sync run audit records also live in `/sync-runs`),
-  `/batches/{batch_id}/undo`, `/balances/summary`, and `/spending`.
-  `POST /transactions` (and MCP `transaction_create`) requires a caller-supplied stable
-  `external_id`, unique per account via `uq_source_tx_ext (workspace_id, provider,
-  source_account_id, external_id)`; re-sending upserts/dedups cleanly (`opening_balance` uses
-  `external_id = "opening"`).
+  `/transactions/{id}/journal`, `/transfers/link`, `/batches` (single `ORDER BY seq DESC
+  LIMIT ?` query on `batch`, `user | undo` only; sync history lives in `/sync-runs`),
+  `/batches/{batch_id}/undo` (at most once per batch; `409` on double-undo; redo is undoing
+  the undo batch), `/balances/summary`, and `/spending`.
+  `POST /transactions` (and MCP `transaction_create`) requires a stable `external_id`
+  (`<= 191` chars), stored in `CreateTransaction` and projected onto nullable
+  `transaction.external_account_id` + `transaction.external_id`, unique per `(workspace_id,
+  external_account_id, external_id)` for active (`voided = 0`) rows via
+  `uq_transaction_manual_ext` (MySQL uses virtual column `active_external_id`).
+  Undoing/voiding a manual transaction or future CSV import frees its `external_id` for clean
+  re-import (`opening_balance` uses `external_id = "opening"`).
   `DELETE /accounts/{id}` and
   `DELETE /categories/{id}` soft-delete via `SetDeleted` in one undoable atomic batch, accept
   optional `?reassign_to=<id>` (defaulting to `Uncategorized`), and refuse system accounts and
