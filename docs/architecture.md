@@ -93,8 +93,9 @@ imported rows have 0 rows in `change`. Bank sync history lives in `sync_run`.
   `(entity_type, entity_id)` (indexed on `(workspace_id, entity_type, entity_id, id)`),
   `batch_id`, `batch_source`, and `op_json`. Covers `transaction` (projects to `"transaction"`
   and `posting`) and `account` (projects to `account`). `batch_source` is `user | undo` (no
-  `import`, no `system`). There are no bank-update or source-account-relink ops; `ResetDate`,
-  `ResetPayee`, and `ResetName` let undo revert an override back to tracking the source value.
+  `import`, no `system`). There are no bank-update or source-account-relink ops; undoing a
+  `date`, `payee`, or account `name` edit emits `SetDate`, `SetPayee`, or `SetName` with the
+  prior reduced value (matching Cost; `ChangeOp` has 12 variants, `AccountOp` has 6).
   `SetPostingStatus` pins `locked_amount` and `locked_date` when marking `reconciled` (and
   ignores source `Removed` while reconciled); unreconciling un-pins back to
   `source_transaction`.
