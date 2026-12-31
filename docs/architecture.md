@@ -17,7 +17,7 @@ import) lives in [docs/deferred.md](deferred.md).
 ## Database: 22 provider-neutral tables
 
 All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
-and creates exactly these 22 tables and 39 indexes:
+and creates exactly these 22 tables (237 fields, +2 MySQL virtual columns) and 39 indexes:
 
 ### Identity and access (5)
 
@@ -86,7 +86,7 @@ Only entities customized by the user carry the `source_` prefix: `source_account
 
 Both transactions and accounts follow a unified `change` log + `reduce(source?, changes)`:
 - **Synced entities** have `source = Some(row)` and `0..N` edit ops in `change` (never
-  `Create*`); untouched synced rows have **0** rows in `change`.
+  `Create`); untouched synced rows have **0** rows in `change`.
 - **User-created entities** (manual transactions, manual `asset`/`liability` accounts,
   categories, and future non-synced types like `rules`) have `source = None` and
   `changes[0] = Create*`. The 4 system accounts are seeded directly.
@@ -106,13 +106,16 @@ superseded by later edits (`0` resulting ops) also returns `409 Conflict` instea
   `(entity_type, entity_id)` (indexed on `(workspace_id, entity_type, entity_id, id)`),
   `batch_id`, `batch_source`, and `op_json`. Covers `transaction` (projects to `"transaction"`
   and `posting`) and `account` (projects to `account`). `BatchSource` is `user | undo` only
-  (no `import`, no `system`). `ChangeOp` has **12** variants (includes `CreateTransaction`);
-  `AccountOp` has **6** variants (includes `CreateAccount`, for manual `asset`/`liability`
-  accounts and categories). There are no bank-update or source-account-relink ops; undoing a
-  `date`, `payee`, or account `name` edit emits `SetDate`, `SetPayee`, or `SetName` with the
-  prior reduced value (matching Cost). `SetPostingStatus` pins `locked_amount` and
-  `locked_date` when marking `reconciled` (and ignores source `Removed` while reconciled);
-  unreconciling un-pins back to `source_transaction`.
+  (no `import`, no `system`). `TransactionOp` has **6** variants: `Create`, `Update`,
+  `AddPosting`, `UpdatePosting`, `RemovePosting`, and `Log`. `AccountOp` has **2** variants:
+  `Create` (for manual `asset`/`liability` accounts and categories) and `Update` (with
+  `deleted_at: Patch<str>` for delete/restore; same pattern for future CRUD entities like
+  `RuleOp`). Nullable fields use `Patch<T> = Keep | Clear | Set(T)` (unchanged fields are
+  omitted in JSON; `Clear` is encoded as `null`). There are no bank-update or
+  source-account-relink ops; undoing a `date`, `payee`, or account `name` edit emits `Update`
+  with the prior reduced value (matching Cost). Reconciling a transaction pins
+  `ReconcileLock { amount, date }` against later bank edits (and ignores source `Removed` while
+  reconciled); unreconciling un-pins back to `source_transaction`.
 - `account` — rebuildable unified chart of accounts projected via `reduce(source?, changes)`,
   with kind `asset | liability | income | expense | equity`, optional `source_account_id`
   (present for synced bank accounts, `NULL` for manual, category, and system accounts; strict
@@ -121,15 +124,18 @@ superseded by later edits (`0` resulting ops) also returns `409 Conflict` instea
   optional `system_kind`, `closed`, and `deleted_at`. Categories also keep `closed`.
 - `"transaction"` — rebuildable header projection with `id`, nullable `source_transaction_id`
   (`NULL` for manual transactions), nullable `external_account_id` and `external_id` (projected
-  from `CreateTransaction` for manual transactions, unique per `(workspace_id,
+  from `TransactionOp.Create` for manual transactions, unique per `(workspace_id,
   external_account_id, external_id)` for active `voided = 0` rows via
   `uq_transaction_manual_ext`; MySQL uses virtual column `active_external_id`), `date`,
-  `payee`, `notes`, `pending`, and `voided`; there is no `refund_of` column and no `source_txn`
-  table.
+  `payee`, `notes`, `pending`, `reconciled` (`bool`, default `false`, rejected while `pending`
+  or `voided`; pins `ReconcileLock { amount, date }` against later bank edits and locks `date`,
+  `voided`, and posting edits until unreconciled, while `payee`/`notes` remain editable), and
+  `voided`; there is no `refund_of` column and no `source_txn` table.
 - `posting` — rebuildable balanced postings with `id`, `transaction_id`, `account_id`
-  (pointing to ledger `account.id`), `amount`, `status`, `date`, `pending`, `primary`
+  (pointing to ledger `account.id`), `amount`, `date`, `pending`, `primary`
   (boolean `0 | 1`, partial unique
-  index `WHERE "primary" = 1`), and optional `transfer_id`. There is no `line_no`;
+  index `WHERE "primary" = 1`), and optional `transfer_id`. There is no `line_no` and no
+  per-posting `status` column (reconciliation lives on `transaction.reconciled`);
   `id` and `account_id` are never `NULL`; and `SUM(amount) == 0` per transaction.
 
 `rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` (plus the 4
@@ -153,12 +159,13 @@ Currency boundary: the v1 ledger is single-currency per workspace (`workspace.cu
 `currency` differs from `workspace.currency`, leaving them preserved in the source tables so
 balances and spending never mix currencies.
 
-Account delete vs. category delete (both soft-delete via `SetDeleted`, undoable in one atomic
-batch, and return `409` if any posting is reconciled):
-- Deleting an `asset`/`liability` account writes `SetDeleted` on the account, deletes its
-  primary transactions directly from `"transaction"` and `posting` (no `SetVoided` spam;
-  re-projected on undo), unlinks any transfer counterpart legs back to `Uncategorized`, and
-  reassigns non-primary split legs to `Uncategorized` (or `?reassign_to=`).
+Account delete vs. category delete (both soft-delete via `AccountOp.Update` setting
+`deleted_at`, undoable in one atomic batch, and return `409` if any affected transaction is
+reconciled):
+- Deleting an `asset`/`liability` account writes `AccountOp.Update` (`deleted_at`) on the
+  account, deletes its primary transactions directly from `"transaction"` and `posting` (no
+  voiding `Update` spam; re-projected on undo), unlinks any transfer counterpart legs back to
+  `Uncategorized`, and reassigns non-primary split legs to `Uncategorized` (or `?reassign_to=`).
 - Deleting an `income`/`expense` category reassigns all its postings to `Uncategorized` (or
   `?reassign_to=`) without deleting transactions.
 
@@ -262,18 +269,19 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   when a batch is completely superseded by later edits with `0` resulting ops instead of a
   no-op `200`; redo is undoing the undo batch), `/balances/summary`, and `/spending`.
   `POST /transactions` (and MCP `transaction_create`) requires a stable `external_id`
-  (`<= 191` chars), stored in `CreateTransaction` and projected onto nullable
+  (`<= 191` chars), stored in `TransactionOp.Create` and projected onto nullable
   `transaction.external_account_id` + `transaction.external_id`, unique per `(workspace_id,
   external_account_id, external_id)` for active (`voided = 0`) rows via
   `uq_transaction_manual_ext` (MySQL uses virtual column `active_external_id`).
   Undoing/voiding a manual transaction or future CSV import frees its `external_id` for clean
   re-import (`opening_balance` leaves `external_account_id` and `external_id` as `NULL`).
   `DELETE /accounts/{id}` and
-  `DELETE /categories/{id}` soft-delete via `SetDeleted` in one undoable atomic batch, accept
-  optional `?reassign_to=<id>` (defaulting to `Uncategorized`), and refuse system accounts and
-  reconciled postings (`409`).
+  `DELETE /categories/{id}` soft-delete via `AccountOp.Update` (`deleted_at`) in one undoable
+  atomic batch, accept optional `?reassign_to=<id>` (defaulting to `Uncategorized`), and refuse
+  system accounts and reconciled transactions (`409`).
   `POST /transactions/batch` applies an atomic multi-transaction patch under one undoable
-  `batch_id`. Transaction endpoints accept optional `?include=postings`.
+  `batch_id`. REST and MCP transaction endpoints use `reconciled: bool` instead of `status`,
+  and accept optional `?include=postings`.
   `GET /transactions` (and MCP `transactions_list`) accepts `?expand_splits=true`
   (default `false`) to expand split transactions into one flat row per matching non-primary
   posting, setting `split_id` on expanded split slices and `splits: null`.
