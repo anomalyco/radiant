@@ -51,7 +51,14 @@ export function Transactions(props: Props) {
 
   const loading = () => transactions.loading && !transactions.latest
   const rows = () => transactions.latest ?? []
-  const settledSum = createMemo(() => rows().filter((t) => !t.pending && !t.voided).reduce((sum, t) => sum + t.amount, 0))
+  const accountCommodity = () => selectedAccount()?.commodity ?? props.workspace.currency
+  const settledSum = createMemo(() =>
+    String(
+      rows()
+        .filter((t) => !t.pending && !t.voided && t.commodity === accountCommodity())
+        .reduce((sum, t) => sum + Number(t.amount), 0),
+    ),
+  )
   const backTarget = () => ({ kind: "workspace" as const, slug: props.workspace.slug, tab: "accounts" as const })
 
   return (
@@ -100,21 +107,36 @@ export function Transactions(props: Props) {
             <div class="stat">
               <span class="stat-label">Balance</span>
               <strong class="stat-value">
-                {formatMoney(selectedAccount()?.book_balance ?? settledSum(), props.workspace.currency)}
+                {formatMoney(selectedAccount()?.book_balance ?? settledSum(), accountCommodity())}
               </strong>
+              <Show
+                when={
+                  selectedAccount()?.commodity &&
+                  selectedAccount()?.commodity !== props.workspace.currency &&
+                  selectedAccount()?.base_balance
+                }
+              >
+                <span class="stat-label">{formatMoney(selectedAccount()?.base_balance, props.workspace.currency)}</span>
+              </Show>
             </div>
             <Show when={selectedAccount()?.bank_balance !== null && selectedAccount()?.bank_balance !== undefined}>
               <div class="stat">
                 <span class="stat-label">Bank balance</span>
                 <strong class="stat-value">
-                  {formatMoney(selectedAccount()?.bank_balance, props.workspace.currency)}
+                  {formatMoney(selectedAccount()?.bank_balance, accountCommodity())}
                 </strong>
               </div>
             </Show>
-            <Show when={selectedAccount()?.drift !== null && selectedAccount()?.drift !== undefined && selectedAccount()?.drift !== 0}>
+            <Show
+              when={
+                selectedAccount()?.drift !== null &&
+                selectedAccount()?.drift !== undefined &&
+                Number(selectedAccount()?.drift) !== 0
+              }
+            >
               <div class="stat">
                 <span class="stat-label">Drift</span>
-                <strong class="stat-value">{formatMoney(selectedAccount()?.drift, props.workspace.currency)}</strong>
+                <strong class="stat-value">{formatMoney(selectedAccount()?.drift, accountCommodity())}</strong>
               </div>
             </Show>
             <div class="stat">
@@ -171,8 +193,11 @@ export function Transactions(props: Props) {
                       </Show>
                       <td class="muted">{categoryLabel(tx)}</td>
                       <td class="hide-narrow muted">{tx.reconciled ? "reconciled" : tx.pending ? "pending" : "—"}</td>
-                      <td class="num" style={{ color: tx.amount > 0 ? "var(--positive)" : undefined }}>
-                        <strong>{formatMoney(tx.amount, props.workspace.currency)}</strong>
+                      <td class="num" style={{ color: Number(tx.amount) > 0 ? "var(--positive)" : undefined }}>
+                        <strong>{formatMoney(tx.amount, tx.commodity)}</strong>
+                        <Show when={tx.commodity !== props.workspace.currency && tx.base_amount}>
+                          <span class="muted"> · {formatMoney(tx.base_amount, props.workspace.currency)}</span>
+                        </Show>
                       </td>
                     </tr>
                   )

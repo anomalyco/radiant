@@ -37,53 +37,99 @@ priv fn provider_plaid_map_error(err: PlaidError) -> ProviderError {
 priv fn provider_plaid_currency(
     iso: Option<str>,
     unofficial: Option<str>,
-) -> Currency {
-    let raw: str = match iso {
-        .Some(code) => {
-            if code.len() > 0u64 {
-                std.text.upper(code)
-            } else {
-                match unofficial {
-                    .Some(u) => if u.len() > 0u64 { std.text.upper(u) } else { "USD".clone() },
-                    .None => "USD".clone(),
-                }
-            }
-        }
-        .None => match unofficial {
-            .Some(u) => if u.len() > 0u64 { std.text.upper(u) } else { "USD".clone() },
-            .None => "USD".clone(),
-        },
+) -> (Currency, bool) {
+    let iso_trimmed: str = match iso {
+        .Some(code) => std.text.trim(code),
+        .None => "".clone(),
     }
-    let parsed: Option<Currency> = try {
-        Option.Some(Currency.parse(raw)?)
-    } catch {
-        err => {
-            let _ = err
-            Option.None
+    let raw_orig: str = if iso_trimmed.len() > 0u64 {
+        iso_trimmed
+    } else {
+        match unofficial {
+            .Some(u) => std.text.trim(u),
+            .None => "".clone(),
         }
+    }
+    if raw_orig.len() == 0u64 {
+        return (Currency { code: "unofficial:UNKNOWN".clone() }, false)
+    }
+    let raw: str = std.text.upper(raw_orig)
+    if raw == "GBX" || raw_orig == "GBp" {
+        return (Currency { code: "GBP".clone() }, true)
+    }
+    if is_iso4217(raw) {
+        return (Currency { code: raw }, false)
+    }
+    let candidate: str = "unofficial:${raw}"
+    let parsed: Option<Currency> = try {
+        Option.Some(Currency.parse_commodity(candidate)?)
+    } catch {
+        _e => Option<Currency>.None
     }
     match parsed {
-        .Some(currency) => currency,
-        .None => Currency { code: "USD".clone() },
+        .Some(currency) => (currency, false),
+        .None => {
+            let max_len: u64 = if raw.len() > 53u64 { 53u64 } else { raw.len() }
+            let sanitized: str = std.text.with_capacity(max_len)
+            for i in 0u64..max_len {
+                let c: u8 = std.text.byte(raw, i)
+                let ok: bool = (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.'
+                    || c == '_'
+                    || c == '-'
+                if ok {
+                    sanitized.push_byte(c)
+                } else {
+                    sanitized.push_byte('_')
+                }
+            }
+            (Currency { code: "unofficial:${sanitized}" }, false)
+        }
     }
 }
 
-priv fn provider_plaid_opt_minor(value: Option<f64>) -> Option<i64> {
-    match value {
-        .Some(v) => Option.Some(std.f64.round(v * 100.0).to_i64()),
-        .None => Option<i64>.None,
-    }
-}
-
-priv fn provider_plaid_current_balance(account_type: str, value: Option<f64>) -> Option<i64> {
-    let minor: Option<i64> = provider_plaid_opt_minor(value)
-    if account_type == "credit" || account_type == "loan" {
-        match minor {
-            Option.Some(v) => Option.Some(-v),
-            Option.None => Option<i64>.None,
+priv fn provider_plaid_scale_amount(d: decimal.Decimal, gbx_pence: bool) -> decimal.Decimal {
+    if gbx_pence {
+        try {
+            d.div_rounded(decimal.Decimal.ONE_HUNDRED, MAX_AMOUNT_SCALE, decimal.Rounding.HalfEven)?.normalize()
+        } catch {
+            _e => d.normalize()
         }
     } else {
-        minor
+        let n: decimal.Decimal = d.normalize()
+        if n.scale() > MAX_AMOUNT_SCALE {
+            try {
+                n.round_dp_with(MAX_AMOUNT_SCALE, decimal.Rounding.HalfEven)?.normalize()
+            } catch {
+                _e => n
+            }
+        } else {
+            n
+        }
+    }
+}
+
+priv fn provider_plaid_opt_amount(value: Option<decimal.Decimal>, gbx_pence: bool) -> Option<decimal.Decimal> {
+    match value {
+        .Some(v) => Option.Some(provider_plaid_scale_amount(v, gbx_pence)),
+        .None => Option<decimal.Decimal>.None,
+    }
+}
+
+priv fn provider_plaid_current_balance(
+    account_type: str,
+    value: Option<decimal.Decimal>,
+    gbx_pence: bool,
+) -> Option<decimal.Decimal> {
+    let scaled: Option<decimal.Decimal> = provider_plaid_opt_amount(value, gbx_pence)
+    if account_type == "credit" || account_type == "loan" {
+        match scaled {
+            Option.Some(v) => Option.Some(v.neg().normalize()),
+            Option.None => Option<decimal.Decimal>.None,
+        }
+    } else {
+        scaled
     }
 }
 
@@ -126,7 +172,7 @@ priv fn provider_plaid_norm_account(
     institution_id: str,
     institution_name: str,
 ) -> NormAccount {
-    let currency: Currency = provider_plaid_currency(
+    let (currency, gbx_pence): (Currency, bool) = provider_plaid_currency(
         acc.balances.iso_currency_code.clone(),
         acc.balances.unofficial_currency_code.clone(),
     )
@@ -142,15 +188,15 @@ priv fn provider_plaid_norm_account(
         subtype: acc.subtype.clone(),
         holder_category: provider_plaid_non_empty(acc.holder_category.clone()),
         currency,
-        current_balance: provider_plaid_current_balance(acc.account_type.clone(), acc.balances.current.clone()),
-        available_balance: provider_plaid_opt_minor(acc.balances.available.clone()),
-        credit_limit: provider_plaid_opt_minor(acc.balances.limit.clone()),
+        current_balance: provider_plaid_current_balance(acc.account_type.clone(), acc.balances.current.clone(), gbx_pence),
+        available_balance: provider_plaid_opt_amount(acc.balances.available.clone(), gbx_pence),
+        credit_limit: provider_plaid_opt_amount(acc.balances.limit.clone(), gbx_pence),
         apy: acc.apy.clone(),
     }
 }
 
 priv fn provider_plaid_norm_tx(ptx: PlaidTransaction) -> NormTx fails { ProviderError } {
-    let currency: Currency = provider_plaid_currency(
+    let (currency, gbx_pence): (Currency, bool) = provider_plaid_currency(
         ptx.iso_currency_code.clone(),
         ptx.unofficial_currency_code.clone(),
     )
@@ -236,7 +282,7 @@ priv fn provider_plaid_norm_tx(ptx: PlaidTransaction) -> NormTx fails { Provider
             Option<str>.None
         },
     }
-    let amount: i64 = std.f64.round((-ptx.amount) * 100.0).to_i64()
+    let amount: decimal.Decimal = provider_plaid_scale_amount(ptx.amount.neg(), gbx_pence)
     NormTx {
         external_id: ptx.transaction_id.clone(),
         external_account_id: ptx.account_id.clone(),

@@ -11,13 +11,16 @@ surfaces. The database runs on PlanetScale MySQL/Vitess over HTTPS JSON in produ
 through `sql.Db`, never to either adapter or `bsqlite` directly.
 
 Deferred work (downstream incremental feeds, additional providers, native TCP `sql.mysql`
-driver, multi-user workspace invites, multi-currency ledger & FX, and bulk manual transaction
-import) lives in [docs/deferred.md](deferred.md).
+driver, multi-user workspace invites, Plaid Investments, tax-lot/crypto projections, and bulk
+manual transaction import) lives in [docs/deferred.md](deferred.md).
 
-## Database: 22 provider-neutral tables
+## Database: 23 provider-neutral tables
 
 All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
-and creates exactly these 22 tables (238 fields, +2 MySQL virtual columns) and 39 indexes:
+and creates exactly these 23 tables (246 fields, +2 MySQL virtual columns) and 41 indexes.
+Monetary amounts are stored in major units as MySQL `DECIMAL(28, 10)` (Blood `pkg/decimal`,
+serialized as strict JSON decimal strings on REST/MCP, e.g. `"-50.00"`); FX rates
+are `DECIMAL(28, 12)`; currency/commodity codes are `VARCHAR(64)`.
 
 ### Identity and access (5)
 
@@ -60,18 +63,19 @@ Only entities customized by the user carry the `source_` prefix: `source_account
   external_id)`, with `NOT NULL` `connection_id`, `institution_id`, and `institution_name`
   (no `provider = 'manual'`, no `batch_id`), plus `persistent_account_id`, `holder_category`,
   `apy`, and balances.
-  `current_balance` is a signed minor-unit integer: negative for liabilities
+  `current_balance` is a signed `DECIMAL(28, 10)` major-unit amount: negative for liabilities
   (`credit`/`loan`) and positive for asset accounts; `available_balance` and `credit_limit`
-  are positive magnitudes. Deduplication checks `external_id`, then
-  `persistent_account_id`, then `(institution_id, mask, type)`.
+  are positive `DECIMAL(28, 10)` magnitudes; `currency` is `VARCHAR(64)`. Deduplication checks
+  `external_id`, then `persistent_account_id`, then `(institution_id, mask, type, currency)`
+  (`idx_source_account_dedup`).
 - `balance_snapshot` — change-only time-series balance captures per `source_account_id`
-  (matching `account.source_account_id`).
+  (matching `account.source_account_id`), with `currency` (`VARCHAR(64)`) and `DECIMAL(28, 10)`
+  balances.
 - `source_transaction` — pure bank-sync transactions (`connection_id` is `NOT NULL`; no
   `provider = 'manual'`, no `batch_id`) keyed uniquely by
   `uq_source_tx_ext (workspace_id, provider, external_id)` and linked to `source_account` via
-  `source_account_id`. `amount` is
-  normalized
-  `+inflow / -outflow`, with typed status JSON (pending/posted/superseded/removed),
+  `source_account_id`. `amount` (`DECIMAL(28, 10)`) is normalized `+inflow / -outflow` in
+  `currency` (`VARCHAR(64)`), with typed status JSON (pending/posted/superseded/removed),
   `merchant_name`, `merchant_name_raw` (no legacy `name` column; prefers provider
   `original_description` and falls back to provider `name`), `category_primary`,
   `category_detailed`, `merchant_id`,
@@ -82,14 +86,14 @@ Only entities customized by the user carry the `source_` prefix: `source_account
 - `sync_run` — audit record for each connection sync: trigger, status, counts, cursor range,
   error, and timestamps.
 
-### Double-entry ledger (5)
+### Double-entry ledger (6)
 
 Both transactions and accounts follow a unified `change` log + `reduce(source?, changes)`:
 - **Synced entities** have `source = Some(row)` and `0..N` edit ops in `change` (never
   `Create`); untouched synced rows have **0** rows in `change`.
 - **User-created entities** (manual transactions, manual `asset`/`liability` accounts,
   categories, and future non-synced types like `rules`) have `source = None` and
-  `changes[0] = Create*`. The 4 system accounts are seeded directly.
+  `changes[0] = Create*`. The 5 system accounts are seeded directly.
 
 **Bank syncs are NOT undoable** and never write to `batch` or `change` (sync history lives in
 `sync_run`). User and agent mutations write to `batch` and `change`. Undo/redo toggles
@@ -101,7 +105,7 @@ undone at most once (`409` on double-undo); redo is undoing the undo batch. An i
 projection tables; skipped by `rebuild_workspace_ledger`). Undoing a pending payee/date edit (or
 synced account rename) resumes tracking `source_*` automatically.
 
-**Per-field-group + cross-entity conflict checks:** `TxSlots` (`date`, `payee`, `notes`,
+**Per-field-group + cross-entity conflict checks:** `TxSlots` (6 slots: `date`, `payee`, `notes`,
 `voided`, `reconciled`, `postings`; `reconciled` also conflicts with `date`/`voided`/`postings`,
 `voided` with `postings`, `Create` with all, `Log` with none) and `AccountSlots` (`name`,
 `parent_id`, `description`, `closed`, `deleted_at`; `Create` and `deleted_at` conflict with
@@ -125,12 +129,14 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   manual `asset`/`liability` accounts and categories) and `Update` (with
   `deleted_at: Patch<str>` for delete/restore; same pattern for future CRUD entities like
   `RuleOp`). Nullable fields use `Patch<T> = Keep | Clear | Set(T)` (unchanged fields are
-  omitted in JSON; `Clear` is encoded as `null`). There are no bank-update or
-  source-account-relink ops. Reconciling a transaction pins `ReconcileLock { amount, date }`
+  omitted in JSON; `Clear` is encoded as `null`). There are no bank-update or source-account-relink ops.
+  Reconciling a transaction pins `ReconcileLock { amount, commodity, date, base_amount? }`
   against later bank edits (and ignores source `Removed` while reconciled); unreconciling
   un-pins back to `source_transaction`.
 - `account` — rebuildable unified chart of accounts projected via `reduce(source?, changes)`,
-  with kind `asset | liability | income | expense | equity`, optional `source_account_id`
+  with kind `asset | liability | income | expense | equity`, nullable `commodity`
+  (`VARCHAR(64)`; `NULL` for multi-commodity accounts: categories, system accounts, and
+  brokerages), optional `source_account_id`
   (present for synced bank accounts, `NULL` for manual, category, and system accounts; strict
   1-to-1 with `source_account` via plain `uq_account_source (workspace_id, source_account_id)`,
   no MySQL virtual column, no `acc_<stem>_2` suffixing, and no restore-unlinked logic),
@@ -141,23 +147,30 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   external_account_id, external_id)` for active `voided = 0` rows via
   `uq_transaction_manual_ext`; MySQL uses virtual column `active_external_id`), `date`,
   `payee`, `notes`, `pending`, `reconciled` (`bool`, default `false`, rejected while `pending`
-  or `voided`; pins `ReconcileLock { amount, date }` against later bank edits and locks `date`,
-  `voided`, and posting edits until unreconciled, while `payee`/`notes` remain editable), and
-  `voided`; there is no `refund_of` column and no `source_txn` table.
+  or `voided`; pins `ReconcileLock { amount, commodity, date, base_amount? }` against later bank
+  edits and locks `date`, `voided`, and posting edits until unreconciled, while `payee`/`notes`
+  remain editable), and `voided`; there is no `refund_of` column and no `source_txn` table.
 - `posting` — rebuildable balanced postings with `id`, `transaction_id`, `account_id`
-  (pointing to ledger `account.id`), `amount`, `date`, `pending`, `primary`
-  (boolean `0 | 1`, partial unique
-  index `WHERE "primary" = 1`), and optional `transfer_id`. There is no `line_no` and no
-  per-posting `status` column (reconciliation lives on `transaction.reconciled`);
-  `id` and `account_id` are never `NULL`; and `SUM(amount) == 0` per transaction.
+  (pointing to ledger `account.id`), `amount` (`DECIMAL(28, 10)`), required `commodity`
+  (`VARCHAR(64)`), nullable `base_amount` (`DECIMAL(28, 10)`, store-projected in
+  `workspace.currency`), `date`, `pending`, `primary`
+  (boolean `0 | 1`, partial unique index `WHERE "primary" = 1`), and optional `transfer_id`,
+  plus `idx_posting_acc_comm (workspace_id, account_id, commodity, pending)`. There is no
+  `line_no` and no per-posting `status` column (reconciliation lives on
+  `transaction.reconciled`); `id` and `account_id` are never `NULL`; and every transaction
+  satisfies the per-commodity balance invariant `∀c: SUM(amount) == 0`.
+- `fx` — global FX rates (ECB rates fetched via Frankfurter v2; 5 columns, no `workspace_id`,
+  no `source`): `from_commodity`, `to_commodity`, `date`, `rate` (`DECIMAL(28, 12)`), and
+  `updated_at`, with primary key `(from_commodity, to_commodity, date)` and index
+  `idx_fx_lookup (to_commodity, from_commodity, date)`.
 
-`rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` (plus the 4
+`rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` (plus the 5
 system accounts) in 2 passes: all `source_*` winners first, then `change` entity IDs not in
 `seen` (applying only `active = 1` rows and skipping entities whose `Create` is inactive).
 
-Each workspace has four system accounts, seeded directly with 0 `change` rows unless renamed or
-edited: `Uncategorized`, `Transfers in transit`, `Opening balances`, and
-`Reconciliation differences`.
+Each workspace has five system accounts (`SystemAccountKind`), seeded directly with 0 `change`
+rows unless renamed or edited: `Uncategorized`, `Transfers in transit`, `Opening balances`,
+`Reconciliation differences`, and `Conversions` (`conversions`, `equity`, multi-commodity).
 
 ID prefixes and order-independent pending → posted: source rows use 24-hex deterministic hashes
 with distinct prefixes (`sacc_`, `stx_`, `snp_`); bridged ledger rows use clean `acc_`, `tx_`,
@@ -167,10 +180,19 @@ and `p_<stem>_2`. `Posted` always beats `Pending` (including a late `Pending` ar
 later sync, marked `Superseded`); `Removed` only voids when no active `Posted`/`Pending` row
 remains; split amount deltas route to `Uncategorized`.
 
-Currency boundary: the v1 ledger is single-currency per workspace (`workspace.currency`).
-`sync_source_to_ledger` skips `source_account` and `source_transaction` rows whose
-`currency` differs from `workspace.currency`, leaving them preserved in the source tables so
-balances and spending never mix currencies.
+Multi-currency & FX (Phase 0 + Phase 1):
+- **Per-commodity balance invariant:** `∀c: SUM(amount) == 0` in every transaction. Categories,
+  system accounts, and brokerages have `account.commodity = NULL` (multi-commodity).
+- **Foreign spends:** 2 postings in the native commodity plus store-projected
+  `posting.base_amount` (in `workspace.currency`, `NULL` if the rate is missing, using
+  largest-remainder allocation per commodity block).
+- **Transfers (`POST /transfers/link`):** same-currency transfers stay 2 + 2 postings via
+  `Transfers in transit`. Cross-currency transfers write 6 postings total: 2 on the clearing leg
+  via `Transfers in transit`, and 4 on the swap leg closing `Transfers in transit` and swapping
+  through `Conversions` (avoiding any in-flight net-worth dip).
+- **Valuation:** `GET /spending` sums `base_amount` (historical `tx.date` rate, reporting
+  `unpriced_commodities`). `GET /accounts` and `GET /balances/summary` value assets and
+  liabilities at the `as_of` spot rate (never `SUM(base_amount)`).
 
 Account delete vs. category delete (both soft-delete via `AccountOp.Update` setting
 `deleted_at`, undoable in one atomic batch, and return `409` if any affected transaction is
@@ -226,7 +248,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/types.blood` — shared `WorkspaceRole`, `SyncTrigger`, `SyncRunStatus`, `ConnectMode`,
   `AppError`, and prefixed UUIDv7 `new_id`.
 - `src/domain.blood` — typed provider-neutral domain core and normalized sync records.
-- `src/schema_v2.blood` — 22-table idempotent SQLite DDL (`init_schema_v2`) and MySQL/Vitess
+- `src/schema_v2.blood` — 23-table idempotent SQLite DDL (`init_schema_v2`) and MySQL/Vitess
   DDL (`SCHEMA_V2_MYSQL_SQL`).
 - `src/planetscale_mysql.blood` — `PlanetScaleMySql` `sql.Db` adapter for PlanetScale
   MySQL/Vitess over HTTPS JSON, configured via `DATABASE_URL`.
@@ -263,7 +285,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
   returns `200 {"ok":true}` immediately (no inline sync).
 - `GET /api/v1/me` — current session user and workspace memberships/roles.
-- `GET/POST /api/v1/workspaces`, `PATCH /api/v1/workspaces/{ws}` (rename),
+- `GET/POST /api/v1/workspaces`, `PATCH /api/v1/workspaces/{ws}` (rename, optional `currency`),
   `GET /api/v1/workspaces/{ws}/members`, `GET/POST /api/v1/workspaces/{ws}/tokens`,
   `DELETE /api/v1/workspaces/{ws}/tokens/{id}`.
 - Provider-neutral connections:
@@ -281,8 +303,14 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `?include_empty=true|false`, `?limit=`; returns `undoable` and `undo_blocked_reason`),
   `POST /api/v1/workspaces/{ws}/activity/{id}/undo` (at most once per batch; toggles
   `change.active` on the root user batch; `409` on double-undo, overlapping later active edit or
-  cross-entity conflict, or sync run ID; redo is undoing the undo batch), `/balances/summary`,
-  and `/spending`.
+  cross-entity conflict, or sync run ID; redo is undoing the undo batch),
+  `POST /api/v1/workspaces/{ws}/fx/refresh` (global ECB via Frankfurter v2),
+  `/balances/summary`, and `/spending`.
+  All REST and MCP monetary amounts are strict JSON decimal strings in major units
+  (e.g. `"-50.00"`). `GET /spending` sums `base_amount` at the
+  historical `tx.date` rate and reports `unpriced_commodities`; `GET /accounts` and
+  `GET /balances/summary` value assets/liabilities at the `as_of` spot rate (never
+  `SUM(base_amount)`).
   `POST /transactions` (and MCP `transaction_create`) requires a stable `external_id`
   (`<= 191` chars), stored in `TransactionOp.Create` and projected onto nullable
   `transaction.external_account_id` + `transaction.external_id`, unique per `(workspace_id,
