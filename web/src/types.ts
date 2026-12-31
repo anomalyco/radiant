@@ -36,7 +36,6 @@ export interface TransactionSplit {
   readonly id: string
   readonly account_id: string
   readonly amount: number
-  readonly status: string
   readonly transfer_id: string | null
 }
 
@@ -56,7 +55,7 @@ export interface Transaction {
   readonly voided: boolean
   readonly account_id: string | null
   readonly amount: number
-  readonly status: string | null
+  readonly reconciled: boolean
   readonly category_id: string | null
   readonly splits: ReadonlyArray<TransactionSplit> | null
   readonly transfer: TransactionTransfer | null
