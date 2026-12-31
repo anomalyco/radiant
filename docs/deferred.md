@@ -11,9 +11,9 @@ Items deliberately postponed so the core bank-syncing server stays small and cle
 - **Status:** Deferred until provider #2 is needed.
 - **What's prepared now:** Provider-neutral schema columns (`provider`, `external_*_id`), normalized `+inflow / -outflow` amounts, and typed `SyncTarget` / `ConnectStart` / `ConnectFinish` enums so adding MX or SimpleFIN later requires zero schema rewrites.
 
-## 3. Production PlanetScale `sql.Db` adapter
-- **Status:** Deferred until prod deploy.
-- **What's prepared now:** All queries go through Blood's `sql.Db` service with standard `?` placeholders (SQLite locally/tests; swap the `sql.Db` layer in `main.blood` for PlanetScale Postgres via `pkg/sql_pg` or PlanetScale MySQL over HTTP).
+## 3. Native TCP `sql.mysql` driver for PlanetScale
+- **Status:** Partially done — the PlanetScale MySQL HTTPS JSON adapter (`src/planetscale_mysql.blood`, `PlanetScaleMySql`) is implemented and live; only switching to a native TCP `sql.mysql` driver remains deferred.
+- **What's deferred:** Switching from the HTTPS JSON adapter to a native TCP `sql.mysql` driver once upstream `anomalyco/blood#884`, `#1025`, and `#1232` merge and resolve `#12175`. All queries already go through Blood's `sql.Db` service with standard `?` placeholders (SQLite locally/tests; `PlanetScaleMySql` via `DATABASE_URL` in production).
 
 ## 4. Multi-user workspace invites
 - **Status:** Deferred.

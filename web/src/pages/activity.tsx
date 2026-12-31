@@ -1,4 +1,4 @@
-import { createResource, createSignal, For, Show } from "solid-js"
+import { createMemo, createResource, createSignal, For, Show } from "solid-js"
 import { Button } from "@opencode/ui/button"
 import { wsApi, wsRead } from "../api"
 import type { BootWorkspace } from "../boot"
@@ -16,11 +16,31 @@ export function Activity(props: Props) {
   const [busy, setBusy] = createSignal<string | null>(null)
   const viewer = () => props.workspace.role === "viewer"
 
+  const batchById = createMemo(() => {
+    const map = new Map<string, Batch>()
+    for (const b of batches.latest?.batches ?? []) map.set(b.id, b)
+    return map
+  })
+
+  const isRedoAction = (batch: Batch): boolean => {
+    if (batch.source !== "undo") return false
+    const map = batchById()
+    const visited = new Set<string>()
+    let depth = 0
+    let cur: Batch | undefined = batch
+    while (cur && cur.source === "undo" && !visited.has(cur.id)) {
+      visited.add(cur.id)
+      depth += 1
+      cur = cur.reverts_batch_id ? map.get(cur.reverts_batch_id) : undefined
+    }
+    return depth % 2 === 1
+  }
+
   const undo = async (batch: Batch) => {
     setBusy(batch.id)
     const ok = await attempt(
       () => wsApi(props.workspace.id, `/batches/${encodeURIComponent(batch.id)}/undo`, { method: "POST" }),
-      batch.source === "undo" ? "Redone" : "Undone",
+      isRedoAction(batch) ? "Redone" : "Undone",
     )
     setBusy(null)
     if (ok) void refetch()
@@ -73,7 +93,7 @@ export function Activity(props: Props) {
                           disabled={busy() !== null}
                           onClick={() => void undo(batch)}
                         >
-                          {batch.source === "undo" ? "Redo" : "Undo"}
+                          {isRedoAction(batch) ? "Redo" : "Undo"}
                         </Button>
                       </Show>
                     </Show>
