@@ -5,12 +5,14 @@ mirror of provider data (Plaid today) with OIDC sign-in against `account.anoma.l
 browser sessions, workspace API tokens, MCP OAuth 2.1 authorization, RFC 8628 Device Flow,
 RBAC, encrypted provider credentials, an atomic lease-based sync engine, typed read queries,
 a double-entry personal-finance ledger, a SolidJS web SPA served by Blood, and thin HTTP/MCP
-surfaces. The database is SQLite; all application code talks to it through `sql.Db`, never to
-the SQLite adapter or `bsqlite` directly.
+surfaces. The database runs on PlanetScale MySQL/Vitess over HTTPS JSON in production
+(`src/planetscale_mysql.blood`, `PlanetScaleMySql`, configured via `DATABASE_URL`, with
+`SCHEMA_V2_MYSQL_SQL`) alongside local SQLite (`bsqlite`); all application code talks to it
+through `sql.Db`, never to either adapter or `bsqlite` directly.
 
-Deferred work (downstream incremental feeds, additional providers, production SQL adapter,
-multi-user workspace invites, multi-currency ledger & FX, and bulk manual transaction import)
-lives in [docs/deferred.md](deferred.md).
+Deferred work (downstream incremental feeds, additional providers, native TCP `sql.mysql`
+driver, multi-user workspace invites, multi-currency ledger & FX, and bulk manual transaction
+import) lives in [docs/deferred.md](deferred.md).
 
 ## Database: 22 provider-neutral tables
 
@@ -91,7 +93,9 @@ Both transactions and accounts follow a unified `change` log + `reduce(source?, 
 
 **Bank syncs are NOT undoable** and never write to `batch` or `change` (sync history lives in
 `sync_run`). Only user, agent, and undo mutations write to `batch` and `change`. Every batch
-can be undone at most once (`409` on double-undo); redo is undoing the undo batch.
+can be undone at most once (`409` on double-undo); undoing a batch that has been completely
+superseded by later edits (`0` resulting ops) also returns `409 Conflict` instead of a no-op
+`200`. Redo is undoing the undo batch.
 
 - `batch` — header table with 1 row per user/agent/undo mutation that writes `>= 1` `change`
   row: `workspace_id`, `id`, `seq`, `source` (`user | undo`), `summary`, `reverts_batch_id`,
@@ -179,8 +183,10 @@ flat `DomainError` / `AuthError` / `ProviderError` types.
 
 Business logic depends only on injected services declared in `needs { ... }`:
 
-- `sql.Db` — the sole database seam. Production wires `sql_sqlite.SqlitePool(path, 4)`; tests
-  use `sql_sqlite.MemoryDb` with `std.sys.MemFs`. Parameterized `sql.*` helpers and
+- `sql.Db` — the sole database seam. When `DATABASE_URL` is set, production wires
+  `PlanetScaleMySql` (`src/planetscale_mysql.blood`, PlanetScale MySQL/Vitess over HTTPS JSON);
+  otherwise it wires local `sql_sqlite.SqlitePool(path, 4)` (`bsqlite`). Tests use
+  `sql_sqlite.MemoryDb` with `std.sys.MemFs`. Parameterized `sql.*` helpers and
   `sql.tx`/`sql.tx_write` keep sync writes atomic.
 - `http.Client` — outbound HTTP for Plaid and upstream OIDC discovery/token/JWKS calls.
   Production wires `PlaidClientLive` and `OidcClientLive` over `http.ClientFetch`; tests use
@@ -200,7 +206,10 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/types.blood` — shared `WorkspaceRole`, `SyncTrigger`, `SyncRunStatus`, `ConnectMode`,
   `AppError`, and prefixed UUIDv7 `new_id`.
 - `src/domain.blood` — typed provider-neutral domain core and normalized sync records.
-- `src/schema_v2.blood` — 22-table idempotent SQLite DDL (`init_schema_v2`).
+- `src/schema_v2.blood` — 22-table idempotent SQLite DDL (`init_schema_v2`) and MySQL/Vitess
+  DDL (`SCHEMA_V2_MYSQL_SQL`).
+- `src/planetscale_mysql.blood` — `PlanetScaleMySql` `sql.Db` adapter for PlanetScale
+  MySQL/Vitess over HTTPS JSON, configured via `DATABASE_URL`.
 - `src/crypto.blood` — hashing, AES-256-GCM sealing/opening, and versioned `CryptoKeys`.
 - `src/auth_v2.blood` — users, sessions, read-only API token verification, workspaces
   (including rename), members, connect-token peek, and RBAC.
@@ -224,9 +233,9 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 23 clean, unprefixed tools
   (no `ledger_` prefix, no source mirror reads): sync (5), accounts (4), categories (4),
   transactions (6), and transfers/undo/reports (4).
-- `src/main.blood` — native entrypoint wiring `SqlitePool`, `ClientFetch`, `PlaidClientLive`,
-  OIDC client, `PlaidWebhookCacheLive`, schema init, and `http.serve_service` serving both
-  the API and the built web shell.
+- `src/main.blood` — native entrypoint wiring `PlanetScaleMySql` (when `DATABASE_URL` is set)
+  or local `SqlitePool`, `ClientFetch`, `PlaidClientLive`, OIDC client, `PlaidWebhookCacheLive`,
+  schema init, and `http.serve_service` serving both the API and the built web shell.
 
 ## HTTP surface
 
@@ -249,15 +258,16 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `/accounts`, `/categories`, `/transactions`, `/transactions/{id}/splits`,
   `/transactions/{id}/journal`, `/transfers/link`, `/batches` (single `ORDER BY seq DESC
   LIMIT ?` query on `batch`, `user | undo` only; sync history lives in `/sync-runs`),
-  `/batches/{batch_id}/undo` (at most once per batch; `409` on double-undo; redo is undoing
-  the undo batch), `/balances/summary`, and `/spending`.
+  `/batches/{batch_id}/undo` (at most once per batch; `409` on double-undo, and `409 Conflict`
+  when a batch is completely superseded by later edits with `0` resulting ops instead of a
+  no-op `200`; redo is undoing the undo batch), `/balances/summary`, and `/spending`.
   `POST /transactions` (and MCP `transaction_create`) requires a stable `external_id`
   (`<= 191` chars), stored in `CreateTransaction` and projected onto nullable
   `transaction.external_account_id` + `transaction.external_id`, unique per `(workspace_id,
   external_account_id, external_id)` for active (`voided = 0`) rows via
   `uq_transaction_manual_ext` (MySQL uses virtual column `active_external_id`).
   Undoing/voiding a manual transaction or future CSV import frees its `external_id` for clean
-  re-import (`opening_balance` uses `external_id = "opening"`).
+  re-import (`opening_balance` leaves `external_account_id` and `external_id` as `NULL`).
   `DELETE /accounts/{id}` and
   `DELETE /categories/{id}` soft-delete via `SetDeleted` in one undoable atomic batch, accept
   optional `?reassign_to=<id>` (defaulting to `Uncategorized`), and refuse system accounts and

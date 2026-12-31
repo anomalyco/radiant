@@ -315,6 +315,27 @@ priv struct LgVoidedTxRow {
 }
 
 @derive(sql.Row)
+priv struct LgTxExtRow {
+    id: str,
+    external_account_id: Option<str>,
+    external_id: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LgAccountUniqRow {
+    id: str,
+    source_account_id: Option<str>,
+    system_kind: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LgTransferLookupRow {
+    transfer_id: str,
+    transaction_id: str,
+    counterpart_account_id: Option<str>,
+}
+
+@derive(sql.Row)
 priv struct LgTxRow {
     id: str,
     source_transaction_id: Option<str>,
@@ -419,7 +440,7 @@ priv struct LgSysIds {
 priv fn lg_map_sql(err: sql.Error) -> AppError {
     match err {
         .Connection => .Database { message: "database connection failed" },
-        .Busy => .Database { message: "database busy" },
+        .Busy => .Conflict { message: "database busy, please retry" },
         .Timeout => .Database { message: "database timeout" },
         .UniqueViolation => .Conflict { message: "unique constraint violation" },
         .ForeignKeyViolation => .Conflict { message: "foreign key violation" },
@@ -733,9 +754,13 @@ priv fn lg_sql_record_batch(
     if op_count == 0u64 {
         return ()
     }
-    lg_sql_lock_workspace(ws_id.clone())?
+    let max_seq_sql: str = if sql.Db.dialect() == sql.Dialect.Mysql {
+        "SELECT COALESCE(MAX(seq), 0) AS val FROM batch WHERE workspace_id = ? FOR UPDATE"
+    } else {
+        "SELECT COALESCE(MAX(seq), 0) AS val FROM batch WHERE workspace_id = ?"
+    }
     let max_seq: i64 = sql.scalar<i64>(
-        "SELECT COALESCE(MAX(seq), 0) AS val FROM batch WHERE workspace_id = ?",
+        max_seq_sql,
         [sql.text(ws_id.clone())],
     )?
     let next_seq: i64 = max_seq + 1i64
@@ -876,18 +901,42 @@ priv fn lg_sql_project_reduced_batch(ws_id: str, txs: Vec<ReducedTransaction>) -
     if txs.len() == 0u64 {
         return ()
     }
+    let seen_ext: Vec<(str, str)> = []
+    let ext_txs: Vec<(str, str, str)> = []
     for i in 0u64..txs.len() {
         let reduced: ReducedTransaction = txs[i].clone()
         if !reduced.voided {
             match reduced.external_account_id.clone() {
                 Option.Some(eacc) => match reduced.external_id.clone() {
                     Option.Some(ext) => {
-                        let dup: Option<LgTextRow> = sql.query_opt<LgTextRow>(
-                            "SELECT id AS val FROM \"transaction\" WHERE workspace_id = ? AND external_account_id = ? AND external_id = ? AND voided = 0 AND id <> ? LIMIT 1",
-                            [sql.text(ws_id.clone()), sql.text(eacc.raw), sql.text(ext), sql.text(reduced.id.raw.clone())],
-                        )?
-                        if dup is Option.Some {
-                            fail sql.Error.UniqueViolation
+                        for j in 0u64..seen_ext.len() {
+                            if seen_ext[j].0 == eacc.raw && seen_ext[j].1 == ext {
+                                fail sql.Error.UniqueViolation
+                            }
+                        }
+                        seen_ext.push((eacc.raw.clone(), ext.clone()))
+                        ext_txs.push((reduced.id.raw.clone(), eacc.raw, ext))
+                    }
+                    Option.None => (),
+                },
+                Option.None => (),
+            }
+        }
+    }
+    if ext_txs.len() > 0u64 {
+        let existing_ext: Vec<LgTxExtRow> = sql.query_as<LgTxExtRow>(
+            "SELECT id, external_account_id, external_id FROM \"transaction\" WHERE workspace_id = ? AND external_id IS NOT NULL AND voided = 0",
+            [sql.text(ws_id.clone())],
+        )?
+        for i in 0u64..existing_ext.len() {
+            let row: LgTxExtRow = existing_ext[i].clone()
+            match row.external_account_id {
+                Option.Some(reacc) => match row.external_id {
+                    Option.Some(rext) => {
+                        for j in 0u64..ext_txs.len() {
+                            if ext_txs[j].1 == reacc && ext_txs[j].2 == rext && row.id != ext_txs[j].0 {
+                                fail sql.Error.UniqueViolation
+                            }
                         }
                     }
                     Option.None => (),
@@ -1114,7 +1163,68 @@ priv fn lg_sql_project_account_batch(ws_raw: str, accounts: Vec<ReducedAccount>)
     if accounts.len() == 0u64 {
         return ()
     }
+    let seen_src: Vec<str> = []
+    let seen_sys: Vec<str> = []
+    for i in 0u64..accounts.len() {
+        let acc: ReducedAccount = accounts[i].clone()
+        match acc.source_account_id {
+            Option.Some(sa) => {
+                if lg_vec_contains(seen_src.clone(), sa.raw.clone()) {
+                    fail sql.Error.UniqueViolation
+                }
+                seen_src.push(sa.raw)
+            }
+            Option.None => (),
+        }
+        match acc.system_kind {
+            Option.Some(sk) => {
+                let sk_raw: str = sk.as_str()
+                if lg_vec_contains(seen_sys.clone(), sk_raw.clone()) {
+                    fail sql.Error.UniqueViolation
+                }
+                seen_sys.push(sk_raw)
+            }
+            Option.None => (),
+        }
+    }
     let is_mysql: bool = sql.Db.dialect() == sql.Dialect.Mysql
+    if is_mysql && (seen_src.len() > 0u64 || seen_sys.len() > 0u64) {
+        let existing_uniq: Vec<LgAccountUniqRow> = sql.query_as<LgAccountUniqRow>(
+            "SELECT id, source_account_id, system_kind FROM account WHERE workspace_id = ? AND (source_account_id IS NOT NULL OR system_kind IS NOT NULL)",
+            [sql.text(ws_raw.clone())],
+        )?
+        for i in 0u64..existing_uniq.len() {
+            let row: LgAccountUniqRow = existing_uniq[i].clone()
+            for j in 0u64..accounts.len() {
+                let acc: ReducedAccount = accounts[j].clone()
+                if row.id == acc.id.raw {
+                    continue
+                }
+                match row.source_account_id.clone() {
+                    Option.Some(rsa) => match acc.source_account_id.clone() {
+                        Option.Some(asa) => {
+                            if rsa == asa.raw {
+                                fail sql.Error.UniqueViolation
+                            }
+                        }
+                        Option.None => (),
+                    },
+                    Option.None => (),
+                }
+                match row.system_kind.clone() {
+                    Option.Some(rsk) => match acc.system_kind.clone() {
+                        Option.Some(ask) => {
+                            if rsk == ask.as_str() {
+                                fail sql.Error.UniqueViolation
+                            }
+                        }
+                        Option.None => (),
+                    },
+                    Option.None => (),
+                }
+            }
+        }
+    }
     let chunk_size: u64 = if is_mysql { 100u64 } else { 70u64 }
     let start: u64 = 0u64
     while start < accounts.len() {
@@ -1283,13 +1393,8 @@ pub fn ensure_system_accounts(ws_id: Id<WorkspaceTag>) -> SystemAccounts needs {
     let now: str = lg_now()
     let outcome: Result<LgSysIds, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<LgSysIds, AppError> {
-            if sql.Db.dialect() == sql.Dialect.Mysql {
-                let _ = provide { sql.InTx(tx.id()) } {
-                    sql.query_opt<LgTextRow>(
-                        "SELECT id AS val FROM workspace WHERE id = ? FOR UPDATE",
-                        [sql.text(ws_raw.clone())],
-                    )?
-                }
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_raw.clone())?
             }
             let plan_res: Result<Vec<ReducedAccount>, AppError> = try {
                 Result<Vec<ReducedAccount>, AppError>.Ok {
@@ -1423,7 +1528,7 @@ pub fn ledger_create_account(
     }
     let has_opening: bool = ob_bal != 0i64
     if has_opening {
-        if ob_bal <= -9223372036854775807i64 {
+        if ob_bal < -9223372036854775807i64 {
             fail .BadRequest { message: "amount out of range" }
         }
         if !is_bs {
@@ -1516,6 +1621,9 @@ pub fn ledger_create_account(
     let now_in: str = now.clone()
     let create_outcome: Result<bool, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<bool, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
             let pre_res: Result<bool, AppError> = try {
                 Result<bool, AppError>.Ok {
                     value: provide { sql.InTx(tx.id()) } {
@@ -1584,6 +1692,9 @@ pub fn ledger_update_account(
     let closed_in: Option<bool> = closed.clone()
     let outcome: Result<bool, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<bool, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
             let plan_res: Result<Option<(Vec<AccountOp>, ReducedAccount)>, AppError> = try {
                 Result<Option<(Vec<AccountOp>, ReducedAccount)>, AppError>.Ok {
                     value: provide { sql.InTx(tx.id()) } {
@@ -1903,6 +2014,9 @@ pub fn ledger_apply_ops(
     let now_in: str = lg_now()
     let outcome: Result<ReducedTransaction, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<ReducedTransaction, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
             let state_res: Result<(Option<SourceTxBase>, Vec<LedgerChange>), AppError> =
                 lg_tx_load_existing_state(tx.id(), ws_in.clone(), tx_in.clone())
             let state: (Option<SourceTxBase>, Vec<LedgerChange>) = match state_res {
@@ -1945,6 +2059,9 @@ priv fn ledger_apply_batch_ops(
     let now_in: str = lg_now()
     let outcome: Result<Vec<ReducedTransaction>, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<Vec<ReducedTransaction>, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
             let reduced_list: Vec<ReducedTransaction> = []
             for i in 0u64..items_in.len() {
                 let tx_in: Id<TransactionTag> = items_in[i].0.clone()
@@ -1994,6 +2111,9 @@ pub fn rebuild_workspace_ledger(ws_id: Id<WorkspaceTag>) -> u64 needs { sql.Db }
     let ws_in: str = ws_id.raw.clone()
     let outcome: Result<u64, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<u64, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
             let plan_res: Result<(Vec<ReducedAccount>, Vec<ReducedTransaction>), AppError> = try {
                 Result<(Vec<ReducedAccount>, Vec<ReducedTransaction>), AppError>.Ok {
                     value: provide { sql.InTx(tx.id()) } {
@@ -2281,12 +2401,67 @@ priv fn lg_transfer_view(ws_raw: str, tx_id_raw: str, tid: Id<TransferTag>) -> T
     }
 }
 
-priv fn lg_build_transaction_view(ws_raw: str, row: LgTxRow, include_postings: bool) -> LedgerTransactionView needs { sql.Db } fails { AppError } {
-    let postings: Vec<Posting> = ledger_load_postings(ws_raw.clone(), row.id.clone())?
-    lg_build_transaction_view_with_postings(ws_raw, row, postings, include_postings)?
+priv fn lg_load_transfer_lookup_batch(ws_raw: str, transfer_ids: Vec<str>) -> Vec<LgTransferLookupRow> needs { sql.Db } fails { AppError } {
+    let out: Vec<LgTransferLookupRow> = []
+    if transfer_ids.len() == 0u64 {
+        return out
+    }
+    let chunk_size: u64 = 200u64
+    let start: u64 = 0u64
+    while start < transfer_ids.len() {
+        let end: u64 = if start + chunk_size < transfer_ids.len() { start + chunk_size } else { transfer_ids.len() }
+        let stmt: str = "SELECT p.transfer_id, p.transaction_id, prim.account_id AS counterpart_account_id FROM posting p LEFT JOIN posting prim ON prim.workspace_id = p.workspace_id AND prim.transaction_id = p.transaction_id AND prim.\"primary\" = 1 WHERE p.workspace_id = ? AND p.transfer_id IN ("
+        let params: Vec<sql.Val> = []
+        params.push(sql.text(ws_raw.clone()))
+        for i in start..end {
+            if i > start {
+                stmt.push(", ")
+            }
+            stmt.push("?")
+            params.push(sql.text(transfer_ids[i].clone()))
+        }
+        stmt.push(") ORDER BY p.transfer_id ASC, p.transaction_id ASC")
+        let rows: Vec<LgTransferLookupRow> = lg_query_as<LgTransferLookupRow>(stmt, params.view_of())?
+        for i in 0u64..rows.len() {
+            out.push(rows[i].clone())
+        }
+        start = end
+    }
+    out
 }
 
-priv fn lg_build_transaction_view_with_postings(ws_raw: str, row: LgTxRow, postings: Vec<Posting>, include_postings: bool) -> LedgerTransactionView needs { sql.Db } fails { AppError } {
+priv fn lg_transfer_view_from_lookup(lookup: Vec<LgTransferLookupRow>, tx_id_raw: str, tid: Id<TransferTag>) -> TransferView {
+    let other_tx: Option<Id<TransactionTag>> = Option.None
+    let other_account: Option<Id<LedgerAccountTag>> = Option.None
+    for i in 0u64..lookup.len() {
+        if lookup[i].transfer_id == tid.raw && lookup[i].transaction_id != tx_id_raw {
+            other_tx = Option.Some(Id.new<TransactionTag>(lookup[i].transaction_id.clone()))
+            other_account = match lookup[i].counterpart_account_id.clone() {
+                Option.Some(aid) => Option.Some(Id.new<LedgerAccountTag>(aid)),
+                Option.None => Option.None,
+            }
+            break
+        }
+    }
+    TransferView {
+        transfer_id: tid.clone()
+        counterpart_account_id: other_account
+        counterpart_transaction_id: other_tx
+    }
+}
+
+priv fn lg_build_transaction_view(ws_raw: str, row: LgTxRow, include_postings: bool) -> LedgerTransactionView needs { sql.Db } fails { AppError } {
+    let postings: Vec<Posting> = ledger_load_postings(ws_raw.clone(), row.id.clone())?
+    lg_build_transaction_view_with_postings(ws_raw, row, postings, include_postings, Option<Vec<LgTransferLookupRow>>.None)?
+}
+
+priv fn lg_build_transaction_view_with_postings(
+    ws_raw: str,
+    row: LgTxRow,
+    postings: Vec<Posting>,
+    include_postings: bool,
+    transfer_lookup: Option<Vec<LgTransferLookupRow>>,
+) -> LedgerTransactionView needs { sql.Db } fails { AppError } {
     let pidx_opt: Option<u64> = lg_primary_idx(postings.clone())
     let account_id: Option<Id<LedgerAccountTag>> = Option.None
     let amount: i64 = 0i64
@@ -2339,7 +2514,11 @@ priv fn lg_build_transaction_view_with_postings(ws_raw: str, row: LgTxRow, posti
         match postings[i].transfer_id.clone() {
             Option.Some(tid) => {
                 if transfer_opt is Option.None {
-                    transfer_opt = Option.Some(lg_transfer_view(ws_raw.clone(), row.id.clone(), tid)?)
+                    let tv: TransferView = match transfer_lookup.clone() {
+                        Option.Some(lookup) => lg_transfer_view_from_lookup(lookup, row.id.clone(), tid),
+                        Option.None => lg_transfer_view(ws_raw.clone(), row.id.clone(), tid)?,
+                    }
+                    transfer_opt = Option.Some(tv)
                 }
             }
             Option.None => ()
@@ -2618,6 +2797,18 @@ pub fn ledger_list_transactions(
         page_tx_ids.push(rows[i].id.clone())
     }
     let all_postings: Vec<(str, Posting)> = ledger_load_postings_batch(ws_raw.clone(), page_tx_ids)?
+    let page_transfer_ids: Vec<str> = []
+    for i in 0u64..all_postings.len() {
+        match all_postings[i].1.transfer_id.clone() {
+            Option.Some(tid) => {
+                if !lg_vec_contains(page_transfer_ids.clone(), tid.raw.clone()) {
+                    page_transfer_ids.push(tid.raw)
+                }
+            }
+            Option.None => (),
+        }
+    }
+    let transfer_lookup: Vec<LgTransferLookupRow> = lg_load_transfer_lookup_batch(ws_raw.clone(), page_transfer_ids)?
     let out: Vec<LedgerTransactionView> = []
     for i in 0u64..rows.len() {
         let rid: str = rows[i].id.clone()
@@ -2627,7 +2818,7 @@ pub fn ledger_list_transactions(
                 row_postings.push(all_postings[j].1.clone())
             }
         }
-        out.push(lg_build_transaction_view_with_postings(ws_raw.clone(), rows[i].clone(), row_postings, filter.include_postings)?)
+        out.push(lg_build_transaction_view_with_postings(ws_raw.clone(), rows[i].clone(), row_postings, filter.include_postings, Option.Some(transfer_lookup.clone()))?)
     }
     out
 }
@@ -2719,6 +2910,10 @@ priv fn lg_create_manual_tx_in_tx(
         Option.Some(p) => if p.len() > 0u64 { Option.Some(p) } else { Option<str>.None },
         Option.None => Option<str>.None,
     }
+    let clean_notes: Option<str> = match notes.clone() {
+        Option.Some(n) => if n.len() > 0u64 { Option.Some(n) } else { Option<str>.None },
+        Option.None => Option<str>.None,
+    }
     let existing_tx_opt: Option<str> = lg_scalar_opt_str(
         "SELECT id AS val FROM \"transaction\" WHERE workspace_id = ? AND external_account_id = ? AND external_id = ? AND voided = 0 LIMIT 1",
         [sql.text(ws_raw.clone()), sql.text(account_id.raw.clone()), sql.text(clean_ext.clone())],
@@ -2736,7 +2931,7 @@ priv fn lg_create_manual_tx_in_tx(
                     date.clone(),
                     amount,
                     clean_payee,
-                    notes.clone(),
+                    clean_notes,
                     new_p1_id.clone(),
                     new_p2_id.clone(),
                     Option.Some(clean_ext.clone()),
@@ -2771,6 +2966,9 @@ priv fn lg_create_manual_tx_in_tx(
             )?
             if active_cnt == 0i64 {
                 fail .Conflict { message: "transaction belongs to a deleted account" }
+            }
+            if cur_primary.account_id.raw != account_id.raw && (amount != cur_primary.amount || date.raw != current.date.raw || !lg_opt_str_eq(clean_payee.clone(), current.payee.clone())) {
+                fail .Conflict { message: "cannot modify manual transaction whose primary posting was moved to another account" }
             }
             let has_reconciled: bool = false
             for i in 0u64..current.postings.len() {
@@ -2831,7 +3029,7 @@ priv fn lg_create_manual_tx_in_tx(
                 }
                 Option.None => (),
             }
-            match notes.clone() {
+            match clean_notes {
                 Option.Some(n) => {
                     if current.notes is Option.None {
                         ops.push(ChangeOp.SetNotes { notes: Option.Some(n) })
@@ -2890,7 +3088,7 @@ pub fn ledger_create_manual_transaction(
     if clean_ext.len() > 191u64 {
         fail .BadRequest { message: "external_id must be at most 191 characters" }
     }
-    if amount <= -9223372036854775807i64 {
+    if amount < -9223372036854775807i64 {
         fail .BadRequest { message: "amount out of range" }
     }
     let sys: SystemAccounts = ensure_system_accounts(ws_id.clone())?
@@ -2917,6 +3115,9 @@ pub fn ledger_create_manual_transaction(
     let tx_res: Result<(Id<BatchTag>, Id<TransactionTag>), sql.Error> = try {
         Result<(Id<BatchTag>, Id<TransactionTag>), sql.Error>.Ok {
             value: sql.tx_write(|mut tx: sql.Tx| -> (Id<BatchTag>, Id<TransactionTag>) {
+                let _ = provide { sql.InTx(tx.id()) } {
+                    lg_sql_lock_workspace(ws_in.clone())?
+                }
                 let inner: Result<(Id<BatchTag>, Id<TransactionTag>), AppError> = try {
                     Result<(Id<BatchTag>, Id<TransactionTag>), AppError>.Ok {
                         value: provide { sql.InTx(tx.id()) } {
@@ -3049,14 +3250,17 @@ priv fn lg_plan_delete_account(
                 non_primary_postings.push(p)
             }
         }
+        let all_ptx_postings: Vec<(str, Posting)> = ledger_load_postings_batch(ws_raw.clone(), primary_tx_ids.clone())?
         for i in 0u64..primary_tx_ids.len() {
             let ptx_id: str = primary_tx_ids[i].clone()
-            let ptx_postings: Vec<LgTxPostingTransferRow> = lg_query_as<LgTxPostingTransferRow>(
-                "SELECT id, status, transfer_id FROM posting WHERE workspace_id = ? AND transaction_id = ? ORDER BY id ASC",
-                [sql.text(ws_raw.clone()), sql.text(ptx_id.clone())],
-            )?
+            let ptx_postings: Vec<Posting> = []
+            for j in 0u64..all_ptx_postings.len() {
+                if all_ptx_postings[j].0 == ptx_id {
+                    ptx_postings.push(all_ptx_postings[j].1.clone())
+                }
+            }
             for j in 0u64..ptx_postings.len() {
-                if ptx_postings[j].status == "reconciled" {
+                if ptx_postings[j].status == PostingStatus.Reconciled {
                     fail .Conflict { message: "cannot delete account with reconciled postings" }
                 }
             }
@@ -3065,7 +3269,7 @@ priv fn lg_plan_delete_account(
                     Option.Some(tr_id) => {
                         let counters: Vec<LgCounterPostingRow> = lg_query_as<LgCounterPostingRow>(
                             "SELECT id, transaction_id, status FROM posting WHERE workspace_id = ? AND transfer_id = ? AND transaction_id <> ? ORDER BY transaction_id ASC, id ASC",
-                            [sql.text(ws_raw.clone()), sql.text(tr_id), sql.text(ptx_id.clone())],
+                            [sql.text(ws_raw.clone()), sql.text(tr_id.raw), sql.text(ptx_id.clone())],
                         )?
                         for k in 0u64..counters.len() {
                             let counter: LgCounterPostingRow = counters[k].clone()
@@ -3117,20 +3321,33 @@ priv fn lg_plan_delete_account(
             "SELECT id, source_transaction_id FROM \"transaction\" WHERE workspace_id = ? AND voided = 1 ORDER BY id ASC",
             [sql.text(ws_raw.clone())],
         )?
+        let voided_ids: Vec<str> = []
         for i in 0u64..voided_rows.len() {
-            let vr: LgVoidedTxRow = voided_rows[i].clone()
-            if lg_vec_contains(delete_tx_ids.clone(), vr.id.clone()) {
-                continue
+            let vid: str = voided_rows[i].id.clone()
+            if !lg_vec_contains(delete_tx_ids.clone(), vid.clone()) {
+                voided_ids.push(vid)
             }
-            let vtid: Id<TransactionTag> = Id.new<TransactionTag>(vr.id.clone())
-            let tx_changes: Vec<LedgerChange> = ledger_load_changes(ws_raw.clone(), vtid.clone())?
+        }
+        let bulk_void_changes: Vec<LedgerChange> = if voided_ids.len() > 1u64 {
+            lg_load_all_tx_changes(ws_raw.clone())?
+        } else {
+            []
+        }
+        for i in 0u64..voided_ids.len() {
+            let vid: str = voided_ids[i].clone()
+            let vtid: Id<TransactionTag> = Id.new<TransactionTag>(vid.clone())
+            let tx_changes: Vec<LedgerChange> = if voided_ids.len() > 1u64 {
+                lg_filter_tx_changes(bulk_void_changes.view_of(), vid.clone())
+            } else {
+                ledger_load_changes(ws_raw.clone(), vtid.clone())?
+            }
             let vsrc: Option<SourceTxBase> = lg_load_tx_source_for_changes(ws_raw.clone(), vtid.clone(), tx_changes.clone(), sys.uncategorized.clone())?
             if (vsrc is Option.Some) || tx_changes.len() > 0u64 {
                 let pacc: Option<Id<LedgerAccountTag>> = lg_reduce_primary_account(vtid, vsrc, tx_changes)?
                 match pacc {
                     Option.Some(aid) => {
                         if aid.raw == account_id.raw {
-                            delete_tx_ids.push(vr.id)
+                            delete_tx_ids.push(vid)
                         }
                     }
                     Option.None => (),
@@ -3218,6 +3435,9 @@ pub fn ledger_delete_account(
     let sys_in: SystemAccounts = sys.clone()
     let outcome: Result<DeleteAccountResult, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<DeleteAccountResult, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
             let plan_res: Result<LgDeleteAccountPlan, AppError> = try {
                 Result<LgDeleteAccountPlan, AppError>.Ok {
                     value: provide { sql.InTx(tx.id()) } {
@@ -3244,17 +3464,7 @@ pub fn ledger_delete_account(
                         total_ops += olen
                     }
                 }
-                for i in 0u64..plan.delete_tx_ids.len() {
-                    let did: str = plan.delete_tx_ids[i].clone()
-                    let _ = sql.exec(
-                        "DELETE FROM posting WHERE workspace_id = ? AND transaction_id = ?",
-                        [sql.text(ws_in.clone()), sql.text(did.clone())],
-                    )?
-                    let _ = sql.exec(
-                        "DELETE FROM \"transaction\" WHERE workspace_id = ? AND id = ?",
-                        [sql.text(ws_in.clone()), sql.text(did)],
-                    )?
-                }
+                lg_sql_delete_tx_batch(ws_in.clone(), plan.delete_tx_ids)?
                 for i in 0u64..plan.child_plans.len() {
                     let cp: LgPlannedAccountCreate = plan.child_plans[i].clone()
                     let clen: u64 = cp.ops.len()
@@ -3438,6 +3648,102 @@ priv fn lg_plan_patch_ops(
     ops
 }
 
+priv fn lg_removed_transfer_ids(before: Vec<Posting>, after: Vec<Posting>) -> Vec<str> {
+    let after_tids: Vec<str> = []
+    for i in 0u64..after.len() {
+        match after[i].transfer_id.clone() {
+            Option.Some(tid) => {
+                if !lg_vec_contains(after_tids.clone(), tid.raw.clone()) {
+                    after_tids.push(tid.raw)
+                }
+            }
+            Option.None => (),
+        }
+    }
+    let removed: Vec<str> = []
+    for i in 0u64..before.len() {
+        match before[i].transfer_id.clone() {
+            Option.Some(tid) => {
+                if !lg_vec_contains(after_tids.clone(), tid.raw.clone()) && !lg_vec_contains(removed.clone(), tid.raw.clone()) {
+                    removed.push(tid.raw)
+                }
+            }
+            Option.None => (),
+        }
+    }
+    removed
+}
+
+priv fn lg_plan_transfer_unlinks(
+    ws_raw: str,
+    uncat_id: Id<LedgerAccountTag>,
+    removed_tids: Vec<str>,
+    exclude_tx_ids: Vec<str>,
+) -> Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> needs { sql.Db } fails { AppError } {
+    let out: Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> = []
+    if removed_tids.len() == 0u64 {
+        return out
+    }
+    let queued_tx_ids: Vec<str> = []
+    let queued_ops: Vec<Vec<ChangeOp>> = []
+    let chunk_size: u64 = 200u64
+    let start: u64 = 0u64
+    while start < removed_tids.len() {
+        let end: u64 = if start + chunk_size < removed_tids.len() { start + chunk_size } else { removed_tids.len() }
+        let stmt: str = "SELECT id, transaction_id, status FROM posting WHERE workspace_id = ? AND transfer_id IN ("
+        let params: Vec<sql.Val> = []
+        params.push(sql.text(ws_raw.clone()))
+        for i in start..end {
+            if i > start {
+                stmt.push(", ")
+            }
+            stmt.push("?")
+            params.push(sql.text(removed_tids[i].clone()))
+        }
+        stmt.push(") ORDER BY transaction_id ASC, id ASC")
+        let rows: Vec<LgCounterPostingRow> = lg_query_as<LgCounterPostingRow>(stmt, params.view_of())?
+        for i in 0u64..rows.len() {
+            let row: LgCounterPostingRow = rows[i].clone()
+            if lg_vec_contains(exclude_tx_ids.clone(), row.transaction_id.clone()) {
+                continue
+            }
+            if row.status == "reconciled" {
+                fail .Conflict { message: "cannot modify transfer while linked counterpart is reconciled" }
+            }
+            lg_queue_tx_op(
+                mut queued_tx_ids,
+                mut queued_ops,
+                row.transaction_id.clone(),
+                ChangeOp.SetPostingTransfer {
+                    posting_id: Id.new<PostingTag>(row.id.clone()),
+                    transfer_id: Option<Id<TransferTag>>.None,
+                },
+            )
+            lg_queue_tx_op(
+                mut queued_tx_ids,
+                mut queued_ops,
+                row.transaction_id,
+                ChangeOp.SetPostingAccount {
+                    posting_id: Id.new<PostingTag>(row.id),
+                    account_id: uncat_id.clone(),
+                },
+            )
+        }
+        start = end
+    }
+    let dummy_batch: Id<BatchTag> = Id.new<BatchTag>("_unlink")
+    for i in 0u64..queued_tx_ids.len() {
+        let c_tx_id: Id<TransactionTag> = Id.new<TransactionTag>(queued_tx_ids[i].clone())
+        let changes: Vec<LedgerChange> = ledger_load_changes(ws_raw.clone(), c_tx_id.clone())?
+        let src: Option<SourceTxBase> = lg_load_tx_source_for_changes(ws_raw.clone(), c_tx_id.clone(), changes.clone(), uncat_id.clone())?
+        let ops: Vec<ChangeOp> = queued_ops[i].clone()
+        let prov: Vec<LedgerChange> = lg_append_tx_ops(changes, c_tx_id.clone(), dummy_batch.clone(), BatchSource.User, ops.clone())
+        let next: ReducedTransaction = lg_reduce(c_tx_id.clone(), src, prov)?
+        out.push((c_tx_id, ops, next))
+    }
+    out
+}
+
 pub fn ledger_patch_transaction(
     ws_id: Id<WorkspaceTag>,
     transaction_id: Id<TransactionTag>,
@@ -3453,7 +3759,7 @@ pub fn ledger_patch_transaction(
 ) -> LedgerWriteResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
     let ws_raw: str = ws_id.raw.clone()
     let uncat_id: Id<LedgerAccountTag> = lg_uncat_id_for_ws(ws_raw.clone())?
-    let init_state: (Option<SourceTxBase>, Vec<LedgerChange>) = lg_load_existing_tx_state(ws_raw.clone(), transaction_id.clone(), uncat_id)?
+    let init_state: (Option<SourceTxBase>, Vec<LedgerChange>) = lg_load_existing_tx_state(ws_raw.clone(), transaction_id.clone(), uncat_id.clone())?
     let new_posting_id: Id<PostingTag> = match category_id.clone() {
         Option.Some(_) => Id.new<PostingTag>(lg_new_id("p")?),
         Option.None => Id.new<PostingTag>(""),
@@ -3479,9 +3785,13 @@ pub fn ledger_patch_transaction(
     let tx_in: Id<TransactionTag> = transaction_id.clone()
     let batch_in: Id<BatchTag> = batch_id.clone()
     let ops_in: Vec<ChangeOp> = ops.clone()
+    let uncat_in: Id<LedgerAccountTag> = uncat_id.clone()
     let now_in: str = lg_now()
     let outcome: Result<bool, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<bool, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
             let state_res: Result<(Option<SourceTxBase>, Vec<LedgerChange>), AppError> = lg_tx_load_existing_state(tx.id(), ws_in.clone(), tx_in.clone())
             let state: (Option<SourceTxBase>, Vec<LedgerChange>) = match state_res {
                 Result.Ok { value } => value,
@@ -3512,11 +3822,34 @@ pub fn ledger_patch_transaction(
                     }
                 }
             }
+            let removed_tids: Vec<str> = lg_removed_transfer_ids(current.postings.clone(), reduced.postings.clone())
+            let unlink_res: Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError> = try {
+                Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        lg_plan_transfer_unlinks(ws_in.clone(), uncat_in.clone(), removed_tids, [tx_in.raw.clone()])?
+                    }
+                }
+            } catch {
+                e => Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError>.Err { error: e }
+            }
+            let unlinks: Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> = match unlink_res {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<bool, AppError>.Err { error: error },
+            }
             let _ = provide { sql.InTx(tx.id()) } {
                 lg_sql_apply_one(ws_in.clone(), tx_in.clone(), batch_in.clone(), BatchSource.User, ops_in.clone(), reduced.clone(), now_in.clone())?
-                let op_len: u64 = ops_in.len()
-                let tx_cnt: u64 = if op_len > 0u64 { 1u64 } else { 0u64 }
-                lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 0u64, tx_cnt, op_len, now_in.clone())?
+                let total_ops: u64 = ops_in.len()
+                let tx_cnt: u64 = if total_ops > 0u64 { 1u64 } else { 0u64 }
+                for u in 0u64..unlinks.len() {
+                    let uitem: (Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction) = unlinks[u].clone()
+                    let ulen: u64 = uitem.1.len()
+                    lg_sql_apply_one(ws_in.clone(), uitem.0, batch_in.clone(), BatchSource.User, uitem.1, uitem.2, now_in.clone())?
+                    if ulen > 0u64 {
+                        tx_cnt += 1u64
+                        total_ops += ulen
+                    }
+                }
+                lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 0u64, tx_cnt, total_ops, now_in.clone())?
             }
             Result<bool, AppError>.Ok { value: true }
         })?
@@ -3585,10 +3918,19 @@ pub fn ledger_batch_patch_transactions(
     let now_in: str = lg_now()
     let outcome: Result<bool, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<bool, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let pending_src: Vec<Option<SourceTxBase>> = []
+            let pending_existing: Vec<Vec<LedgerChange>> = []
+            let pending_current: Vec<ReducedTransaction> = []
             let pending_ops: Vec<Vec<ChangeOp>> = []
             let pending_reduced: Vec<Option<ReducedTransaction>> = []
+            let removed_tids: Vec<str> = []
+            let exclude_tx_ids: Vec<str> = []
             for i in 0u64..ids_in.len() {
                 let tx_id: Id<TransactionTag> = ids_in[i].clone()
+                exclude_tx_ids.push(tx_id.raw.clone())
                 let state_res: Result<(Option<SourceTxBase>, Vec<LedgerChange>), AppError> = lg_tx_load_existing_state(tx.id(), ws_in.clone(), tx_id.clone())
                 let state: (Option<SourceTxBase>, Vec<LedgerChange>) = match state_res {
                     Result.Ok { value } => value,
@@ -3596,6 +3938,11 @@ pub fn ledger_batch_patch_transactions(
                 }
                 let tx_src: Option<SourceTxBase> = state.0
                 let existing: Vec<LedgerChange> = state.1
+                let current_res: Result<ReducedTransaction, AppError> = lg_tx_reduce(tx_id.clone(), tx_src.clone(), existing.clone())
+                let current: ReducedTransaction = match current_res {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => return Result<bool, AppError>.Err { error: error },
+                }
                 let ops_res: Result<Vec<ChangeOp>, AppError> = try {
                     Result<Vec<ChangeOp>, AppError>.Ok {
                         value: provide { sql.InTx(tx.id()) } {
@@ -3624,28 +3971,13 @@ pub fn ledger_batch_patch_transactions(
                     Result.Ok { value } => value,
                     Result.Err { error } => return Result<bool, AppError>.Err { error: error },
                 }
+                pending_src.push(tx_src.clone())
+                pending_existing.push(existing.clone())
+                pending_current.push(current.clone())
                 if ops.len() > 0u64 {
-                    let provisional: Vec<LedgerChange> = []
-                    for k in 0u64..existing.len() {
-                        provisional.push(existing[k].clone())
-                    }
-                    let base_id: i64 = existing.len().to_i64()
-                    for k in 0u64..ops.len() {
-                        provisional.push(LedgerChange {
-                            id: base_id + k.to_i64() + 1i64
-                            transaction_id: tx_id.clone()
-                            batch_id: batch_in.clone()
-                            batch_source: BatchSource.User
-                            op: ops[k].clone()
-                        })
-                    }
-                    let reduced_res: Result<ReducedTransaction, AppError> = lg_tx_reduce(tx_id.clone(), tx_src.clone(), provisional)
+                    let provisional: Vec<LedgerChange> = lg_append_tx_ops(existing.clone(), tx_id.clone(), batch_in.clone(), BatchSource.User, ops.clone())
+                    let reduced_res: Result<ReducedTransaction, AppError> = lg_tx_reduce(tx_id.clone(), tx_src, provisional)
                     let reduced: ReducedTransaction = match reduced_res {
-                        Result.Ok { value } => value,
-                        Result.Err { error } => return Result<bool, AppError>.Err { error: error },
-                    }
-                    let current_res: Result<ReducedTransaction, AppError> = lg_tx_reduce(tx_id.clone(), tx_src, existing.clone())
-                    let current: ReducedTransaction = match current_res {
                         Result.Ok { value } => value,
                         Result.Err { error } => return Result<bool, AppError>.Err { error: error },
                     }
@@ -3661,11 +3993,92 @@ pub fn ledger_batch_patch_transactions(
                             }
                         }
                     }
+                    let tx_removed: Vec<str> = lg_removed_transfer_ids(current.postings.clone(), reduced.postings.clone())
+                    for k in 0u64..tx_removed.len() {
+                        if !lg_vec_contains(removed_tids.clone(), tx_removed[k].clone()) {
+                            removed_tids.push(tx_removed[k].clone())
+                        }
+                    }
                     pending_ops.push(ops.clone())
                     pending_reduced.push(Option.Some(reduced.clone()))
                 } else {
                     pending_ops.push(ops.clone())
                     pending_reduced.push(Option.None)
+                }
+            }
+            let unlinks: Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> = []
+            if removed_tids.len() > 0u64 {
+                let uncat_res: Result<Id<LedgerAccountTag>, AppError> = try {
+                    Result<Id<LedgerAccountTag>, AppError>.Ok {
+                        value: provide { sql.InTx(tx.id()) } {
+                            lg_uncat_id_for_ws(ws_in.clone())?
+                        }
+                    }
+                } catch {
+                    e => Result<Id<LedgerAccountTag>, AppError>.Err { error: e }
+                }
+                let uncat_id: Id<LedgerAccountTag> = match uncat_res {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => return Result<bool, AppError>.Err { error: error },
+                }
+                for i in 0u64..ids_in.len() {
+                    let after_tx: ReducedTransaction = match pending_reduced[i].clone() {
+                        Option.Some(r) => r,
+                        Option.None => pending_current[i].clone(),
+                    }
+                    if !after_tx.voided {
+                        let extra_ops: Vec<ChangeOp> = []
+                        for p in 0u64..after_tx.postings.len() {
+                            let post: Posting = after_tx.postings[p].clone()
+                            match post.transfer_id.clone() {
+                                Option.Some(tid) => {
+                                    if lg_vec_contains(removed_tids.clone(), tid.raw) {
+                                        if post.status == PostingStatus.Reconciled {
+                                            return Result<bool, AppError>.Err { error: AppError.Conflict { message: "cannot modify transfer while linked counterpart is reconciled" } }
+                                        }
+                                        extra_ops.push(ChangeOp.SetPostingTransfer {
+                                            posting_id: post.id.clone(),
+                                            transfer_id: Option<Id<TransferTag>>.None,
+                                        })
+                                        extra_ops.push(ChangeOp.SetPostingAccount {
+                                            posting_id: post.id,
+                                            account_id: uncat_id.clone(),
+                                        })
+                                    }
+                                }
+                                Option.None => (),
+                            }
+                        }
+                        if extra_ops.len() > 0u64 {
+                            let merged_ops: Vec<ChangeOp> = pending_ops[i].clone()
+                            for k in 0u64..extra_ops.len() {
+                                merged_ops.push(extra_ops[k].clone())
+                            }
+                            let tx_id: Id<TransactionTag> = ids_in[i].clone()
+                            let prov: Vec<LedgerChange> = lg_append_tx_ops(pending_existing[i].clone(), tx_id.clone(), batch_in.clone(), BatchSource.User, merged_ops.clone())
+                            let r_res: Result<ReducedTransaction, AppError> = lg_tx_reduce(tx_id, pending_src[i].clone(), prov)
+                            match r_res {
+                                Result.Ok { value } => {
+                                    pending_ops[i] = merged_ops
+                                    pending_reduced[i] = Option.Some(value)
+                                }
+                                Result.Err { error } => return Result<bool, AppError>.Err { error: error },
+                            }
+                        }
+                    }
+                }
+                let unlink_res: Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError> = try {
+                    Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError>.Ok {
+                        value: provide { sql.InTx(tx.id()) } {
+                            lg_plan_transfer_unlinks(ws_in.clone(), uncat_id, removed_tids, exclude_tx_ids)?
+                        }
+                    }
+                } catch {
+                    e => Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError>.Err { error: e }
+                }
+                unlinks = match unlink_res {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => return Result<bool, AppError>.Err { error: error },
                 }
             }
             let seen_tx_ids: Vec<str> = []
@@ -3685,6 +4098,18 @@ pub fn ledger_batch_patch_transactions(
                             }
                         }
                         Option.None => ()
+                    }
+                }
+                for u in 0u64..unlinks.len() {
+                    let uitem: (Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction) = unlinks[u].clone()
+                    let utx_raw: str = uitem.0.raw.clone()
+                    let ulen: u64 = uitem.1.len()
+                    lg_sql_apply_one(ws_in.clone(), uitem.0, batch_in.clone(), BatchSource.User, uitem.1, uitem.2, now_in.clone())?
+                    if ulen > 0u64 {
+                        total_ops += ulen
+                        if !lg_vec_contains(seen_tx_ids.clone(), utx_raw.clone()) {
+                            seen_tx_ids.push(utx_raw)
+                        }
                     }
                 }
                 lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 0u64, seen_tx_ids.len(), total_ops, now_in.clone())?
@@ -3710,24 +4135,80 @@ pub fn ledger_set_splits(
     transaction_id: Id<TransactionTag>,
     splits: Vec<SplitInput>,
 ) -> LedgerWriteResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
-    let ws_raw: str = ws_id.raw.clone()
-    let reduced: ReducedTransaction = lg_reduce_existing(ws_raw.clone(), transaction_id.clone())?
-    for i in 0u64..splits.len() {
-        lg_require_open_account(ws_raw.clone(), splits[i].account_id.clone())?
-    }
     let sys: SystemAccounts = ensure_system_accounts(ws_id.clone())?
     let needed: u64 = splits.len() + 1u64
     let ids: Vec<Id<PostingTag>> = []
     for i in 0u64..needed {
         ids.push(Id.new<PostingTag>(lg_new_id("p")?))
     }
-    let ops: Vec<ChangeOp> = try {
-        decide_set_splits(reduced, splits, sys.uncategorized.clone(), ids)?
-    } catch {
-        e => fail lg_map_ledger(e)
-    }
     let batch_id: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("batch")?)
-    let _ = ledger_apply_ops(ws_id.clone(), transaction_id.clone(), batch_id.clone(), BatchSource.User, ops)?
+    let ws_in: str = ws_id.raw.clone()
+    let tx_in: Id<TransactionTag> = transaction_id.clone()
+    let splits_in: Vec<SplitInput> = splits.clone()
+    let ids_in: Vec<Id<PostingTag>> = ids.clone()
+    let uncat_in: Id<LedgerAccountTag> = sys.uncategorized.clone()
+    let batch_in: Id<BatchTag> = batch_id.clone()
+    let now_in: str = lg_now()
+    let outcome: Result<bool, AppError> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Result<bool, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let plan_res: Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError> = try {
+                Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        let state: (Option<SourceTxBase>, Vec<LedgerChange>) = lg_load_existing_tx_state(ws_in.clone(), tx_in.clone(), uncat_in.clone())?
+                        let current: ReducedTransaction = lg_reduce(tx_in.clone(), state.0.clone(), state.1.clone())?
+                        for i in 0u64..splits_in.len() {
+                            lg_require_open_account(ws_in.clone(), splits_in[i].account_id.clone())?
+                        }
+                        let ops: Vec<ChangeOp> = try {
+                            decide_set_splits(current.clone(), splits_in.clone(), uncat_in.clone(), ids_in.clone())?
+                        } catch {
+                            e => fail lg_map_ledger(e)
+                        }
+                        let prov: Vec<LedgerChange> = lg_append_tx_ops(state.1, tx_in.clone(), batch_in.clone(), BatchSource.User, ops.clone())
+                        let next: ReducedTransaction = lg_reduce(tx_in.clone(), state.0, prov)?
+                        let removed_tids: Vec<str> = lg_removed_transfer_ids(current.postings.clone(), next.postings.clone())
+                        let unlinks: Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> =
+                            lg_plan_transfer_unlinks(ws_in.clone(), uncat_in.clone(), removed_tids, [tx_in.raw.clone()])?
+                        let items: Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> = [(tx_in.clone(), ops, next)]
+                        for u in 0u64..unlinks.len() {
+                            items.push(unlinks[u].clone())
+                        }
+                        items
+                    }
+                }
+            } catch {
+                e => Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError>.Err { error: e }
+            }
+            let items: Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> = match plan_res {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<bool, AppError>.Err { error: error },
+            }
+            let _ = provide { sql.InTx(tx.id()) } {
+                let tx_cnt: u64 = 0u64
+                let total_ops: u64 = 0u64
+                for i in 0u64..items.len() {
+                    let item: (Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction) = items[i].clone()
+                    let olen: u64 = item.1.len()
+                    lg_sql_apply_one(ws_in.clone(), item.0, batch_in.clone(), BatchSource.User, item.1, item.2, now_in.clone())?
+                    if olen > 0u64 {
+                        tx_cnt += 1u64
+                        total_ops += olen
+                    }
+                }
+                lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 0u64, tx_cnt, total_ops, now_in.clone())?
+            }
+            Result<bool, AppError>.Ok { value: true }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    match outcome {
+        Result.Ok { value } => (),
+        Result.Err { error } => fail error,
+    }
     let view: LedgerTransactionView = ledger_get_transaction(ws_id.clone(), transaction_id.clone(), false)?
     LedgerWriteResult { batch_id: batch_id, transaction: view }
 }
@@ -3737,50 +4218,121 @@ pub fn ledger_set_journal(
     transaction_id: Id<TransactionTag>,
     postings: Vec<Posting>,
 ) -> LedgerWriteResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
-    let ws_raw: str = ws_id.raw.clone()
-    let reduced: ReducedTransaction = lg_reduce_existing(ws_raw.clone(), transaction_id.clone())?
     for i in 0u64..postings.len() {
-        lg_require_open_account(ws_raw.clone(), postings[i].account_id.clone())?
-        let owner: Option<str> = lg_scalar_opt_str(
-            "SELECT transaction_id AS val FROM posting WHERE workspace_id = ? AND id = ? LIMIT 1",
-            [sql.text(ws_raw.clone()), sql.text(postings[i].id.raw.clone())],
-        )?
-        match owner {
-            Option.Some(owner_tx) => {
-                if owner_tx != transaction_id.raw {
-                    fail .Conflict { message: "posting id already belongs to another transaction: ${postings[i].id.raw.clone()}" }
+        let pid_len: u64 = postings[i].id.raw.len()
+        if pid_len == 0u64 || pid_len > 255u64 {
+            fail .BadRequest { message: "posting id must be between 1 and 255 characters" }
+        }
+        match postings[i].transfer_id.clone() {
+            Option.Some(t) => {
+                if t.raw.len() > 255u64 {
+                    fail .BadRequest { message: "transfer_id must be at most 255 characters" }
                 }
             }
-            Option.None => ()
+            Option.None => (),
         }
     }
-    let primary_idxs: Vec<u64> = []
-    for i in 0u64..postings.len() {
-        if postings[i].primary {
-            primary_idxs.push(i)
-        }
-    }
-    if (reduced.source_transaction_id is Option.None) && primary_idxs.len() == 0u64 && postings.len() > 0u64 {
-        primary_idxs.push(0u64)
-    }
-    for i in 0u64..primary_idxs.len() {
-        let pidx: u64 = primary_idxs[i]
-        let pacc: LedgerAccountRow = match lg_get_account_row(ws_id.clone(), postings[pidx].account_id.clone())? {
-            Option.Some(r) => r,
-            Option.None => fail .NotFound { resource: "account" },
-        }
-        let is_bs: bool = (pacc.kind is AccountKind.Asset) || (pacc.kind is AccountKind.Liability)
-        if !is_bs || !(pacc.system_kind is Option.None) {
-            fail .BadRequest { message: "primary posting must reference a non-system asset or liability account" }
-        }
-    }
-    let ops: Vec<ChangeOp> = try {
-        decide_journal(reduced, postings)?
-    } catch {
-        e => fail lg_map_ledger(e)
-    }
+    let sys: SystemAccounts = ensure_system_accounts(ws_id.clone())?
     let batch_id: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("batch")?)
-    let _ = ledger_apply_ops(ws_id.clone(), transaction_id.clone(), batch_id.clone(), BatchSource.User, ops)?
+    let ws_id_in: Id<WorkspaceTag> = ws_id.clone()
+    let ws_in: str = ws_id.raw.clone()
+    let tx_in: Id<TransactionTag> = transaction_id.clone()
+    let postings_in: Vec<Posting> = postings.clone()
+    let uncat_in: Id<LedgerAccountTag> = sys.uncategorized.clone()
+    let batch_in: Id<BatchTag> = batch_id.clone()
+    let now_in: str = lg_now()
+    let outcome: Result<bool, AppError> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Result<bool, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let plan_res: Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError> = try {
+                Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        let state: (Option<SourceTxBase>, Vec<LedgerChange>) = lg_load_existing_tx_state(ws_in.clone(), tx_in.clone(), uncat_in.clone())?
+                        let current: ReducedTransaction = lg_reduce(tx_in.clone(), state.0.clone(), state.1.clone())?
+                        for i in 0u64..postings_in.len() {
+                            lg_require_open_account(ws_in.clone(), postings_in[i].account_id.clone())?
+                            let owner: Option<str> = lg_scalar_opt_str(
+                                "SELECT transaction_id AS val FROM posting WHERE workspace_id = ? AND id = ? LIMIT 1",
+                                [sql.text(ws_in.clone()), sql.text(postings_in[i].id.raw.clone())],
+                            )?
+                            match owner {
+                                Option.Some(owner_tx) => {
+                                    if owner_tx != tx_in.raw {
+                                        fail .Conflict { message: "posting id already belongs to another transaction: ${postings_in[i].id.raw.clone()}" }
+                                    }
+                                }
+                                Option.None => ()
+                            }
+                        }
+                        let primary_idxs: Vec<u64> = []
+                        for i in 0u64..postings_in.len() {
+                            if postings_in[i].primary {
+                                primary_idxs.push(i)
+                            }
+                        }
+                        if (current.source_transaction_id is Option.None) && primary_idxs.len() == 0u64 && postings_in.len() > 0u64 {
+                            primary_idxs.push(0u64)
+                        }
+                        for i in 0u64..primary_idxs.len() {
+                            let pidx: u64 = primary_idxs[i]
+                            let pacc: LedgerAccountRow = match lg_get_account_row(ws_id_in.clone(), postings_in[pidx].account_id.clone())? {
+                                Option.Some(r) => r,
+                                Option.None => fail .NotFound { resource: "account" },
+                            }
+                            let is_bs: bool = (pacc.kind is AccountKind.Asset) || (pacc.kind is AccountKind.Liability)
+                            if !is_bs || !(pacc.system_kind is Option.None) {
+                                fail .BadRequest { message: "primary posting must reference a non-system asset or liability account" }
+                            }
+                        }
+                        let ops: Vec<ChangeOp> = try {
+                            decide_journal(current.clone(), postings_in.clone())?
+                        } catch {
+                            e => fail lg_map_ledger(e)
+                        }
+                        let prov: Vec<LedgerChange> = lg_append_tx_ops(state.1, tx_in.clone(), batch_in.clone(), BatchSource.User, ops.clone())
+                        let next: ReducedTransaction = lg_reduce(tx_in.clone(), state.0, prov)?
+                        let removed_tids: Vec<str> = lg_removed_transfer_ids(current.postings.clone(), next.postings.clone())
+                        let unlinks: Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> =
+                            lg_plan_transfer_unlinks(ws_in.clone(), uncat_in.clone(), removed_tids, [tx_in.raw.clone()])?
+                        let items: Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> = [(tx_in.clone(), ops, next)]
+                        for u in 0u64..unlinks.len() {
+                            items.push(unlinks[u].clone())
+                        }
+                        items
+                    }
+                }
+            } catch {
+                e => Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError>.Err { error: e }
+            }
+            let items: Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> = match plan_res {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<bool, AppError>.Err { error: error },
+            }
+            let _ = provide { sql.InTx(tx.id()) } {
+                let tx_cnt: u64 = 0u64
+                let total_ops: u64 = 0u64
+                for i in 0u64..items.len() {
+                    let item: (Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction) = items[i].clone()
+                    let olen: u64 = item.1.len()
+                    lg_sql_apply_one(ws_in.clone(), item.0, batch_in.clone(), BatchSource.User, item.1, item.2, now_in.clone())?
+                    if olen > 0u64 {
+                        tx_cnt += 1u64
+                        total_ops += olen
+                    }
+                }
+                lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 0u64, tx_cnt, total_ops, now_in.clone())?
+            }
+            Result<bool, AppError>.Ok { value: true }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    match outcome {
+        Result.Ok { value } => (),
+        Result.Err { error } => fail error,
+    }
     let view: LedgerTransactionView = ledger_get_transaction(ws_id.clone(), transaction_id.clone(), false)?
     LedgerWriteResult { batch_id: batch_id, transaction: view }
 }
@@ -3790,32 +4342,103 @@ pub fn ledger_link_transfer(
     from_tx_id: Id<TransactionTag>,
     to_tx_id: Id<TransactionTag>,
 ) -> TransferLinkResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
-    let ws_raw: str = ws_id.raw.clone()
-    let from_reduced: ReducedTransaction = lg_reduce_existing(ws_raw.clone(), from_tx_id.clone())?
-    let to_reduced: ReducedTransaction = lg_reduce_existing(ws_raw.clone(), to_tx_id.clone())?
     let sys: SystemAccounts = ensure_system_accounts(ws_id.clone())?
     let transfer_id: Id<TransferTag> = Id.new<TransferTag>(lg_new_id("tr")?)
     let new_from_pid: Id<PostingTag> = Id.new<PostingTag>(lg_new_id("p")?)
     let new_to_pid: Id<PostingTag> = Id.new<PostingTag>(lg_new_id("p")?)
-    let pair: (Vec<ChangeOp>, Vec<ChangeOp>) = try {
-        decide_link_transfer(
-            from_reduced,
-            to_reduced,
-            sys.in_transit.clone(),
-            transfer_id.clone(),
-            new_from_pid,
-            new_to_pid,
-        )?
-    } catch {
-        e => fail lg_map_ledger(e)
-    }
-    let from_ops: Vec<ChangeOp> = pair.0.clone()
-    let to_ops: Vec<ChangeOp> = pair.1.clone()
     let batch_id: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("batch")?)
-    let items: Vec<(Id<TransactionTag>, Vec<ChangeOp>)> = []
-    items.push((from_tx_id.clone(), from_ops))
-    items.push((to_tx_id.clone(), to_ops))
-    let _ = ledger_apply_batch_ops(ws_id.clone(), batch_id.clone(), BatchSource.User, items)?
+    let ws_in: str = ws_id.raw.clone()
+    let from_in: Id<TransactionTag> = from_tx_id.clone()
+    let to_in: Id<TransactionTag> = to_tx_id.clone()
+    let uncat_in: Id<LedgerAccountTag> = sys.uncategorized.clone()
+    let transit_in: Id<LedgerAccountTag> = sys.in_transit.clone()
+    let tr_in: Id<TransferTag> = transfer_id.clone()
+    let from_pid_in: Id<PostingTag> = new_from_pid.clone()
+    let to_pid_in: Id<PostingTag> = new_to_pid.clone()
+    let batch_in: Id<BatchTag> = batch_id.clone()
+    let now_in: str = lg_now()
+    let outcome: Result<bool, AppError> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Result<bool, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let plan_res: Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError> = try {
+                Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        let from_state: (Option<SourceTxBase>, Vec<LedgerChange>) = lg_load_existing_tx_state(ws_in.clone(), from_in.clone(), uncat_in.clone())?
+                        let to_state: (Option<SourceTxBase>, Vec<LedgerChange>) = lg_load_existing_tx_state(ws_in.clone(), to_in.clone(), uncat_in.clone())?
+                        let from_cur: ReducedTransaction = lg_reduce(from_in.clone(), from_state.0.clone(), from_state.1.clone())?
+                        let to_cur: ReducedTransaction = lg_reduce(to_in.clone(), to_state.0.clone(), to_state.1.clone())?
+                        let pair: (Vec<ChangeOp>, Vec<ChangeOp>) = try {
+                            decide_link_transfer(
+                                from_cur.clone(),
+                                to_cur.clone(),
+                                transit_in.clone(),
+                                tr_in.clone(),
+                                from_pid_in.clone(),
+                                to_pid_in.clone(),
+                            )?
+                        } catch {
+                            e => fail lg_map_ledger(e)
+                        }
+                        let from_ops: Vec<ChangeOp> = pair.0
+                        let to_ops: Vec<ChangeOp> = pair.1
+                        let from_prov: Vec<LedgerChange> = lg_append_tx_ops(from_state.1, from_in.clone(), batch_in.clone(), BatchSource.User, from_ops.clone())
+                        let to_prov: Vec<LedgerChange> = lg_append_tx_ops(to_state.1, to_in.clone(), batch_in.clone(), BatchSource.User, to_ops.clone())
+                        let from_next: ReducedTransaction = lg_reduce(from_in.clone(), from_state.0, from_prov)?
+                        let to_next: ReducedTransaction = lg_reduce(to_in.clone(), to_state.0, to_prov)?
+                        let removed_tids: Vec<str> = lg_removed_transfer_ids(from_cur.postings.clone(), from_next.postings.clone())
+                        let to_removed: Vec<str> = lg_removed_transfer_ids(to_cur.postings.clone(), to_next.postings.clone())
+                        for k in 0u64..to_removed.len() {
+                            if !lg_vec_contains(removed_tids.clone(), to_removed[k].clone()) {
+                                removed_tids.push(to_removed[k].clone())
+                            }
+                        }
+                        let unlinks: Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> =
+                            lg_plan_transfer_unlinks(ws_in.clone(), uncat_in.clone(), removed_tids, [from_in.raw.clone(), to_in.raw.clone()])?
+                        let items: Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> = [
+                            (from_in.clone(), from_ops, from_next),
+                            (to_in.clone(), to_ops, to_next),
+                        ]
+                        for u in 0u64..unlinks.len() {
+                            items.push(unlinks[u].clone())
+                        }
+                        items
+                    }
+                }
+            } catch {
+                e => Result<Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)>, AppError>.Err { error: e }
+            }
+            let items: Vec<(Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction)> = match plan_res {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<bool, AppError>.Err { error: error },
+            }
+            let _ = provide { sql.InTx(tx.id()) } {
+                let seen_tx_ids: Vec<str> = []
+                let total_ops: u64 = 0u64
+                for i in 0u64..items.len() {
+                    let item: (Id<TransactionTag>, Vec<ChangeOp>, ReducedTransaction) = items[i].clone()
+                    let tid_raw: str = item.0.raw.clone()
+                    let olen: u64 = item.1.len()
+                    lg_sql_apply_one(ws_in.clone(), item.0, batch_in.clone(), BatchSource.User, item.1, item.2, now_in.clone())?
+                    if olen > 0u64 {
+                        total_ops += olen
+                        if !lg_vec_contains(seen_tx_ids.clone(), tid_raw.clone()) {
+                            seen_tx_ids.push(tid_raw)
+                        }
+                    }
+                }
+                lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 0u64, seen_tx_ids.len(), total_ops, now_in.clone())?
+            }
+            Result<bool, AppError>.Ok { value: true }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    match outcome {
+        Result.Ok { value } => (),
+        Result.Err { error } => fail error,
+    }
     let from_view: LedgerTransactionView = ledger_get_transaction(ws_id.clone(), from_tx_id.clone(), false)?
     let to_view: LedgerTransactionView = ledger_get_transaction(ws_id.clone(), to_tx_id.clone(), false)?
     TransferLinkResult {
@@ -3896,7 +4519,8 @@ priv fn lg_plan_undo_batch(
         let ops: Vec<ChangeOp> = try {
             decide_undo_transaction(tx_id.clone(), src.clone(), changes.clone(), target_batch_id.clone())?
         } catch {
-            e => fail lg_map_ledger(e)
+            LedgerError.PostingNotFound { posting_id } => fail .Conflict { message: "cannot undo: a later edit references posting ${posting_id}" },
+            e => fail lg_map_ledger(e),
         }
         let prov: Vec<LedgerChange> = lg_append_tx_ops(changes.clone(), tx_id.clone(), undo_batch_id.clone(), BatchSource.Undo, ops.clone())
         let next_tx: ReducedTransaction = lg_reduce(tx_id.clone(), src.clone(), prov.clone())?
@@ -3965,6 +4589,7 @@ priv fn lg_plan_undo_batch(
         } else {
             []
         }
+        let all_tx_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_raw.clone())?
         let manual_tx_rows: Vec<LgTextRow> = lg_query_as<LgTextRow>(
             "SELECT DISTINCT entity_id AS val FROM \"change\" WHERE workspace_id = ? AND entity_type = 'transaction' ORDER BY entity_id ASC",
             [sql.text(ws_raw.clone())],
@@ -3985,7 +4610,7 @@ priv fn lg_plan_undo_batch(
                     let wstatus: TxStatus = winners[w].2.clone()
                     let tid: Id<TransactionTag> = Id.new<TransactionTag>(wid.clone())
                     let base: SourceTxBase = lg_source_tx_base(wrow.clone(), wstatus, uncat_id.clone())
-                    let chgs: Vec<LedgerChange> = ledger_load_changes(ws_raw.clone(), tid.clone())?
+                    let chgs: Vec<LedgerChange> = lg_filter_tx_changes(all_tx_changes.view_of(), wid.clone())
                     let belongs: bool = match lg_reduce_primary_account(tid.clone(), Option.Some(base.clone()), chgs.clone())? {
                         Option.Some(aid) => aid.raw == pa.id.raw,
                         Option.None => match pa.next.source_account_id.clone() {
@@ -4006,7 +4631,7 @@ priv fn lg_plan_undo_batch(
                     continue
                 }
                 let tid: Id<TransactionTag> = Id.new<TransactionTag>(mid.clone())
-                let chgs: Vec<LedgerChange> = ledger_load_changes(ws_raw.clone(), tid.clone())?
+                let chgs: Vec<LedgerChange> = lg_filter_tx_changes(all_tx_changes.view_of(), mid.clone())
                 if chgs.len() == 0u64 || !(chgs[0u64].op is ChangeOp.CreateTransaction) {
                     continue
                 }
@@ -4143,20 +4768,18 @@ priv fn lg_plan_undo_batch(
             }
         }
     }
-    // Keep voided planned_txs whose primary account is deleted post-undo out of "transaction".
+    // Keep any planned_txs whose primary account is deleted post-undo out of "transaction".
     for i in 0u64..planned_txs.len() {
         let pt: LgPlannedTxUndo = planned_txs[i].clone()
-        if pt.next.voided {
-            match pt.primary_account {
-                Option.Some(aid_raw) => {
-                    if !lg_is_account_active_post_undo(ws_raw.clone(), planned_accs.clone(), aid_raw)? {
-                        if !lg_vec_contains(drop_tx_ids.clone(), pt.id.raw.clone()) {
-                            drop_tx_ids.push(pt.id.raw)
-                        }
+        match pt.primary_account {
+            Option.Some(aid_raw) => {
+                if !lg_is_account_active_post_undo(ws_raw.clone(), planned_accs.clone(), aid_raw)? {
+                    if !lg_vec_contains(drop_tx_ids.clone(), pt.id.raw.clone()) {
+                        drop_tx_ids.push(pt.id.raw)
                     }
                 }
-                Option.None => (),
             }
+            Option.None => (),
         }
     }
     // Unlink transfer counterparts of dropped or newly-voided transactions; reject reconciled counterparts.
@@ -4328,6 +4951,79 @@ priv fn lg_plan_undo_batch(
                             transfer_id: Option<Id<TransferTag>>.None,
                         })
                     }
+                } else {
+                    match post.transfer_id.clone() {
+                        Option.Some(tid) => {
+                            let has_counterpart: bool = false
+                            for k in 0u64..planned_txs.len() {
+                                let pt: LgPlannedTxUndo = planned_txs[k].clone()
+                                if pt.id.raw == rt.id.raw || pt.next.voided || lg_vec_contains(drop_tx_ids.clone(), pt.id.raw.clone()) {
+                                    continue
+                                }
+                                for q in 0u64..pt.next.postings.len() {
+                                    match pt.next.postings[q].transfer_id.clone() {
+                                        Option.Some(otid) => {
+                                            if otid.raw == tid.raw {
+                                                has_counterpart = true
+                                            }
+                                        }
+                                        Option.None => (),
+                                    }
+                                }
+                                if has_counterpart {
+                                    break
+                                }
+                            }
+                            if !has_counterpart {
+                                for k in 0u64..reproject_txs.len() {
+                                    let rt2: ReducedTransaction = reproject_txs[k].clone()
+                                    if rt2.id.raw == rt.id.raw || rt2.voided || lg_vec_contains(planned_tx_ids.clone(), rt2.id.raw.clone()) {
+                                        continue
+                                    }
+                                    for q in 0u64..rt2.postings.len() {
+                                        match rt2.postings[q].transfer_id.clone() {
+                                            Option.Some(otid) => {
+                                                if otid.raw == tid.raw {
+                                                    has_counterpart = true
+                                                }
+                                            }
+                                            Option.None => (),
+                                        }
+                                    }
+                                    if has_counterpart {
+                                        break
+                                    }
+                                }
+                            }
+                            if !has_counterpart {
+                                let db_rows: Vec<LgTextRow> = lg_query_as<LgTextRow>(
+                                    "SELECT DISTINCT transaction_id AS val FROM posting WHERE workspace_id = ? AND transfer_id = ? AND transaction_id <> ?",
+                                    [sql.text(ws_raw.clone()), sql.text(tid.raw.clone()), sql.text(rt.id.raw.clone())],
+                                )?
+                                for k in 0u64..db_rows.len() {
+                                    let dtid: str = db_rows[k].val.clone()
+                                    if !lg_vec_contains(planned_tx_ids.clone(), dtid.clone()) && !lg_vec_contains(drop_tx_ids.clone(), dtid) {
+                                        has_counterpart = true
+                                        break
+                                    }
+                                }
+                            }
+                            if !has_counterpart {
+                                if post.status == PostingStatus.Reconciled {
+                                    fail .Conflict { message: "cannot restore reconciled orphaned transfer posting" }
+                                }
+                                remap_ops.push(ChangeOp.SetPostingTransfer {
+                                    posting_id: post.id.clone(),
+                                    transfer_id: Option<Id<TransferTag>>.None,
+                                })
+                                remap_ops.push(ChangeOp.SetPostingAccount {
+                                    posting_id: post.id,
+                                    account_id: uncat_id.clone(),
+                                })
+                            }
+                        }
+                        Option.None => (),
+                    }
                 }
             }
         }
@@ -4416,6 +5112,16 @@ priv fn lg_plan_undo_batch(
             }
         }
     }
+    let total_ops: u64 = 0u64
+    for i in 0u64..planned_accs.len() {
+        total_ops += planned_accs[i].ops.len()
+    }
+    for i in 0u64..planned_txs.len() {
+        total_ops += planned_txs[i].ops.len()
+    }
+    if total_ops == 0u64 && reproject_txs.len() == 0u64 && drop_tx_ids.len() == 0u64 {
+        fail .Conflict { message: "batch has been superseded by later edits; nothing to undo" }
+    }
     LgUndoPlan {
         accs: planned_accs,
         txs: planned_txs,
@@ -4475,20 +5181,8 @@ pub fn ledger_undo_batch(
                         total_ops += tlen
                     }
                 }
-                for i in 0u64..plan.reproject_txs.len() {
-                    lg_sql_project_reduced(ws_in.clone(), plan.reproject_txs[i].clone())?
-                }
-                for i in 0u64..plan.drop_tx_ids.len() {
-                    let did: str = plan.drop_tx_ids[i].clone()
-                    let _ = sql.exec(
-                        "DELETE FROM posting WHERE workspace_id = ? AND transaction_id = ?",
-                        [sql.text(ws_in.clone()), sql.text(did.clone())],
-                    )?
-                    let _ = sql.exec(
-                        "DELETE FROM \"transaction\" WHERE workspace_id = ? AND id = ?",
-                        [sql.text(ws_in.clone()), sql.text(did)],
-                    )?
-                }
+                lg_sql_project_reduced_batch(ws_in.clone(), plan.reproject_txs)?
+                lg_sql_delete_tx_batch(ws_in.clone(), plan.drop_tx_ids)?
                 if total_ops > 0u64 {
                     lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.Undo, Option.Some(target_in.clone()), accs_with_ops, txs_with_ops, total_ops, now_in.clone())?
                     let updated: i64 = sql.exec(
@@ -5068,6 +5762,20 @@ priv fn lg_plan_sync(
         let reduced: ReducedTransaction = lg_reduce(tx_id, Option.Some(base), tx_changes)?
         planned_txs.push(lg_remap_deleted_non_primary(reduced, active_account_ids.clone(), uncat_id.clone()))
     }
+    let planned_tx_ids: Vec<str> = []
+    for i in 0u64..planned_txs.len() {
+        planned_tx_ids.push(planned_txs[i].id.raw.clone())
+    }
+    let existing_src_tx_rows: Vec<LgTextRow> = lg_query_as<LgTextRow>(
+        "SELECT id AS val FROM \"transaction\" WHERE workspace_id = ? AND source_transaction_id IS NOT NULL",
+        [sql.text(ws_raw.clone())],
+    )?
+    for i in 0u64..existing_src_tx_rows.len() {
+        let old_id: str = existing_src_tx_rows[i].val.clone()
+        if !lg_vec_contains(planned_tx_ids.clone(), old_id.clone()) && !lg_vec_contains(delete_tx_ids.clone(), old_id.clone()) {
+            delete_tx_ids.push(old_id)
+        }
+    }
     LgSyncPlan {
         accounts: planned_accounts,
         txs: planned_txs,
@@ -5084,13 +5792,8 @@ pub fn sync_source_to_ledger(ws_id: Id<WorkspaceTag>) -> u64 needs { sql.Db, std
     let tx_res: Result<u64, sql.Error> = try {
         Result<u64, sql.Error>.Ok {
             value: sql.tx_write(|mut tx: sql.Tx| -> u64 {
-                if sql.Db.dialect() == sql.Dialect.Mysql {
-                    let _ = provide { sql.InTx(tx.id()) } {
-                        sql.query_opt<LgTextRow>(
-                            "SELECT id AS val FROM workspace WHERE id = ? FOR UPDATE",
-                            [sql.text(ws_in.clone())],
-                        )?
-                    }
+                let _ = provide { sql.InTx(tx.id()) } {
+                    lg_sql_lock_workspace(ws_in.clone())?
                 }
                 let plan_res: Result<LgSyncPlan, AppError> = try {
                     Result<LgSyncPlan, AppError>.Ok {
@@ -5145,6 +5848,7 @@ pub fn ledger_reset_workspace(ws_id: Id<WorkspaceTag>) -> () needs { sql.Db } fa
     try {
         sql.tx_write(|tx| {
             provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_raw.clone())?
                 if is_sqlite {
                     let _ = sql.exec("DROP TRIGGER IF EXISTS trg_change_no_update", [])?
                     let _ = sql.exec("DROP TRIGGER IF EXISTS trg_change_no_delete", [])?
