@@ -359,6 +359,7 @@ pub struct LedgerChange {
     pub batch_id: Id<BatchTag>,
     pub batch_source: BatchSource,
     pub op: TransactionOp,
+    pub active: bool = true,
 }
 
 @derive(Eq, Show, std.Json)
@@ -925,7 +926,7 @@ priv fn apply_op(
 priv fn tx_changes(all_changes: Vec<LedgerChange>, transaction_id: Id<TransactionTag>) -> Vec<LedgerChange> {
     let out: Vec<LedgerChange> = []
     for i in 0u64..all_changes.len() {
-        if all_changes[i].transaction_id.raw == transaction_id.raw {
+        if all_changes[i].transaction_id.raw == transaction_id.raw && all_changes[i].active {
             out.push(all_changes[i].clone())
         }
     }
@@ -1780,97 +1781,123 @@ pub fn decide_link_transfer(
     (from_ops, to_ops)
 }
 
-pub fn decide_undo_transaction(
-    transaction_id: Id<TransactionTag>,
-    source: Option<SourceTxBase>,
+pub fn tx_changes_is_manual(changes: Vec<LedgerChange>) -> bool {
+    changes.len() > 0u64 && (changes[0u64].op is TransactionOp.Create)
+}
+
+pub fn tx_changes_create_active(changes: Vec<LedgerChange>) -> bool {
+    changes.len() > 0u64 && (changes[0u64].op is TransactionOp.Create) && changes[0u64].active
+}
+
+@derive(Eq, Show)
+pub struct TxSlots {
+    pub date: bool = false,
+    pub payee: bool = false,
+    pub notes: bool = false,
+    pub voided: bool = false,
+    pub reconciled: bool = false,
+    pub postings: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct AccountSlots {
+    pub name: bool = false,
+    pub parent_id: bool = false,
+    pub description: bool = false,
+    pub closed: bool = false,
+    pub deleted_at: bool = false,
+}
+
+pub fn tx_op_slots(op: TransactionOp) -> TxSlots {
+    match op {
+        TransactionOp.Create { .. } => TxSlots {
+            date: true,
+            payee: true,
+            notes: true,
+            voided: true,
+            reconciled: true,
+            postings: true,
+        },
+        TransactionOp.Update { date, payee, notes, voided, reconciled } => TxSlots {
+            date: date is Option.Some,
+            payee: !(payee is Patch.Keep),
+            notes: !(notes is Patch.Keep),
+            voided: voided is Option.Some,
+            reconciled: !(reconciled is Patch.Keep),
+            postings: false,
+        },
+        TransactionOp.AddPosting { .. } => TxSlots { postings: true },
+        TransactionOp.UpdatePosting { .. } => TxSlots { postings: true },
+        TransactionOp.RemovePosting { .. } => TxSlots { postings: true },
+        TransactionOp.Log { .. } => TxSlots {},
+    }
+}
+
+pub fn tx_slots_union(a: TxSlots, b: TxSlots) -> TxSlots {
+    TxSlots {
+        date: a.date || b.date,
+        payee: a.payee || b.payee,
+        notes: a.notes || b.notes,
+        voided: a.voided || b.voided,
+        reconciled: a.reconciled || b.reconciled,
+        postings: a.postings || b.postings,
+    }
+}
+
+pub fn tx_slots_conflict(a: TxSlots, b: TxSlots) -> Option<str> {
+    if a.date && b.date { return Option.Some("date".clone()) }
+    if a.payee && b.payee { return Option.Some("payee".clone()) }
+    if a.notes && b.notes { return Option.Some("notes".clone()) }
+    if a.voided && b.voided { return Option.Some("voided".clone()) }
+    if a.reconciled && b.reconciled { return Option.Some("reconciled".clone()) }
+    if a.postings && b.postings { return Option.Some("postings".clone()) }
+    if (a.reconciled && (b.date || b.voided || b.postings)) || (b.reconciled && (a.date || a.voided || a.postings)) {
+        return Option.Some("reconciled".clone())
+    }
+    if (a.voided && b.postings) || (b.voided && a.postings) {
+        return Option.Some("voided".clone())
+    }
+    Option<str>.None
+}
+
+pub fn check_tx_batch_toggle_conflict(
     all_changes: Vec<LedgerChange>,
-    target_batch_id: Id<BatchTag>,
-) -> Vec<TransactionOp> fails { LedgerError } {
-    let filtered: Vec<LedgerChange> = tx_changes(all_changes, transaction_id.clone())
-    let without_batch: Vec<LedgerChange> = []
-    let found_target: bool = false
-    for i in 0u64..filtered.len() {
-        if filtered[i].batch_id.raw == target_batch_id.raw {
-            found_target = true
-        } else {
-            without_batch.push(filtered[i].clone())
-        }
-    }
-    if !found_target {
-        let empty: Vec<TransactionOp> = []
-        return empty
-    }
-    let current: FinalizedState = reduce_state(transaction_id.clone(), source.clone(), filtered.clone())?
-    if (source is Option.None) && filtered[0u64].batch_id.raw == target_batch_id.raw {
-        if current.raw.user_voided {
-            let empty: Vec<TransactionOp> = []
-            return empty
-        }
-        if current.reconciled {
-            fail .ReconciledLocked
-        }
-        let void_ops: Vec<TransactionOp> = [TransactionOp.Update { voided: Option.Some(true) }]
-        return void_ops
-    }
-    let before: FinalizedState = reduce_state(transaction_id.clone(), source.clone(), without_batch)?
-    let both_rec: bool = current.reconciled && before.reconciled
-    let date_changed: bool = current.raw.date.raw != before.raw.date.raw
-    let void_changed: bool = current.raw.user_voided != before.raw.user_voided
-    let payee_changed: bool = !opt_str_eq(current.raw.payee.clone(), before.raw.payee.clone())
-    let notes_changed: bool = !opt_str_eq(current.raw.notes.clone(), before.raw.notes.clone())
-    let rec_changed: bool = current.raw.reconciled_lock != before.raw.reconciled_lock
-
-    let preserve_primary: Option<Id<PostingTag>> = Option<Id<PostingTag>>.None
-    if source is Option.Some {
-        match find_primary_idx(before.raw.postings.clone()) {
-            Option.Some(pidx) => {
-                preserve_primary = Option.Some(before.raw.postings[pidx].id.clone())
+    root_batch_id: Id<BatchTag>,
+    new_active: bool,
+) -> Option<str> {
+    let found: bool = false
+    let min_id: i64 = 0i64
+    let target_slots: TxSlots = TxSlots {}
+    let has_create: bool = false
+    for i in 0u64..all_changes.len() {
+        let ch: LedgerChange = all_changes[i].clone()
+        if ch.batch_id.raw == root_batch_id.raw {
+            if !found || ch.id < min_id {
+                min_id = ch.id
+                found = true
             }
-            Option.None => (),
+            target_slots = tx_slots_union(target_slots, tx_op_slots(ch.op.clone()))
+            if ch.op is TransactionOp.Create {
+                has_create = true
+            }
         }
     }
-    let posting_ops: Vec<TransactionOp> = diff_posting_ops(
-        current.raw.postings.clone(),
-        before.raw.postings.clone(),
-        preserve_primary,
-        Option<str>.None,
-    )?
-    if both_rec && (date_changed || void_changed || posting_ops.len() > 0u64) {
-        fail .ReconciledLocked
+    if !found {
+        return Option<str>.None
     }
-
-    let has_update: bool = date_changed || payee_changed || notes_changed || void_changed || rec_changed
-    let update_op: Option<TransactionOp> = if has_update {
-        Option.Some(TransactionOp.Update {
-            date: if date_changed { Option.Some(before.raw.date.clone()) } else { Option<IsoDate>.None },
-            payee: if payee_changed { Patch.from_opt(before.raw.payee.clone()) } else { Patch.Keep },
-            notes: if notes_changed { Patch.from_opt(before.raw.notes.clone()) } else { Patch.Keep },
-            voided: if void_changed { Option.Some(before.raw.user_voided) } else { Option<bool>.None },
-            reconciled: if rec_changed { Patch.from_opt(before.raw.reconciled_lock.clone()) } else { Patch.Keep },
-        })
-    } else {
-        Option<TransactionOp>.None
+    if new_active && !has_create && tx_changes_is_manual(all_changes.clone()) && !tx_changes_create_active(all_changes.clone()) {
+        return Option.Some("transaction creation was undone".clone())
     }
-
-    let ops: Vec<TransactionOp> = []
-    if current.reconciled && !before.reconciled {
-        match update_op {
-            Option.Some(u) => { ops.push(u) }
-            Option.None => (),
-        }
-        for i in 0u64..posting_ops.len() {
-            ops.push(posting_ops[i].clone())
-        }
-    } else {
-        for i in 0u64..posting_ops.len() {
-            ops.push(posting_ops[i].clone())
-        }
-        match update_op {
-            Option.Some(u) => { ops.push(u) }
-            Option.None => (),
+    for i in 0u64..all_changes.len() {
+        let ch: LedgerChange = all_changes[i].clone()
+        if ch.active && ch.batch_id.raw != root_batch_id.raw && ch.id > min_id {
+            match tx_slots_conflict(target_slots.clone(), tx_op_slots(ch.op.clone())) {
+                Option.Some(field) => return Option.Some("later edit modified ${field}"),
+                Option.None => (),
+            }
         }
     }
-    ops
+    Option<str>.None
 }
 
 // ---------------------------------------------------------------------------
@@ -2008,6 +2035,7 @@ pub struct AccountChange {
     pub batch_source: BatchSource,
     pub op: AccountOp,
     pub created_at: str,
+    pub active: bool = true,
 }
 
 priv fn opt_ledger_account_id_eq(a: Option<Id<LedgerAccountTag>>, b: Option<Id<LedgerAccountTag>>) -> bool {
@@ -2039,7 +2067,7 @@ priv fn opt_source_account_id_eq(a: Option<Id<AccountTag>>, b: Option<Id<Account
 priv fn account_changes(changes: Vec<AccountChange>, account_id: Id<LedgerAccountTag>) -> Vec<AccountChange> {
     let out: Vec<AccountChange> = []
     for i in 0u64..changes.len() {
-        if changes[i].account_id.raw == account_id.raw {
+        if changes[i].account_id.raw == account_id.raw && changes[i].active {
             out.push(changes[i].clone())
         }
     }
@@ -2250,97 +2278,94 @@ pub fn decide_delete_account(reduced: ReducedAccount, now: str) -> Vec<AccountOp
     }]
 }
 
-pub fn diff_account_ops(current: ReducedAccount, target: ReducedAccount) -> Vec<AccountOp> {
-    let out_name: Option<str> = if current.name != target.name {
-        Option.Some(target.name.clone())
-    } else {
-        Option<str>.None
-    }
-    let out_parent: Patch<Id<LedgerAccountTag>> = if !opt_ledger_account_id_eq(current.parent_id.clone(), target.parent_id.clone()) {
-        Patch.from_opt(target.parent_id.clone())
-    } else {
-        Patch.Keep
-    }
-    let out_desc: Patch<str> = if !opt_str_eq(current.description.clone(), target.description.clone()) {
-        Patch.from_opt(target.description.clone())
-    } else {
-        Patch.Keep
-    }
-    let out_closed: Option<bool> = if current.closed != target.closed {
-        Option.Some(target.closed)
-    } else {
-        Option<bool>.None
-    }
-    let out_deleted: Patch<str> = if !opt_str_eq(current.deleted_at.clone(), target.deleted_at.clone()) {
-        Patch.from_opt(target.deleted_at.clone())
-    } else {
-        Patch.Keep
-    }
-    if (out_name is Option.None)
-        && Patch.is_keep(out_parent.clone())
-        && Patch.is_keep(out_desc.clone())
-        && (out_closed is Option.None)
-        && Patch.is_keep(out_deleted.clone())
-    {
-        let empty: Vec<AccountOp> = []
-        return empty
-    }
-    [AccountOp.Update {
-        name: out_name,
-        parent_id: out_parent,
-        description: out_desc,
-        closed: out_closed,
-        deleted_at: out_deleted,
-    }]
+pub fn acc_changes_is_manual(changes: Vec<AccountChange>) -> bool {
+    changes.len() > 0u64 && (changes[0u64].op is AccountOp.Create)
 }
 
-pub fn decide_undo_account(
-    account_id: Id<LedgerAccountTag>,
-    source: Option<SourceAccountBase>,
+pub fn acc_changes_create_active(changes: Vec<AccountChange>) -> bool {
+    changes.len() > 0u64 && (changes[0u64].op is AccountOp.Create) && changes[0u64].active
+}
+
+pub fn acc_op_slots(op: AccountOp) -> AccountSlots {
+    match op {
+        AccountOp.Create { .. } => AccountSlots {
+            name: true,
+            parent_id: true,
+            description: true,
+            closed: true,
+            deleted_at: true,
+        },
+        AccountOp.Update { name, parent_id, description, closed, deleted_at } => AccountSlots {
+            name: name is Option.Some,
+            parent_id: !(parent_id is Patch.Keep),
+            description: !(description is Patch.Keep),
+            closed: closed is Option.Some,
+            deleted_at: !(deleted_at is Patch.Keep),
+        },
+    }
+}
+
+pub fn acc_slots_union(a: AccountSlots, b: AccountSlots) -> AccountSlots {
+    AccountSlots {
+        name: a.name || b.name,
+        parent_id: a.parent_id || b.parent_id,
+        description: a.description || b.description,
+        closed: a.closed || b.closed,
+        deleted_at: a.deleted_at || b.deleted_at,
+    }
+}
+
+pub fn acc_slots_any(a: AccountSlots) -> bool {
+    a.name || a.parent_id || a.description || a.closed || a.deleted_at
+}
+
+pub fn acc_slots_conflict(a: AccountSlots, b: AccountSlots) -> Option<str> {
+    if a.name && b.name { return Option.Some("name".clone()) }
+    if a.parent_id && b.parent_id { return Option.Some("parent_id".clone()) }
+    if a.description && b.description { return Option.Some("description".clone()) }
+    if a.closed && b.closed { return Option.Some("closed".clone()) }
+    if (a.deleted_at && acc_slots_any(b.clone())) || (b.deleted_at && acc_slots_any(a.clone())) {
+        return Option.Some("deleted".clone())
+    }
+    Option<str>.None
+}
+
+pub fn check_acc_batch_toggle_conflict(
     all_changes: Vec<AccountChange>,
-    target_batch_id: Id<BatchTag>,
-    now: str,
-) -> Vec<AccountOp> fails { LedgerError } {
-    let filtered: Vec<AccountChange> = account_changes(all_changes, account_id.clone())
-    let without_batch: Vec<AccountChange> = []
-    let found_target: bool = false
-    for i in 0u64..filtered.len() {
-        if filtered[i].batch_id.raw == target_batch_id.raw {
-            found_target = true
-        } else {
-            without_batch.push(filtered[i].clone())
-        }
-    }
-    if !found_target {
-        let empty: Vec<AccountOp> = []
-        return empty
-    }
-    let current: ReducedAccount = reduce_account(account_id.clone(), source.clone(), filtered)?
-    if source is Option.None {
-        let starts_with_create: bool = if without_batch.len() == 0u64 {
-            false
-        } else {
-            match without_batch[0u64].op.clone() {
-                AccountOp.Create { .. } => true,
-                _ => false,
+    root_batch_id: Id<BatchTag>,
+    new_active: bool,
+) -> Option<str> {
+    let found: bool = false
+    let min_id: i64 = 0i64
+    let target_slots: AccountSlots = AccountSlots {}
+    let has_create: bool = false
+    for i in 0u64..all_changes.len() {
+        let ch: AccountChange = all_changes[i].clone()
+        if ch.batch_id.raw == root_batch_id.raw {
+            if !found || ch.id < min_id {
+                min_id = ch.id
+                found = true
+            }
+            target_slots = acc_slots_union(target_slots, acc_op_slots(ch.op.clone()))
+            if ch.op is AccountOp.Create {
+                has_create = true
             }
         }
-        if !starts_with_create {
-            if current.deleted_at is Option.Some {
-                let empty: Vec<AccountOp> = []
-                return empty
+    }
+    if !found {
+        return Option<str>.None
+    }
+    if new_active && !has_create && acc_changes_is_manual(all_changes.clone()) && !acc_changes_create_active(all_changes.clone()) {
+        return Option.Some("account creation was undone".clone())
+    }
+    for i in 0u64..all_changes.len() {
+        let ch: AccountChange = all_changes[i].clone()
+        if ch.active && ch.batch_id.raw != root_batch_id.raw && ch.id > min_id {
+            match acc_slots_conflict(target_slots.clone(), acc_op_slots(ch.op.clone())) {
+                Option.Some(field) => return Option.Some("later edit modified ${field}"),
+                Option.None => (),
             }
-            return decide_delete_account(current, now)?
         }
     }
-    let before: ReducedAccount = reduce_account(account_id, source.clone(), without_batch)?
-    match source.clone() {
-        Option.Some(base) => {
-            if (base.system_kind is Option.Some) && (before.closed || (before.deleted_at is Option.Some)) {
-                fail .SystemAccountProtected
-            }
-        }
-        Option.None => (),
-    }
-    diff_account_ops(current, before)
+    Option<str>.None
 }
