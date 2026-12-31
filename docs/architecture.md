@@ -259,15 +259,16 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `POST /api/v1/workspaces/{ws}/connections/finish`,
   `GET /api/v1/workspaces/{ws}/connections`,
   `POST /api/v1/workspaces/{ws}/connections/{id}/sync`,
-  `DELETE /api/v1/workspaces/{ws}/connections/{id}`,
-  `GET /api/v1/workspaces/{ws}/sync-runs`.
+  `DELETE /api/v1/workspaces/{ws}/connections/{id}`.
 - Ergonomic personal-finance API under `/api/v1/workspaces/{ws}/`:
   `/accounts`, `/categories`, `/transactions`, `/transactions/{id}/splits`,
-  `/transactions/{id}/journal`, `/transfers/link`, `/batches` (single `ORDER BY seq DESC
-  LIMIT ?` query on `batch`, `user | undo` only; sync history lives in `/sync-runs`),
-  `/batches/{batch_id}/undo` (at most once per batch; `409` on double-undo, and `409 Conflict`
-  when a batch is completely superseded by later edits with `0` resulting ops instead of a
-  no-op `200`; redo is undoing the undo batch), `/balances/summary`, and `/spending`.
+  `/transactions/{id}/journal`, `/transfers/link`,
+  `GET /api/v1/workspaces/{ws}/activity` (merges `batch` and `sync_run` tables, which remain
+  separate in the DB; supports `?kind=all|edit|sync`, `?connection_id=`,
+  `?include_empty=true|false`, `?limit=`),
+  `POST /api/v1/workspaces/{ws}/activity/{id}/undo` (at most once per batch; `409` on
+  double-undo, superseded batch with `0` resulting ops instead of a no-op `200`, or sync run
+  ID; redo is undoing the undo batch), `/balances/summary`, and `/spending`.
   `POST /transactions` (and MCP `transaction_create`) requires a stable `external_id`
   (`<= 191` chars), stored in `TransactionOp.Create` and projected onto nullable
   `transaction.external_account_id` + `transaction.external_id`, unique per `(workspace_id,
@@ -304,7 +305,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
     `Accept` prefers `text/markdown`).
 - `POST /mcp` — exposes 23 clean, unprefixed tools:
   - Sync (5): `workspaces_list`, `connections_list`, `connection_create_handoff`,
-    `connection_sync`, `sync_runs_list`.
+    `connection_sync`, `activity_list`.
   - Accounts (4): `accounts_list`, `account_create`, `account_update`, `account_delete`.
   - Categories (4): `categories_list`, `category_create`, `category_update`,
     `category_delete`.

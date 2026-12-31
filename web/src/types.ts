@@ -61,16 +61,28 @@ export interface Transaction {
   readonly transfer: TransactionTransfer | null
 }
 
-export interface Batch {
+export interface ActivityItem {
   readonly id: string
-  readonly seq: number
-  readonly source: string
-  readonly summary?: string | null
-  readonly reverts_batch_id?: string | null
-  readonly undone_by_batch_id?: string | null
-  readonly entity_count: number
-  readonly op_count: number
-  readonly created_at?: string
+  readonly kind: "user" | "undo" | "sync"
+  readonly summary: string
+  readonly count: number
+  readonly undoable: boolean
+  readonly created_at: string
+  readonly seq?: number | null
+  readonly op_count?: number | null
+  readonly reverts_id?: string | null
+  readonly undone_by_id?: string | null
+  readonly connection_id?: string | null
+  readonly institution_name?: string | null
+  readonly trigger?: string | null
+  readonly status?: string | null
+  readonly added_count?: number | null
+  readonly modified_count?: number | null
+  readonly removed_count?: number | null
+  readonly error_code?: string | null
+  readonly error_message?: string | null
+  readonly started_at?: string | null
+  readonly finished_at?: string | null
 }
 
 export interface Member {
