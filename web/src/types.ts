@@ -18,24 +18,35 @@ export interface Connection {
   readonly disconnected_at: string | null
 }
 
+export interface CommodityBalance {
+  readonly commodity: string
+  readonly amount: string
+  readonly base_amount?: string | null
+}
+
 export interface Account {
   readonly id: string
   readonly parent_id: string | null
   readonly name: string
   readonly kind: string
+  readonly commodity: string | null
   readonly source_account_id: string | null
   readonly system_kind: string | null
   readonly description: string | null
   readonly closed: boolean
-  readonly book_balance: number
-  readonly bank_balance: number | null
-  readonly drift: number | null
+  readonly book_balance: string
+  readonly base_balance?: string | null
+  readonly balances?: ReadonlyArray<CommodityBalance>
+  readonly bank_balance: string | null
+  readonly drift: string | null
 }
 
 export interface TransactionSplit {
   readonly id: string
   readonly account_id: string
-  readonly amount: number
+  readonly amount: string
+  readonly commodity: string
+  readonly base_amount?: string | null
   readonly transfer_id: string | null
 }
 
@@ -54,7 +65,9 @@ export interface Transaction {
   readonly pending: boolean
   readonly voided: boolean
   readonly account_id: string | null
-  readonly amount: number
+  readonly amount: string
+  readonly commodity: string
+  readonly base_amount?: string | null
   readonly reconciled: boolean
   readonly category_id: string | null
   readonly splits: ReadonlyArray<TransactionSplit> | null

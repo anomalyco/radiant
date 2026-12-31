@@ -1,14 +1,26 @@
 const formatters = new Map<string, Intl.NumberFormat>()
 
-/** Cents as money, e.g. -$1,234.56. */
-export const formatMoney = (cents: number | null | undefined, currency = "USD") => {
-  if (cents === null || cents === undefined) return "—"
-  let found = formatters.get(currency)
-  if (!found) {
-    found = new Intl.NumberFormat("en-US", { style: "currency", currency, minimumFractionDigits: 2, maximumFractionDigits: 2 })
-    formatters.set(currency, found)
+const ISO_CURRENCY = /^[A-Z]{3}$/
+
+/** Decimal-string major-unit amount as money, e.g. -$1,234.56, ¥1,000, or 0.5 BTC. */
+export const formatMoney = (amount: string | null | undefined, commodity = "USD"): string => {
+  if (amount === null || amount === undefined || amount === "") return "—"
+  const num = Number(amount)
+  if (ISO_CURRENCY.test(commodity)) {
+    let found = formatters.get(commodity)
+    if (!found) {
+      try {
+        found = new Intl.NumberFormat("en-US", { style: "currency", currency: commodity })
+      } catch (err) {
+        if (err instanceof RangeError) return `${amount} ${commodity}`
+        throw err
+      }
+      formatters.set(commodity, found)
+    }
+    return Number.isFinite(num) ? found.format(amount as `${number}`) : `${amount} ${commodity}`
   }
-  return found.format(cents / 100)
+  const label = commodity.startsWith("unofficial:") ? commodity.slice("unofficial:".length) : commodity
+  return `${amount} ${label}`
 }
 
 const dayYearFormat = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" })

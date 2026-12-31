@@ -378,9 +378,14 @@ export function Accounts(props: Props) {
                         </span>
                       </td>
                       <td class="hide-narrow muted">{account.kind}</td>
-                      <td class="num hide-narrow muted">{formatMoney(account.bank_balance, props.workspace.currency)}</td>
+                      <td class="num hide-narrow muted">
+                        {formatMoney(account.bank_balance, account.commodity ?? props.workspace.currency)}
+                      </td>
                       <td class="num">
-                        <strong>{formatMoney(account.book_balance, props.workspace.currency)}</strong>
+                        <strong>{formatMoney(account.book_balance, account.commodity ?? props.workspace.currency)}</strong>
+                        <Show when={account.commodity && account.commodity !== props.workspace.currency && account.base_balance}>
+                          <span class="muted"> ({formatMoney(account.base_balance, props.workspace.currency)})</span>
+                        </Show>
                       </td>
                       <td class="end">
                         <Switch

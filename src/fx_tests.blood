@@ -1,0 +1,175 @@
+/// Unit tests for pure FX rate resolution, Frankfurter v2 codec, calendar math, and projection.
+namespace radiant.blood
+
+priv fn fxd(s: str) -> decimal.Decimal {
+    try {
+        parse_decimal_str(s)?
+    } catch {
+        _e => decimal.Decimal.ZERO
+    }
+}
+
+priv fn fr(from_c: str, to_c: str, date: str, rate: str) -> FxRate {
+    FxRate {
+        from_commodity: from_c.clone(),
+        to_commodity: to_c.clone(),
+        date: date.clone(),
+        rate: fxd(rate),
+    }
+}
+
+priv fn fx_post(id: str, acc: str, comm: str, amt: str, primary: bool) -> Posting {
+    Posting {
+        id: Id.new<PostingTag>(id),
+        account_id: Id.new<LedgerAccountTag>(acc),
+        commodity: comm.clone(),
+        amount: fxd(amt),
+        transfer_id: Option<Id<TransferTag>>.None,
+        primary: primary,
+    }
+}
+
+priv fn fx_tx(date: str, postings: Vec<Posting>) -> ReducedTransaction {
+    ReducedTransaction {
+        id: Id.new<TransactionTag>("tx_fx"),
+        source_transaction_id: Option<Id<TxTag>>.None,
+        date: IsoDate { raw: date.clone() },
+        payee: Option<str>.None,
+        notes: Option<str>.None,
+        pending: false,
+        voided: false,
+        reconciled: false,
+        postings: postings.clone(),
+    }
+}
+
+test "frankfurter_rates_url and parse_frankfurter_rates" {
+    let url: str = frankfurter_rates_url("EUR", ["USD", "GBP", "JPY"], "2026-01-01", "2026-01-08")
+    assert url == "https://api.frankfurter.dev/v2/rates?base=EUR&quotes=USD,GBP,JPY&from=2026-01-01&to=2026-01-08"
+
+    let body: str = "[{\"date\":\"2026-01-02\",\"base\":\"EUR\",\"quote\":\"USD\",\"rate\":1.1033},{\"date\":\"2026-01-02\",\"base\":\"EUR\",\"quote\":\"JPY\",\"rate\":\"162.5\"}]"
+    let rows: Vec<FrankfurterRate> = parse_frankfurter_rates(body)?
+    assert rows.len() == 2u64
+    assert rows[0u64].date == "2026-01-02"
+    assert rows[0u64].base == "EUR"
+    assert rows[0u64].quote == "USD"
+    assert rows[0u64].rate == fxd("1.1033")
+    assert rows[1u64].rate == fxd("162.5")
+
+    assert try { let _ = parse_frankfurter_rates("not json")?; false } catch { _e => true }
+    assert try { let _ = parse_frankfurter_rates("[{\"date\":\"2026-01-02\",\"base\":\"EUR\",\"quote\":\"USD\",\"rate\":0}]")?; false } catch { _e => true }
+    assert try { let _ = parse_frankfurter_rates("[{\"date\":\"2026-01-02\",\"base\":\"EUR\",\"quote\":\"USD\",\"rate\":-1.1}]")?; false } catch { _e => true }
+    assert try { let _ = parse_frankfurter_rates("[{\"date\":\"2026-1-2\",\"base\":\"EUR\",\"quote\":\"USD\",\"rate\":1.1}]")?; false } catch { _e => true }
+}
+
+test "iso_date_sub_days handles month, year, and leap-year boundaries" {
+    assert iso_date_sub_days("2026-01-10", 7u64) == "2026-01-03"
+    assert iso_date_sub_days("2026-01-03", 7u64) == "2025-12-27"
+    assert iso_date_sub_days("2026-03-01", 1u64) == "2026-02-28"
+    assert iso_date_sub_days("2024-03-01", 1u64) == "2024-02-29"
+    assert iso_date_sub_days("2024-03-05", 7u64) == "2024-02-27"
+    assert iso_date_sub_days("2000-03-01", 1u64) == "2000-02-29"
+    assert iso_date_sub_days("1900-03-01", 1u64) == "1900-02-28"
+    assert iso_date_sub_days("2026-05-01", 0u64) == "2026-05-01"
+}
+
+test "resolve_fx_rate: identity, direct, inverse, weekend carry-forward, tie-break, triangulation" {
+    assert resolve_fx_rate([], "USD", "USD", "2026-01-05") == Option.Some(decimal.Decimal.ONE)
+    assert resolve_fx_rate([], "EUR", "USD", "2026-01-05") is Option.None
+
+    // Direct + weekend carry-forward (ignores future date)
+    let rates: Vec<FxRate> = [
+        fr("EUR", "USD", "2026-01-02", "1.10"),
+        fr("EUR", "USD", "2026-01-05", "1.12"),
+    ]
+    assert resolve_fx_rate(rates.clone(), "EUR", "USD", "2026-01-04") == Option.Some(fxd("1.10"))
+    assert resolve_fx_rate(rates.clone(), "EUR", "USD", "2026-01-01") is Option.None
+
+    // Inverse
+    let inv_rates: Vec<FxRate> = [fr("EUR", "USD", "2026-01-02", "1.25")]
+    assert resolve_fx_rate(inv_rates, "USD", "EUR", "2026-01-02") == Option.Some(fxd("0.8"))
+
+    // Same-date tie-break prefers direct over inverse
+    let tie_rates: Vec<FxRate> = [
+        fr("EUR", "USD", "2026-01-02", "1.10"),
+        fr("USD", "EUR", "2026-01-02", "0.8"),
+    ]
+    assert resolve_fx_rate(tie_rates, "EUR", "USD", "2026-01-02") == Option.Some(fxd("1.10"))
+
+    // Newer inverse beats older direct
+    let inv_newer: Vec<FxRate> = [
+        fr("EUR", "USD", "2026-01-02", "1.10"),
+        fr("USD", "EUR", "2026-01-03", "0.8"),
+    ]
+    assert resolve_fx_rate(inv_newer, "EUR", "USD", "2026-01-03") == Option.Some(fxd("1.25"))
+
+    // Triangulation via EUR: GBP -> EUR -> USD (1 EUR = 0.8 GBP, 1 EUR = 1.10 USD => 1 GBP = 1.375 USD)
+    let tri_eur: Vec<FxRate> = [
+        fr("EUR", "GBP", "2026-01-02", "0.8"),
+        fr("EUR", "USD", "2026-01-02", "1.10"),
+    ]
+    assert resolve_fx_rate(tri_eur, "GBP", "USD", "2026-01-02") == Option.Some(fxd("1.375"))
+
+    // Triangulation via USD when EUR pivot unavailable: CAD -> USD -> MXN
+    let tri_usd: Vec<FxRate> = [
+        fr("CAD", "USD", "2026-01-02", "0.75"),
+        fr("USD", "MXN", "2026-01-02", "20"),
+    ]
+    assert resolve_fx_rate(tri_usd, "CAD", "MXN", "2026-01-02") == Option.Some(fxd("15"))
+}
+
+test "project_posting_fx: EUR 30 split [20, 10] at 1.1033 sums to exact 0" {
+    let tx: ReducedTransaction = fx_tx("2026-01-04", [
+        fx_post("p1", "assets:eur", "EUR", "-30", true),
+        fx_post("p2", "expenses:food", "EUR", "20", false),
+        fx_post("p3", "expenses:drink", "EUR", "10", false),
+    ])
+    let rates: Vec<FxRate> = [fr("EUR", "USD", "2026-01-02", "1.1033")]
+    let proj: Vec<Option<decimal.Decimal>> = project_posting_fx(tx.clone(), "USD", Option<str>.None, rates)
+    assert proj.len() == 3u64
+    assert proj[0u64] == Option.Some(fxd("-33.10"))
+    assert proj[1u64] == Option.Some(fxd("22.07"))
+    assert proj[2u64] == Option.Some(fxd("11.03"))
+    let sum: decimal.Decimal = fxd("-33.10").checked_add(fxd("22.07"))?.checked_add(fxd("11.03"))?
+    assert sum == decimal.Decimal.ZERO
+
+    // Missing rate -> all None
+    let missing: Vec<Option<decimal.Decimal>> = project_posting_fx(tx, "USD", Option<str>.None, [])
+    assert missing[0u64] is Option.None
+    assert missing[1u64] is Option.None
+    assert missing[2u64] is Option.None
+}
+
+test "project_posting_fx: 4-posting USD 1000 <-> EUR 910 conversion uses exact 1000.00 without fx row" {
+    let tx: ReducedTransaction = fx_tx("2026-01-07", [
+        fx_post("p1", "assets:eur", "EUR", "910", true),
+        fx_post("p2", "sys:conv", "EUR", "-910", false),
+        fx_post("p3", "sys:conv", "USD", "1000", false),
+        fx_post("p4", "sys:transit", "USD", "-1000", false),
+    ])
+    let proj: Vec<Option<decimal.Decimal>> = project_posting_fx(tx, "USD", Option.Some("sys:conv".clone()), [])
+    assert proj.len() == 4u64
+    assert proj[0u64] == Option.Some(fxd("1000.00"))
+    assert proj[1u64] == Option.Some(fxd("-1000.00"))
+    assert proj[2u64] == Option.Some(fxd("1000"))
+    assert proj[3u64] == Option.Some(fxd("-1000"))
+}
+
+test "project_posting_fx: reconciled locked_base_amount precedence" {
+    let rates: Vec<FxRate> = [fr("EUR", "USD", "2026-01-02", "1.10")]
+    let tx: ReducedTransaction = fx_tx("2026-01-02", [
+        fx_post("p1", "assets:eur", "EUR", "-50", true),
+        fx_post("p2", "expenses:food", "EUR", "50", false),
+    ])
+
+    // locked_base_amount ignored when not reconciled
+    tx.locked_base_amount = Option.Some(fxd("-57.50"))
+    let p_unrec: Vec<Option<decimal.Decimal>> = project_posting_fx(tx.clone(), "USD", Option<str>.None, rates.clone())
+    assert p_unrec[0u64] == Option.Some(fxd("-55.00"))
+
+    // locked_base_amount wins when reconciled
+    tx.reconciled = true
+    let p_rec: Vec<Option<decimal.Decimal>> = project_posting_fx(tx, "USD", Option<str>.None, rates)
+    assert p_rec[0u64] == Option.Some(fxd("-57.50"))
+    assert p_rec[1u64] == Option.Some(fxd("57.50"))
+}

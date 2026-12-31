@@ -1,0 +1,137 @@
+/// FX rate HTTP client service (Frankfurter v2) and fx-table persistence helpers.
+namespace radiant.blood
+
+pub service FxClient {
+    fn fetch_rates(base: str, quotes: Vec<str>, from_date: str, to_date: str) -> Vec<FrankfurterRate> fails { AppError };
+}
+
+pub layer FxClientLive: FxClient needs { http.Client } {
+    fn fetch_rates(base: str, quotes: Vec<str>, from_date: str, to_date: str) -> Vec<FrankfurterRate> fails { AppError } {
+        if quotes.len() == 0u64 {
+            return []
+        }
+        let url: str = frankfurter_rates_url(base, quotes, from_date, to_date)
+        let request: http.ClientRequest = http.ClientRequest.get(url)
+        let response: http.ClientResponse = try {
+            http.Client.execute(request)?
+        } catch {
+            err => fail AppError.Upstream { message: http.ClientError.describe(err) }
+        }
+        let status: u16 = response.status
+        let body: str = try {
+            response.text()?
+        } catch {
+            err => fail AppError.Upstream { message: http.ClientError.describe(err) }
+        }
+        if status != 200u16 {
+            fail AppError.Upstream { message: "fx rate fetch failed" }
+        }
+        try {
+            parse_frankfurter_rates(body)?
+        } catch {
+            _e => fail AppError.Upstream { message: "fx rate fetch failed" }
+        }
+    }
+}
+
+pub layer FxClientStub(rates: Vec<FrankfurterRate>): FxClient {
+    fn fetch_rates(_base: str, _quotes: Vec<str>, _from_date: str, _to_date: str) -> Vec<FrankfurterRate> fails { AppError } {
+        rates.clone()
+    }
+}
+
+priv fn fx_sql_err_to_app(err: sql.Error) -> AppError {
+    match err {
+        .Connection => .Database { message: "database connection failed" },
+        .Busy => .Database { message: "database busy" },
+        .Timeout => .Database { message: "database timeout" },
+        .UniqueViolation => .Conflict { message: "unique constraint violation" },
+        .ForeignKeyViolation => .Conflict { message: "foreign key violation" },
+        .Constraint => .Conflict { message: "constraint violation" },
+        .Syntax { .. } => .Internal { message: "database syntax error" },
+        .NotFound => .NotFound { resource: "fx" },
+        .Decode => .Internal { message: "database decode error" },
+        .Transaction => .Database { message: "database transaction error" },
+        .MigrationMismatch { .. } => .Database { message: "database migration mismatch" },
+        .Usage => .Internal { message: "database usage error" },
+        .Internal => .Internal { message: "database internal error" },
+    }
+}
+
+@derive(sql.Row)
+priv struct FxRateRow {
+    from_commodity: str,
+    to_commodity: str,
+    date: str,
+    rate: str,
+}
+
+/// Load all global FX rates in one query.
+pub fn fx_load_rates() -> Vec<FxRate> needs { sql.Db } fails { AppError } {
+    let rows: Vec<FxRateRow> = try {
+        sql.query_as<FxRateRow>(
+            "SELECT from_commodity, to_commodity, date, rate FROM fx ORDER BY date ASC",
+            [],
+        )?
+    } catch {
+        e => fail fx_sql_err_to_app(e)
+    }
+    let out: Vec<FxRate> = []
+    for i in 0u64..rows.len() {
+        let r: FxRateRow = rows[i].clone()
+        let rate: decimal.Decimal = try {
+            parse_decimal_str(r.rate)?
+        } catch {
+            _e => fail AppError.Internal { message: "invalid fx rate in database" }
+        }
+        out.push(FxRate {
+            from_commodity: r.from_commodity,
+            to_commodity: r.to_commodity,
+            date: r.date,
+            rate,
+        })
+    }
+    out
+}
+
+/// Chunked multi-row upsert into `fx` (150 rows/chunk = 750 bound params).
+pub fn fx_upsert_rates(rates: Vec<FxRate>, now: str) -> u64 needs { sql.Db } fails { AppError } {
+    let n: u64 = rates.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let mysql: bool = sql.Db.dialect() == sql.Dialect.Mysql
+    let chunk: u64 = 150u64
+    let start: u64 = 0u64
+    let written: u64 = 0u64
+    while start < n {
+        let end: u64 = if start + chunk < n { start + chunk } else { n }
+        let stmt: str = "INSERT INTO fx (from_commodity, to_commodity, date, rate, updated_at) VALUES ".clone()
+        let params: Vec<sql.Val> = []
+        for i in start..end {
+            if i > start {
+                stmt.push(", ")
+            }
+            stmt.push("(?, ?, ?, ?, ?)")
+            let p: FxRate = rates[i].clone()
+            params.push(sql.text(p.from_commodity))
+            params.push(sql.text(p.to_commodity))
+            params.push(sql.text(p.date))
+            params.push(rb_dec_val(p.rate))
+            params.push(sql.text(now.clone()))
+        }
+        if mysql {
+            stmt.push(" ON DUPLICATE KEY UPDATE rate = VALUES(rate), updated_at = VALUES(updated_at)")
+        } else {
+            stmt.push(" ON CONFLICT(from_commodity, to_commodity, date) DO UPDATE SET rate = excluded.rate, updated_at = excluded.updated_at")
+        }
+        try {
+            let _ = sql.exec(stmt, params.view_of())?
+        } catch {
+            e => fail fx_sql_err_to_app(e)
+        }
+        written += end - start
+        start = end
+    }
+    written
+}

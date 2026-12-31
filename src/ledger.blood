@@ -59,6 +59,7 @@ pub enum SystemAccountKind {
     TransfersInTransit
     OpeningBalances
     ReconciliationDifferences
+    Conversions
 }
 
 pub fn SystemAccountKind.as_str(kind: SystemAccountKind) -> str {
@@ -67,6 +68,7 @@ pub fn SystemAccountKind.as_str(kind: SystemAccountKind) -> str {
         .TransfersInTransit => "transfers_in_transit",
         .OpeningBalances => "opening_balances",
         .ReconciliationDifferences => "reconciliation_differences",
+        .Conversions => "conversions",
     }
 }
 
@@ -75,6 +77,7 @@ pub fn SystemAccountKind.parse(s: str) -> SystemAccountKind fails { LedgerError 
     else if s == "transfers_in_transit" { .TransfersInTransit }
     else if s == "opening_balances" { .OpeningBalances }
     else if s == "reconciliation_differences" { .ReconciliationDifferences }
+    else if s == "conversions" { .Conversions }
     else { fail .InvalidInput { message: "invalid system account kind" } }
 }
 
@@ -216,7 +219,7 @@ impl std.Json for EntityType {
 pub enum LedgerError {
     EmptyChanges
     MissingCreate
-    Unbalanced { sum: i64 }
+    Unbalanced { commodity: str, sum: str }
     TooFewPostings
     ReconciledLocked
     CannotRemoveSourcePosting
@@ -290,8 +293,10 @@ impl<T: std.Json> std.Json for Patch<T> {
 
 @derive(Eq, Show, std.Json)
 pub struct ReconcileLock {
-    pub amount: i64,
+    pub amount: decimal.Decimal,
+    pub commodity: str,
     pub date: IsoDate,
+    pub base_amount: Option<decimal.Decimal> = Option.None,
 }
 
 priv fn json_put_sep(mut out: [u8], mut at: u64, mut first: bool) {
@@ -331,7 +336,8 @@ priv fn json_put_patch<T: std.Json>(mut out: [u8], mut at: u64, mut first: bool,
 pub struct Posting {
     pub id: Id<PostingTag>,
     pub account_id: Id<LedgerAccountTag>,
-    pub amount: i64,
+    pub commodity: str,
+    pub amount: decimal.Decimal,
     pub transfer_id: Option<Id<TransferTag>>,
     pub primary: bool = false,
 }
@@ -350,6 +356,7 @@ pub struct ReducedTransaction {
     pub external_account_id: Option<Id<LedgerAccountTag>> = Option.None,
     pub external_id: Option<str> = Option.None,
     pub hidden_posting_ids: Vec<Id<PostingTag>> = [],
+    pub locked_base_amount: Option<decimal.Decimal> = Option.None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -365,7 +372,7 @@ pub struct LedgerChange {
 @derive(Eq, Show, std.Json)
 pub struct SplitInput {
     pub account_id: Id<LedgerAccountTag>,
-    pub amount: i64,
+    pub amount: decimal.Decimal,
 }
 
 @derive(Eq, Show, std.Json)
@@ -373,9 +380,10 @@ pub struct SourceTxBase {
     pub source_transaction_id: Id<TxTag>,
     pub account_id: Id<LedgerAccountTag>,
     pub uncategorized_account_id: Id<LedgerAccountTag>,
+    pub commodity: str,
     pub date: IsoDate,
     pub payee: Option<str>,
-    pub amount: i64,
+    pub amount: decimal.Decimal,
     pub pending: bool,
     pub removed: bool = false,
 }
@@ -387,6 +395,7 @@ pub struct SourceAccountBase {
     pub name: str,
     pub kind: AccountKind,
     pub created_at: str,
+    pub commodity: Option<str> = Option.None,
 }
 
 pub fn tx_id_stem(tx_id: Id<TransactionTag>) -> str {
@@ -425,7 +434,8 @@ pub enum TransactionOp {
     UpdatePosting {
         posting_id: Id<PostingTag>,
         account_id: Option<Id<LedgerAccountTag>> = Option.None,
-        amount: Option<i64> = Option.None,
+        commodity: Option<str> = Option.None,
+        amount: Option<decimal.Decimal> = Option.None,
         transfer_id: Patch<Id<TransferTag>> = Patch.Keep,
     }
     RemovePosting {
@@ -460,7 +470,8 @@ priv enum TransactionOpWire {
     UpdatePosting {
         posting_id: Id<PostingTag>,
         account_id: Option<Id<LedgerAccountTag>> = Option.None,
-        amount: Option<i64> = Option.None,
+        commodity: Option<str> = Option.None,
+        amount: Option<decimal.Decimal> = Option.None,
         transfer_id: Patch<Id<TransferTag>> = Patch.Keep,
     }
     RemovePosting {
@@ -493,10 +504,11 @@ priv fn tx_op_from_wire(w: TransactionOpWire) -> TransactionOp {
             },
         TransactionOpWire.AddPosting { posting } =>
             TransactionOp.AddPosting { posting: posting.clone() },
-        TransactionOpWire.UpdatePosting { posting_id, account_id, amount, transfer_id } =>
+        TransactionOpWire.UpdatePosting { posting_id, account_id, commodity, amount, transfer_id } =>
             TransactionOp.UpdatePosting {
                 posting_id: posting_id.clone(),
                 account_id: account_id.clone(),
+                commodity: commodity.clone(),
                 amount: amount.clone(),
                 transfer_id: transfer_id.clone(),
             },
@@ -537,11 +549,12 @@ impl std.Json for TransactionOp {
                 std.Json.to_json(posting, mut out, mut at)
                 std.json.put(mut out, mut at, "}}")
             }
-            TransactionOp.UpdatePosting { posting_id, account_id, amount, transfer_id } => {
+            TransactionOp.UpdatePosting { posting_id, account_id, commodity, amount, transfer_id } => {
                 std.json.put(mut out, mut at, "{\"UpdatePosting\":{")
                 let first: bool = true
                 json_put_field(mut out, mut at, mut first, "posting_id", posting_id)
                 json_put_opt(mut out, mut at, mut first, "account_id", account_id)
+                json_put_opt(mut out, mut at, mut first, "commodity", commodity)
                 json_put_opt(mut out, mut at, mut first, "amount", amount)
                 json_put_patch(mut out, mut at, mut first, "transfer_id", transfer_id)
                 std.json.put(mut out, mut at, "}}")
@@ -618,27 +631,64 @@ priv fn concat2(a: str, b: str) -> str {
     out
 }
 
-priv fn postings_sum(postings: Vec<Posting>) -> i64 fails { LedgerError } {
-    let total: i64 = 0i64
+priv fn distinct_commodities(postings: Vec<Posting>) -> Vec<str> {
+    let out: Vec<str> = []
     for i in 0u64..postings.len() {
-        total = checked_add_i64(total, postings[i].amount)?
+        let c: str = postings[i].commodity.clone()
+        let seen: bool = false
+        for j in 0u64..out.len() {
+            if out[j] == c {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn postings_sum_commodity(postings: Vec<Posting>, commodity: str) -> decimal.Decimal fails { LedgerError } {
+    let total: decimal.Decimal = decimal.Decimal.ZERO
+    for i in 0u64..postings.len() {
+        if postings[i].commodity == commodity {
+            total = checked_add_dec(total, postings[i].amount)?
+        }
     }
     total
 }
 
-priv fn effective_postings_sum(postings: Vec<Posting>, reconciled_lock: Option<ReconcileLock>) -> i64 fails { LedgerError } {
-    let total: i64 = 0i64
+priv fn ensure_balanced_per_commodity(postings: Vec<Posting>) -> () fails { LedgerError } {
+    let comms: Vec<str> = distinct_commodities(postings.clone())
+    for i in 0u64..comms.len() {
+        let c: str = comms[i].clone()
+        let sum: decimal.Decimal = postings_sum_commodity(postings.clone(), c.clone())?
+        if !sum.is_zero() {
+            fail .Unbalanced { commodity: c, sum: format_decimal_db(sum) }
+        }
+    }
+}
+
+priv fn effective_postings_sum_commodity(
+    postings: Vec<Posting>,
+    reconciled_lock: Option<ReconcileLock>,
+    commodity: str,
+) -> decimal.Decimal fails { LedgerError } {
+    let total: decimal.Decimal = decimal.Decimal.ZERO
     for i in 0u64..postings.len() {
         let p: Posting = postings[i].clone()
-        let amt: i64 = if p.primary {
+        let (pc, amt): (str, decimal.Decimal) = if p.primary {
             match reconciled_lock.clone() {
-                Option.Some(lk) => lk.amount,
-                Option.None => p.amount,
+                Option.Some(lk) => (lk.commodity.clone(), lk.amount),
+                Option.None => (p.commodity.clone(), p.amount),
             }
         } else {
-            p.amount
+            (p.commodity.clone(), p.amount)
         }
-        total = checked_add_i64(total, amt)?
+        if pc == commodity {
+            total = checked_add_dec(total, amt)?
+        }
     }
     total
 }
@@ -771,29 +821,31 @@ priv fn validate_notes(notes: Option<str>) -> () fails { LedgerError } {
     }
 }
 
-priv fn validate_amount(amount: i64) -> () fails { LedgerError } {
-    if amount < -9223372036854775807i64 {
-        fail .InvalidInput { message: "amount out of range" }
+pub fn validate_amount(d: decimal.Decimal) -> () fails { LedgerError } {
+    try {
+        let _ = validate_amount_decimal(d)?
+        ()
+    } catch {
+        _e => fail .InvalidInput { message: "amount out of range or exceeds 10 decimal places" }
     }
 }
 
-priv fn checked_add_i64(a: i64, b: i64) -> i64 fails { LedgerError } {
-    let max_v: i64 = 9223372036854775807i64
-    let min_v: i64 = -9223372036854775807i64
-    if a < min_v || b < min_v {
-        fail .InvalidInput { message: "amount out of range" }
+priv fn validate_commodity(c: str) -> () fails { LedgerError } {
+    try {
+        let _ = Currency.parse_commodity(c)?
+        ()
+    } catch {
+        _e => fail .InvalidInput { message: "invalid commodity" }
     }
-    if b > 0i64 && a > max_v - b {
-        fail .InvalidInput { message: "amount sum overflow" }
-    }
-    if b < 0i64 && a < min_v - b {
-        fail .InvalidInput { message: "amount sum overflow" }
-    }
-    a + b
 }
 
-priv fn abs_i64(value: i64) -> i64 {
-    if value < 0i64 { -value } else { value }
+
+priv fn checked_add_dec(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { LedgerError } {
+    try {
+        a.checked_add(b)?
+    } catch {
+        _e => fail .InvalidInput { message: "amount sum overflow" }
+    }
 }
 
 priv fn is_delta_posting_id(posting_id: Id<PostingTag>, stem: str) -> bool {
@@ -814,11 +866,16 @@ priv fn ensure_posting_or_materialize_delta(
             match source.clone() {
                 Option.Some(base) => {
                     if is_delta_posting_id(posting_id.clone(), stem) {
-                        let sum: i64 = effective_postings_sum(s.postings.clone(), s.reconciled_lock.clone())?
-                        let amt: i64 = -sum
+                        let sum: decimal.Decimal = effective_postings_sum_commodity(
+                            s.postings.clone(),
+                            s.reconciled_lock.clone(),
+                            base.commodity.clone(),
+                        )?
+                        let amt: decimal.Decimal = sum.neg()
                         s.postings.push(Posting {
                             id: posting_id.clone(),
                             account_id: base.uncategorized_account_id.clone(),
+                            commodity: base.commodity.clone(),
                             amount: amt,
                             transfer_id: Option<Id<TransferTag>>.None,
                             primary: false,
@@ -862,7 +919,14 @@ priv fn apply_op(
                 Option.None => (),
             }
             match reconciled.clone() {
-                Patch.Set { value: lk } => { validate_amount(lk.amount)? }
+                Patch.Set { value: lk } => {
+                    validate_amount(lk.amount)?
+                    validate_commodity(lk.commodity.clone())?
+                    match lk.base_amount {
+                        Option.Some(ba) => { validate_amount(ba)? }
+                        Option.None => (),
+                    }
+                }
                 _ => (),
             }
             s.reconciled_lock = Patch.apply(reconciled.clone(), s.reconciled_lock.clone())
@@ -870,6 +934,7 @@ priv fn apply_op(
         }
         TransactionOp.AddPosting { posting } => {
             validate_amount(posting.amount)?
+            validate_commodity(posting.commodity.clone())?
             match posting_index(s.postings.clone(), posting.id.clone()) {
                 Option.Some(_) => fail .DuplicatePostingId { posting_id: posting.id.raw.clone() },
                 Option.None => (),
@@ -883,15 +948,23 @@ priv fn apply_op(
             s.postings.push(posting.clone())
             s
         }
-        TransactionOp.UpdatePosting { posting_id, account_id, amount, transfer_id } => {
+        TransactionOp.UpdatePosting { posting_id, account_id, commodity, amount, transfer_id } => {
             match amount {
                 Option.Some(a) => { validate_amount(a)? }
+                Option.None => (),
+            }
+            match commodity.clone() {
+                Option.Some(c) => { validate_commodity(c)? }
                 Option.None => (),
             }
             let (next_s, idx) = ensure_posting_or_materialize_delta(s, posting_id, source, stem)?
             let s2: ReduceState = next_s
             match account_id {
                 Option.Some(aid) => { s2.postings[idx].account_id = aid.clone() }
+                Option.None => (),
+            }
+            match commodity {
+                Option.Some(c) => { s2.postings[idx].commodity = c.clone() }
                 Option.None => (),
             }
             match amount {
@@ -944,9 +1017,11 @@ priv fn reduce_state(
     let current: ReduceState = match source.clone() {
         Option.Some(base) => {
             validate_amount(base.amount)?
+            validate_commodity(base.commodity.clone())?
             let p1: Posting = Posting {
                 id: Id.new<PostingTag>("p_${stem}_1"),
                 account_id: base.account_id.clone(),
+                commodity: base.commodity.clone(),
                 amount: base.amount,
                 transfer_id: Option<Id<TransferTag>>.None,
                 primary: true,
@@ -954,7 +1029,8 @@ priv fn reduce_state(
             let p2: Posting = Posting {
                 id: Id.new<PostingTag>("p_${stem}_2"),
                 account_id: base.uncategorized_account_id.clone(),
-                amount: -base.amount,
+                commodity: base.commodity.clone(),
+                amount: base.amount.neg(),
                 transfer_id: Option<Id<TransferTag>>.None,
                 primary: false,
             }
@@ -995,6 +1071,7 @@ priv fn reduce_state(
                     }
                     for i in 0u64..postings.len() {
                         validate_amount(postings[i].amount)?
+                        validate_commodity(postings[i].commodity.clone())?
                     }
                     ReduceState {
                         source_transaction_id: Option<Id<TxTag>>.None,
@@ -1045,24 +1122,42 @@ priv fn reduce_state(
                 match current.reconciled_lock.clone() {
                     Option.Some(lk) => {
                         match find_primary_idx(posts.clone()) {
-                            Option.Some(pidx) => { posts[pidx].amount = lk.amount }
+                            Option.Some(pidx) => {
+                                posts[pidx].amount = lk.amount
+                                posts[pidx].commodity = lk.commodity.clone()
+                            }
                             Option.None => (),
                         }
                     }
                     Option.None => (),
                 }
                 if posts.len() >= 1u64 {
-                    let sum: i64 = postings_sum(posts.clone())?
-                    if sum != 0i64 {
-                        let delta: i64 = -sum
-                        let handled: bool = false
-                        if posts.len() == 2u64 {
-                            match find_primary_idx(posts.clone()) {
-                                Option.Some(pi) => {
-                                    let oi: u64 = if pi == 0u64 { 1u64 } else { 0u64 }
-                                    posts[oi].amount = -posts[pi].amount
-                                    handled = true
+                    let base_sum: decimal.Decimal = postings_sum_commodity(posts.clone(), base.commodity.clone())?
+                    if !base_sum.is_zero() {
+                        let delta: decimal.Decimal = base_sum.neg()
+                        let base_comm_count: u64 = 0u64
+                        let base_primary_idx: Option<u64> = Option<u64>.None
+                        let base_counter_idx: Option<u64> = Option<u64>.None
+                        for i in 0u64..posts.len() {
+                            if posts[i].commodity == base.commodity {
+                                base_comm_count += 1u64
+                                if posts[i].primary {
+                                    base_primary_idx = Option.Some(i)
+                                } else {
+                                    base_counter_idx = Option.Some(i)
                                 }
+                            }
+                        }
+                        let handled: bool = false
+                        if base_comm_count == 2u64 {
+                            match base_primary_idx {
+                                Option.Some(pi) => match base_counter_idx {
+                                    Option.Some(ci) => {
+                                        posts[ci].amount = posts[pi].amount.neg()
+                                        handled = true
+                                    }
+                                    Option.None => (),
+                                },
                                 Option.None => (),
                             }
                         }
@@ -1070,6 +1165,7 @@ priv fn reduce_state(
                             let found_idx: Option<u64> = Option<u64>.None
                             for i in 0u64..posts.len() {
                                 if !posts[i].primary
+                                    && posts[i].commodity == base.commodity
                                     && posts[i].account_id.raw == base.uncategorized_account_id.raw
                                 {
                                     match found_idx.clone() {
@@ -1080,8 +1176,8 @@ priv fn reduce_state(
                             }
                             match found_idx {
                                 Option.Some(j) => {
-                                    let next_amt: i64 = checked_add_i64(posts[j].amount, delta)?
-                                    if next_amt == 0i64 && posts.len() > 2u64 {
+                                    let next_amt: decimal.Decimal = checked_add_dec(posts[j].amount, delta)?
+                                    if next_amt.is_zero() && base_comm_count > 2u64 {
                                         hidden.push(posts[j].id.clone())
                                         posts = remove_at(posts.clone(), j)
                                     } else {
@@ -1104,6 +1200,7 @@ priv fn reduce_state(
                                     posts.push(Posting {
                                         id: candidate,
                                         account_id: base.uncategorized_account_id.clone(),
+                                        commodity: base.commodity.clone(),
                                         amount: delta,
                                         transfer_id: Option<Id<TransferTag>>.None,
                                         primary: false,
@@ -1121,10 +1218,7 @@ priv fn reduce_state(
             fail .TooFewPostings
         }
         ensure_exactly_one_primary(posts.clone())?
-        let final_sum: i64 = postings_sum(posts.clone())?
-        if final_sum != 0i64 {
-            fail .Unbalanced { sum: final_sum }
-        }
+        ensure_balanced_per_commodity(posts.clone())?
     }
 
     FinalizedState {
@@ -1159,6 +1253,10 @@ pub fn reduce_transaction(
         external_account_id: st.raw.external_account_id.clone(),
         external_id: st.raw.external_id.clone(),
         hidden_posting_ids: hidden,
+        locked_base_amount: match st.raw.reconciled_lock {
+            Option.Some(lk) => lk.base_amount,
+            Option.None => Option<decimal.Decimal>.None,
+        },
     }
 }
 
@@ -1196,9 +1294,10 @@ priv fn set_field_diffs(
 ) -> Vec<TransactionOp> {
     let out: Vec<TransactionOp> = ops.clone()
     let acct_changed: bool = current.account_id.raw != target.account_id.raw
+    let comm_changed: bool = current.commodity != target.commodity
     let amt_changed: bool = current.amount != target.amount
     let transfer_changed: bool = !opt_transfer_eq(current.transfer_id.clone(), target.transfer_id.clone())
-    if !acct_changed && !amt_changed && !transfer_changed {
+    if !acct_changed && !comm_changed && !amt_changed && !transfer_changed {
         return out
     }
     let out_acct: Option<Id<LedgerAccountTag>> = if acct_changed {
@@ -1206,14 +1305,19 @@ priv fn set_field_diffs(
     } else {
         Option<Id<LedgerAccountTag>>.None
     }
-    let out_amt: Option<i64> = if amt_changed {
+    let out_comm: Option<str> = if comm_changed {
+        Option.Some(target.commodity.clone())
+    } else {
+        Option<str>.None
+    }
+    let out_amt: Option<decimal.Decimal> = if amt_changed {
         Option.Some(target.amount)
     } else {
         let pin: bool = match pin_delta_stem {
             Option.Some(stem) => is_delta_posting_id(target.id.clone(), stem),
             Option.None => false,
         }
-        if pin { Option.Some(target.amount) } else { Option<i64>.None }
+        if pin { Option.Some(target.amount) } else { Option<decimal.Decimal>.None }
     }
     let out_transfer: Patch<Id<TransferTag>> = if transfer_changed {
         Patch.from_opt(target.transfer_id.clone())
@@ -1223,6 +1327,7 @@ priv fn set_field_diffs(
     out.push(TransactionOp.UpdatePosting {
         posting_id: target.id.clone(),
         account_id: out_acct,
+        commodity: out_comm,
         amount: out_amt,
         transfer_id: out_transfer,
     })
@@ -1358,14 +1463,16 @@ priv fn diff_posting_ops(
 pub fn decide_create_manual(
     account_id: Id<LedgerAccountTag>,
     counter_account_id: Id<LedgerAccountTag>,
+    commodity: str,
     date: IsoDate,
-    amount: i64,
+    amount: decimal.Decimal,
     payee: Option<str>,
     notes: Option<str>,
     p1_id: Id<PostingTag>,
     p2_id: Id<PostingTag>,
     external_id: Option<str>,
 ) -> Vec<TransactionOp> fails { LedgerError } {
+    validate_commodity(commodity.clone())?
     validate_amount(amount)?
     validate_notes(notes.clone())?
     if p1_id.raw == p2_id.raw {
@@ -1374,6 +1481,7 @@ pub fn decide_create_manual(
     let p1: Posting = Posting {
         id: p1_id.clone(),
         account_id: account_id.clone(),
+        commodity: commodity.clone(),
         amount: amount,
         transfer_id: Option<Id<TransferTag>>.None,
         primary: true,
@@ -1381,7 +1489,8 @@ pub fn decide_create_manual(
     let p2: Posting = Posting {
         id: p2_id.clone(),
         account_id: counter_account_id.clone(),
-        amount: -amount,
+        commodity: commodity.clone(),
+        amount: amount.neg(),
         transfer_id: Option<Id<TransferTag>>.None,
         primary: false,
     }
@@ -1432,7 +1541,10 @@ pub fn decide_edit_header(
     } else {
         Patch.Keep
     }
-    if (out_date is Option.None) && Patch.is_keep(out_payee.clone()) && Patch.is_keep(out_notes.clone()) {
+    if (out_date is Option.None)
+        && Patch.is_keep(out_payee.clone())
+        && Patch.is_keep(out_notes.clone())
+    {
         let empty: Vec<TransactionOp> = []
         return empty
     }
@@ -1489,7 +1601,8 @@ pub fn decide_categorize(
             posting: Posting {
                 id: new_posting_id.clone(),
                 account_id: category_account_id.clone(),
-                amount: -posts[pidx].amount,
+                commodity: posts[pidx].commodity.clone(),
+                amount: posts[pidx].amount.neg(),
                 transfer_id: Option<Id<TransferTag>>.None,
                 primary: false,
             },
@@ -1514,23 +1627,25 @@ pub fn decide_set_splits(
     let pidx: u64 = primary_index(reduced.clone())?
     let primary: Posting = posts[pidx].clone()
     validate_amount(primary.amount)?
-    let split_sum: i64 = 0i64
+    let split_sum: decimal.Decimal = decimal.Decimal.ZERO
     for i in 0u64..splits.len() {
         validate_amount(splits[i].amount)?
-        if splits[i].amount == 0i64 {
+        if splits[i].amount.is_zero() {
             fail .InvalidSplit { message: "split amount must be nonzero" }
         }
-        if (primary.amount < 0i64 && splits[i].amount > 0i64) || (primary.amount > 0i64 && splits[i].amount < 0i64) {
+        if (primary.amount.is_negative() && splits[i].amount.is_positive())
+            || (primary.amount.is_positive() && splits[i].amount.is_negative())
+        {
             fail .InvalidSplit { message: "split sign must match primary posting" }
         }
-        split_sum = checked_add_i64(split_sum, splits[i].amount)?
+        split_sum = checked_add_dec(split_sum, splits[i].amount)?
     }
-    if abs_i64(split_sum) > abs_i64(primary.amount) {
+    if split_sum.abs().gt(primary.amount.abs()) {
         fail .InvalidSplit { message: "splits exceed primary posting amount" }
     }
-    let remainder: i64 = checked_add_i64(primary.amount, -split_sum)?
-    let leftover: i64 = -remainder
-    let needed: u64 = splits.len() + if leftover != 0i64 { 1u64 } else { 0u64 }
+    let remainder: decimal.Decimal = checked_add_dec(primary.amount, split_sum.neg())?
+    let leftover: decimal.Decimal = remainder.neg()
+    let needed: u64 = splits.len() + if !leftover.is_zero() { 1u64 } else { 0u64 }
     if new_posting_ids.len() < needed {
         fail .InvalidSplit { message: "not enough new posting ids" }
     }
@@ -1558,17 +1673,19 @@ pub fn decide_set_splits(
             posting: Posting {
                 id: new_posting_ids[i].clone(),
                 account_id: splits[i].account_id.clone(),
-                amount: -splits[i].amount,
+                commodity: primary.commodity.clone(),
+                amount: splits[i].amount.neg(),
                 transfer_id: Option<Id<TransferTag>>.None,
                 primary: false,
             },
         })
     }
-    if leftover != 0i64 {
+    if !leftover.is_zero() {
         ops.push(TransactionOp.AddPosting {
             posting: Posting {
                 id: new_posting_ids[splits.len()].clone(),
                 account_id: uncategorized_id.clone(),
+                commodity: primary.commodity.clone(),
                 amount: leftover,
                 transfer_id: Option<Id<TransferTag>>.None,
                 primary: false,
@@ -1578,7 +1695,11 @@ pub fn decide_set_splits(
     ops
 }
 
-pub fn decide_set_reconciled(reduced: ReducedTransaction, reconciled: bool) -> Vec<TransactionOp> fails { LedgerError } {
+pub fn decide_set_reconciled(
+    reduced: ReducedTransaction,
+    reconciled: bool,
+    current_base_amount: Option<decimal.Decimal>,
+) -> Vec<TransactionOp> fails { LedgerError } {
     if reconciled {
         if reduced.pending {
             fail .InvalidInput { message: "pending transactions cannot be reconciled" }
@@ -1590,12 +1711,18 @@ pub fn decide_set_reconciled(reduced: ReducedTransaction, reconciled: bool) -> V
             let empty: Vec<TransactionOp> = []
             return empty
         }
+        match current_base_amount {
+            Option.Some(ba) => { validate_amount(ba)? }
+            Option.None => (),
+        }
         let pidx: u64 = primary_index(reduced.clone())?
         [TransactionOp.Update {
             reconciled: Patch.Set {
                 value: ReconcileLock {
                     amount: reduced.postings[pidx].amount,
+                    commodity: reduced.postings[pidx].commodity.clone(),
                     date: reduced.date.clone(),
+                    base_amount: current_base_amount,
                 },
             },
         }]
@@ -1631,11 +1758,9 @@ pub fn decide_journal(reduced: ReducedTransaction, postings: Vec<Posting>) -> Ve
     }
     for i in 0u64..postings.len() {
         validate_amount(postings[i].amount)?
+        validate_commodity(postings[i].commodity.clone())?
     }
-    let sum: i64 = postings_sum(postings.clone())?
-    if sum != 0i64 {
-        fail .Unbalanced { sum: sum }
-    }
+    ensure_balanced_per_commodity(postings.clone())?
     ensure_unique_postings(postings.clone())?
     let normalized: Vec<Posting> = postings.clone()
     let primary_count: u64 = 0u64
@@ -1658,8 +1783,12 @@ pub fn decide_journal(reduced: ReducedTransaction, postings: Vec<Posting>) -> Ve
                 match posting_index(normalized.clone(), orig.id.clone()) {
                     Option.Some(target_idx) => {
                         let target: Posting = normalized[target_idx].clone()
-                        if !target.primary || target.account_id.raw != orig.account_id.raw || target.amount != orig.amount {
-                            fail .InvalidInput { message: "cannot modify source posting account, amount, or primary flag" }
+                        if !target.primary
+                            || target.account_id.raw != orig.account_id.raw
+                            || target.commodity != orig.commodity
+                            || target.amount != orig.amount
+                        {
+                            fail .InvalidInput { message: "cannot modify source posting account, commodity, amount, or primary flag" }
                         }
                         if target_idx != 0u64 {
                             let reordered: Vec<Posting> = [target.clone()]
@@ -1703,16 +1832,32 @@ pub fn decide_journal(reduced: ReducedTransaction, postings: Vec<Posting>) -> Ve
     }
 }
 
+priv fn remove_non_primary_ops(reduced: ReducedTransaction, pidx: u64) -> Vec<TransactionOp> {
+    let ops: Vec<TransactionOp> = []
+    for i in 0u64..reduced.postings.len() {
+        if i != pidx {
+            ops.push(TransactionOp.RemovePosting { posting_id: reduced.postings[i].id.clone() })
+        }
+    }
+    for i in 0u64..reduced.hidden_posting_ids.len() {
+        ops.push(TransactionOp.RemovePosting { posting_id: reduced.hidden_posting_ids[i].clone() })
+    }
+    ops
+}
+
 pub fn decide_link_transfer(
     from_reduced: ReducedTransaction,
     to_reduced: ReducedTransaction,
     in_transit_id: Id<LedgerAccountTag>,
+    conversions_id: Id<LedgerAccountTag>,
     transfer_id: Id<TransferTag>,
-    new_from_pid: Id<PostingTag>,
-    new_to_pid: Id<PostingTag>,
+    new_pids: Vec<Id<PostingTag>>,
 ) -> (Vec<TransactionOp>, Vec<TransactionOp>) fails { LedgerError } {
     if from_reduced.id.raw == to_reduced.id.raw {
         fail .InvalidInput { message: "cannot link transfer to itself" }
+    }
+    if from_reduced.voided || to_reduced.voided {
+        fail .InvalidInput { message: "cannot link voided transaction" }
     }
     let from_posts: Vec<Posting> = from_reduced.postings.clone()
     let to_posts: Vec<Posting> = to_reduced.postings.clone()
@@ -1729,56 +1874,187 @@ pub fn decide_link_transfer(
     if from_primary.account_id.raw == to_primary.account_id.raw {
         fail .InvalidTransferAccount
     }
-    if from_primary.amount == 0i64 {
+    if from_primary.amount.is_zero() || to_primary.amount.is_zero() {
         fail .InvalidInput { message: "transfer amount must be nonzero" }
     }
-    let transfer_sum: i64 = checked_add_i64(from_primary.amount, to_primary.amount)?
-    if transfer_sum != 0i64 {
-        fail .Unbalanced { sum: transfer_sum }
+    if (from_primary.amount.is_positive() && to_primary.amount.is_positive())
+        || (from_primary.amount.is_negative() && to_primary.amount.is_negative())
+    {
+        fail .InvalidInput { message: "transfer amounts must have opposite signs" }
     }
-    if new_from_pid.raw == new_to_pid.raw {
-        fail .DuplicatePostingId { posting_id: new_from_pid.raw.clone() }
+
+    if from_primary.commodity == to_primary.commodity {
+        let transfer_sum: decimal.Decimal = checked_add_dec(from_primary.amount, to_primary.amount)?
+        if !transfer_sum.is_zero() {
+            fail .InvalidInput { message: "transfer amounts must be equal and opposite" }
+        }
+        if new_pids.len() < 2u64 {
+            fail .InvalidInput { message: "not enough new posting ids" }
+        }
+        let pid0: Id<PostingTag> = new_pids[0u64].clone()
+        let pid1: Id<PostingTag> = new_pids[1u64].clone()
+        if pid0.raw == pid1.raw || pid0.raw == from_primary.id.raw {
+            fail .DuplicatePostingId { posting_id: pid0.raw.clone() }
+        }
+        if pid1.raw == to_primary.id.raw {
+            fail .DuplicatePostingId { posting_id: pid1.raw.clone() }
+        }
+        let from_ops: Vec<TransactionOp> = remove_non_primary_ops(from_reduced, fidx)
+        from_ops.push(TransactionOp.AddPosting {
+            posting: Posting {
+                id: pid0,
+                account_id: in_transit_id.clone(),
+                commodity: from_primary.commodity.clone(),
+                amount: from_primary.amount.neg(),
+                transfer_id: Option.Some(transfer_id.clone()),
+                primary: false,
+            },
+        })
+        let to_ops: Vec<TransactionOp> = remove_non_primary_ops(to_reduced, tidx)
+        to_ops.push(TransactionOp.AddPosting {
+            posting: Posting {
+                id: pid1,
+                account_id: in_transit_id.clone(),
+                commodity: to_primary.commodity.clone(),
+                amount: to_primary.amount.neg(),
+                transfer_id: Option.Some(transfer_id.clone()),
+                primary: false,
+            },
+        })
+        return (from_ops, to_ops)
     }
-    if new_from_pid.raw == from_primary.id.raw || new_to_pid.raw == to_primary.id.raw {
-        fail .DuplicatePostingId { posting_id: new_from_pid.raw.clone() }
+
+    // Cross-currency transfer: 2-posting clear leg + 4-posting swap leg (6 postings total).
+    if new_pids.len() < 4u64 {
+        fail .InvalidInput { message: "cross-currency transfer requires 4 new posting ids" }
     }
-    let from_ops: Vec<TransactionOp> = []
-    for i in 0u64..from_posts.len() {
-        if i != fidx {
-            from_ops.push(TransactionOp.RemovePosting { posting_id: from_posts[i].id.clone() })
+    for i in 0u64..4u64 {
+        for j in 0u64..4u64 {
+            if i != j && new_pids[i].raw == new_pids[j].raw {
+                fail .DuplicatePostingId { posting_id: new_pids[i].raw.clone() }
+            }
         }
     }
-    for i in 0u64..from_reduced.hidden_posting_ids.len() {
-        from_ops.push(TransactionOp.RemovePosting { posting_id: from_reduced.hidden_posting_ids[i].clone() })
+    let from_is_clear: bool = if !from_reduced.pending && to_reduced.pending {
+        true
+    } else if from_reduced.pending && !to_reduced.pending {
+        false
+    } else {
+        from_reduced.date.raw <= to_reduced.date.raw
     }
-    from_ops.push(TransactionOp.AddPosting {
+    let clear_r: ReducedTransaction = if from_is_clear { from_reduced.clone() } else { to_reduced.clone() }
+    let clear_idx: u64 = if from_is_clear { fidx } else { tidx }
+    let clear_p: Posting = if from_is_clear { from_primary.clone() } else { to_primary.clone() }
+    let swap_r: ReducedTransaction = if from_is_clear { to_reduced.clone() } else { from_reduced.clone() }
+    let swap_idx: u64 = if from_is_clear { tidx } else { fidx }
+    let swap_p: Posting = if from_is_clear { to_primary.clone() } else { from_primary.clone() }
+
+    let pid0: Id<PostingTag> = new_pids[0u64].clone()
+    let pid1: Id<PostingTag> = new_pids[1u64].clone()
+    let pid2: Id<PostingTag> = new_pids[2u64].clone()
+    let pid3: Id<PostingTag> = new_pids[3u64].clone()
+    if pid0.raw == clear_p.id.raw {
+        fail .DuplicatePostingId { posting_id: pid0.raw.clone() }
+    }
+    if pid1.raw == swap_p.id.raw {
+        fail .DuplicatePostingId { posting_id: pid1.raw.clone() }
+    }
+    if pid2.raw == swap_p.id.raw {
+        fail .DuplicatePostingId { posting_id: pid2.raw.clone() }
+    }
+    if pid3.raw == swap_p.id.raw {
+        fail .DuplicatePostingId { posting_id: pid3.raw.clone() }
+    }
+
+    let clear_ops: Vec<TransactionOp> = remove_non_primary_ops(clear_r, clear_idx)
+    clear_ops.push(TransactionOp.AddPosting {
         posting: Posting {
-            id: new_from_pid.clone(),
+            id: pid0,
             account_id: in_transit_id.clone(),
-            amount: -from_primary.amount,
+            commodity: clear_p.commodity.clone(),
+            amount: clear_p.amount.neg(),
             transfer_id: Option.Some(transfer_id.clone()),
             primary: false,
         },
     })
-    let to_ops: Vec<TransactionOp> = []
-    for i in 0u64..to_posts.len() {
-        if i != tidx {
-            to_ops.push(TransactionOp.RemovePosting { posting_id: to_posts[i].id.clone() })
-        }
-    }
-    for i in 0u64..to_reduced.hidden_posting_ids.len() {
-        to_ops.push(TransactionOp.RemovePosting { posting_id: to_reduced.hidden_posting_ids[i].clone() })
-    }
-    to_ops.push(TransactionOp.AddPosting {
+
+    let swap_ops: Vec<TransactionOp> = remove_non_primary_ops(swap_r, swap_idx)
+    swap_ops.push(TransactionOp.AddPosting {
         posting: Posting {
-            id: new_to_pid.clone(),
-            account_id: in_transit_id.clone(),
-            amount: -to_primary.amount,
+            id: pid1,
+            account_id: conversions_id.clone(),
+            commodity: swap_p.commodity.clone(),
+            amount: swap_p.amount.neg(),
             transfer_id: Option.Some(transfer_id.clone()),
             primary: false,
         },
     })
-    (from_ops, to_ops)
+    swap_ops.push(TransactionOp.AddPosting {
+        posting: Posting {
+            id: pid2,
+            account_id: conversions_id.clone(),
+            commodity: clear_p.commodity.clone(),
+            amount: clear_p.amount.neg(),
+            transfer_id: Option.Some(transfer_id.clone()),
+            primary: false,
+        },
+    })
+    swap_ops.push(TransactionOp.AddPosting {
+        posting: Posting {
+            id: pid3,
+            account_id: in_transit_id.clone(),
+            commodity: clear_p.commodity.clone(),
+            amount: clear_p.amount,
+            transfer_id: Option.Some(transfer_id.clone()),
+            primary: false,
+        },
+    })
+
+    if from_is_clear { (clear_ops, swap_ops) } else { (swap_ops, clear_ops) }
+}
+
+pub fn decide_unlink_transfer(
+    reduced: ReducedTransaction,
+    uncat_id: Id<LedgerAccountTag>,
+    new_pid: Id<PostingTag>,
+) -> Vec<TransactionOp> fails { LedgerError } {
+    if reduced.reconciled {
+        fail .ReconciledLocked
+    }
+    if reduced.postings.len() < 2u64 {
+        fail .TooFewPostings
+    }
+    let pidx: u64 = primary_index(reduced.clone())?
+    if reduced.postings.len() == 2u64 {
+        let cidx: u64 = if pidx == 0u64 { 1u64 } else { 0u64 }
+        let ops: Vec<TransactionOp> = []
+        for i in 0u64..reduced.hidden_posting_ids.len() {
+            ops.push(TransactionOp.RemovePosting { posting_id: reduced.hidden_posting_ids[i].clone() })
+        }
+        ops.push(TransactionOp.UpdatePosting {
+            posting_id: reduced.postings[cidx].id.clone(),
+            account_id: Option.Some(uncat_id.clone()),
+            transfer_id: Patch.Clear,
+        })
+        ops
+    } else {
+        let primary: Posting = reduced.postings[pidx].clone()
+        if new_pid.raw == primary.id.raw {
+            fail .DuplicatePostingId { posting_id: new_pid.raw.clone() }
+        }
+        let ops: Vec<TransactionOp> = remove_non_primary_ops(reduced, pidx)
+        ops.push(TransactionOp.AddPosting {
+            posting: Posting {
+                id: new_pid.clone(),
+                account_id: uncat_id.clone(),
+                commodity: primary.commodity.clone(),
+                amount: primary.amount.neg(),
+                transfer_id: Option<Id<TransferTag>>.None,
+                primary: false,
+            },
+        })
+        ops
+    }
 }
 
 pub fn tx_changes_is_manual(changes: Vec<LedgerChange>) -> bool {
@@ -1851,7 +2127,9 @@ pub fn tx_slots_conflict(a: TxSlots, b: TxSlots) -> Option<str> {
     if a.voided && b.voided { return Option.Some("voided".clone()) }
     if a.reconciled && b.reconciled { return Option.Some("reconciled".clone()) }
     if a.postings && b.postings { return Option.Some("postings".clone()) }
-    if (a.reconciled && (b.date || b.voided || b.postings)) || (b.reconciled && (a.date || a.voided || a.postings)) {
+    if (a.reconciled && (b.date || b.voided || b.postings))
+        || (b.reconciled && (a.date || a.voided || a.postings))
+    {
         return Option.Some("reconciled".clone())
     }
     if (a.voided && b.postings) || (b.voided && a.postings) {
@@ -1917,6 +2195,7 @@ pub struct ReducedAccount {
     pub created_at: str,
     pub updated_at: str,
     pub deleted_at: Option<str>,
+    pub commodity: Option<str> = Option.None,
 }
 
 @derive(Eq, Show)
@@ -1927,6 +2206,7 @@ pub enum AccountOp {
         kind: AccountKind,
         description: Option<str>,
         created_at: str,
+        commodity: Option<str> = Option.None,
     }
     Update {
         name: Option<str> = Option.None,
@@ -1945,6 +2225,7 @@ priv enum AccountOpWire {
         kind: AccountKind,
         description: Option<str>,
         created_at: str,
+        commodity: Option<str> = Option.None,
     }
     Update {
         name: Option<str> = Option.None,
@@ -1957,13 +2238,14 @@ priv enum AccountOpWire {
 
 priv fn account_op_from_wire(w: AccountOpWire) -> AccountOp {
     match w {
-        AccountOpWire.Create { parent_id, name, kind, description, created_at } =>
+        AccountOpWire.Create { parent_id, name, kind, description, created_at, commodity } =>
             AccountOp.Create {
                 parent_id: parent_id.clone(),
                 name: name.clone(),
                 kind: kind.clone(),
                 description: description.clone(),
                 created_at: created_at.clone(),
+                commodity: commodity.clone(),
             },
         AccountOpWire.Update { name, parent_id, description, closed, deleted_at } =>
             AccountOp.Update {
@@ -1979,7 +2261,7 @@ priv fn account_op_from_wire(w: AccountOpWire) -> AccountOp {
 impl std.Json for AccountOp {
     fn to_json(x: AccountOp, mut out: [u8], mut at: u64) {
         match x {
-            AccountOp.Create { parent_id, name, kind, description, created_at } => {
+            AccountOp.Create { parent_id, name, kind, description, created_at, commodity } => {
                 std.json.put(mut out, mut at, "{\"Create\":{")
                 let first: bool = true
                 json_put_field(mut out, mut at, mut first, "parent_id", parent_id)
@@ -1987,6 +2269,7 @@ impl std.Json for AccountOp {
                 json_put_field(mut out, mut at, mut first, "kind", kind)
                 json_put_field(mut out, mut at, mut first, "description", description)
                 json_put_field(mut out, mut at, mut first, "created_at", created_at)
+                json_put_opt(mut out, mut at, mut first, "commodity", commodity)
                 std.json.put(mut out, mut at, "}}")
             }
             AccountOp.Update { name, parent_id, description, closed, deleted_at } => {
@@ -2096,6 +2379,7 @@ pub fn reduce_account(
                 created_at: base.created_at.clone(),
                 updated_at: base.created_at.clone(),
                 deleted_at: Option<str>.None,
+                commodity: base.commodity.clone(),
             }
         }
         Option.None => {
@@ -2111,18 +2395,26 @@ pub fn reduce_account(
                     kind,
                     description,
                     created_at,
-                } => ReducedAccount {
-                    id: account_id.clone(),
-                    parent_id: parent_id.clone(),
-                    name: name.clone(),
-                    kind: kind.clone(),
-                    source_account_id: Option<Id<AccountTag>>.None,
-                    system_kind: Option<SystemAccountKind>.None,
-                    description: description.clone(),
-                    closed: false,
-                    created_at: created_at.clone(),
-                    updated_at: created_at.clone(),
-                    deleted_at: Option<str>.None,
+                    commodity,
+                } => {
+                    match commodity.clone() {
+                        Option.Some(c) => { validate_commodity(c)? }
+                        Option.None => (),
+                    }
+                    ReducedAccount {
+                        id: account_id.clone(),
+                        parent_id: parent_id.clone(),
+                        name: name.clone(),
+                        kind: kind.clone(),
+                        source_account_id: Option<Id<AccountTag>>.None,
+                        system_kind: Option<SystemAccountKind>.None,
+                        description: description.clone(),
+                        closed: false,
+                        created_at: created_at.clone(),
+                        updated_at: created_at.clone(),
+                        deleted_at: Option<str>.None,
+                        commodity: commodity.clone(),
+                    }
                 },
                 _ => fail .MissingCreate,
             }
@@ -2170,10 +2462,15 @@ pub fn decide_create_account(
     parent_id: Option<Id<LedgerAccountTag>>,
     description: Option<str>,
     created_at: str,
+    commodity: Option<str>,
 ) -> Vec<AccountOp> fails { LedgerError } {
     let trimmed: str = std.text.trim(name).clone()
     if trimmed.len() == 0u64 {
         fail .InvalidInput { message: "account name is required" }
+    }
+    match commodity.clone() {
+        Option.Some(c) => { validate_commodity(c)? }
+        Option.None => (),
     }
     let ops: Vec<AccountOp> = [
         AccountOp.Create {
@@ -2182,6 +2479,7 @@ pub fn decide_create_account(
             kind: kind.clone(),
             description: description.clone(),
             created_at: created_at.clone(),
+            commodity: commodity.clone(),
         },
     ]
     ops

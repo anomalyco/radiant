@@ -1,0 +1,390 @@
+/// Pure FX rate resolution, Frankfurter v2 URL/JSON codec, calendar arithmetic,
+/// and per-commodity-block base_amount projection. No HTTP, SQL, or I/O.
+namespace radiant.blood
+
+@derive(Eq, Show, std.Json)
+pub struct FxRate {
+    pub from_commodity: str,
+    pub to_commodity: str,
+    pub date: str,              // "YYYY-MM-DD"
+    pub rate: decimal.Decimal,  // 1 from_commodity = rate to_commodity
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FrankfurterRate {
+    pub date: str,
+    pub base: str,
+    pub quote: str,
+    pub rate: decimal.Decimal,
+}
+
+pub fn frankfurter_rates_url(base: str, quotes: Vec<str>, from_date: str, to_date: str) -> str {
+    let joined: str = "".clone()
+    for i in 0u64..quotes.len() {
+        if i > 0u64 {
+            std.text.push(mut joined, ",")
+        }
+        std.text.push(mut joined, quotes[i])
+    }
+    "https://api.frankfurter.dev/v2/rates?base=${base}&quotes=${joined}&from=${from_date}&to=${to_date}"
+}
+
+pub fn parse_frankfurter_rates(body: str) -> Vec<FrankfurterRate> fails { DomainError } {
+    let rows: Vec<FrankfurterRate> = try {
+        std.json.decode<Vec<FrankfurterRate>>(body)?
+    } catch {
+        _e => fail .Validation { message: "invalid frankfurter rates json" }
+    }
+    for i in 0u64..rows.len() {
+        if rows[i].date.len() != 10u64 {
+            fail .InvalidDate
+        }
+        if !rows[i].rate.gt(decimal.Decimal.ZERO) {
+            fail .InvalidAmount
+        }
+    }
+    rows
+}
+
+priv fn fx_digit_i64(s: str, at: u64) -> i64 {
+    (std.text.byte(s, at) - '0').to_i64()
+}
+
+priv fn fx_pad2(v: i64) -> str {
+    if v < 10i64 { "0${v}" } else { "${v}" }
+}
+
+priv fn fx_pad4(v: i64) -> str {
+    if v < 10i64 { "000${v}" }
+    else if v < 100i64 { "00${v}" }
+    else if v < 1000i64 { "0${v}" }
+    else { "${v}" }
+}
+
+/// Howard Hinnant's days_from_civil: proleptic Gregorian (y, m, d) -> days since 1970-01-01.
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y1: i64 = if m <= 2i64 { y - 1i64 } else { y }
+    let era: i64 = if y1 >= 0i64 { y1 / 400i64 } else { (y1 - 399i64) / 400i64 }
+    let yoe: i64 = y1 - era * 400i64
+    let mp: i64 = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Howard Hinnant's civil_from_days: days since 1970-01-01 -> proleptic Gregorian (y, m, d).
+priv fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z1: i64 = z + 719468i64
+    let era: i64 = if z1 >= 0i64 { z1 / 146097i64 } else { (z1 - 146096i64) / 146097i64 }
+    let doe: i64 = z1 - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let yf: i64 = if m <= 2i64 { y + 1i64 } else { y }
+    (yf, m, d)
+}
+
+/// Pure Gregorian calendar subtraction on an ISO-8601 "YYYY-MM-DD" date string.
+pub fn iso_date_sub_days(date: str, days: u64) -> str {
+    if date.len() != 10u64 {
+        return date.clone()
+    }
+    let y: i64 = fx_digit_i64(date, 0u64) * 1000i64
+        + fx_digit_i64(date, 1u64) * 100i64
+        + fx_digit_i64(date, 2u64) * 10i64
+        + fx_digit_i64(date, 3u64)
+    let m: i64 = fx_digit_i64(date, 5u64) * 10i64 + fx_digit_i64(date, 6u64)
+    let d: i64 = fx_digit_i64(date, 8u64) * 10i64 + fx_digit_i64(date, 9u64)
+    let z: i64 = days_from_civil(y, m, d) - days.to_i64()
+    let (ry, rm, rd) = civil_from_days(z)
+    let ys: str = fx_pad4(ry)
+    let ms: str = fx_pad2(rm)
+    let ds: str = fx_pad2(rd)
+    "${ys}-${ms}-${ds}"
+}
+
+priv fn fx_best_direct(rates: Vec<FxRate>, a: str, b: str, as_of: str) -> Option<FxRate> {
+    let best: Option<FxRate> = Option<FxRate>.None
+    for i in 0u64..rates.len() {
+        let p: FxRate = rates[i].clone()
+        if p.from_commodity == a
+            && p.to_commodity == b
+            && p.date <= as_of
+            && p.rate.gt(decimal.Decimal.ZERO)
+        {
+            match best.clone() {
+                Option.None => { best = Option.Some(p) }
+                Option.Some(cur) => {
+                    if p.date > cur.date {
+                        best = Option.Some(p)
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn fx_invert_rate(rate: decimal.Decimal) -> Option<decimal.Decimal> {
+    try {
+        let inv: decimal.Decimal = decimal.Decimal.ONE.div_rounded(rate, MAX_RATE_SCALE, decimal.Rounding.HalfEven)?
+        if inv.gt(decimal.Decimal.ZERO) {
+            Option.Some(inv)
+        } else {
+            Option<decimal.Decimal>.None
+        }
+    } catch {
+        _e => Option<decimal.Decimal>.None
+    }
+}
+
+priv fn fx_direct_or_inv(rates: Vec<FxRate>, a: str, b: str, as_of: str) -> Option<decimal.Decimal> {
+    let dir: Option<FxRate> = fx_best_direct(rates.clone(), a, b, as_of)
+    let inv: Option<FxRate> = fx_best_direct(rates, b, a, as_of)
+    match dir {
+        Option.Some(dp) => match inv {
+            Option.Some(ip) => {
+                if ip.date > dp.date {
+                    match fx_invert_rate(ip.rate) {
+                        Option.Some(r) => Option.Some(r),
+                        Option.None => Option.Some(dp.rate),
+                    }
+                } else {
+                    Option.Some(dp.rate)
+                }
+            }
+            Option.None => Option.Some(dp.rate),
+        },
+        Option.None => match inv {
+            Option.Some(ip) => fx_invert_rate(ip.rate),
+            Option.None => Option<decimal.Decimal>.None,
+        },
+    }
+}
+
+priv fn fx_triangulate(rates: Vec<FxRate>, from_c: str, to_c: str, pivot: str, as_of: str) -> Option<decimal.Decimal> {
+    if from_c == pivot || to_c == pivot {
+        return Option<decimal.Decimal>.None
+    }
+    match fx_direct_or_inv(rates.clone(), from_c, pivot, as_of) {
+        Option.Some(r1) => match fx_direct_or_inv(rates, pivot, to_c, as_of) {
+            Option.Some(r2) => {
+                try {
+                    let r: decimal.Decimal = r1.mul_rounded(r2, MAX_RATE_SCALE, decimal.Rounding.HalfEven)?
+                    if r.gt(decimal.Decimal.ZERO) {
+                        Option.Some(r)
+                    } else {
+                        Option<decimal.Decimal>.None
+                    }
+                } catch {
+                    _e => Option<decimal.Decimal>.None
+                }
+            }
+            Option.None => Option<decimal.Decimal>.None,
+        },
+        Option.None => Option<decimal.Decimal>.None,
+    }
+}
+
+pub fn resolve_fx_rate(rates: Vec<FxRate>, from_c: str, to_c: str, as_of: str) -> Option<decimal.Decimal> {
+    if from_c == to_c {
+        return Option.Some(decimal.Decimal.ONE)
+    }
+    match fx_direct_or_inv(rates.clone(), from_c, to_c, as_of) {
+        Option.Some(r) => return Option.Some(r),
+        Option.None => (),
+    }
+    match fx_triangulate(rates.clone(), from_c, to_c, "EUR", as_of) {
+        Option.Some(r) => return Option.Some(r),
+        Option.None => (),
+    }
+    fx_triangulate(rates, from_c, to_c, "USD", as_of)
+}
+
+priv fn fx_contains_str(xs: Vec<str>, target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn project_posting_fx(
+    tx: ReducedTransaction,
+    ws_currency: str,
+    conversions_id: Option<str>,
+    rates: Vec<FxRate>,
+) -> Vec<Option<decimal.Decimal>> {
+    let n: u64 = tx.postings.len()
+    let out: Vec<Option<decimal.Decimal>> = []
+    for _i in 0u64..n {
+        out.push(Option<decimal.Decimal>.None)
+    }
+    if n == 0u64 {
+        return out
+    }
+    let ws_scale: u8 = commodity_scale(ws_currency)
+    let primary_commodity: str = match find_primary_idx(tx.postings.clone()) {
+        Option.Some(pi) => tx.postings[pi].commodity.clone(),
+        Option.None => tx.postings[0u64].commodity.clone(),
+    }
+
+    let distinct: Vec<str> = []
+    for i in 0u64..n {
+        let c: str = tx.postings[i].commodity.clone()
+        if !fx_contains_str(distinct.clone(), c) {
+            distinct.push(c)
+        }
+    }
+
+    // Detect 2-commodity {c, ws_currency} conversion via conversions_id.
+    let exec_ws_total: decimal.Decimal = decimal.Decimal.ZERO
+    if distinct.len() == 2u64 && fx_contains_str(distinct.clone(), ws_currency) {
+        match conversions_id.clone() {
+            Option.Some(cid) => {
+                let other_c: str = if distinct[0u64] == ws_currency {
+                    distinct[1u64].clone()
+                } else {
+                    distinct[0u64].clone()
+                }
+                let has_ws: bool = false
+                let has_other: bool = false
+                let ws_sum: decimal.Decimal = decimal.Decimal.ZERO
+                let sum_ok: bool = true
+                for i in 0u64..n {
+                    let p: Posting = tx.postings[i].clone()
+                    if p.account_id.raw == cid {
+                        if p.commodity == ws_currency {
+                            has_ws = true
+                            match (try { Option.Some(ws_sum.checked_add(p.amount)?) } catch { _e => Option<decimal.Decimal>.None }) {
+                                Option.Some(s) => { ws_sum = s }
+                                Option.None => { sum_ok = false }
+                            }
+                        } else if p.commodity == other_c {
+                            has_other = true
+                        }
+                    }
+                }
+                if has_ws && has_other && sum_ok {
+                    exec_ws_total = ws_sum.abs()
+                }
+            }
+            Option.None => (),
+        }
+    }
+
+    for ci in 0u64..distinct.len() {
+        let c: str = distinct[ci].clone()
+        if c == ws_currency {
+            for i in 0u64..n {
+                if tx.postings[i].commodity == c {
+                    out[i] = Option.Some(tx.postings[i].amount)
+                }
+            }
+            continue
+        }
+
+        let pos_idx: Vec<u64> = []
+        let pos_w: Vec<decimal.Decimal> = []
+        let neg_idx: Vec<u64> = []
+        let neg_w: Vec<decimal.Decimal> = []
+        let zero_idx: Vec<u64> = []
+        let pos_sum: decimal.Decimal = decimal.Decimal.ZERO
+        let sum_ok: bool = true
+        for i in 0u64..n {
+            let p: Posting = tx.postings[i].clone()
+            if p.commodity != c { continue }
+            if p.amount.is_positive() {
+                pos_idx.push(i)
+                pos_w.push(p.amount)
+                match (try { Option.Some(pos_sum.checked_add(p.amount)?) } catch { _e => Option<decimal.Decimal>.None }) {
+                    Option.Some(s) => { pos_sum = s }
+                    Option.None => { sum_ok = false }
+                }
+            } else if p.amount.is_negative() {
+                neg_idx.push(i)
+                neg_w.push(p.amount.abs())
+            } else {
+                zero_idx.push(i)
+            }
+        }
+        if !sum_ok {
+            continue
+        }
+        if pos_sum.is_zero() {
+            for k in 0u64..zero_idx.len() {
+                out[zero_idx[k]] = Option.Some(decimal.Decimal.ZERO)
+            }
+            continue
+        }
+
+        let block_total_opt: Option<decimal.Decimal> = Option<decimal.Decimal>.None
+        let chosen: bool = false
+
+        if tx.reconciled && c == primary_commodity {
+            match tx.locked_base_amount {
+                Option.Some(lba) => {
+                    chosen = true
+                    block_total_opt = try {
+                        Option.Some(lba.abs().round_dp_with(ws_scale, decimal.Rounding.HalfEven)?)
+                    } catch {
+                        _e => Option<decimal.Decimal>.None
+                    }
+                }
+                Option.None => (),
+            }
+        }
+        if !chosen && exec_ws_total.is_positive() {
+            chosen = true
+            block_total_opt = try {
+                Option.Some(exec_ws_total.round_dp_with(ws_scale, decimal.Rounding.HalfEven)?)
+            } catch {
+                _e => Option<decimal.Decimal>.None
+            }
+        }
+        if !chosen {
+            match resolve_fx_rate(rates.clone(), c, ws_currency, tx.date.raw) {
+                Option.Some(r) => {
+                    block_total_opt = try {
+                        Option.Some(pos_sum.mul_rounded(r, ws_scale, decimal.Rounding.HalfEven)?)
+                    } catch {
+                        _e => Option<decimal.Decimal>.None
+                    }
+                }
+                Option.None => (),
+            }
+        }
+
+        match block_total_opt {
+            Option.Some(bt) => {
+                let alloc_opt: Option<(Vec<decimal.Decimal>, Vec<decimal.Decimal>)> = try {
+                    let pa: Vec<decimal.Decimal> = allocate_decimal_by_weights(bt, pos_w, ws_scale)?
+                    let na: Vec<decimal.Decimal> = allocate_decimal_by_weights(bt, neg_w, ws_scale)?
+                    Option.Some((pa, na))
+                } catch {
+                    _e => Option<(Vec<decimal.Decimal>, Vec<decimal.Decimal>)>.None
+                }
+                match alloc_opt {
+                    Option.Some((pa, na)) => {
+                        for k in 0u64..pos_idx.len() {
+                            out[pos_idx[k]] = Option.Some(pa[k])
+                        }
+                        for k in 0u64..neg_idx.len() {
+                            out[neg_idx[k]] = Option.Some(na[k].neg())
+                        }
+                        for k in 0u64..zero_idx.len() {
+                            out[zero_idx[k]] = Option.Some(decimal.Decimal.ZERO)
+                        }
+                    }
+                    Option.None => (),
+                }
+            }
+            Option.None => (),
+        }
+    }
+    out
+}
