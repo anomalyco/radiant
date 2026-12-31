@@ -52,7 +52,7 @@ export function Activity(props: Props) {
         <h1 class="page-title">Activity</h1>
       </div>
       <p class="page-lede" style={{ "margin-bottom": "20px" }}>
-        Every edit and bank sync. Undo any edit, in any order; the bank's data is never touched.
+        Every edit and bank sync. Undo any edit that has no conflicting later changes; the bank's data is never touched.
       </p>
       <div class="table-scroll">
         <table class="data-table">
@@ -91,7 +91,16 @@ export function Activity(props: Props) {
                         when={!item.undone_by_id}
                         fallback={<span class="faint">Undone</span>}
                       >
-                        <Show when={item.undoable}>
+                        <Show
+                          when={item.undoable}
+                          fallback={
+                            <span title={item.undo_blocked_reason ?? "Cannot undo cleanly"}>
+                              <Button variant="ghost-muted" size="small" disabled={true}>
+                                {isRedoAction(item) ? "Redo" : "Undo"}
+                              </Button>
+                            </span>
+                          }
+                        >
                           <Button
                             variant={busy() === item.id ? "loading" : "ghost-muted"}
                             size="small"

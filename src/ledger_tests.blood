@@ -87,6 +87,30 @@ priv fn append_ops(
     out
 }
 
+priv fn set_tx_batch_active(changes: Vec<LedgerChange>, batch: str, active: bool) -> Vec<LedgerChange> {
+    let out: Vec<LedgerChange> = []
+    for i in 0u64..changes.len() {
+        let ch: LedgerChange = changes[i].clone()
+        if ch.batch_id.raw == batch {
+            ch.active = active
+        }
+        out.push(ch)
+    }
+    out
+}
+
+priv fn set_acc_batch_active(changes: Vec<AccountChange>, batch: str, active: bool) -> Vec<AccountChange> {
+    let out: Vec<AccountChange> = []
+    for i in 0u64..changes.len() {
+        let ch: AccountChange = changes[i].clone()
+        if ch.batch_id.raw == batch {
+            ch.active = active
+        }
+        out.push(ch)
+    }
+    out
+}
+
 priv fn manual_changes(tx: str, amount: i64, payee: Option<str>) -> Vec<LedgerChange> fails { LedgerError } {
     let ops: Vec<TransactionOp> = decide_create_manual(
         a_id("assets:checking"),
@@ -1177,10 +1201,10 @@ test "decide_link_transfer rejects reconciled counter postings" {
 }
 
 // ---------------------------------------------------------------------------
-// Undo
+// Soft-delete (active) undo & per-field-group conflict detection
 // ---------------------------------------------------------------------------
 
-test "decide_undo_transaction restores exact state from before target batch" {
+test "active toggle restores exact state from before target batch and redo restores it" {
     let changes: Vec<LedgerChange> = manual_changes("tx_1", -4200i64, Option.Some("Coffee"))?
     let before: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), changes.clone())?
 
@@ -1204,14 +1228,17 @@ test "decide_undo_transaction restores exact state from before target batch" {
     let current: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), after_b2.clone())?
     assert current != before
 
-    let undo_ops: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_1"), no_src(), after_b2.clone(), b_id("b2"))?
-    assert undo_ops.len() > 0u64
-    let after_undo: Vec<LedgerChange> = append_ops(after_b2, "tx_1", "b3", BatchSource.Undo, undo_ops, 20i64)
-    let restored: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), after_undo)?
+    assert check_tx_batch_toggle_conflict(after_b2.clone(), b_id("b2"), false) is Option.None
+    let after_undo: Vec<LedgerChange> = set_tx_batch_active(after_b2, "b2", false)
+    let restored: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), after_undo.clone())?
     assert restored == before
+
+    assert check_tx_batch_toggle_conflict(after_undo.clone(), b_id("b2"), true) is Option.None
+    let after_redo: Vec<LedgerChange> = set_tx_batch_active(after_undo, "b2", true)
+    assert reduce_transaction(t_id("tx_1"), no_src(), after_redo)? == current
 }
 
-test "decide_undo_transaction restores split batch and journal batch" {
+test "active toggle restores split batch and journal batch" {
     let base: Vec<LedgerChange> = manual_changes("tx_1", -10000i64, Option<str>.None)?
     let base_reduced: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), base.clone())?
 
@@ -1225,13 +1252,12 @@ test "decide_undo_transaction restores split batch and journal batch" {
         [p_id("sp1"), p_id("sp2"), p_id("sp_rem")],
     )?
     let b2: Vec<LedgerChange> = append_ops(base.clone(), "tx_1", "b2", BatchSource.User, split_ops, 2i64)
-    let after_splits: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), b2.clone())?
-    let undo_splits: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_1"), no_src(), b2.clone(), b_id("b2"))?
-    let undone_splits: Vec<LedgerChange> = append_ops(b2, "tx_1", "b3", BatchSource.Undo, undo_splits, 10i64)
+    assert check_tx_batch_toggle_conflict(b2.clone(), b_id("b2"), false) is Option.None
+    let undone_splits: Vec<LedgerChange> = set_tx_batch_active(b2, "b2", false)
     let after_undo_splits: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), undone_splits.clone())?
     assert after_undo_splits == base_reduced
 
-    // Undo a journal edit on top of the restored transaction.
+    // Journal edit on top of the restored transaction; redoing b2 is now blocked by b4.
     let journal_target: Vec<Posting> = [
         post_primary("p1", "assets:checking", -10000i64),
         post("p2", "expenses:food", 7000i64),
@@ -1241,75 +1267,147 @@ test "decide_undo_transaction restores split batch and journal batch" {
     let b4: Vec<LedgerChange> = append_ops(undone_splits.clone(), "tx_1", "b4", BatchSource.User, journal_ops, 20i64)
     let journaled: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), b4.clone())?
     assert journaled.postings.len() == 3u64
-    let undo_journal: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_1"), no_src(), b4.clone(), b_id("b4"))?
-    let undone_journal: Vec<LedgerChange> = append_ops(b4, "tx_1", "b5", BatchSource.Undo, undo_journal, 30i64)
-    let restored: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), undone_journal)?
+    assert check_tx_batch_toggle_conflict(b4.clone(), b_id("b2"), true) == Option.Some("later edit modified postings")
+    assert check_tx_batch_toggle_conflict(b4.clone(), b_id("b4"), false) is Option.None
+    let undone_journal: Vec<LedgerChange> = set_tx_batch_active(b4, "b4", false)
+    let restored: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), undone_journal.clone())?
     assert restored == after_undo_splits
-    let _ = after_splits
+    assert check_tx_batch_toggle_conflict(undone_journal, b_id("b2"), true) is Option.None
 }
 
-test "decide_undo_transaction rejects batch affecting reconciled posting and returns empty for missing batch" {
-    let changes: Vec<LedgerChange> = manual_changes("tx_1", -900i64, Option<str>.None)?
-    let r1: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), changes.clone())?
-    let cat_ops: Vec<TransactionOp> = decide_categorize(r1, a_id("expenses:food"), p_id("p_unused"))?
-    let after_cat: Vec<LedgerChange> = append_ops(changes.clone(), "tx_1", "b2", BatchSource.User, cat_ops, 2i64)
-    let r2: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), after_cat.clone())?
-    let lock_ops: Vec<TransactionOp> = decide_set_reconciled(r2, true)?
-    let all: Vec<LedgerChange> = append_ops(after_cat, "tx_1", "b3", BatchSource.User, lock_ops, 3i64)
+test "tx conflict: disjoint, same field, partial overlap, payee vs split, split vs leg, Log" {
+    let base: Vec<LedgerChange> = manual_changes("tx_1", -10000i64, Option.Some("Orig"))?
 
-    // Undoing b2 (account change) while p2 is reconciled is rejected.
-    let rejected: bool = try {
-        let _ = decide_undo_transaction(t_id("tx_1"), no_src(), all.clone(), b_id("b2"))?
-        false
-    } catch {
-        LedgerError.ReconciledLocked => true,
-        _ => false,
-    }
-    assert rejected
+    // Disjoint fields: B1 (payee), B2 (notes) -> None; toggle B1 off reverts only payee; redo restores payee.
+    let c1: Vec<LedgerChange> = append_ops(base.clone(), "tx_1", "b_payee", BatchSource.User, [
+        TransactionOp.Update { payee: Patch.Set { value: "New Payee" } },
+    ], 2i64)
+    let c2: Vec<LedgerChange> = append_ops(c1.clone(), "tx_1", "b_notes", BatchSource.User, [
+        TransactionOp.Update { notes: Patch.Set { value: "Keep me" } },
+    ], 3i64)
+    assert check_tx_batch_toggle_conflict(c2.clone(), b_id("b_payee"), false) is Option.None
+    let c2_off: Vec<LedgerChange> = set_tx_batch_active(c2, "b_payee", false)
+    let r_off: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), c2_off.clone())?
+    assert r_off.payee == Option.Some("Orig")
+    assert r_off.notes == Option.Some("Keep me")
+    assert check_tx_batch_toggle_conflict(c2_off.clone(), b_id("b_payee"), true) is Option.None
+    let c2_on: Vec<LedgerChange> = set_tx_batch_active(c2_off, "b_payee", true)
+    let r_on: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), c2_on)?
+    assert r_on.payee == Option.Some("New Payee")
+    assert r_on.notes == Option.Some("Keep me")
 
-    // Undoing b3 (the reconcile batch itself) clears reconciled.
-    let unlock_ops: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_1"), no_src(), all.clone(), b_id("b3"))?
-    assert unlock_ops == [TransactionOp.Update { reconciled: Patch.Clear }]
+    // Same field: B1 (payee), B2 (payee) -> blocked; once B2 is off, B1 is allowed.
+    let same: Vec<LedgerChange> = append_ops(c1.clone(), "tx_1", "b_payee2", BatchSource.User, [
+        TransactionOp.Update { payee: Patch.Set { value: "Latest" } },
+    ], 3i64)
+    assert check_tx_batch_toggle_conflict(same.clone(), b_id("b_payee"), false) == Option.Some("later edit modified payee")
+    let same_b2_off: Vec<LedgerChange> = set_tx_batch_active(same, "b_payee2", false)
+    assert check_tx_batch_toggle_conflict(same_b2_off.clone(), b_id("b_payee"), false) is Option.None
+    assert reduce_transaction(t_id("tx_1"), no_src(), same_b2_off)?.payee == Option.Some("New Payee")
 
-    // Missing batch returns [].
-    let missing_ops: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_1"), no_src(), all, b_id("b_missing"))?
-    assert missing_ops.len() == 0u64
+    // Partial overlap: B1 (payee + notes), B2 (payee) -> blocked.
+    let p1: Vec<LedgerChange> = append_ops(base.clone(), "tx_1", "b_pn", BatchSource.User, [
+        TransactionOp.Update {
+            payee: Patch.Set { value: "P1" },
+            notes: Patch.Set { value: "N1" },
+        },
+    ], 2i64)
+    let p2: Vec<LedgerChange> = append_ops(p1, "tx_1", "b_p2", BatchSource.User, [
+        TransactionOp.Update { payee: Patch.Set { value: "P2" } },
+    ], 3i64)
+    assert check_tx_batch_toggle_conflict(p2, b_id("b_pn"), false) == Option.Some("later edit modified payee")
+
+    // B1 (payee) + B2 (categorize / split) -> allowed.
+    let r_c1: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), c1.clone())?
+    let cat_ops: Vec<TransactionOp> = decide_categorize(r_c1.clone(), a_id("expenses:food"), p_id("unused"))?
+    let pc: Vec<LedgerChange> = append_ops(c1.clone(), "tx_1", "b_cat", BatchSource.User, cat_ops, 3i64)
+    assert check_tx_batch_toggle_conflict(pc, b_id("b_payee"), false) is Option.None
+
+    let split_ops: Vec<TransactionOp> = decide_set_splits(
+        r_c1,
+        [
+            SplitInput { account_id: a_id("expenses:food"), amount: -6000i64 },
+            SplitInput { account_id: a_id("expenses:rent"), amount: -4000i64 },
+        ],
+        a_id("system:uncategorized"),
+        [p_id("sp1"), p_id("sp2")],
+    )?
+    let ps: Vec<LedgerChange> = append_ops(c1, "tx_1", "b_split", BatchSource.User, split_ops, 3i64)
+    assert check_tx_batch_toggle_conflict(ps.clone(), b_id("b_payee"), false) is Option.None
+
+    // B1 (split) + B2 (edit split leg) -> blocked.
+    let psl: Vec<LedgerChange> = append_ops(ps, "tx_1", "b_leg", BatchSource.User, [
+        TransactionOp.UpdatePosting { posting_id: p_id("sp1"), account_id: Option.Some(a_id("expenses:dining")) },
+    ], 10i64)
+    assert check_tx_batch_toggle_conflict(psl, b_id("b_split"), false) == Option.Some("later edit modified postings")
+
+    // Missing batch -> None.
+    assert check_tx_batch_toggle_conflict(base.clone(), b_id("b_missing"), false) is Option.None
+
+    // Log never conflicts with anything (including Create, Update, postings, reconcile).
+    let with_log: Vec<LedgerChange> = append_ops(base, "tx_1", "b_log", BatchSource.User, [
+        TransactionOp.Log { message: "note" },
+    ], 2i64)
+    assert check_tx_batch_toggle_conflict(with_log.clone(), b_id("b1"), false) is Option.None
+    let log_then_all: Vec<LedgerChange> = append_ops(with_log, "tx_1", "b_all", BatchSource.User, [
+        TransactionOp.Update {
+            date: Option.Some(iso("2026-01-20")),
+            payee: Patch.Set { value: "X" },
+            notes: Patch.Set { value: "Y" },
+            voided: Option.Some(false),
+            reconciled: Patch.Set { value: ReconcileLock { amount: -10000i64, date: iso("2026-01-20") } },
+        },
+        TransactionOp.UpdatePosting { posting_id: p_id("p2"), account_id: Option.Some(a_id("expenses:food")) },
+    ], 3i64)
+    assert check_tx_batch_toggle_conflict(log_then_all, b_id("b_log"), false) is Option.None
 }
 
-test "H-2 undo rejects date and voided changes on reconciled transaction" {
+test "H-2 tx conflict: reconcile blocks earlier date/voided/postings, allows payee" {
     let base: Vec<LedgerChange> = manual_changes("tx_1", -500i64, Option.Some("Shop"))?
-
-    // Date path: current state is reconciled.
-    let date_ops: Vec<TransactionOp> = [TransactionOp.Update { date: Option.Some(iso("2026-01-20")) }]
-    let after_date: Vec<LedgerChange> = append_ops(base.clone(), "tx_1", "b2", BatchSource.User, date_ops, 2i64)
-    let lock_ops: Vec<TransactionOp> = [TransactionOp.Update {
+    let lock_op: TransactionOp = TransactionOp.Update {
         reconciled: Patch.Set { value: ReconcileLock { amount: -500i64, date: iso("2026-01-20") } },
-    }]
-    let locked_date: Vec<LedgerChange> = append_ops(after_date, "tx_1", "b3", BatchSource.User, lock_ops, 3i64)
-    let date_rejected: bool = try {
-        let _ = decide_undo_transaction(t_id("tx_1"), no_src(), locked_date, b_id("b2"))?
-        false
-    } catch {
-        LedgerError.ReconciledLocked => true,
-        _ => false,
     }
-    assert date_rejected
 
-    // Voided path: current state is voided with an active reconcile lock.
-    let recon_ops: Vec<TransactionOp> = [TransactionOp.Update {
-        reconciled: Patch.Set { value: ReconcileLock { amount: -500i64, date: iso("2026-01-15") } },
-    }]
-    let after_recon: Vec<LedgerChange> = append_ops(base, "tx_1", "b2", BatchSource.User, recon_ops, 2i64)
-    let void_ops: Vec<TransactionOp> = [TransactionOp.Update { voided: Option.Some(true) }]
-    let voided_changes: Vec<LedgerChange> = append_ops(after_recon, "tx_1", "b3", BatchSource.User, void_ops, 3i64)
-    let void_rejected: bool = try {
-        let _ = decide_undo_transaction(t_id("tx_1"), no_src(), voided_changes, b_id("b3"))?
-        false
-    } catch {
-        LedgerError.ReconciledLocked => true,
-        _ => false,
-    }
-    assert void_rejected
+    // B1 (date) + B2 (reconcile) -> blocked.
+    let after_date: Vec<LedgerChange> = append_ops(base.clone(), "tx_1", "b2", BatchSource.User, [
+        TransactionOp.Update { date: Option.Some(iso("2026-01-20")) },
+    ], 2i64)
+    let locked_date: Vec<LedgerChange> = append_ops(after_date, "tx_1", "b3", BatchSource.User, [lock_op.clone()], 3i64)
+    assert check_tx_batch_toggle_conflict(locked_date.clone(), b_id("b2"), false) == Option.Some("later edit modified reconciled")
+    // Undoing b3 (the reconcile batch itself) is allowed and clears reconciled.
+    assert check_tx_batch_toggle_conflict(locked_date.clone(), b_id("b3"), false) is Option.None
+    let unlocked: Vec<LedgerChange> = set_tx_batch_active(locked_date, "b3", false)
+    assert !reduce_transaction(t_id("tx_1"), no_src(), unlocked.clone())?.reconciled
+    assert check_tx_batch_toggle_conflict(unlocked, b_id("b2"), false) is Option.None
+
+    // B1 (payee) + B2 (reconcile) -> allowed.
+    let after_payee: Vec<LedgerChange> = append_ops(base.clone(), "tx_1", "b2", BatchSource.User, [
+        TransactionOp.Update { payee: Patch.Set { value: "Renamed" } },
+    ], 2i64)
+    let locked_payee: Vec<LedgerChange> = append_ops(after_payee, "tx_1", "b3", BatchSource.User, [lock_op.clone()], 3i64)
+    assert check_tx_batch_toggle_conflict(locked_payee.clone(), b_id("b2"), false) is Option.None
+    let payee_off: Vec<LedgerChange> = set_tx_batch_active(locked_payee, "b2", false)
+    let r_po: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), payee_off)?
+    assert r_po.payee == Option.Some("Shop")
+    assert r_po.reconciled
+
+    // B1 (categorize/postings) + B2 (reconcile) -> blocked.
+    let r1: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), base.clone())?
+    let cat_ops: Vec<TransactionOp> = decide_categorize(r1, a_id("expenses:food"), p_id("p_unused"))?
+    let after_cat: Vec<LedgerChange> = append_ops(base.clone(), "tx_1", "b2", BatchSource.User, cat_ops, 2i64)
+    let locked_cat: Vec<LedgerChange> = append_ops(after_cat, "tx_1", "b3", BatchSource.User, [lock_op.clone()], 3i64)
+    assert check_tx_batch_toggle_conflict(locked_cat, b_id("b2"), false) == Option.Some("later edit modified reconciled")
+
+    // B1 (voided) + B2 (reconcile) -> blocked; B1 (voided) + B2 (postings) -> blocked.
+    let after_void: Vec<LedgerChange> = append_ops(base, "tx_1", "b2", BatchSource.User, [
+        TransactionOp.Update { voided: Option.Some(true) },
+    ], 2i64)
+    let locked_void: Vec<LedgerChange> = append_ops(after_void.clone(), "tx_1", "b3", BatchSource.User, [lock_op], 3i64)
+    assert check_tx_batch_toggle_conflict(locked_void, b_id("b2"), false) == Option.Some("later edit modified reconciled")
+    let void_post: Vec<LedgerChange> = append_ops(after_void, "tx_1", "b3", BatchSource.User, [
+        TransactionOp.UpdatePosting { posting_id: p_id("p2"), account_id: Option.Some(a_id("expenses:food")) },
+    ], 3i64)
+    assert check_tx_batch_toggle_conflict(void_post, b_id("b2"), false) == Option.Some("later edit modified voided")
 }
 
 test "H-3 decide_journal rejects voided transaction" {
@@ -1354,44 +1452,58 @@ test "H-4 source auto-balance picks collision-free delta posting id" {
     assert reduced.postings[5u64].amount == 2000i64
 }
 
-test "M-1 undo creation batch voids and is idempotent" {
-    let changes: Vec<LedgerChange> = manual_changes("tx_1", -500i64, Option.Some("Shop"))?
-    let undo_ops: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_1"), no_src(), changes.clone(), b_id("b1"))?
-    assert undo_ops.len() == 1u64
-    assert undo_ops[0u64] == TransactionOp.Update { voided: Option.Some(true) }
-    let voided_changes: Vec<LedgerChange> = append_ops(changes.clone(), "tx_1", "b2", BatchSource.Undo, undo_ops, 2i64)
-    let voided: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), voided_changes.clone())?
-    assert voided.voided
-    assert voided.postings.len() == 0u64
+test "M-1 manual Create toggle blocked by later edit and redo requires active Create" {
+    let c1: Vec<LedgerChange> = manual_changes("tx_1", -500i64, Option.Some("Shop"))?
+    assert tx_changes_is_manual(c1.clone())
+    assert tx_changes_create_active(c1.clone())
+    assert !tx_changes_is_manual([])
+    assert !tx_changes_create_active([])
 
-    // Undoing the undo of Create emits Update { voided: Some(false) } and restores the tx.
-    let redo_ops: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_1"), no_src(), voided_changes.clone(), b_id("b2"))?
-    assert redo_ops == [TransactionOp.Update { voided: Option.Some(false) }]
-    let restored_changes: Vec<LedgerChange> = append_ops(voided_changes, "tx_1", "b3", BatchSource.Undo, redo_ops, 3i64)
-    let restored: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), restored_changes)?
-    assert restored == reduce_transaction(t_id("tx_1"), no_src(), changes)?
+    let c2: Vec<LedgerChange> = append_ops(c1.clone(), "tx_1", "b2", BatchSource.User, [
+        TransactionOp.Update { payee: Patch.Set { value: "New Shop" } },
+    ], 2i64)
 
-    // Already voided within the creation batch returns no ops.
-    let create_ops: Vec<LedgerChange> = manual_changes("tx_2", -600i64, Option<str>.None)?
-    let same_batch_ops: Vec<TransactionOp> = [TransactionOp.Update { voided: Option.Some(true) }]
-    let all_same_batch: Vec<LedgerChange> = append_ops(create_ops, "tx_2", "b1", BatchSource.User, same_batch_ops, 2i64)
-    let already_voided_ops: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_2"), no_src(), all_same_batch, b_id("b1"))?
-    assert already_voided_ops.len() == 0u64
+    // B1 (Create) blocked until B2 (payee) is off.
+    assert check_tx_batch_toggle_conflict(c2.clone(), b_id("b1"), false) == Option.Some("later edit modified payee")
 
-    // Reconciled creation batch rejects.
-    let create_ops3: Vec<LedgerChange> = manual_changes("tx_3", -700i64, Option<str>.None)?
-    let recon_ops: Vec<TransactionOp> = [TransactionOp.Update {
-        reconciled: Patch.Set { value: ReconcileLock { amount: -700i64, date: iso("2026-01-15") } },
-    }]
-    let same_batch_recon: Vec<LedgerChange> = append_ops(create_ops3, "tx_3", "b1", BatchSource.User, recon_ops, 2i64)
-    let rejected: bool = try {
-        let _ = decide_undo_transaction(t_id("tx_3"), no_src(), same_batch_recon, b_id("b1"))?
+    // If Create were inactive while B2 stayed active, reduce_transaction fails InvalidInput.
+    let bad_active: Vec<LedgerChange> = set_tx_batch_active(c2.clone(), "b1", false)
+    let bad_err: bool = try {
+        let _ = reduce_transaction(t_id("tx_1"), no_src(), bad_active)?
         false
     } catch {
-        LedgerError.ReconciledLocked => true,
+        LedgerError.InvalidInput { message } => message == "manual transaction must start with Create",
         _ => false,
     }
-    assert rejected
+    assert bad_err
+
+    // Turn B2 off, then B1 off -> 0 active changes -> EmptyChanges, still recognized as manual with inactive Create.
+    assert check_tx_batch_toggle_conflict(c2.clone(), b_id("b2"), false) is Option.None
+    let b2_off: Vec<LedgerChange> = set_tx_batch_active(c2, "b2", false)
+    assert check_tx_batch_toggle_conflict(b2_off.clone(), b_id("b1"), false) is Option.None
+    let both_off: Vec<LedgerChange> = set_tx_batch_active(b2_off, "b1", false)
+    assert tx_changes_is_manual(both_off.clone())
+    assert !tx_changes_create_active(both_off.clone())
+    let empty_err: bool = try {
+        let _ = reduce_transaction(t_id("tx_1"), no_src(), both_off.clone())?
+        false
+    } catch {
+        LedgerError.EmptyChanges => true,
+        _ => false,
+    }
+    assert empty_err
+
+    // Redoing B2 while B1 is off is blocked.
+    assert check_tx_batch_toggle_conflict(both_off.clone(), b_id("b2"), true) == Option.Some("transaction creation was undone")
+
+    // Redoing B1 then B2 succeeds.
+    assert check_tx_batch_toggle_conflict(both_off.clone(), b_id("b1"), true) is Option.None
+    let b1_on: Vec<LedgerChange> = set_tx_batch_active(both_off, "b1", true)
+    assert tx_changes_create_active(b1_on.clone())
+    assert reduce_transaction(t_id("tx_1"), no_src(), b1_on.clone())?.payee == Option.Some("Shop")
+    assert check_tx_batch_toggle_conflict(b1_on.clone(), b_id("b2"), true) is Option.None
+    let both_on: Vec<LedgerChange> = set_tx_batch_active(b1_on, "b2", true)
+    assert reduce_transaction(t_id("tx_1"), no_src(), both_on)?.payee == Option.Some("New Shop")
 }
 
 test "M-2 journal preserves source posting and pending stays uncleared" {
@@ -2270,7 +2382,7 @@ test "ledger account decide_delete_account soft-deletes preserves source and val
     assert sys_rejected
 }
 
-test "ledger account decide_undo_account field edits latest and out-of-order" {
+test "ledger account active toggle and AccountSlots conflict detection" {
     let create_ops: Vec<AccountOp> = decide_create_account(
         "Checking",
         AccountKind.Asset,
@@ -2279,38 +2391,48 @@ test "ledger account decide_undo_account field edits latest and out-of-order" {
         "2026-01-01T00:00:00Z",
     )?
     let c0: Vec<AccountChange> = append_account_ops([], "acc_1", "b_create", BatchSource.User, create_ops, 1i64, "2026-01-01T00:00:00Z")
-    let c1: Vec<AccountChange> = append_account_ops(c0, "acc_1", "b_rename", BatchSource.User, [AccountOp.Update { name: Option.Some("Renamed") }], 2i64, "2026-01-02T00:00:00Z")
-    let c2: Vec<AccountChange> = append_account_ops(c1, "acc_1", "b_parent", BatchSource.User, [AccountOp.Update { parent_id: Patch.Set { value: a_id("p2") } }], 3i64, "2026-01-03T00:00:00Z")
+    assert acc_changes_is_manual(c0.clone())
+    assert acc_changes_create_active(c0.clone())
+    assert !acc_changes_is_manual([])
+    assert !acc_changes_create_active([])
+
+    let c1: Vec<AccountChange> = append_account_ops(c0.clone(), "acc_1", "b_rename", BatchSource.User, [AccountOp.Update { name: Option.Some("Renamed") }], 2i64, "2026-01-02T00:00:00Z")
+    let c2: Vec<AccountChange> = append_account_ops(c1.clone(), "acc_1", "b_parent", BatchSource.User, [AccountOp.Update { parent_id: Patch.Set { value: a_id("p2") } }], 3i64, "2026-01-03T00:00:00Z")
     let c3: Vec<AccountChange> = append_account_ops(c2, "acc_1", "b_desc", BatchSource.User, [AccountOp.Update { description: Patch.Set { value: "new desc" } }], 4i64, "2026-01-04T00:00:00Z")
     let c4: Vec<AccountChange> = append_account_ops(c3, "acc_1", "b_close", BatchSource.User, [AccountOp.Update { closed: Option.Some(true) }], 5i64, "2026-01-05T00:00:00Z")
 
-    // Unrelated batch returns [].
-    let unrelated: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), no_acc_src(), c4.clone(), b_id("b_missing"), "2026-01-09T00:00:00Z")?
-    assert unrelated.len() == 0u64
+    // Unrelated batch -> None.
+    assert check_acc_batch_toggle_conflict(c4.clone(), b_id("b_missing"), false) is Option.None
 
-    // Undo latest (close).
-    let undo_close: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), no_acc_src(), c4.clone(), b_id("b_close"), "2026-01-06T00:00:00Z")?
-    assert undo_close == [AccountOp.Update { closed: Option.Some(false) }]
+    // Disjoint fields (name, parent_id, description, closed) -> all allowed.
+    assert check_acc_batch_toggle_conflict(c4.clone(), b_id("b_rename"), false) is Option.None
+    assert check_acc_batch_toggle_conflict(c4.clone(), b_id("b_parent"), false) is Option.None
+    assert check_acc_batch_toggle_conflict(c4.clone(), b_id("b_desc"), false) is Option.None
+    assert check_acc_batch_toggle_conflict(c4.clone(), b_id("b_close"), false) is Option.None
 
-    // Out-of-order undo where later batches edited different fields.
-    let undo_rename: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), no_acc_src(), c4.clone(), b_id("b_rename"), "2026-01-06T00:00:00Z")?
-    assert undo_rename == [AccountOp.Update { name: Option.Some("Checking") }]
-    let undo_parent: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), no_acc_src(), c4.clone(), b_id("b_parent"), "2026-01-06T00:00:00Z")?
-    assert undo_parent == [AccountOp.Update { parent_id: Patch.Set { value: a_id("p1") } }]
-    let undo_desc: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), no_acc_src(), c4.clone(), b_id("b_desc"), "2026-01-06T00:00:00Z")?
-    assert undo_desc == [AccountOp.Update { description: Patch.Set { value: "orig" } }]
+    let c4_no_rename: Vec<AccountChange> = set_acc_batch_active(c4.clone(), "b_rename", false)
+    let r_nr: ReducedAccount = reduce_account(a_id("acc_1"), no_acc_src(), c4_no_rename.clone())?
+    assert r_nr.name == "Checking"
+    assert r_nr.description == Option.Some("new desc")
+    assert r_nr.closed
+    let c4_redo_rename: Vec<AccountChange> = set_acc_batch_active(c4_no_rename, "b_rename", true)
+    assert reduce_account(a_id("acc_1"), no_acc_src(), c4_redo_rename)?.name == "Renamed"
 
-    // Out-of-order undo where a later batch edited the same field -> no-op.
+    // Same field: B1 (name) + B2 (name) -> blocked until B2 is off.
     let c5: Vec<AccountChange> = append_account_ops(c4, "acc_1", "b_rename2", BatchSource.User, [AccountOp.Update { name: Option.Some("Final") }], 6i64, "2026-01-06T00:00:00Z")
-    let undo_superseded: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), no_acc_src(), c5.clone(), b_id("b_rename"), "2026-01-07T00:00:00Z")?
-    assert undo_superseded.len() == 0u64
+    assert check_acc_batch_toggle_conflict(c5.clone(), b_id("b_rename"), false) == Option.Some("later edit modified name")
+    let c5_off: Vec<AccountChange> = set_acc_batch_active(c5, "b_rename2", false)
+    assert check_acc_batch_toggle_conflict(c5_off.clone(), b_id("b_rename"), false) is Option.None
+    assert reduce_account(a_id("acc_1"), no_acc_src(), c5_off)?.name == "Renamed"
 
-    // Undoing the later rename restores the earlier rename.
-    let undo_rename2: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), no_acc_src(), c5, b_id("b_rename2"), "2026-01-07T00:00:00Z")?
-    assert undo_rename2 == [AccountOp.Update { name: Option.Some("Renamed") }]
+    // B1 (name) + B2 (deleted_at) -> blocked.
+    let c_del: Vec<AccountChange> = append_account_ops(c1, "acc_1", "b_del", BatchSource.User, [
+        AccountOp.Update { deleted_at: Patch.Set { value: "2026-01-07T00:00:00Z" } },
+    ], 3i64, "2026-01-07T00:00:00Z")
+    assert check_acc_batch_toggle_conflict(c_del, b_id("b_rename"), false) == Option.Some("later edit modified deleted")
 }
 
-test "ledger account decide_undo_account delete create and system account" {
+test "ledger account active toggle delete create and system account" {
     let create_ops: Vec<AccountOp> = decide_create_account(
         "Checking",
         AccountKind.Asset,
@@ -2318,15 +2440,14 @@ test "ledger account decide_undo_account delete create and system account" {
         Option<str>.None,
         "2026-01-01T00:00:00Z",
     )?
-    let c0: Vec<AccountChange> = append_account_ops([], "acc_1", "b_create", BatchSource.User, create_ops.clone(), 1i64, "2026-01-01T00:00:00Z")
+    let c0: Vec<AccountChange> = append_account_ops([], "acc_1", "b_create", BatchSource.User, create_ops, 1i64, "2026-01-01T00:00:00Z")
 
-    // Undo delete of open account restores deleted_at: None, closed: false, and source_account_id.
+    // Undo delete of open account restores deleted_at: None, closed: false.
     let open_acc: ReducedAccount = reduce_account(a_id("acc_1"), no_acc_src(), c0.clone())?
     let del_ops: Vec<AccountOp> = decide_delete_account(open_acc, "2026-01-02T00:00:00Z")?
     let c_del: Vec<AccountChange> = append_account_ops(c0.clone(), "acc_1", "b_del", BatchSource.User, del_ops, 2i64, "2026-01-02T00:00:00Z")
-    let undo_del: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), no_acc_src(), c_del.clone(), b_id("b_del"), "2026-01-03T00:00:00Z")?
-    let c_restored: Vec<AccountChange> = append_account_ops(c_del, "acc_1", "b_undo_del", BatchSource.Undo, undo_del, 4i64, "2026-01-03T00:00:00Z")
-    let restored: ReducedAccount = reduce_account(a_id("acc_1"), no_acc_src(), c_restored)?
+    assert check_acc_batch_toggle_conflict(c_del.clone(), b_id("b_del"), false) is Option.None
+    let restored: ReducedAccount = reduce_account(a_id("acc_1"), no_acc_src(), set_acc_batch_active(c_del, "b_del", false))?
     assert restored.deleted_at is Option.None
     assert !restored.closed
     assert restored.source_account_id is Option.None
@@ -2337,35 +2458,35 @@ test "ledger account decide_undo_account delete create and system account" {
     let del_closed_ops: Vec<AccountOp> = decide_delete_account(closed_acc, "2026-01-03T00:00:00Z")?
     assert del_closed_ops == [AccountOp.Update { deleted_at: Patch.Set { value: "2026-01-03T00:00:00Z" } }]
     let c_closed_del: Vec<AccountChange> = append_account_ops(c_closed, "acc_1", "b_del", BatchSource.User, del_closed_ops, 3i64, "2026-01-03T00:00:00Z")
-    let undo_closed_del: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), no_acc_src(), c_closed_del.clone(), b_id("b_del"), "2026-01-04T00:00:00Z")?
-    let c_closed_restored: Vec<AccountChange> = append_account_ops(c_closed_del, "acc_1", "b_undo", BatchSource.Undo, undo_closed_del, 4i64, "2026-01-04T00:00:00Z")
-    let closed_restored: ReducedAccount = reduce_account(a_id("acc_1"), no_acc_src(), c_closed_restored)?
+    assert check_acc_batch_toggle_conflict(c_closed_del.clone(), b_id("b_del"), false) is Option.None
+    let closed_restored: ReducedAccount = reduce_account(a_id("acc_1"), no_acc_src(), set_acc_batch_active(c_closed_del, "b_del", false))?
     assert closed_restored.deleted_at is Option.None
     assert closed_restored.closed
 
-    // Undo create soft-deletes.
-    let undo_create: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), no_acc_src(), c0.clone(), b_id("b_create"), "2026-01-05T00:00:00Z")?
-    assert undo_create == [
-        AccountOp.Update { closed: Option.Some(true), deleted_at: Patch.Set { value: "2026-01-05T00:00:00Z" } },
-    ]
-
-    // Undo create after a later rename still soft-deletes.
+    // B1 (Create) + B2 (name) -> B1 blocked until B2 is off; redo B2 while B1 is off -> blocked.
     let c_renamed: Vec<AccountChange> = append_account_ops(c0, "acc_1", "b_rename", BatchSource.User, [AccountOp.Update { name: Option.Some("Later") }], 2i64, "2026-01-02T00:00:00Z")
-    let undo_create_after: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), no_acc_src(), c_renamed.clone(), b_id("b_create"), "2026-01-05T00:00:00Z")?
-    assert undo_create_after == [
-        AccountOp.Update { closed: Option.Some(true), deleted_at: Patch.Set { value: "2026-01-05T00:00:00Z" } },
-    ]
-    let c_after_undo: Vec<AccountChange> = append_account_ops(c_renamed, "acc_1", "b_undo_create", BatchSource.Undo, undo_create_after, 3i64, "2026-01-05T00:00:00Z")
-    let after_undo_acc: ReducedAccount = reduce_account(a_id("acc_1"), no_acc_src(), c_after_undo.clone())?
-    assert after_undo_acc.closed
-    assert after_undo_acc.deleted_at == Option.Some("2026-01-05T00:00:00Z")
-    assert after_undo_acc.name == "Later"
+    assert check_acc_batch_toggle_conflict(c_renamed.clone(), b_id("b_create"), false) == Option.Some("later edit modified name")
+    let b2_off: Vec<AccountChange> = set_acc_batch_active(c_renamed, "b_rename", false)
+    assert check_acc_batch_toggle_conflict(b2_off.clone(), b_id("b_create"), false) is Option.None
+    let both_off: Vec<AccountChange> = set_acc_batch_active(b2_off, "b_create", false)
+    assert acc_changes_is_manual(both_off.clone())
+    assert !acc_changes_create_active(both_off.clone())
+    let empty_err: bool = try {
+        let _ = reduce_account(a_id("acc_1"), no_acc_src(), both_off.clone())?
+        false
+    } catch {
+        LedgerError.EmptyChanges => true,
+        _ => false,
+    }
+    assert empty_err
+    assert check_acc_batch_toggle_conflict(both_off.clone(), b_id("b_rename"), true) == Option.Some("account creation was undone")
+    assert check_acc_batch_toggle_conflict(both_off.clone(), b_id("b_create"), true) is Option.None
+    let b1_on: Vec<AccountChange> = set_acc_batch_active(both_off, "b_create", true)
+    assert check_acc_batch_toggle_conflict(b1_on.clone(), b_id("b_rename"), true) is Option.None
+    let both_on: Vec<AccountChange> = set_acc_batch_active(b1_on, "b_rename", true)
+    assert reduce_account(a_id("acc_1"), no_acc_src(), both_on)?.name == "Later"
 
-    // Undo create when already deleted returns [].
-    let undo_create_again: Vec<AccountOp> = decide_undo_account(a_id("acc_1"), no_acc_src(), c_after_undo, b_id("b_create"), "2026-01-06T00:00:00Z")?
-    assert undo_create_again.len() == 0u64
-
-    // System account is source-backed; undoing a reopen back into closed/deleted is rejected.
+    // Renaming a system account and toggling that rename off restores default name.
     let sys_src: Option<SourceAccountBase> = Option.Some(SourceAccountBase {
         source_account_id: Option<Id<AccountTag>>.None,
         system_kind: Option.Some(SystemAccountKind.Uncategorized),
@@ -2373,20 +2494,6 @@ test "ledger account decide_undo_account delete create and system account" {
         kind: AccountKind.Expense,
         created_at: "2026-01-01T00:00:00Z",
     })
-    let sys_closed_then_open: Vec<AccountChange> = [
-        achg(1i64, "acc_sys", "b_close", BatchSource.User, AccountOp.Update { closed: Option.Some(true) }, "2026-01-02T00:00:00Z"),
-        achg(2i64, "acc_sys", "b_reopen", BatchSource.User, AccountOp.Update { closed: Option.Some(false) }, "2026-01-03T00:00:00Z"),
-    ]
-    let sys_rejected: bool = try {
-        let _ = decide_undo_account(a_id("acc_sys"), sys_src.clone(), sys_closed_then_open, b_id("b_reopen"), "2026-01-04T00:00:00Z")?
-        false
-    } catch {
-        LedgerError.SystemAccountProtected => true,
-        _ => false,
-    }
-    assert sys_rejected
-
-    // Renaming a system account and undoing that rename emits Update and restores default name.
     let sys_acc: ReducedAccount = reduce_account(a_id("acc_sys"), sys_src.clone(), [])?
     let sys_rename_ops: Vec<AccountOp> = decide_update_account(
         sys_acc,
@@ -2399,10 +2506,9 @@ test "ledger account decide_undo_account delete create and system account" {
     )?
     assert sys_rename_ops == [AccountOp.Update { name: Option.Some("Misc") }]
     let sys_renamed_changes: Vec<AccountChange> = append_account_ops([], "acc_sys", "b_sys_rename", BatchSource.User, sys_rename_ops, 1i64, "2026-01-02T00:00:00Z")
-    let sys_undo_rename: Vec<AccountOp> = decide_undo_account(a_id("acc_sys"), sys_src.clone(), sys_renamed_changes.clone(), b_id("b_sys_rename"), "2026-01-03T00:00:00Z")?
-    assert sys_undo_rename == [AccountOp.Update { name: Option.Some("Uncategorized") }]
-    let sys_restored_changes: Vec<AccountChange> = append_account_ops(sys_renamed_changes, "acc_sys", "b_sys_undo", BatchSource.Undo, sys_undo_rename, 2i64, "2026-01-03T00:00:00Z")
-    let sys_restored: ReducedAccount = reduce_account(a_id("acc_sys"), sys_src, sys_restored_changes)?
+    assert !acc_changes_is_manual(sys_renamed_changes.clone())
+    assert check_acc_batch_toggle_conflict(sys_renamed_changes.clone(), b_id("b_sys_rename"), false) is Option.None
+    let sys_restored: ReducedAccount = reduce_account(a_id("acc_sys"), sys_src, set_acc_batch_active(sys_renamed_changes, "b_sys_rename", false))?
     assert sys_restored.name == "Uncategorized"
 }
 
@@ -2512,44 +2618,33 @@ test "pending to posted with zero new change rows preserves payee, category, and
     assert r_resplit.postings[2u64].amount == 2000i64
 }
 
-test "payee and date Update on undo restore prior value at undo time" {
-    let pending: SourceTxBase = bank_source("2026-01-02", Option.Some("TRADER JOE S"), -5000i64, true)
-    let posted: SourceTxBase = bank_source("2026-01-04", Option.Some("Trader Joe's"), -5000i64, false)
+test "pending payee and date edit undone resumes tracking bank on post" {
+    let pending: SourceTxBase = bank_source("2026-01-02", Option.Some("TRADER JOE"), -5000i64, true)
+    let posted: SourceTxBase = bank_source("2026-01-04", Option.Some("Trader Joe's #104"), -5000i64, false)
     let r0: ReducedTransaction = reduce_transaction(t_id("tx_tj"), Option.Some(pending.clone()), [])?
 
-    // Undoing payee/date while source is pending emits Update with the pending values.
     let p_ops: Vec<TransactionOp> = decide_edit_header(r0.clone(), Option<IsoDate>.None, true, Option.Some("TJ's"), false, Option<str>.None)?
     let c1: Vec<LedgerChange> = append_ops([], "tx_tj", "b_payee", BatchSource.User, p_ops, 1i64)
-    let undo_p: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_tj"), Option.Some(pending.clone()), c1.clone(), b_id("b_payee"))?
-    assert undo_p == [TransactionOp.Update { payee: Patch.Set { value: "TRADER JOE S" } }]
-    let c2: Vec<LedgerChange> = append_ops(c1.clone(), "tx_tj", "b_undo_p", BatchSource.Undo, undo_p, 2i64)
+    assert !tx_changes_is_manual(c1.clone())
+    assert reduce_transaction(t_id("tx_tj"), Option.Some(pending.clone()), c1.clone())?.payee == Option.Some("TJ's")
 
     let d_ops: Vec<TransactionOp> = decide_edit_header(r0, Option.Some(iso("2026-01-09")), false, Option<str>.None, false, Option<str>.None)?
-    let c3: Vec<LedgerChange> = append_ops(c2, "tx_tj", "b_date", BatchSource.User, d_ops.clone(), 3i64)
-    let undo_d: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_tj"), Option.Some(pending.clone()), c3.clone(), b_id("b_date"))?
-    assert undo_d == [TransactionOp.Update { date: Option.Some(iso("2026-01-02")) }]
-    let c4: Vec<LedgerChange> = append_ops(c3, "tx_tj", "b_undo_d", BatchSource.Undo, undo_d, 4i64)
+    let c2: Vec<LedgerChange> = append_ops(c1, "tx_tj", "b_date", BatchSource.User, d_ops, 2i64)
+
+    // Toggle B1 (payee) and B2 (date) off while pending.
+    assert check_tx_batch_toggle_conflict(c2.clone(), b_id("b_payee"), false) is Option.None
+    let c3: Vec<LedgerChange> = set_tx_batch_active(c2, "b_payee", false)
+    assert check_tx_batch_toggle_conflict(c3.clone(), b_id("b_date"), false) is Option.None
+    let c4: Vec<LedgerChange> = set_tx_batch_active(c3, "b_date", false)
 
     let r_pending: ReducedTransaction = reduce_transaction(t_id("tx_tj"), Option.Some(pending), c4.clone())?
-    assert r_pending.payee == Option.Some("TRADER JOE S")
+    assert r_pending.payee == Option.Some("TRADER JOE")
     assert r_pending.date.raw == "2026-01-02"
 
-    // Because Update rows were appended, a later bank post keeps those restored values.
-    let r_after_post: ReducedTransaction = reduce_transaction(t_id("tx_tj"), Option.Some(posted.clone()), c4)?
-    assert r_after_post.payee == Option.Some("TRADER JOE S")
-    assert r_after_post.date.raw == "2026-01-02"
-
-    // Undoing payee/date after source has posted emits Update with the posted values.
-    let c_both: Vec<LedgerChange> = append_ops(c1, "tx_tj", "b_date", BatchSource.User, d_ops, 2i64)
-    let undo_p_post: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_tj"), Option.Some(posted.clone()), c_both.clone(), b_id("b_payee"))?
-    assert undo_p_post == [TransactionOp.Update { payee: Patch.Set { value: "Trader Joe's" } }]
-    let c_both2: Vec<LedgerChange> = append_ops(c_both, "tx_tj", "b_undo_p", BatchSource.Undo, undo_p_post, 3i64)
-    let undo_d_post: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_tj"), Option.Some(posted.clone()), c_both2.clone(), b_id("b_date"))?
-    assert undo_d_post == [TransactionOp.Update { date: Option.Some(iso("2026-01-04")) }]
-    let c_both3: Vec<LedgerChange> = append_ops(c_both2, "tx_tj", "b_undo_d", BatchSource.Undo, undo_d_post, 4i64)
-    let r_posted_undone: ReducedTransaction = reduce_transaction(t_id("tx_tj"), Option.Some(posted), c_both3)?
-    assert r_posted_undone.payee == Option.Some("Trader Joe's")
-    assert r_posted_undone.date.raw == "2026-01-04"
+    // Bank posts new payee and date -> reduced tx resumes tracking bank!
+    let r_after_post: ReducedTransaction = reduce_transaction(t_id("tx_tj"), Option.Some(posted), c4)?
+    assert r_after_post.payee == Option.Some("Trader Joe's #104")
+    assert r_after_post.date.raw == "2026-01-04"
 }
 
 test "reconcile lock pins amount date and blocks removal until unreconcile or undo" {
@@ -2592,10 +2687,9 @@ test "reconcile lock pins amount date and blocks removal until unreconcile or un
     assert r_unrec_live.postings[0u64].amount == -6000i64
     assert r_unrec_live.postings[1u64].amount == 6000i64
 
-    // Undo of the reconcile batch emits ONLY Update { reconciled: Clear } (no spurious UpdatePosting!).
-    let undo_ops: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_rec"), Option.Some(mutated_live.clone()), c_rec.clone(), b_id("b_rec"))?
-    assert undo_ops == [TransactionOp.Update { reconciled: Patch.Clear }]
-    let c_undone: Vec<LedgerChange> = append_ops(c_rec, "tx_rec", "b_undo", BatchSource.Undo, undo_ops, 2i64)
+    // Undo of the reconcile batch toggles b_rec off and un-pins cleanly back to SourceTxBase.
+    assert check_tx_batch_toggle_conflict(c_rec.clone(), b_id("b_rec"), false) is Option.None
+    let c_undone: Vec<LedgerChange> = set_tx_batch_active(c_rec, "b_rec", false)
     let r_undone_live: ReducedTransaction = reduce_transaction(t_id("tx_rec"), Option.Some(mutated_live), c_undone.clone())?
     assert r_undone_live.date.raw == "2026-01-05"
     assert r_undone_live.postings[0u64].amount == -6000i64
@@ -2669,11 +2763,11 @@ test "source-backed and system accounts with 0 changes and Update name on undo" 
     }
     assert create_rej
 
-    // Rename -> undo while source is base1 emits Update with base1's name.
+    // Rename -> toggle off while source is base1 restores base1's name and resumes tracking base2.
     let c1: Vec<AccountChange> = append_account_ops([], "acc_bank", "b_ren", BatchSource.User, [AccountOp.Update { name: Option.Some("My Checking") }], 1i64, "2026-01-02T00:00:00Z")
-    let undo_ops: Vec<AccountOp> = decide_undo_account(a_id("acc_bank"), Option.Some(base1), c1.clone(), b_id("b_ren"), "2026-01-03T00:00:00Z")?
-    assert undo_ops == [AccountOp.Update { name: Option.Some("Chase Total Checking") }]
-    let c2: Vec<AccountChange> = append_account_ops(c1.clone(), "acc_bank", "b_undo", BatchSource.Undo, undo_ops, 2i64, "2026-01-03T00:00:00Z")
+    assert check_acc_batch_toggle_conflict(c1.clone(), b_id("b_ren"), false) is Option.None
+    let c2: Vec<AccountChange> = set_acc_batch_active(c1, "b_ren", false)
+    assert reduce_account(a_id("acc_bank"), Option.Some(base1), c2.clone())?.name == "Chase Total Checking"
 
     let base2: SourceAccountBase = SourceAccountBase {
         source_account_id: Option.Some(sa_id("plaid_acc_1")),
@@ -2682,15 +2776,8 @@ test "source-backed and system accounts with 0 changes and Update name on undo" 
         kind: AccountKind.Asset,
         created_at: "2026-01-01T00:00:00Z",
     }
-    let r_after: ReducedAccount = reduce_account(a_id("acc_bank"), Option.Some(base2.clone()), c2)?
-    assert r_after.name == "Chase Total Checking"
-
-    // Undo after source updated to base2 emits Update with base2's name.
-    let undo_ops2: Vec<AccountOp> = decide_undo_account(a_id("acc_bank"), Option.Some(base2.clone()), c1.clone(), b_id("b_ren"), "2026-01-03T00:00:00Z")?
-    assert undo_ops2 == [AccountOp.Update { name: Option.Some("Chase Premier Checking") }]
-    let c3: Vec<AccountChange> = append_account_ops(c1, "acc_bank", "b_undo2", BatchSource.Undo, undo_ops2, 2i64, "2026-01-03T00:00:00Z")
-    let r_after2: ReducedAccount = reduce_account(a_id("acc_bank"), Option.Some(base2), c3)?
-    assert r_after2.name == "Chase Premier Checking"
+    let r_after: ReducedAccount = reduce_account(a_id("acc_bank"), Option.Some(base2), c2)?
+    assert r_after.name == "Chase Premier Checking"
 }
 
 test "M-1b manual tx journal replaces primary posting and undo restores it" {
@@ -2706,8 +2793,8 @@ test "M-1b manual tx journal replaces primary posting and undo restores it" {
     assert r_j.postings == replaced
     assert reduce_transaction_primary_account(t_id("tx_1"), no_src(), after_j.clone())? == Option.Some(a_id("assets:savings"))
 
-    let undo_ops: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_1"), no_src(), after_j.clone(), b_id("b2"))?
-    let after_undo: Vec<LedgerChange> = append_ops(after_j, "tx_1", "b3", BatchSource.Undo, undo_ops, 10i64)
+    assert check_tx_batch_toggle_conflict(after_j.clone(), b_id("b2"), false) is Option.None
+    let after_undo: Vec<LedgerChange> = set_tx_batch_active(after_j, "b2", false)
     let restored: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), after_undo)?
     assert restored == before
 }
@@ -2832,7 +2919,7 @@ test "CH-2b categorized synthetic delta stays pinned across later bank amount up
     assert r2.postings[4u64] == post("p_2b_delta_2", "system:uncategorized", 500i64)
 }
 
-test "CH-2c undoing earlier split after categorizing or reconciling delta keeps delta amount" {
+test "CH-2c undoing earlier split after categorizing or reconciling delta is blocked until later batch undone" {
     let src1: Option<SourceTxBase> = Option.Some(bank_source("2026-01-10", Option.Some("Cafe"), -5000i64, false))
     let r0: ReducedTransaction = reduce_transaction(t_id("tx_2c"), src1.clone(), [])?
     let split_ops: Vec<TransactionOp> = decide_set_splits(
@@ -2849,7 +2936,7 @@ test "CH-2c undoing earlier split after categorizing or reconciling delta keeps 
     let src2: Option<SourceTxBase> = Option.Some(bank_source("2026-01-10", Option.Some("Cafe"), -6000i64, false))
     let r1: ReducedTransaction = reduce_transaction(t_id("tx_2c"), src2.clone(), c1.clone())?
 
-    // Sub-case 1: B2 assigns p_2c_delta (+1000) to Tips (uncleared), then undo B1.
+    // Sub-case 1: B2 assigns p_2c_delta (+1000) to Tips -> undoing B1 is blocked until B2 is off.
     let j_ops1: Vec<TransactionOp> = decide_journal(r1.clone(), [
         r1.postings[0u64].clone(),
         r1.postings[1u64].clone(),
@@ -2857,28 +2944,22 @@ test "CH-2c undoing earlier split after categorizing or reconciling delta keeps 
         post("p_2c_delta", "expenses:tips", 1000i64),
     ])?
     let c2_a: Vec<LedgerChange> = append_ops(c1.clone(), "tx_2c", "b2", BatchSource.User, j_ops1, 10i64)
-    let undo_a: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_2c"), src2.clone(), c2_a.clone(), b_id("b1"))?
-    let c3_a: Vec<LedgerChange> = append_ops(c2_a, "tx_2c", "b3", BatchSource.Undo, undo_a, 20i64)
-    let ra: ReducedTransaction = reduce_transaction(t_id("tx_2c"), src2.clone(), c3_a)?
-    assert ra.postings.len() == 3u64
+    assert check_tx_batch_toggle_conflict(c2_a.clone(), b_id("b1"), false) == Option.Some("later edit modified postings")
+    let c2_a_off: Vec<LedgerChange> = set_tx_batch_active(c2_a, "b2", false)
+    assert check_tx_batch_toggle_conflict(c2_a_off.clone(), b_id("b1"), false) is Option.None
+    let c1_a_off: Vec<LedgerChange> = set_tx_batch_active(c2_a_off, "b1", false)
+    let ra: ReducedTransaction = reduce_transaction(t_id("tx_2c"), src2.clone(), c1_a_off)?
+    assert ra.postings.len() == 2u64
     assert ra.postings[0u64] == post_primary("p_2c_1", "assets:checking", -6000i64)
-    assert ra.postings[1u64] == post("p_2c_2", "system:uncategorized", 5000i64)
-    assert ra.postings[2u64] == post("p_2c_delta", "expenses:tips", 1000i64)
+    assert ra.postings[1u64] == post("p_2c_2", "system:uncategorized", 6000i64)
 
     // Sub-case 2: B2 reconciles the transaction, so undoing earlier split B1 is blocked.
     let rec_ops2: Vec<TransactionOp> = decide_set_reconciled(r1, true)?
     let c2_b: Vec<LedgerChange> = append_ops(c1, "tx_2c", "b2", BatchSource.User, rec_ops2, 10i64)
-    let undo_b_blocked: bool = try {
-        let _ = decide_undo_transaction(t_id("tx_2c"), src2, c2_b, b_id("b1"))?
-        false
-    } catch {
-        LedgerError.ReconciledLocked => true,
-        _ => false,
-    }
-    assert undo_b_blocked
+    assert check_tx_batch_toggle_conflict(c2_b, b_id("b1"), false) == Option.Some("later edit modified reconciled")
 }
 
-test "CH-6 undo allows single batch that edited date or unvoided and reconciled" {
+test "CH-6 undo allows single batch that edited date or unvoided or categorized and reconciled" {
     let create_ops: Vec<TransactionOp> = decide_create_manual(
         a_id("assets:checking"),
         a_id("expenses:misc"),
@@ -2893,7 +2974,7 @@ test "CH-6 undo allows single batch that edited date or unvoided and reconciled"
     let c_init: Vec<LedgerChange> = append_ops([], "tx_6", "b_create", BatchSource.User, create_ops, 1i64)
     let base: ReducedTransaction = reduce_transaction(t_id("tx_6"), no_src(), c_init.clone())?
 
-    // Single batch B1 edits date + reconciles -> undo succeeds and restores both.
+    // Single batch B1 edits date + reconciles -> None, toggling B1 off reverts both.
     let b1_ops: Vec<TransactionOp> = [
         TransactionOp.Update {
             date: Option.Some(iso("2026-01-22")),
@@ -2901,12 +2982,11 @@ test "CH-6 undo allows single batch that edited date or unvoided and reconciled"
         },
     ]
     let c1: Vec<LedgerChange> = append_ops(c_init.clone(), "tx_6", "b1", BatchSource.User, b1_ops, 2i64)
-    let undo1: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_6"), no_src(), c1.clone(), b_id("b1"))?
-    let c1_undone: Vec<LedgerChange> = append_ops(c1, "tx_6", "b_undo1", BatchSource.Undo, undo1, 10i64)
-    let r1: ReducedTransaction = reduce_transaction(t_id("tx_6"), no_src(), c1_undone)?
-    assert r1 == base
+    assert check_tx_batch_toggle_conflict(c1.clone(), b_id("b1"), false) is Option.None
+    let c1_undone: Vec<LedgerChange> = set_tx_batch_active(c1, "b1", false)
+    assert reduce_transaction(t_id("tx_6"), no_src(), c1_undone)? == base
 
-    // Single batch B1 unvoids + reconciles -> undo succeeds and restores voided state.
+    // Single batch B1 unvoids + reconciles -> None, toggling B1 off restores voided state.
     let c_void: Vec<LedgerChange> = append_ops(c_init.clone(), "tx_6", "b0", BatchSource.User, [TransactionOp.Update { voided: Option.Some(true) }], 2i64)
     let r_void: ReducedTransaction = reduce_transaction(t_id("tx_6"), no_src(), c_void.clone())?
     assert r_void.voided
@@ -2917,38 +2997,28 @@ test "CH-6 undo allows single batch that edited date or unvoided and reconciled"
         },
     ]
     let c_ur: Vec<LedgerChange> = append_ops(c_void, "tx_6", "b1", BatchSource.User, b_unvoid_rec, 5i64)
-    let undo_ur: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_6"), no_src(), c_ur.clone(), b_id("b1"))?
-    let c_ur_undone: Vec<LedgerChange> = append_ops(c_ur, "tx_6", "b_undo2", BatchSource.Undo, undo_ur, 10i64)
-    let r_ur: ReducedTransaction = reduce_transaction(t_id("tx_6"), no_src(), c_ur_undone)?
-    assert r_ur == r_void
+    assert check_tx_batch_toggle_conflict(c_ur.clone(), b_id("b1"), false) is Option.None
+    let c_ur_undone: Vec<LedgerChange> = set_tx_batch_active(c_ur, "b1", false)
+    assert reduce_transaction(t_id("tx_6"), no_src(), c_ur_undone)? == r_void
 
-    // Single batch B1 categorizes + reconciles -> undo clears reconciled BEFORE posting ops.
+    // Single batch B1 categorizes + reconciles -> None, toggling B1 off restores base.
     let b_cat_rec: Vec<TransactionOp> = [
         TransactionOp.UpdatePosting { posting_id: p_id("p_6_2"), account_id: Option.Some(a_id("expenses:food")) },
         TransactionOp.Update { reconciled: Patch.Set { value: ReconcileLock { amount: -1500i64, date: iso("2026-01-15") } } },
     ]
     let c_cr: Vec<LedgerChange> = append_ops(c_init.clone(), "tx_6", "b1", BatchSource.User, b_cat_rec, 2i64)
-    let undo_cr: Vec<TransactionOp> = decide_undo_transaction(t_id("tx_6"), no_src(), c_cr.clone(), b_id("b1"))?
-    assert undo_cr == [
-        TransactionOp.Update { reconciled: Patch.Clear },
-        TransactionOp.UpdatePosting { posting_id: p_id("p_6_2"), account_id: Option.Some(a_id("expenses:misc")) },
-    ]
+    assert check_tx_batch_toggle_conflict(c_cr.clone(), b_id("b1"), false) is Option.None
+    let c_cr_undone: Vec<LedgerChange> = set_tx_batch_active(c_cr, "b1", false)
+    assert reduce_transaction(t_id("tx_6"), no_src(), c_cr_undone)? == base
 
-    // B1 (date only) followed by B2 (reconcile) -> undo B1 still fails ReconciledLocked.
+    // B1 (date only) followed by B2 (reconcile) -> undo B1 blocked.
     let cd1: Vec<LedgerChange> = append_ops(c_init, "tx_6", "b1", BatchSource.User, [TransactionOp.Update { date: Option.Some(iso("2026-01-22")) }], 2i64)
     let cd2: Vec<LedgerChange> = append_ops(cd1, "tx_6", "b2", BatchSource.User, [
         TransactionOp.Update {
             reconciled: Patch.Set { value: ReconcileLock { amount: -1500i64, date: iso("2026-01-22") } },
         },
     ], 5i64)
-    let rejected: bool = try {
-        let _ = decide_undo_transaction(t_id("tx_6"), no_src(), cd2, b_id("b1"))?
-        false
-    } catch {
-        LedgerError.ReconciledLocked => true,
-        _ => false,
-    }
-    assert rejected
+    assert check_tx_batch_toggle_conflict(cd2, b_id("b1"), false) == Option.Some("later edit modified reconciled")
 }
 
 test "CH-7 reconciling after decide_journal pins date and amount across source changes" {

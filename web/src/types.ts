@@ -67,6 +67,7 @@ export interface ActivityItem {
   readonly summary: string
   readonly count: number
   readonly undoable: boolean
+  readonly undo_blocked_reason?: string | null
   readonly created_at: string
   readonly seq?: number | null
   readonly op_count?: number | null

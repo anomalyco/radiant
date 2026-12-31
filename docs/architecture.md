@@ -17,7 +17,7 @@ import) lives in [docs/deferred.md](deferred.md).
 ## Database: 22 provider-neutral tables
 
 All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
-and creates exactly these 22 tables (237 fields, +2 MySQL virtual columns) and 39 indexes:
+and creates exactly these 22 tables (238 fields, +2 MySQL virtual columns) and 39 indexes:
 
 ### Identity and access (5)
 
@@ -92,30 +92,43 @@ Both transactions and accounts follow a unified `change` log + `reduce(source?, 
   `changes[0] = Create*`. The 4 system accounts are seeded directly.
 
 **Bank syncs are NOT undoable** and never write to `batch` or `change` (sync history lives in
-`sync_run`). Only user, agent, and undo mutations write to `batch` and `change`. Every batch
-can be undone at most once (`409` on double-undo); undoing a batch that has been completely
-superseded by later edits (`0` resulting ops) also returns `409 Conflict` instead of a no-op
-`200`. Redo is undoing the undo batch.
+`sync_run`). User and agent mutations write to `batch` and `change`. Undo/redo toggles
+`change.active` (`0` on undo, `1` on redo) on the root user batch and re-projects — **zero**
+inverse `change` rows and **zero** side-effect `change` rows; every undo/redo still inserts a
+`batch` row (`source = 'undo'`, `reverts_batch_id`) for the Activity log. Every batch can be
+undone at most once (`409` on double-undo); redo is undoing the undo batch. An inactive `Create`
+(manual transaction, manual account, or category) is treated as fully deleted (removed from
+projection tables; skipped by `rebuild_workspace_ledger`). Undoing a pending payee/date edit (or
+synced account rename) resumes tracking `source_*` automatically.
 
-- `batch` — header table with 1 row per user/agent/undo mutation that writes `>= 1` `change`
-  row: `workspace_id`, `id`, `seq`, `source` (`user | undo`), `summary`, `reverts_batch_id`,
+**Per-field-group + cross-entity conflict checks:** `TxSlots` (`date`, `payee`, `notes`,
+`voided`, `reconciled`, `postings`; `reconciled` also conflicts with `date`/`voided`/`postings`,
+`voided` with `postings`, `Create` with all, `Log` with none) and `AccountSlots` (`name`,
+`parent_id`, `description`, `closed`, `deleted_at`; `Create` and `deleted_at` conflict with
+all). Any overlapping later active edit or cross-entity conflict (referenced account/category,
+active child account, deleted parent/cycle, deleted category or orphaned transfer on restore,
+active transfer counterpart on remove, duplicate active `external_id`) returns `409 Conflict`
+and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
+
+- `batch` — header table with 1 row per user/agent mutation or undo/redo action:
+  `workspace_id`, `id`, `seq`, `source` (`user | undo`), `summary`, `reverts_batch_id`,
   `undone_by_batch_id`, `entity_count`, `op_count`, and `created_at`. Indexed by
   `idx_batch_seq (workspace_id, seq)` and unique `uq_batch_reverts (workspace_id,
   reverts_batch_id)`.
-- `change` — unified insert-only event log enforced by SQLite triggers, recording
-  `(entity_type, entity_id)` (indexed on `(workspace_id, entity_type, entity_id, id)`),
-  `batch_id`, `batch_source`, and `op_json`. Covers `transaction` (projects to `"transaction"`
-  and `posting`) and `account` (projects to `account`). `BatchSource` is `user | undo` only
-  (no `import`, no `system`). `TransactionOp` has **6** variants: `Create`, `Update`,
-  `AddPosting`, `UpdatePosting`, `RemovePosting`, and `Log`. `AccountOp` has **2** variants:
-  `Create` (for manual `asset`/`liability` accounts and categories) and `Update` (with
+- `change` — unified event log enforced by SQLite triggers, recording `(entity_type, entity_id)`
+  (indexed on `(workspace_id, entity_type, entity_id, id)`), `batch_id`, `batch_source`,
+  `op_json`, and `active` (`1` = active, `0` = undone; all other columns remain immutable, rows
+  are never deleted). Covers `transaction` (projects to `"transaction"` and `posting`) and
+  `account` (projects to `account`). `BatchSource` is `user | undo` only (no `import`, no
+  `system`). `TransactionOp` has **6** variants: `Create`, `Update`, `AddPosting`,
+  `UpdatePosting`, `RemovePosting`, and `Log`. `AccountOp` has **2** variants: `Create` (for
+  manual `asset`/`liability` accounts and categories) and `Update` (with
   `deleted_at: Patch<str>` for delete/restore; same pattern for future CRUD entities like
   `RuleOp`). Nullable fields use `Patch<T> = Keep | Clear | Set(T)` (unchanged fields are
   omitted in JSON; `Clear` is encoded as `null`). There are no bank-update or
-  source-account-relink ops; undoing a `date`, `payee`, or account `name` edit emits `Update`
-  with the prior reduced value (matching Cost). Reconciling a transaction pins
-  `ReconcileLock { amount, date }` against later bank edits (and ignores source `Removed` while
-  reconciled); unreconciling un-pins back to `source_transaction`.
+  source-account-relink ops. Reconciling a transaction pins `ReconcileLock { amount, date }`
+  against later bank edits (and ignores source `Removed` while reconciled); unreconciling
+  un-pins back to `source_transaction`.
 - `account` — rebuildable unified chart of accounts projected via `reduce(source?, changes)`,
   with kind `asset | liability | income | expense | equity`, optional `source_account_id`
   (present for synced bank accounts, `NULL` for manual, category, and system accounts; strict
@@ -140,7 +153,7 @@ superseded by later edits (`0` resulting ops) also returns `409 Conflict` instea
 
 `rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` (plus the 4
 system accounts) in 2 passes: all `source_*` winners first, then `change` entity IDs not in
-`seen`.
+`seen` (applying only `active = 1` rows and skipping entities whose `Create` is inactive).
 
 Each workspace has four system accounts, seeded directly with 0 `change` rows unless renamed or
 edited: `Uncategorized`, `Transfers in transit`, `Opening balances`, and
@@ -265,10 +278,11 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `/transactions/{id}/journal`, `/transfers/link`,
   `GET /api/v1/workspaces/{ws}/activity` (merges `batch` and `sync_run` tables, which remain
   separate in the DB; supports `?kind=all|edit|sync`, `?connection_id=`,
-  `?include_empty=true|false`, `?limit=`),
-  `POST /api/v1/workspaces/{ws}/activity/{id}/undo` (at most once per batch; `409` on
-  double-undo, superseded batch with `0` resulting ops instead of a no-op `200`, or sync run
-  ID; redo is undoing the undo batch), `/balances/summary`, and `/spending`.
+  `?include_empty=true|false`, `?limit=`; returns `undoable` and `undo_blocked_reason`),
+  `POST /api/v1/workspaces/{ws}/activity/{id}/undo` (at most once per batch; toggles
+  `change.active` on the root user batch; `409` on double-undo, overlapping later active edit or
+  cross-entity conflict, or sync run ID; redo is undoing the undo batch), `/balances/summary`,
+  and `/spending`.
   `POST /transactions` (and MCP `transaction_create`) requires a stable `external_id`
   (`<= 191` chars), stored in `TransactionOp.Create` and projected onto nullable
   `transaction.external_account_id` + `transaction.external_id`, unique per `(workspace_id,

@@ -2830,3 +2830,100 @@ test "activity endpoint merges edits, undos, and sync runs and preserves dev/res
         }
     }
 }
+
+test "GET /activity exposes undo_blocked_reason for conflicted batch and external_id redo conflict" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "act-s12b", "s12b@example.com", Option.Some("Owner"))?
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Act12b", "act12b", Currency.parse("USD")?)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+
+                        let date: IsoDate = IsoDate.parse("2026-09-10")?
+                        let checking: LedgerAccountRow = ledger_create_account(
+                            ws.id.clone(), "Checking".clone(), .Asset, Option<Id<LedgerAccountTag>>.None, Option<str>.None, Option<i64>.None, Option<IsoDate>.None,
+                        )?
+                        let tx: LedgerWriteResult = ledger_create_manual_transaction(
+                            ws.id.clone(), checking.id.clone(), "row-0".clone(), date.clone(), -1500i64, Option.Some("Orig".clone()), Option<Id<LedgerAccountTag>>.None, Option<str>.None,
+                        )?
+                        let b1: LedgerWriteResult = ledger_patch_transaction(
+                            ws.id.clone(), tx.transaction.id.clone(), Option.None, true, Option.Some("A".clone()), true, Option.Some("x".clone()),
+                            Option.None, Option.None, Option.None,
+                        )?
+                        let b2: LedgerWriteResult = ledger_patch_transaction(
+                            ws.id.clone(), tx.transaction.id.clone(), Option.None, true, Option.Some("B".clone()), false, Option.None,
+                            Option.None, Option.None, Option.None,
+                        )?
+
+                        let r1: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "${base}/activity", cookie.clone(), ""))
+                        assert r1.status == 200u16
+                        let l1: ActivityList = std.json.decode<ActivityList>(rb_body_text(r1))?
+                        let saw_b1: bool = false
+                        let saw_b2: bool = false
+                        for i in 0u64..l1.items.len() {
+                            if l1.items[i].id == b1.batch_id.raw {
+                                saw_b1 = true
+                                assert !l1.items[i].undoable
+                                assert l1.items[i].undo_blocked_reason == Option.Some("later edit modified payee")
+                            }
+                            if l1.items[i].id == b2.batch_id.raw {
+                                saw_b2 = true
+                                assert l1.items[i].undoable
+                                assert l1.items[i].undo_blocked_reason is Option.None
+                            }
+                        }
+                        assert saw_b1 && saw_b2
+
+                        let b1_409: http.Response = dispatch(cfg.clone(), api_request(http.Method.Post, "${base}/activity/${b1.batch_id.raw}/undo", cookie.clone(), ""))
+                        assert b1_409.status == 409u16
+
+                        // Undo B2 -> B1 flips back to undoable: true.
+                        let u2: http.Response = dispatch(cfg.clone(), api_request(http.Method.Post, "${base}/activity/${b2.batch_id.raw}/undo", cookie.clone(), ""))
+                        assert u2.status == 200u16
+                        let r2: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "${base}/activity", cookie.clone(), ""))
+                        assert r2.status == 200u16
+                        let l2: ActivityList = std.json.decode<ActivityList>(rb_body_text(r2))?
+                        let b1_unblocked: bool = false
+                        for i in 0u64..l2.items.len() {
+                            if l2.items[i].id == b1.batch_id.raw {
+                                b1_unblocked = l2.items[i].undoable && (l2.items[i].undo_blocked_reason is Option.None)
+                            }
+                        }
+                        assert b1_unblocked
+
+                        // Undo manual tx "row-1", re-import "row-1" -> U1 shows undoable: false and POST /activity/{U1}/undo returns 409.
+                        let m1: LedgerWriteResult = ledger_create_manual_transaction(
+                            ws.id.clone(), checking.id.clone(), "row-1".clone(), date.clone(), -900i64, Option.Some("Coffee".clone()), Option<Id<LedgerAccountTag>>.None, Option<str>.None,
+                        )?
+                        let um1_resp: http.Response = dispatch(cfg.clone(), api_request(http.Method.Post, "${base}/activity/${m1.batch_id.raw}/undo", cookie.clone(), ""))
+                        assert um1_resp.status == 200u16
+                        let um1: UndoBatchResult = std.json.decode<UndoBatchResult>(rb_body_text(um1_resp))?
+                        let _m2: LedgerWriteResult = ledger_create_manual_transaction(
+                            ws.id.clone(), checking.id.clone(), "row-1".clone(), date, -900i64, Option.Some("Coffee".clone()), Option<Id<LedgerAccountTag>>.None, Option<str>.None,
+                        )?
+                        let r3: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "${base}/activity", cookie.clone(), ""))
+                        assert r3.status == 200u16
+                        let l3: ActivityList = std.json.decode<ActivityList>(rb_body_text(r3))?
+                        let saw_um1: bool = false
+                        for i in 0u64..l3.items.len() {
+                            if l3.items[i].id == um1.undo_batch_id.raw {
+                                saw_um1 = true
+                                assert !l3.items[i].undoable
+                                assert l3.items[i].undo_blocked_reason == Option.Some("external_id is already used by another transaction")
+                            }
+                        }
+                        assert saw_um1
+                        let redo_409: http.Response = dispatch(cfg, api_request(http.Method.Post, "${base}/activity/${um1.undo_batch_id.raw}/undo", cookie, ""))
+                        assert redo_409.status == 409u16
+                    }
+                }
+            }
+        }
+    }
+}
