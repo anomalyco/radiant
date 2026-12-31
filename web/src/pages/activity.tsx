@@ -3,44 +3,44 @@ import { Button } from "@opencode/ui/button"
 import { wsApi, wsRead } from "../api"
 import type { BootWorkspace } from "../boot"
 import { formatAgo } from "../format"
-import type { Batch } from "../types"
+import type { ActivityItem } from "../types"
 import { attempt } from "../ui/feedback"
 
 type Props = { workspace: BootWorkspace }
 
 export function Activity(props: Props) {
-  const [batches, { refetch }] = createResource(
+  const [activity, { refetch }] = createResource(
     () => props.workspace.id,
-    (id) => wsRead<{ batches: ReadonlyArray<Batch> }>(id, "/batches"),
+    (id) => wsRead<{ items: ReadonlyArray<ActivityItem> }>(id, "/activity"),
   )
   const [busy, setBusy] = createSignal<string | null>(null)
   const viewer = () => props.workspace.role === "viewer"
 
-  const batchById = createMemo(() => {
-    const map = new Map<string, Batch>()
-    for (const b of batches.latest?.batches ?? []) map.set(b.id, b)
+  const itemById = createMemo(() => {
+    const map = new Map<string, ActivityItem>()
+    for (const item of activity.latest?.items ?? []) map.set(item.id, item)
     return map
   })
 
-  const isRedoAction = (batch: Batch): boolean => {
-    if (batch.source !== "undo") return false
-    const map = batchById()
+  const isRedoAction = (item: ActivityItem): boolean => {
+    if (item.kind !== "undo") return false
+    const map = itemById()
     const visited = new Set<string>()
     let depth = 0
-    let cur: Batch | undefined = batch
-    while (cur && cur.source === "undo" && !visited.has(cur.id)) {
+    let cur: ActivityItem | undefined = item
+    while (cur && cur.kind === "undo" && !visited.has(cur.id)) {
       visited.add(cur.id)
       depth += 1
-      cur = cur.reverts_batch_id ? map.get(cur.reverts_batch_id) : undefined
+      cur = cur.reverts_id ? map.get(cur.reverts_id) : undefined
     }
     return depth % 2 === 1
   }
 
-  const undo = async (batch: Batch) => {
-    setBusy(batch.id)
+  const undo = async (item: ActivityItem) => {
+    setBusy(item.id)
     const ok = await attempt(
-      () => wsApi(props.workspace.id, `/batches/${encodeURIComponent(batch.id)}/undo`, { method: "POST" }),
-      isRedoAction(batch) ? "Redone" : "Undone",
+      () => wsApi(props.workspace.id, `/activity/${encodeURIComponent(item.id)}/undo`, { method: "POST" }),
+      isRedoAction(item) ? "Redone" : "Undone",
     )
     setBusy(null)
     if (ok) void refetch()
@@ -52,7 +52,7 @@ export function Activity(props: Props) {
         <h1 class="page-title">Activity</h1>
       </div>
       <p class="page-lede" style={{ "margin-bottom": "20px" }}>
-        Every edit, by you or an agent. Undo any of them, in any order; the bank's data is never touched.
+        Every edit and bank sync. Undo any edit, in any order; the bank's data is never touched.
       </p>
       <div class="table-scroll">
         <table class="data-table">
@@ -72,29 +72,35 @@ export function Activity(props: Props) {
             </tr>
           </thead>
           <tbody>
-            <For each={batches.latest?.batches ?? []}>
-              {(batch) => (
+            <For each={activity.latest?.items ?? []}>
+              {(item) => (
                 <tr>
                   <td class="nowrap">
-                    <strong>{batch.source}</strong>
+                    <strong>{item.kind}</strong>
+                    <Show when={item.kind === "sync" && item.status === "failed"}>
+                      {" "}
+                      <span class="muted">failed</span>
+                    </Show>
                   </td>
-                  <td>{batch.summary ?? <span class="faint">—</span>}</td>
-                  <td class="num muted">{batch.entity_count}</td>
-                  <td class="num hide-narrow muted nowrap">{batch.created_at ? formatAgo(batch.created_at) : <span class="faint">—</span>}</td>
+                  <td>{item.summary || <span class="faint">—</span>}</td>
+                  <td class="num muted">{item.count}</td>
+                  <td class="num hide-narrow muted nowrap">{item.created_at ? formatAgo(item.created_at) : <span class="faint">—</span>}</td>
                   <td class="end">
-                    <Show when={!viewer()}>
+                    <Show when={!viewer() && item.kind !== "sync"}>
                       <Show
-                        when={!batch.undone_by_batch_id}
+                        when={!item.undone_by_id}
                         fallback={<span class="faint">Undone</span>}
                       >
-                        <Button
-                          variant={busy() === batch.id ? "loading" : "ghost-muted"}
-                          size="small"
-                          disabled={busy() !== null}
-                          onClick={() => void undo(batch)}
-                        >
-                          {isRedoAction(batch) ? "Redo" : "Undo"}
-                        </Button>
+                        <Show when={item.undoable}>
+                          <Button
+                            variant={busy() === item.id ? "loading" : "ghost-muted"}
+                            size="small"
+                            disabled={busy() !== null}
+                            onClick={() => void undo(item)}
+                          >
+                            {isRedoAction(item) ? "Redo" : "Undo"}
+                          </Button>
+                        </Show>
                       </Show>
                     </Show>
                   </td>
@@ -103,8 +109,8 @@ export function Activity(props: Props) {
             </For>
           </tbody>
         </table>
-        <Show when={!batches.loading && (batches.latest?.batches.length ?? 0) === 0}>
-          <p class="table-empty">No changes yet</p>
+        <Show when={!activity.loading && (activity.latest?.items.length ?? 0) === 0}>
+          <p class="table-empty">No activity yet</p>
         </Show>
       </div>
     </main>
