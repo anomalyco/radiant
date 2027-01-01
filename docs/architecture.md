@@ -17,7 +17,7 @@ manual transaction import) lives in [docs/deferred.md](deferred.md).
 ## Database: 23 provider-neutral tables
 
 All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
-and creates exactly these 23 tables (247 fields, +2 MySQL virtual columns) and 41 indexes.
+and creates exactly these 23 tables (246 fields, +2 MySQL virtual columns) and 41 indexes.
 Monetary amounts are stored in major units as MySQL `DECIMAL(28, 10)` (Blood `pkg/decimal`,
 serialized as strict JSON decimal strings on REST/MCP, e.g. `"-50.00"`); FX rates
 are `DECIMAL(28, 12)`; currency/commodity codes are `VARCHAR(64)`.
@@ -107,8 +107,8 @@ synced account rename) resumes tracking `source_*` automatically.
 
 **Per-field-group + cross-entity conflict checks:** `TxSlots` (6 slots: `date`, `payee`, `notes`,
 `voided`, `reconciled`, `postings`; `reconciled` also conflicts with `date`/`voided`/`postings`,
-`voided` with `postings`, `Create` with all, `Log` with none) and `AccountSlots` (6 slots: `name`,
-`parent_id`, `description`, `closed`, `hidden`, `deleted_at`; `Create` and `deleted_at` conflict with
+`voided` with `postings`, `Create` with all, `Log` with none) and `AccountSlots` (`name`,
+`parent_id`, `description`, `closed`, `deleted_at`; `Create` and `deleted_at` conflict with
 all). Any overlapping later active edit or cross-entity conflict (referenced account/category,
 active child account, deleted parent/cycle, deleted category or orphaned transfer on restore,
 active transfer counterpart on remove, duplicate active `external_id`) returns `409 Conflict`
@@ -126,7 +126,7 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   `account` (projects to `account`). `BatchSource` is `user | undo` only (no `import`, no
   `system`). `TransactionOp` has **6** variants: `Create`, `Update`, `AddPosting`,
   `UpdatePosting`, `RemovePosting`, and `Log`. `AccountOp` has **2** variants: `Create` (for
-  manual `asset`/`liability` accounts and categories) and `Update` (with `hidden` and
+  manual `asset`/`liability` accounts and categories) and `Update` (with
   `deleted_at: Patch<str>` for delete/restore; same pattern for future CRUD entities like
   `RuleOp`). Nullable fields use `Patch<T> = Keep | Clear | Set(T)` (unchanged fields are
   omitted in JSON; `Clear` is encoded as `null`). There are no bank-update or source-account-relink ops.
@@ -140,13 +140,7 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   (present for synced bank accounts, `NULL` for manual, category, and system accounts; strict
   1-to-1 with `source_account` via plain `uq_account_source (workspace_id, source_account_id)`,
   no MySQL virtual column, no `acc_<stem>_2` suffixing, and no restore-unlinked logic),
-  optional `system_kind`, `closed`, `hidden`, and `deleted_at`. Categories also keep `closed`.
-  `account.hidden` (`bool`, default `false`, undoable via `AccountOp.Update.hidden` and
-  `AccountSlots.hidden`) hides `asset`/`liability` accounts: they are excluded from `GET /accounts`,
-  `GET /transactions`, `GET /balances/summary`, `GET /spending`, `GET /categories` balances, and
-  `/source/*` (pass `?include_hidden=true` on `/accounts` and `/transactions`), keep syncing
-  quietly, and return `409` if linked via transfer to an account of opposite visibility. `closed`
-  remains for archived accounts whose history stays in reports.
+  optional `system_kind`, `closed`, and `deleted_at`. Categories also keep `closed`.
 - `"transaction"` — rebuildable header projection with `id`, nullable `source_transaction_id`
   (`NULL` for manual transactions), nullable `external_account_id` and `external_id` (projected
   from `TransactionOp.Create` for manual transactions, unique per `(workspace_id,
@@ -202,21 +196,24 @@ Multi-currency & FX (Phase 0 + Phase 1):
   `?as_of=` for spot-rate valuation (neither uses `SUM(base_amount)`).
 
 Account delete vs. category delete (both soft-delete via `AccountOp.Update` setting
-`deleted_at`, undoable in one atomic batch, and return `409` if any affected transaction is
-reconciled):
-- Deleting a manual `asset`/`liability` account writes `AccountOp.Update` (`deleted_at`) on the
-  account, deletes its primary transactions directly from `"transaction"` and `posting` (no
-  voiding `Update` spam; re-projected on undo), unlinks any transfer counterpart legs back to
-  `Uncategorized`, and reassigns non-primary split legs to `Uncategorized` (or `?reassign_to=`).
-  Synced accounts cannot be deleted via `DELETE /accounts/{id}` (returns `409`; hide or disconnect
-  them instead).
+`deleted_at`, and return `409` if any affected posting or transfer counterpart is reconciled):
+- Deleting an `asset`/`liability` account (`DELETE /accounts/{id}`, both synced and manual)
+  writes `AccountOp.Update` (`deleted_at`) on the account, deletes its primary transactions
+  directly from `"transaction"` and `posting` (no voiding `Update` spam), auto-unlinks any
+  transfer counterpart legs back to `Uncategorized`, and reassigns non-primary legs to
+  `Uncategorized` (or `?reassign_to=`). Manual accounts remain undoable from Activity in one
+  atomic batch (re-projected on undo). For synced accounts, it also deletes
+  `source_transaction` and `balance_snapshot` rows and sets those transactions'
+  `change.active = 0` (not undoable from Activity; restore via `POST /accounts/{id}/restore`).
 - Deleting an `income`/`expense` category reassigns all its postings to `Uncategorized` (or
-  `?reassign_to=`) without deleting transactions.
+  `?reassign_to=`) without deleting transactions (undoable in one atomic batch).
 
-Re-link semantics (strict 1-to-1 `source_account` ↔ `account`): `sync_find_account` step 1
-(`external_id`) still matches deleted accounts, keeping same-connection syncs suppressed; steps
-2 and 3 (`persistent_account_id`, `mask`) skip deleted accounts so a new connection creates a
-fresh `sacc_2` → `acc_2`.
+Re-link and deleted-account sync semantics (strict 1-to-1 `source_account` ↔ `account`):
+`sync_find_account` step 1 (`external_id`) still matches deleted accounts, keeping
+same-connection syncs suppressed; `plan_sync` keeps updating `source_account` for
+`ledger_deleted` accounts and skips incoming transactions and balance snapshots. Steps 2 and 3
+(`persistent_account_id`, `mask`) skip deleted accounts so a new connection creates a fresh
+`sacc_2` → `acc_2`.
 
 The legacy eight-table overlay/rule/materialized layer is dropped, and there is no invite
 table (multi-user workspace invites remain deferred). There are no v1 `schema.blood`,
@@ -286,14 +283,16 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/web_shell.blood` — static assets from `web/dist`, HTML shell boot injection
   (`radiant-boot`), `/__RADIANT_BASE__` rewriting, Markdown negotiation/agent quickstart
   (`/index.md`), and security headers.
-- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 23 clean, unprefixed tools
-  (no `ledger_` prefix, no source mirror reads): sync (5), accounts (4), categories (4),
+- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 24 clean, unprefixed tools
+  (no `ledger_` prefix, no source mirror reads): sync (5), accounts (5), categories (4),
   transactions (6), and transfers/undo/reports (4).
 - `src/main.blood` — native entrypoint wiring `PlanetScaleMySql` (when `DATABASE_URL` is set)
   or local `SqlitePool`, `ClientFetch`, `PlaidClientLive`, `FxClientLive`, OIDC client, `PlaidWebhookCacheLive`,
   schema init, and `http.serve_service` serving both the API and the built web shell.
 
 ## HTTP surface
+
+69 REST routes (`0..68`):
 
 - `GET /health` — `{"ok":true,"service":"radiant-blood"}`.
 - `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
@@ -332,10 +331,22 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `uq_transaction_manual_ext` (MySQL uses virtual column `active_external_id`).
   Undoing/voiding a manual transaction or future CSV import frees its `external_id` for clean
   re-import (`opening_balance` leaves `external_account_id` and `external_id` as `NULL`).
-  `DELETE /accounts/{id}` (manual accounts only; synced accounts return `409` and should be hidden
-  or disconnected) and `DELETE /categories/{id}` (unchanged) soft-delete via `AccountOp.Update`
-  (`deleted_at`) in one undoable atomic batch, accept optional `?reassign_to=<id>` (defaulting to
-  `Uncategorized`), and refuse system accounts and reconciled transactions (`409`).
+  `GET /accounts?include_deleted=true` includes deleted synced accounts still reported by an
+  active connection (`deleted_at IS NOT NULL`, `source_account.removed_at IS NULL`,
+  `connection.disconnected_at IS NULL`), with `deleted_at`, `transaction_count`, and
+  `institution_name`.
+  `DELETE /accounts/{id}` works for both synced and manual accounts (refusing system accounts,
+  and returning `409` if there is a reconciled posting or reconciled transfer counterpart;
+  auto-unlinks transfers and reassigns non-primary legs to `Uncategorized`, or
+  `?reassign_to=<id>`). For synced accounts, it also deletes `source_transaction` and
+  `balance_snapshot` rows and sets those transactions' `change.active = 0` (not undoable from
+  Activity; restore via `POST /accounts/{id}/restore`); manual accounts remain undoable from
+  Activity. `POST /api/v1/workspaces/{ws}/accounts/{id}/restore` clears `deleted_at` and
+  `closed`, and resets `connection.sync_cursor_json = NULL` + `sync_dirty = 1` so the next sync
+  reloads available history.
+  `DELETE /categories/{id}` soft-deletes via `AccountOp.Update` (`deleted_at`) in one undoable
+  atomic batch, accepts optional `?reassign_to=<id>` (defaulting to `Uncategorized`), and
+  refuses system accounts and reconciled transactions (`409`).
   `POST /transactions/batch` applies an atomic multi-transaction patch under one undoable
   `batch_id`. REST and MCP transaction endpoints use `reconciled: bool` instead of `status`,
   and accept optional `?include=postings`.
@@ -359,10 +370,11 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   - Static assets (`scheme.js`, `favicon.svg`, `/assets/*`), one-click Plaid connect at
     `/connect/{token}`, and agent quickstart Markdown at `/index.md` (also returned when
     `Accept` prefers `text/markdown`).
-- `POST /mcp` — exposes 23 clean, unprefixed tools:
+- `POST /mcp` — exposes 24 clean, unprefixed tools:
   - Sync (5): `workspaces_list`, `connections_list`, `connection_create_handoff`,
     `connection_sync`, `activity_list`.
-  - Accounts (4): `accounts_list`, `account_create`, `account_update`, `account_delete`.
+  - Accounts (5): `accounts_list` (with `include_deleted`), `account_create`, `account_update`,
+    `account_delete`, `account_restore`.
   - Categories (4): `categories_list`, `category_create`, `category_update`,
     `category_delete`.
   - Transactions (6): `transactions_list` (with `expand_splits`, default `false`),

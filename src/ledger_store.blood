@@ -52,13 +52,15 @@ pub struct LedgerAccountRow {
     pub system_kind: Option<SystemAccountKind>,
     pub description: Option<str>,
     pub closed: bool,
-    pub hidden: bool = false,
+    pub transaction_count: u64 = 0u64,
     pub book_balance: decimal.Decimal,
     pub bank_balance: Option<decimal.Decimal>,
     pub drift: Option<decimal.Decimal>,
     @std.Json(omit_empty: true) pub bank_currency: Option<str> = Option.None,
     @std.Json(omit_empty: true) pub base_balance: Option<decimal.Decimal> = Option.None,
     @std.Json(omit_empty: true) pub balances: Vec<CommodityBalance> = [],
+    @std.Json(omit_empty: true) pub deleted_at: Option<str> = Option.None,
+    @std.Json(omit_empty: true) pub institution_name: Option<str> = Option.None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -142,7 +144,6 @@ pub struct LedgerTransactionFilter {
     pub date_to: Option<IsoDate> = Option.None,
     pub pending: Option<bool> = Option.None,
     pub include_voided: bool = false,
-    pub include_hidden: bool = false,
     pub include_postings: bool = false,
     pub expand_splits: bool = false,
     pub limit: u64 = 100u64,
@@ -186,9 +187,30 @@ priv struct LgAccountListRow {
     system_kind: Option<str>,
     description: Option<str>,
     closed: bool,
-    hidden: bool,
     bank_balance: Option<str>,
     bank_currency: Option<str>,
+    deleted_at: Option<str>,
+    institution_name: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LgAccTxCountRow {
+    account_id: str,
+    cnt: i64,
+}
+
+@derive(sql.Row)
+priv struct LgSourceTxIdRow {
+    provider: str,
+    external_id: str,
+    status_json: str,
+}
+
+@derive(sql.Row)
+priv struct LgRestoreSourceRow {
+    connection_id: str,
+    removed_at: Option<str>,
+    disconnected_at: Option<str>,
 }
 
 @derive(sql.Row)
@@ -305,7 +327,7 @@ priv struct LgBatchLinkRow {
 priv struct LgAccountTreeRow {
     id: str,
     parent_id: Option<str>,
-    hidden: bool,
+    source_account_id: Option<str>,
     deleted_at: Option<str>,
 }
 
@@ -1212,6 +1234,59 @@ priv fn lg_sql_delete_tx_batch(ws_id: str, tx_ids: Vec<str>) -> () needs { sql.D
     }
 }
 
+priv fn lg_sql_deactivate_tx_changes(ws_raw: str, tx_ids: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
+    if tx_ids.len() == 0u64 {
+        return ()
+    }
+    let chunk_size: u64 = 400u64
+    let start: u64 = 0u64
+    while start < tx_ids.len() {
+        let end: u64 = if start + chunk_size < tx_ids.len() { start + chunk_size } else { tx_ids.len() }
+        let upd_sql: str = "UPDATE \"change\" SET active = 0 WHERE workspace_id = ? AND entity_type = 'transaction' AND entity_id IN ("
+        let params: Vec<sql.Val> = []
+        params.push(sql.text(ws_raw.clone()))
+        for i in start..end {
+            if i > start {
+                upd_sql.push(", ")
+            }
+            upd_sql.push("?")
+            params.push(sql.text(tx_ids[i].clone()))
+        }
+        upd_sql.push(")")
+        let _ = sql.exec(upd_sql, params.view_of())?
+        start = end
+    }
+}
+
+priv fn lg_collect_source_purge_tx_ids(
+    ws_raw: str,
+    source_account_id: str,
+    initial: Vec<str>,
+) -> Vec<str> needs { sql.Db } fails { AppError } {
+    let purge_ids: Vec<str> = initial.clone()
+    let rows: Vec<LgSourceTxIdRow> = lg_query_as<LgSourceTxIdRow>(
+        "SELECT provider, external_id, status_json FROM source_transaction WHERE workspace_id = ? AND source_account_id = ?",
+        [sql.text(ws_raw), sql.text(source_account_id)],
+    )?
+    for i in 0u64..rows.len() {
+        let r: LgSourceTxIdRow = rows[i].clone()
+        let st: TxStatus = lg_decode_tx_status(r.status_json)?
+        let replaces: Option<str> = match st {
+            TxStatus.Posted { replaces_pending_ext_id } => replaces_pending_ext_id,
+            TxStatus.Removed { replaces_pending_ext_id, .. } => match replaces_pending_ext_id {
+                Option.Some(p) => if p.len() > 0u64 { Option.Some(p) } else { Option<str>.None },
+                Option.None => Option<str>.None,
+            },
+            _ => Option<str>.None,
+        }
+        let tid: str = ledger_tx_id_for_source(r.provider, r.external_id, replaces)
+        if !lg_vec_contains(purge_ids.clone(), tid.clone()) {
+            purge_ids.push(tid)
+        }
+    }
+    purge_ids
+}
+
 priv fn lg_sql_delete_account_batch(ws_id: str, acc_ids: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
     if acc_ids.len() == 0u64 {
         return ()
@@ -1466,41 +1541,41 @@ priv fn lg_sql_project_account(ws_raw: str, acc: ReducedAccount) -> () needs { s
         )?
         if exists > 0i64 {
             let _ = sql.exec(
-                "UPDATE account SET parent_id = ?, name = ?, kind = ?, commodity = ?, source_account_id = ?, system_kind = ?, description = ?, closed = ?, hidden = ?, created_at = ?, updated_at = ?, deleted_at = ? WHERE workspace_id = ? AND id = ?",
+                "UPDATE account SET parent_id = ?, name = ?, kind = ?, commodity = ?, source_account_id = ?, system_kind = ?, description = ?, closed = ?, created_at = ?, updated_at = ?, deleted_at = ? WHERE workspace_id = ? AND id = ?",
                 [
                     rb_opt_text(parent_raw), sql.text(acc.name.clone()),
                     sql.text(acc.kind.as_str()), rb_opt_text(acc.commodity.clone()),
                     rb_opt_text(source_raw),
                     rb_opt_text(sys_raw), rb_opt_text(acc.description.clone()),
-                    sql.bool(acc.closed), sql.bool(acc.hidden), sql.text(acc.created_at.clone()),
+                    sql.bool(acc.closed), sql.text(acc.created_at.clone()),
                     sql.text(acc.updated_at.clone()), rb_opt_text(acc.deleted_at.clone()),
                     sql.text(ws_raw), sql.text(acc.id.raw.clone()),
                 ],
             )?
         } else {
             let _ = sql.exec(
-                "INSERT INTO account (workspace_id, id, parent_id, name, kind, commodity, source_account_id, system_kind, description, closed, hidden, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO account (workspace_id, id, parent_id, name, kind, commodity, source_account_id, system_kind, description, closed, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     sql.text(ws_raw), sql.text(acc.id.raw.clone()),
                     rb_opt_text(parent_raw), sql.text(acc.name.clone()),
                     sql.text(acc.kind.as_str()), rb_opt_text(acc.commodity.clone()),
                     rb_opt_text(source_raw),
                     rb_opt_text(sys_raw), rb_opt_text(acc.description.clone()),
-                    sql.bool(acc.closed), sql.bool(acc.hidden), sql.text(acc.created_at.clone()),
+                    sql.bool(acc.closed), sql.text(acc.created_at.clone()),
                     sql.text(acc.updated_at.clone()), rb_opt_text(acc.deleted_at.clone()),
                 ],
             )?
         }
     } else {
         let _ = sql.exec(
-            "INSERT INTO account (workspace_id, id, parent_id, name, kind, commodity, source_account_id, system_kind, description, closed, hidden, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workspace_id, id) DO UPDATE SET parent_id = excluded.parent_id, name = excluded.name, kind = excluded.kind, commodity = excluded.commodity, source_account_id = excluded.source_account_id, system_kind = excluded.system_kind, description = excluded.description, closed = excluded.closed, hidden = excluded.hidden, created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at",
+            "INSERT INTO account (workspace_id, id, parent_id, name, kind, commodity, source_account_id, system_kind, description, closed, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workspace_id, id) DO UPDATE SET parent_id = excluded.parent_id, name = excluded.name, kind = excluded.kind, commodity = excluded.commodity, source_account_id = excluded.source_account_id, system_kind = excluded.system_kind, description = excluded.description, closed = excluded.closed, created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at",
             [
                 sql.text(ws_raw), sql.text(acc.id.raw.clone()),
                 rb_opt_text(parent_raw), sql.text(acc.name.clone()),
                 sql.text(acc.kind.as_str()), rb_opt_text(acc.commodity.clone()),
                 rb_opt_text(source_raw),
                 rb_opt_text(sys_raw), rb_opt_text(acc.description.clone()),
-                sql.bool(acc.closed), sql.bool(acc.hidden), sql.text(acc.created_at.clone()),
+                sql.bool(acc.closed), sql.text(acc.created_at.clone()),
                 sql.text(acc.updated_at.clone()), rb_opt_text(acc.deleted_at.clone()),
             ],
         )?
@@ -1573,17 +1648,17 @@ priv fn lg_sql_project_account_batch(ws_raw: str, accounts: Vec<ReducedAccount>)
             }
         }
     }
-    let chunk_size: u64 = if is_mysql { 100u64 } else { 60u64 }
+    let chunk_size: u64 = if is_mysql { 100u64 } else { 65u64 }
     let start: u64 = 0u64
     while start < accounts.len() {
         let end: u64 = if start + chunk_size < accounts.len() { start + chunk_size } else { accounts.len() }
-        let stmt: str = "INSERT INTO account (workspace_id, id, parent_id, name, kind, commodity, source_account_id, system_kind, description, closed, hidden, created_at, updated_at, deleted_at) VALUES "
+        let stmt: str = "INSERT INTO account (workspace_id, id, parent_id, name, kind, commodity, source_account_id, system_kind, description, closed, created_at, updated_at, deleted_at) VALUES "
         let params: Vec<sql.Val> = []
         for i in start..end {
             if i > start {
                 stmt.push(", ")
             }
-            stmt.push("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            stmt.push("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             let acc: ReducedAccount = accounts[i].clone()
             let parent_raw: Option<str> = match acc.parent_id.clone() {
                 Option.Some(v) => Option.Some(v.raw.clone()),
@@ -1607,15 +1682,14 @@ priv fn lg_sql_project_account_batch(ws_raw: str, accounts: Vec<ReducedAccount>)
             params.push(rb_opt_text(sys_raw))
             params.push(rb_opt_text(acc.description.clone()))
             params.push(sql.bool(acc.closed))
-            params.push(sql.bool(acc.hidden))
             params.push(sql.text(acc.created_at.clone()))
             params.push(sql.text(acc.updated_at.clone()))
             params.push(rb_opt_text(acc.deleted_at.clone()))
         }
         if is_mysql {
-            stmt.push(" ON DUPLICATE KEY UPDATE parent_id = VALUES(parent_id), name = VALUES(name), kind = VALUES(kind), commodity = VALUES(commodity), source_account_id = VALUES(source_account_id), system_kind = VALUES(system_kind), description = VALUES(description), closed = VALUES(closed), hidden = VALUES(hidden), created_at = VALUES(created_at), updated_at = VALUES(updated_at), deleted_at = VALUES(deleted_at)")
+            stmt.push(" ON DUPLICATE KEY UPDATE parent_id = VALUES(parent_id), name = VALUES(name), kind = VALUES(kind), commodity = VALUES(commodity), source_account_id = VALUES(source_account_id), system_kind = VALUES(system_kind), description = VALUES(description), closed = VALUES(closed), created_at = VALUES(created_at), updated_at = VALUES(updated_at), deleted_at = VALUES(deleted_at)")
         } else {
-            stmt.push(" ON CONFLICT(workspace_id, id) DO UPDATE SET parent_id = excluded.parent_id, name = excluded.name, kind = excluded.kind, commodity = excluded.commodity, source_account_id = excluded.source_account_id, system_kind = excluded.system_kind, description = excluded.description, closed = excluded.closed, hidden = excluded.hidden, created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at")
+            stmt.push(" ON CONFLICT(workspace_id, id) DO UPDATE SET parent_id = excluded.parent_id, name = excluded.name, kind = excluded.kind, commodity = excluded.commodity, source_account_id = excluded.source_account_id, system_kind = excluded.system_kind, description = excluded.description, closed = excluded.closed, created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at")
         }
         let _ = sql.exec(stmt, params.view_of())?
         start = end
@@ -1825,25 +1899,18 @@ pub fn ensure_system_accounts(ws_id: Id<WorkspaceTag>) -> SystemAccounts needs {
 // ---------------------------------------------------------------------------
 
 priv fn lg_account_select_sql() -> str {
-    "SELECT a.id, a.parent_id, a.name, a.kind, a.commodity, a.source_account_id, a.system_kind, a.description, a.closed, a.hidden, ra.current_balance AS bank_balance, ra.currency AS bank_currency FROM account a LEFT JOIN source_account ra ON ra.workspace_id = a.workspace_id AND ra.id = a.source_account_id"
+    "SELECT a.id, a.parent_id, a.name, a.kind, a.commodity, a.source_account_id, a.system_kind, a.description, a.closed, ra.current_balance AS bank_balance, ra.currency AS bank_currency, a.deleted_at, rc.institution_name FROM account a LEFT JOIN source_account ra ON ra.workspace_id = a.workspace_id AND ra.id = a.source_account_id LEFT JOIN connection rc ON rc.workspace_id = ra.workspace_id AND rc.id = ra.connection_id"
 }
 
 priv fn lg_load_account_balances(
     ws_raw: str,
     only_account_id: Option<str>,
-    exclude_hidden_primary: bool,
 ) -> Vec<LgAccCommBal> needs { sql.Db } fails { AppError } {
     let mysql: bool = sql.Db.dialect() == sql.Dialect.Mysql
     let params: Vec<sql.Val> = [sql.text(ws_raw)]
-    let hidden_join: str = if exclude_hidden_primary {
-        " INNER JOIN posting prim ON prim.workspace_id = p.workspace_id AND prim.transaction_id = p.transaction_id AND prim.\"primary\" = 1 INNER JOIN account pa ON pa.workspace_id = prim.workspace_id AND pa.id = prim.account_id".clone()
-    } else {
-        "".clone()
-    }
-    let hidden_where: str = if exclude_hidden_primary { " AND pa.hidden = 0".clone() } else { "".clone() }
     let out: Vec<LgAccCommBal> = []
     if mysql {
-        let stmt: str = "SELECT p.account_id, p.commodity, COALESCE(SUM(p.amount), 0) AS amount, COALESCE(SUM(p.base_amount), 0) AS base_amount, COUNT(CASE WHEN p.base_amount IS NULL THEN 1 END) AS null_base_count FROM posting p${hidden_join} WHERE p.workspace_id = ? AND p.pending = 0${hidden_where}"
+        let stmt: str = "SELECT p.account_id, p.commodity, COALESCE(SUM(p.amount), 0) AS amount, COALESCE(SUM(p.base_amount), 0) AS base_amount, COUNT(CASE WHEN p.base_amount IS NULL THEN 1 END) AS null_base_count FROM posting p WHERE p.workspace_id = ? AND p.pending = 0".clone()
         match only_account_id {
             Option.Some(aid) => {
                 stmt.push(" AND p.account_id = ?")
@@ -1864,7 +1931,7 @@ priv fn lg_load_account_balances(
             })
         }
     } else {
-        let stmt: str = "SELECT p.account_id, p.commodity, p.amount, p.base_amount FROM posting p${hidden_join} WHERE p.workspace_id = ? AND p.pending = 0${hidden_where}"
+        let stmt: str = "SELECT p.account_id, p.commodity, p.amount, p.base_amount FROM posting p WHERE p.workspace_id = ? AND p.pending = 0".clone()
         match only_account_id {
             Option.Some(aid) => {
                 stmt.push(" AND p.account_id = ?")
@@ -1911,13 +1978,23 @@ priv fn lg_build_account_rows(
     ws_raw: str,
     rows: Vec<LgAccountListRow>,
     only_account_id: Option<str>,
-    exclude_hidden_primary: bool,
 ) -> Vec<LedgerAccountRow> needs { sql.Db } fails { AppError } {
     if rows.len() == 0u64 {
         return []
     }
     let ws_currency: str = lg_workspace_currency(ws_raw.clone())?
-    let bals: Vec<LgAccCommBal> = lg_load_account_balances(ws_raw.clone(), only_account_id, exclude_hidden_primary)?
+    let bals: Vec<LgAccCommBal> = lg_load_account_balances(ws_raw.clone(), only_account_id.clone())?
+    let cnt_sql: str = "SELECT account_id, COUNT(*) AS cnt FROM posting WHERE workspace_id = ? AND \"primary\" = 1".clone()
+    let cnt_params: Vec<sql.Val> = [sql.text(ws_raw.clone())]
+    match only_account_id {
+        Option.Some(aid) => {
+            cnt_sql.push(" AND account_id = ?")
+            cnt_params.push(sql.text(aid))
+        }
+        Option.None => (),
+    }
+    cnt_sql.push(" GROUP BY account_id")
+    let tx_counts: Vec<LgAccTxCountRow> = lg_query_as<LgAccTxCountRow>(cnt_sql, cnt_params.view_of())?
     let has_foreign: bool = false
     let fx_comms: Vec<str> = [ws_currency.clone()]
     for i in 0u64..rows.len() {
@@ -2050,6 +2127,14 @@ priv fn lg_build_account_rows(
                 drift = Option<decimal.Decimal>.None
             }
         }
+        let tx_count: u64 = 0u64
+        for j in 0u64..tx_counts.len() {
+            if tx_counts[j].account_id == row.id {
+                let c: i64 = tx_counts[j].cnt
+                tx_count = if c > 0i64 { c.to_u64() } else { 0u64 }
+                break
+            }
+        }
         out.push(LedgerAccountRow {
             id: Id.new<LedgerAccountTag>(row.id.clone())
             parent_id: parent
@@ -2060,13 +2145,15 @@ priv fn lg_build_account_rows(
             system_kind: skind
             description: row.description.clone()
             closed: row.closed
-            hidden: row.hidden
+            transaction_count: tx_count
             book_balance: book_balance
             bank_balance: bank_balance
             drift: drift
             bank_currency: out_bank_currency
             base_balance: base_balance
             balances: comm_bals
+            deleted_at: row.deleted_at.clone()
+            institution_name: row.institution_name.clone()
         })
     }
     out
@@ -2080,8 +2167,7 @@ priv fn lg_get_account_row(ws_id: Id<WorkspaceTag>, account_id: Id<LedgerAccount
     )?
     match row_opt {
         Option.Some(r) => {
-            let excl_hidden: bool = r.kind == "income" || r.kind == "expense"
-            let built: Vec<LedgerAccountRow> = lg_build_account_rows(ws_id.raw.clone(), [r], Option.Some(account_id.raw.clone()), excl_hidden)?
+            let built: Vec<LedgerAccountRow> = lg_build_account_rows(ws_id.raw.clone(), [r], Option.Some(account_id.raw.clone()))?
             if built.len() > 0u64 { Option.Some(built[0u64].clone()) } else { Option.None }
         }
         Option.None => Option.None,
@@ -2279,34 +2365,6 @@ pub fn ledger_create_account(
     }
 }
 
-priv fn lg_check_hidden_transfer_conflict(
-    ws_raw: str,
-    acc_raw: str,
-    want_hidden: bool,
-) -> () needs { sql.Db } fails { AppError } {
-    let bad_hidden: i64 = if want_hidden { 0i64 } else { 1i64 }
-    let cnt: i64 = lg_scalar_i64(
-        "SELECT COUNT(*) FROM posting p1 INNER JOIN \"transaction\" t1 ON t1.workspace_id = p1.workspace_id AND t1.id = p1.transaction_id INNER JOIN posting tr1 ON tr1.workspace_id = t1.workspace_id AND tr1.transaction_id = t1.id INNER JOIN posting tr2 ON tr2.workspace_id = tr1.workspace_id AND tr2.transfer_id = tr1.transfer_id AND tr2.transaction_id <> t1.id INNER JOIN \"transaction\" t2 ON t2.workspace_id = tr2.workspace_id AND t2.id = tr2.transaction_id INNER JOIN posting p2 ON p2.workspace_id = t2.workspace_id AND p2.transaction_id = t2.id AND p2.\"primary\" = 1 INNER JOIN account a2 ON a2.workspace_id = p2.workspace_id AND a2.id = p2.account_id WHERE p1.workspace_id = ? AND p1.account_id = ? AND p1.\"primary\" = 1 AND t1.voided = 0 AND tr1.transfer_id IS NOT NULL AND t2.voided = 0 AND a2.deleted_at IS NULL AND a2.hidden = ?",
-        [sql.text(ws_raw), sql.text(acc_raw), sql.int(bad_hidden)],
-    )?
-    if cnt > 0i64 {
-        if want_hidden {
-            fail .Conflict { message: "unlink transfers to visible accounts before hiding this account" }
-        } else {
-            fail .Conflict { message: "unlink transfers to hidden accounts before showing this account" }
-        }
-    }
-}
-
-priv fn lg_tx_primary_account_raw(tx: ReducedTransaction) -> Option<str> {
-    for i in 0u64..tx.postings.len() {
-        if tx.postings[i].primary {
-            return Option.Some(tx.postings[i].account_id.raw.clone())
-        }
-    }
-    Option<str>.None
-}
-
 pub fn ledger_update_account(
     ws_id: Id<WorkspaceTag>,
     account_id: Id<LedgerAccountTag>,
@@ -2316,7 +2374,6 @@ pub fn ledger_update_account(
     description_set: bool,
     description: Option<str>,
     closed: Option<bool>,
-    hidden: Option<bool>,
 ) -> LedgerAccountRow needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
     let ws_in: str = ws_id.raw.clone()
     let acc_in: Id<LedgerAccountTag> = account_id.clone()
@@ -2326,7 +2383,6 @@ pub fn ledger_update_account(
     let parent_in: Option<Id<LedgerAccountTag>> = parent_id.clone()
     let desc_in: Option<str> = description.clone()
     let closed_in: Option<bool> = closed.clone()
-    let hidden_in: Option<bool> = hidden.clone()
     let outcome: Result<bool, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<bool, AppError> {
             let _ = provide { sql.InTx(tx.id()) } {
@@ -2355,19 +2411,10 @@ pub fn ledger_update_account(
                                 Option.None => ()
                             }
                         }
-                        let prev_hidden: bool = current.hidden
                         let ops: Vec<AccountOp> = try {
-                            decide_update_account(current, name_in.clone(), parent_id_set, parent_in.clone(), description_set, desc_in.clone(), closed_in.clone(), hidden_in.clone())?
+                            decide_update_account(current, name_in.clone(), parent_id_set, parent_in.clone(), description_set, desc_in.clone(), closed_in.clone())?
                         } catch {
                             e => fail lg_map_ledger(e)
-                        }
-                        match hidden_in.clone() {
-                            Option.Some(h) => {
-                                if h != prev_hidden {
-                                    lg_check_hidden_transfer_conflict(ws_in.clone(), acc_in.raw.clone(), h)?
-                                }
-                            }
-                            Option.None => (),
                         }
                         if ops.len() > 0u64 {
                             let provisional: Vec<AccountChange> = lg_append_account_ops(existing, acc_in.clone(), batch_in.clone(), BatchSource.User, ops.clone(), now_in.clone())
@@ -2414,9 +2461,27 @@ pub fn ledger_list_accounts(
     ws_id: Id<WorkspaceTag>,
     include_system: bool,
     include_closed: bool,
-    include_hidden: bool,
 ) -> Vec<LedgerAccountRow> needs { sql.Db, std.sys.Clock } fails { AppError } {
-    let query_sql: str = "${lg_account_select_sql().clone()} WHERE a.workspace_id = ? AND a.deleted_at IS NULL"
+    ledger_list_accounts_filtered(ws_id, include_system, include_closed, false)?
+}
+
+pub fn ledger_list_accounts_filtered(
+    ws_id: Id<WorkspaceTag>,
+    include_system: bool,
+    include_closed: bool,
+    include_deleted: bool,
+) -> Vec<LedgerAccountRow> needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let active_cond: str = if include_closed {
+        "a.deleted_at IS NULL".clone()
+    } else {
+        "(a.deleted_at IS NULL AND a.closed = 0)".clone()
+    }
+    let vis_cond: str = if include_deleted {
+        "(${active_cond} OR (a.deleted_at IS NOT NULL AND a.source_account_id IS NOT NULL AND ra.removed_at IS NULL AND rc.id IS NOT NULL AND rc.disconnected_at IS NULL))"
+    } else {
+        active_cond
+    }
+    let query_sql: str = "${lg_account_select_sql().clone()} WHERE a.workspace_id = ? AND ${vis_cond}"
     let params: Vec<sql.Val> = []
     params.push(sql.text(ws_id.raw.clone()))
     if include_system {
@@ -2424,15 +2489,9 @@ pub fn ledger_list_accounts(
     } else {
         query_sql.push(" AND (a.kind = 'asset' OR a.kind = 'liability') AND a.system_kind IS NULL")
     }
-    if !include_closed {
-        query_sql.push(" AND a.closed = 0")
-    }
-    if !include_hidden {
-        query_sql.push(" AND a.hidden = 0")
-    }
     query_sql.push(" ORDER BY a.kind ASC, a.name ASC, a.id ASC")
     let rows: Vec<LgAccountListRow> = lg_query_as<LgAccountListRow>(query_sql, params.view_of())?
-    lg_build_account_rows(ws_id.raw.clone(), rows, Option<str>.None, false)?
+    lg_build_account_rows(ws_id.raw.clone(), rows, Option<str>.None)?
 }
 
 pub fn ledger_list_categories(
@@ -2451,7 +2510,7 @@ pub fn ledger_list_categories(
     }
     query_sql.push(" ORDER BY a.kind ASC, a.name ASC, a.id ASC")
     let rows: Vec<LgAccountListRow> = lg_query_as<LgAccountListRow>(query_sql, params.view_of())?
-    lg_build_account_rows(ws_id.raw.clone(), rows, Option<str>.None, true)?
+    lg_build_account_rows(ws_id.raw.clone(), rows, Option<str>.None)?
 }
 
 // ---------------------------------------------------------------------------
@@ -3293,7 +3352,7 @@ pub fn ledger_list_transactions(
         filter.limit
     }
     if filter.expand_splits {
-        let query_sql: str = "SELECT t.id AS tx_id, t.date AS tx_date, t.payee AS tx_payee, t.notes AS tx_notes, t.pending AS tx_pending, t.reconciled AS tx_reconciled, t.voided AS tx_voided, p.id AS slice_id, p.account_id AS slice_account_id, p.commodity AS slice_commodity, p.amount AS slice_amount, p.base_amount AS slice_base_amount, p.transfer_id AS slice_transfer_id, a.kind AS slice_account_kind, prim.account_id AS primary_account_id, prim.commodity AS primary_commodity, prim.amount AS primary_amount, prim.base_amount AS primary_base_amount, COALESCE(sc.slice_count, 0) AS slice_count FROM \"transaction\" t LEFT JOIN posting p ON p.workspace_id = t.workspace_id AND p.transaction_id = t.id AND p.\"primary\" = 0 LEFT JOIN account a ON a.workspace_id = p.workspace_id AND a.id = p.account_id LEFT JOIN posting prim ON prim.workspace_id = t.workspace_id AND prim.transaction_id = t.id AND prim.\"primary\" = 1 LEFT JOIN account pa ON pa.workspace_id = prim.workspace_id AND pa.id = prim.account_id LEFT JOIN (SELECT p2.workspace_id, p2.transaction_id, COUNT(*) AS slice_count FROM posting p2 LEFT JOIN account a2 ON a2.workspace_id = p2.workspace_id AND a2.id = p2.account_id WHERE p2.workspace_id = ? AND p2.\"primary\" = 0 AND (a2.system_kind IS NULL OR a2.system_kind <> 'conversions' OR p2.transfer_id IS NULL) GROUP BY p2.workspace_id, p2.transaction_id) sc ON sc.workspace_id = t.workspace_id AND sc.transaction_id = t.id WHERE t.workspace_id = ? AND (a.system_kind IS NULL OR a.system_kind <> 'conversions' OR p.transfer_id IS NULL)"
+        let query_sql: str = "SELECT t.id AS tx_id, t.date AS tx_date, t.payee AS tx_payee, t.notes AS tx_notes, t.pending AS tx_pending, t.reconciled AS tx_reconciled, t.voided AS tx_voided, p.id AS slice_id, p.account_id AS slice_account_id, p.commodity AS slice_commodity, p.amount AS slice_amount, p.base_amount AS slice_base_amount, p.transfer_id AS slice_transfer_id, a.kind AS slice_account_kind, prim.account_id AS primary_account_id, prim.commodity AS primary_commodity, prim.amount AS primary_amount, prim.base_amount AS primary_base_amount, COALESCE(sc.slice_count, 0) AS slice_count FROM \"transaction\" t LEFT JOIN posting p ON p.workspace_id = t.workspace_id AND p.transaction_id = t.id AND p.\"primary\" = 0 LEFT JOIN account a ON a.workspace_id = p.workspace_id AND a.id = p.account_id LEFT JOIN posting prim ON prim.workspace_id = t.workspace_id AND prim.transaction_id = t.id AND prim.\"primary\" = 1 LEFT JOIN (SELECT p2.workspace_id, p2.transaction_id, COUNT(*) AS slice_count FROM posting p2 LEFT JOIN account a2 ON a2.workspace_id = p2.workspace_id AND a2.id = p2.account_id WHERE p2.workspace_id = ? AND p2.\"primary\" = 0 AND (a2.system_kind IS NULL OR a2.system_kind <> 'conversions' OR p2.transfer_id IS NULL) GROUP BY p2.workspace_id, p2.transaction_id) sc ON sc.workspace_id = t.workspace_id AND sc.transaction_id = t.id WHERE t.workspace_id = ? AND (a.system_kind IS NULL OR a.system_kind <> 'conversions' OR p.transfer_id IS NULL)"
         let params: Vec<sql.Val> = []
         params.push(sql.text(ws_raw.clone()))
         params.push(sql.text(ws_raw.clone()))
@@ -3301,9 +3360,6 @@ pub fn ledger_list_transactions(
             query_sql.push(" AND t.voided = 0 AND p.id IS NOT NULL")
         } else {
             query_sql.push(" AND ((t.voided = 0 AND p.id IS NOT NULL) OR t.voided = 1)")
-        }
-        if !filter.include_hidden {
-            query_sql.push(" AND (pa.hidden IS NULL OR pa.hidden = 0)")
         }
         match filter.date_from.clone() {
             Option.Some(d) => {
@@ -3523,32 +3579,29 @@ pub fn ledger_list_transactions(
         }
         return out
     }
-    let query_sql: str = "SELECT t.id, t.source_transaction_id, t.date, t.payee, t.notes, t.pending, t.reconciled, t.voided FROM \"transaction\" t LEFT JOIN posting prim ON prim.workspace_id = t.workspace_id AND prim.transaction_id = t.id AND prim.\"primary\" = 1 LEFT JOIN account pa ON pa.workspace_id = prim.workspace_id AND pa.id = prim.account_id WHERE t.workspace_id = ?"
+    let query_sql: str = "SELECT id, source_transaction_id, date, payee, notes, pending, reconciled, voided FROM \"transaction\" WHERE workspace_id = ?"
     let params: Vec<sql.Val> = []
     params.push(sql.text(ws_raw.clone()))
     if !filter.include_voided {
-        query_sql.push(" AND t.voided = 0")
-    }
-    if !filter.include_hidden {
-        query_sql.push(" AND (pa.hidden IS NULL OR pa.hidden = 0)")
+        query_sql.push(" AND voided = 0")
     }
     match filter.date_from.clone() {
         Option.Some(d) => {
-            query_sql.push(" AND t.date >= ?")
+            query_sql.push(" AND date >= ?")
             params.push(sql.text(d.raw.clone()))
         }
         Option.None => ()
     }
     match filter.date_to.clone() {
         Option.Some(d) => {
-            query_sql.push(" AND t.date <= ?")
+            query_sql.push(" AND date <= ?")
             params.push(sql.text(d.raw.clone()))
         }
         Option.None => ()
     }
     match filter.pending.clone() {
         Option.Some(want) => {
-            query_sql.push(" AND t.pending = ?")
+            query_sql.push(" AND pending = ?")
             let pv: i64 = if want { 1i64 } else { 0i64 }
             params.push(sql.int(pv))
         }
@@ -3556,7 +3609,7 @@ pub fn ledger_list_transactions(
     }
     match filter.account_id.clone() {
         Option.Some(aid) => {
-            query_sql.push(" AND t.id IN (SELECT p.transaction_id FROM posting p WHERE p.workspace_id = ? AND p.account_id = ?)")
+            query_sql.push(" AND id IN (SELECT p.transaction_id FROM posting p WHERE p.workspace_id = ? AND p.account_id = ?)")
             params.push(sql.text(ws_raw.clone()))
             params.push(sql.text(aid.raw.clone()))
         }
@@ -3564,7 +3617,7 @@ pub fn ledger_list_transactions(
     }
     match filter.category_id.clone() {
         Option.Some(cid) => {
-            query_sql.push(" AND t.id IN (SELECT p.transaction_id FROM posting p WHERE p.workspace_id = ? AND p.account_id = ?)")
+            query_sql.push(" AND id IN (SELECT p.transaction_id FROM posting p WHERE p.workspace_id = ? AND p.account_id = ?)")
             params.push(sql.text(ws_raw.clone()))
             params.push(sql.text(cid.raw.clone()))
         }
@@ -3577,7 +3630,7 @@ pub fn ledger_list_transactions(
         )?
         match uncat_opt {
             Option.Some(uid) => {
-                query_sql.push(" AND t.id IN (SELECT p.transaction_id FROM posting p WHERE p.workspace_id = ? AND p.account_id = ?)")
+                query_sql.push(" AND id IN (SELECT p.transaction_id FROM posting p WHERE p.workspace_id = ? AND p.account_id = ?)")
                 params.push(sql.text(ws_raw.clone()))
                 params.push(sql.text(uid))
             }
@@ -3586,7 +3639,7 @@ pub fn ledger_list_transactions(
             }
         }
     }
-    query_sql.push(" ORDER BY t.date DESC, t.id DESC LIMIT ? OFFSET ?")
+    query_sql.push(" ORDER BY date DESC, id DESC LIMIT ? OFFSET ?")
     params.push(sql.int(effective_limit.to_i64()))
     params.push(sql.int(filter.offset.to_i64()))
     let rows: Vec<LgTxRow> = lg_query_as<LgTxRow>(query_sql, params.view_of())?
@@ -4030,9 +4083,6 @@ priv fn lg_plan_delete_account(
     if current_acc.system_kind is Option.Some {
         fail .BadRequest { message: "cannot delete system account" }
     }
-    if current_acc.source_account_id is Option.Some {
-        fail .Conflict { message: "synced accounts cannot be deleted; hide the account instead or disconnect its connection" }
-    }
     let target_id: Id<LedgerAccountTag> = match reassign_to.clone() {
         Option.Some(rid) => {
             if rid.raw == account_id.raw {
@@ -4294,19 +4344,26 @@ pub fn ledger_delete_account(
             let _ = provide { sql.InTx(tx.id()) } {
                 lg_sql_lock_workspace(ws_in.clone())?
             }
-            let plan_res: Result<LgDeleteAccountPlan, AppError> = try {
-                Result<LgDeleteAccountPlan, AppError>.Ok {
+            let plan_res: Result<(LgDeleteAccountPlan, Vec<str>), AppError> = try {
+                Result<(LgDeleteAccountPlan, Vec<str>), AppError>.Ok {
                     value: provide { sql.InTx(tx.id()) } {
-                        lg_plan_delete_account(ws_in.clone(), account_in.clone(), reassign_in.clone(), sys_in.clone(), batch_in.clone(), now_in.clone())?
+                        let p: LgDeleteAccountPlan = lg_plan_delete_account(ws_in.clone(), account_in.clone(), reassign_in.clone(), sys_in.clone(), batch_in.clone(), now_in.clone())?
+                        let pids: Vec<str> = match p.del_reduced.source_account_id.clone() {
+                            Option.Some(sa_id) => lg_collect_source_purge_tx_ids(ws_in.clone(), sa_id.raw, p.delete_tx_ids.clone())?,
+                            Option.None => [],
+                        }
+                        (p, pids)
                     }
                 }
             } catch {
-                e => Result<LgDeleteAccountPlan, AppError>.Err { error: e }
+                e => Result<(LgDeleteAccountPlan, Vec<str>), AppError>.Err { error: e }
             }
-            let plan: LgDeleteAccountPlan = match plan_res {
+            let plan_pair: (LgDeleteAccountPlan, Vec<str>) = match plan_res {
                 Result.Ok { value } => value,
                 Result.Err { error } => return Result<DeleteAccountResult, AppError>.Err { error: error },
             }
+            let plan: LgDeleteAccountPlan = plan_pair.0
+            let purge_ids: Vec<str> = plan_pair.1
             let _ = provide { sql.InTx(tx.id()) } {
                 let tx_cnt: u64 = 0u64
                 let acc_cnt: u64 = 0u64
@@ -4320,7 +4377,21 @@ pub fn ledger_delete_account(
                         total_ops += olen
                     }
                 }
-                lg_sql_delete_tx_batch(ws_in.clone(), plan.delete_tx_ids)?
+                lg_sql_delete_tx_batch(ws_in.clone(), plan.delete_tx_ids.clone())?
+                match plan.del_reduced.source_account_id.clone() {
+                    Option.Some(sa_id) => {
+                        lg_sql_deactivate_tx_changes(ws_in.clone(), purge_ids)?
+                        let _ = sql.exec(
+                            "DELETE FROM source_transaction WHERE workspace_id = ? AND source_account_id = ?",
+                            [sql.text(ws_in.clone()), sql.text(sa_id.raw.clone())],
+                        )?
+                        let _ = sql.exec(
+                            "DELETE FROM balance_snapshot WHERE workspace_id = ? AND source_account_id = ?",
+                            [sql.text(ws_in.clone()), sql.text(sa_id.raw)],
+                        )?
+                    }
+                    Option.None => (),
+                }
                 for i in 0u64..plan.child_plans.len() {
                     let cp: LgPlannedAccountCreate = plan.child_plans[i].clone()
                     let clen: u64 = cp.ops.len()
@@ -4353,6 +4424,94 @@ pub fn ledger_delete_account(
     match outcome {
         Result.Ok { value } => value,
         Result.Err { error } => fail error,
+    }
+}
+
+pub fn ledger_restore_account(
+    ws_id: Id<WorkspaceTag>,
+    account_id: Id<LedgerAccountTag>,
+) -> LedgerAccountRow needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let ws_in: str = ws_id.raw.clone()
+    let acc_in: Id<LedgerAccountTag> = account_id.clone()
+    let batch_in: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("batch")?)
+    let now_in: str = lg_now()
+    let outcome: Result<bool, AppError> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Result<bool, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let plan_res: Result<(Vec<AccountOp>, ReducedAccount, str), AppError> = try {
+                Result<(Vec<AccountOp>, ReducedAccount, str), AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        let src: Option<SourceAccountBase> = lg_load_account_source(ws_in.clone(), acc_in.clone())?
+                        let existing: Vec<AccountChange> = lg_load_account_changes(ws_in.clone(), acc_in.clone())?
+                        if (src is Option.None) && !acc_changes_create_active(existing.clone()) {
+                            fail .NotFound { resource: "account" }
+                        }
+                        let current: ReducedAccount = lg_reduce_account(acc_in.clone(), src.clone(), existing.clone())?
+                        if !(current.kind is AccountKind.Asset) && !(current.kind is AccountKind.Liability) {
+                            fail .NotFound { resource: "account" }
+                        }
+                        if current.deleted_at is Option.None {
+                            fail .Conflict { message: "account is not deleted" }
+                        }
+                        let conn_id: str = match current.source_account_id.clone() {
+                            Option.None => fail .Conflict { message: "only synced accounts can be restored; undo manual account deletion from Activity" },
+                            Option.Some(sa_id) => {
+                                let sr_opt: Option<LgRestoreSourceRow> = lg_opt<LgRestoreSourceRow>(
+                                    "SELECT sa.connection_id, sa.removed_at, c.disconnected_at FROM source_account sa LEFT JOIN connection c ON c.workspace_id = sa.workspace_id AND c.id = sa.connection_id WHERE sa.workspace_id = ? AND sa.id = ?",
+                                    [sql.text(ws_in.clone()), sql.text(sa_id.raw)],
+                                )?
+                                match sr_opt {
+                                    Option.None => fail .Conflict { message: "account is no longer reported by the bank" },
+                                    Option.Some(sr) => {
+                                        if sr.removed_at is Option.Some {
+                                            fail .Conflict { message: "account is no longer reported by the bank" }
+                                        }
+                                        if sr.disconnected_at is Option.Some {
+                                            fail .Conflict { message: "cannot restore account whose connection is disconnected" }
+                                        }
+                                        sr.connection_id
+                                    }
+                                }
+                            }
+                        }
+                        let ops: Vec<AccountOp> = [AccountOp.Update {
+                            closed: Option.Some(false),
+                            deleted_at: Patch.Clear,
+                        }]
+                        let provisional: Vec<AccountChange> = lg_append_account_ops(existing, acc_in.clone(), batch_in.clone(), BatchSource.User, ops.clone(), now_in.clone())
+                        let reduced: ReducedAccount = lg_reduce_account(acc_in.clone(), src, provisional)?
+                        (ops, reduced, conn_id)
+                    }
+                }
+            } catch {
+                e => Result<(Vec<AccountOp>, ReducedAccount, str), AppError>.Err { error: e }
+            }
+            let plan: (Vec<AccountOp>, ReducedAccount, str) = match plan_res {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<bool, AppError>.Err { error: error },
+            }
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_apply_account_one(ws_in.clone(), acc_in.clone(), batch_in.clone(), BatchSource.User, plan.0, plan.1, now_in.clone())?
+                lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 1u64, 0u64, 1u64, now_in.clone())?
+                let _ = sql.exec(
+                    "UPDATE connection SET sync_cursor_json = NULL, sync_dirty = 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND disconnected_at IS NULL",
+                    [sql.text(now_in.clone()), sql.text(ws_in.clone()), sql.text(plan.2)],
+                )?
+            }
+            Result<bool, AppError>.Ok { value: true }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    match outcome {
+        Result.Ok { value: _ } => (),
+        Result.Err { error } => fail error,
+    }
+    match lg_get_account_row(ws_id.clone(), account_id.clone())? {
+        Option.Some(r) => r,
+        Option.None => fail .NotFound { resource: "account" },
     }
 }
 
@@ -5351,25 +5510,6 @@ pub fn ledger_link_transfer(
                         } catch {
                             e => fail lg_map_ledger(e)
                         }
-                        match lg_tx_primary_account_raw(from_cur.clone()) {
-                            Option.Some(fa) => match lg_tx_primary_account_raw(to_cur.clone()) {
-                                Option.Some(ta) => {
-                                    let fh: i64 = lg_scalar_i64(
-                                        "SELECT hidden FROM account WHERE workspace_id = ? AND id = ?",
-                                        [sql.text(ws_in.clone()), sql.text(fa)],
-                                    )?
-                                    let th: i64 = lg_scalar_i64(
-                                        "SELECT hidden FROM account WHERE workspace_id = ? AND id = ?",
-                                        [sql.text(ws_in.clone()), sql.text(ta)],
-                                    )?
-                                    if (fh != 0i64) != (th != 0i64) {
-                                        fail .Conflict { message: "cannot link a transfer between a hidden and a visible account" }
-                                    }
-                                }
-                                Option.None => (),
-                            },
-                            Option.None => (),
-                        }
                         let from_ops: Vec<TransactionOp> = pair.0
                         let to_ops: Vec<TransactionOp> = pair.1
                         let from_prov: Vec<LedgerChange> = lg_append_tx_ops(from_state.1, from_in.clone(), batch_in.clone(), BatchSource.User, from_ops.clone())
@@ -5534,129 +5674,6 @@ priv fn lg_post_acc_active(
                 }
             }
             false
-        }
-    }
-}
-
-priv fn lg_post_acc_hidden(
-    db_accs: [LgAccountTreeRow],
-    planned_accs: [LgPlannedAccountUndo],
-    acc_raw: str,
-) -> bool {
-    match lg_find_planned_acc(planned_accs, acc_raw.clone()) {
-        Option.Some(pa) => match pa.next {
-            Option.Some(a) => a.hidden,
-            Option.None => false,
-        },
-        Option.None => {
-            for i in 0u64..db_accs.len() {
-                if db_accs[i].id == acc_raw {
-                    return db_accs[i].hidden
-                }
-            }
-            false
-        }
-    }
-}
-
-priv fn lg_undo_check_hidden_transfers(
-    ws_raw: str,
-    tx_ids: Vec<str>,
-    db_accs: [LgAccountTreeRow],
-    planned_accs: [LgPlannedAccountUndo],
-    planned_txs: [LgPlannedTxUndo],
-    reproject_txs: [ReducedTransaction],
-    reproject_tx_ids: Vec<str>,
-    drop_tx_ids: Vec<str>,
-) -> () needs { sql.Db } fails { AppError } {
-    let toggled: bool = false
-    for i in 0u64..planned_accs.len() {
-        match planned_accs[i].current.clone() {
-            Option.Some(c) => match planned_accs[i].next.clone() {
-                Option.Some(n) => {
-                    if (n.deleted_at is Option.None) && c.hidden != n.hidden {
-                        toggled = true
-                    }
-                }
-                Option.None => (),
-            },
-            Option.None => (),
-        }
-    }
-    if !toggled {
-        return ()
-    }
-    let legs: Vec<(str, str, str)> = []
-    let db_rows: Vec<LgTransferLookupRow> = lg_query_as<LgTransferLookupRow>(
-        "SELECT p.transfer_id, p.transaction_id, prim.account_id AS counterpart_account_id FROM posting p INNER JOIN \"transaction\" t ON t.workspace_id = p.workspace_id AND t.id = p.transaction_id INNER JOIN posting prim ON prim.workspace_id = p.workspace_id AND prim.transaction_id = p.transaction_id AND prim.\"primary\" = 1 WHERE p.workspace_id = ? AND p.transfer_id IS NOT NULL AND t.voided = 0",
-        [sql.text(ws_raw)],
-    )?
-    for i in 0u64..db_rows.len() {
-        let r: LgTransferLookupRow = db_rows[i].clone()
-        if lg_vec_contains(drop_tx_ids.clone(), r.transaction_id.clone())
-            || lg_vec_contains(tx_ids.clone(), r.transaction_id.clone())
-            || lg_vec_contains(reproject_tx_ids.clone(), r.transaction_id.clone())
-        {
-            continue
-        }
-        match r.counterpart_account_id {
-            Option.Some(pacc) => legs.push((r.transfer_id, r.transaction_id, pacc)),
-            Option.None => (),
-        }
-    }
-    for i in 0u64..planned_txs.len() {
-        let pt: LgPlannedTxUndo = planned_txs[i].clone()
-        if lg_vec_contains(drop_tx_ids.clone(), pt.id.raw.clone()) {
-            continue
-        }
-        match pt.next {
-            Option.Some(n) => {
-                if !n.voided {
-                    match lg_tx_primary_account_raw(n.clone()) {
-                        Option.Some(pacc) => {
-                            for p in 0u64..n.postings.len() {
-                                match n.postings[p].transfer_id.clone() {
-                                    Option.Some(tr) => legs.push((tr.raw, n.id.raw.clone(), pacc.clone())),
-                                    Option.None => (),
-                                }
-                            }
-                        }
-                        Option.None => (),
-                    }
-                }
-            }
-            Option.None => (),
-        }
-    }
-    for i in 0u64..reproject_txs.len() {
-        let rt: ReducedTransaction = reproject_txs[i].clone()
-        if !rt.voided {
-            match lg_tx_primary_account_raw(rt.clone()) {
-                Option.Some(pacc) => {
-                    for p in 0u64..rt.postings.len() {
-                        match rt.postings[p].transfer_id.clone() {
-                            Option.Some(tr) => legs.push((tr.raw, rt.id.raw.clone(), pacc.clone())),
-                            Option.None => (),
-                        }
-                    }
-                }
-                Option.None => (),
-            }
-        }
-    }
-    for i in 0u64..legs.len() {
-        for j in (i + 1u64)..legs.len() {
-            if legs[i].0 == legs[j].0 && legs[i].1 != legs[j].1 {
-                let a_id: str = legs[i].2.clone()
-                let b_id: str = legs[j].2.clone()
-                if lg_post_acc_active(db_accs, planned_accs, a_id.clone())
-                    && lg_post_acc_active(db_accs, planned_accs, b_id.clone())
-                {
-                    if lg_post_acc_hidden(db_accs, planned_accs, a_id) != lg_post_acc_hidden(db_accs, planned_accs, b_id) {
-                        fail .Conflict { message: "cannot toggle hidden while linked to a transfer with a different visibility" }
-                    }
-                }
-            }
         }
     }
 }
@@ -5884,6 +5901,9 @@ priv fn lg_undo_sim_entities(
                 Option.Some(ws) => lg_find_winner_source(ws_raw.clone(), ws.view_of(), tid_raw.clone(), uncat_id.clone())?,
                 Option.None => lg_load_tx_source_for_changes(ws_raw.clone(), tx_id.clone(), chgs.clone(), uncat_id.clone())?,
             }
+        }
+        if (src is Option.None) && !tx_changes_is_manual(chgs.clone()) {
+            fail .Conflict { message: "transaction was removed when its account was deleted" }
         }
         let cur_opt: Option<ReducedTransaction> = if (src is Option.None) && !tx_changes_create_active(chgs.clone()) {
             Option<ReducedTransaction>.None
@@ -6506,17 +6526,6 @@ priv fn lg_undo_check_invariants(
             }
         }
     }
-    // 9e. Hidden/visible transfer boundary when toggling account.hidden.
-    lg_undo_check_hidden_transfers(
-        ws_raw,
-        tx_ids,
-        db_accs,
-        planned_accs,
-        planned_txs,
-        reproject_txs,
-        reproject_tx_ids,
-        drop_tx_ids.clone(),
-    )?
     drop_tx_ids
 }
 
@@ -6563,10 +6572,38 @@ priv fn lg_plan_undo_batch_cached(
     let root_max_id: i64 = 0i64
     for i in 0u64..all_acc_changes.len() {
         if all_acc_changes[i].batch_id.raw == root_id {
+            let aid: str = all_acc_changes[i].account_id.raw.clone()
+            match all_acc_changes[i].op.clone() {
+                AccountOp.Update { deleted_at, .. } => {
+                    if !(deleted_at is Patch.Keep) {
+                        let synced: bool = false
+                        let found_in_db: bool = false
+                        for k in 0u64..db_accs.len() {
+                            if db_accs[k].id == aid {
+                                found_in_db = true
+                                synced = db_accs[k].source_account_id is Option.Some
+                                break
+                            }
+                        }
+                        if !found_in_db {
+                            match lg_load_account_source(ws_raw.clone(), Id.new<LedgerAccountTag>(aid.clone()))? {
+                                Option.Some(s) => { synced = s.source_account_id is Option.Some },
+                                Option.None => (),
+                            }
+                        }
+                        if synced {
+                            fail .Conflict { message: "deleting or restoring a synced account cannot be undone; use Restore or Delete in Accounts instead" }
+                        }
+                    }
+                }
+                _ => (),
+            }
+            if !new_active && !all_acc_changes[i].active {
+                fail .Conflict { message: "transaction was removed when its account was deleted" }
+            }
             if all_acc_changes[i].id > root_max_id {
                 root_max_id = all_acc_changes[i].id
             }
-            let aid: str = all_acc_changes[i].account_id.raw.clone()
             if !lg_vec_contains(acc_ids.clone(), aid.clone()) {
                 acc_ids.push(aid)
             }
@@ -6574,6 +6611,9 @@ priv fn lg_plan_undo_batch_cached(
     }
     for i in 0u64..all_tx_changes.len() {
         if all_tx_changes[i].batch_id.raw == root_id {
+            if !new_active && !all_tx_changes[i].active {
+                fail .Conflict { message: "transaction was removed when its account was deleted" }
+            }
             if all_tx_changes[i].id > root_max_id {
                 root_max_id = all_tx_changes[i].id
             }
@@ -6683,7 +6723,7 @@ priv fn lg_plan_undo_batch(
     let all_acc_changes: Vec<AccountChange> = lg_load_all_account_changes(ws_raw.clone())?
     let all_tx_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_raw.clone())?
     let db_accs: Vec<LgAccountTreeRow> = lg_query_as<LgAccountTreeRow>(
-        "SELECT id, parent_id, hidden, deleted_at FROM account WHERE workspace_id = ?",
+        "SELECT id, parent_id, source_account_id, deleted_at FROM account WHERE workspace_id = ?",
         [sql.text(ws_raw.clone())],
     )?
     lg_plan_undo_batch_cached(
@@ -6818,7 +6858,7 @@ pub fn ledger_balances_summary(
     }
     let groups: Vec<LgBalGroup> = []
     if mysql {
-        let query_sql: str = "SELECT a.kind, a.system_kind, p.commodity, COALESCE(SUM(p.amount), 0) AS amount, COALESCE(SUM(p.base_amount), 0) AS base_amount, COUNT(CASE WHEN p.base_amount IS NULL THEN 1 END) AS null_base_count FROM posting p INNER JOIN account a ON a.workspace_id = p.workspace_id AND a.id = p.account_id INNER JOIN \"transaction\" t ON t.workspace_id = p.workspace_id AND t.id = p.transaction_id INNER JOIN posting prim ON prim.workspace_id = t.workspace_id AND prim.transaction_id = t.id AND prim.\"primary\" = 1 INNER JOIN account pa ON pa.workspace_id = prim.workspace_id AND pa.id = prim.account_id WHERE p.workspace_id = ? AND a.deleted_at IS NULL AND a.hidden = 0 AND pa.hidden = 0 AND (a.kind = 'asset' OR a.kind = 'liability' OR a.system_kind = 'conversions') AND p.pending = 0 AND t.voided = 0${date_clause} GROUP BY a.kind, a.system_kind, p.commodity ORDER BY p.commodity ASC, a.kind ASC"
+        let query_sql: str = "SELECT a.kind, a.system_kind, p.commodity, COALESCE(SUM(p.amount), 0) AS amount, COALESCE(SUM(p.base_amount), 0) AS base_amount, COUNT(CASE WHEN p.base_amount IS NULL THEN 1 END) AS null_base_count FROM posting p INNER JOIN account a ON a.workspace_id = p.workspace_id AND a.id = p.account_id INNER JOIN \"transaction\" t ON t.workspace_id = p.workspace_id AND t.id = p.transaction_id WHERE p.workspace_id = ? AND a.deleted_at IS NULL AND (a.kind = 'asset' OR a.kind = 'liability' OR a.system_kind = 'conversions') AND p.pending = 0 AND t.voided = 0${date_clause} GROUP BY a.kind, a.system_kind, p.commodity ORDER BY p.commodity ASC, a.kind ASC"
         let rows: Vec<LgBalGroupMysqlRow> = lg_query_as<LgBalGroupMysqlRow>(query_sql, params.view_of())?
         for i in 0u64..rows.len() {
             let r: LgBalGroupMysqlRow = rows[i].clone()
@@ -6832,7 +6872,7 @@ pub fn ledger_balances_summary(
             })
         }
     } else {
-        let query_sql: str = "SELECT a.kind, a.system_kind, p.commodity, p.amount, p.base_amount FROM posting p INNER JOIN account a ON a.workspace_id = p.workspace_id AND a.id = p.account_id INNER JOIN \"transaction\" t ON t.workspace_id = p.workspace_id AND t.id = p.transaction_id INNER JOIN posting prim ON prim.workspace_id = t.workspace_id AND prim.transaction_id = t.id AND prim.\"primary\" = 1 INNER JOIN account pa ON pa.workspace_id = prim.workspace_id AND pa.id = prim.account_id WHERE p.workspace_id = ? AND a.deleted_at IS NULL AND a.hidden = 0 AND pa.hidden = 0 AND (a.kind = 'asset' OR a.kind = 'liability' OR a.system_kind = 'conversions') AND p.pending = 0 AND t.voided = 0${date_clause} ORDER BY p.commodity ASC, a.kind ASC"
+        let query_sql: str = "SELECT a.kind, a.system_kind, p.commodity, p.amount, p.base_amount FROM posting p INNER JOIN account a ON a.workspace_id = p.workspace_id AND a.id = p.account_id INNER JOIN \"transaction\" t ON t.workspace_id = p.workspace_id AND t.id = p.transaction_id WHERE p.workspace_id = ? AND a.deleted_at IS NULL AND (a.kind = 'asset' OR a.kind = 'liability' OR a.system_kind = 'conversions') AND p.pending = 0 AND t.voided = 0${date_clause} ORDER BY p.commodity ASC, a.kind ASC"
         let rows: Vec<LgBalRawRow> = lg_query_as<LgBalRawRow>(query_sql, params.view_of())?
         for i in 0u64..rows.len() {
             let r: LgBalRawRow = rows[i].clone()
@@ -7018,7 +7058,7 @@ pub fn ledger_spending(
     }
     let out: Vec<CategorySpendingRow> = []
     if mysql {
-        let query_sql: str = "SELECT a.id AS account_id, a.name AS name, a.kind AS kind, p.commodity AS commodity, COALESCE(SUM(p.base_amount), 0) AS amount, COUNT(CASE WHEN p.base_amount IS NULL THEN 1 END) AS unpriced_count FROM account a INNER JOIN posting p ON p.workspace_id = a.workspace_id AND p.account_id = a.id INNER JOIN \"transaction\" t ON t.workspace_id = p.workspace_id AND t.id = p.transaction_id INNER JOIN posting prim ON prim.workspace_id = t.workspace_id AND prim.transaction_id = t.id AND prim.\"primary\" = 1 INNER JOIN account pa ON pa.workspace_id = prim.workspace_id AND pa.id = prim.account_id WHERE a.workspace_id = ? AND a.deleted_at IS NULL AND pa.hidden = 0 AND (a.kind = 'income' OR a.kind = 'expense') AND p.pending = 0 AND t.voided = 0${date_clause} GROUP BY a.id, a.name, a.kind, p.commodity ORDER BY a.name ASC, a.id ASC, p.commodity ASC"
+        let query_sql: str = "SELECT a.id AS account_id, a.name AS name, a.kind AS kind, p.commodity AS commodity, COALESCE(SUM(p.base_amount), 0) AS amount, COUNT(CASE WHEN p.base_amount IS NULL THEN 1 END) AS unpriced_count FROM account a INNER JOIN posting p ON p.workspace_id = a.workspace_id AND p.account_id = a.id INNER JOIN \"transaction\" t ON t.workspace_id = p.workspace_id AND t.id = p.transaction_id WHERE a.workspace_id = ? AND a.deleted_at IS NULL AND (a.kind = 'income' OR a.kind = 'expense') AND p.pending = 0 AND t.voided = 0${date_clause} GROUP BY a.id, a.name, a.kind, p.commodity ORDER BY a.name ASC, a.id ASC, p.commodity ASC"
         let rows: Vec<LgSpendingMysqlRow> = lg_query_as<LgSpendingMysqlRow>(query_sql, params.view_of())?
         for i in 0u64..rows.len() {
             let r: LgSpendingMysqlRow = rows[i].clone()
@@ -7053,7 +7093,7 @@ pub fn ledger_spending(
             }
         }
     } else {
-        let query_sql: str = "SELECT a.id AS account_id, a.name AS name, a.kind AS kind, p.commodity AS commodity, p.base_amount AS base_amount FROM account a INNER JOIN posting p ON p.workspace_id = a.workspace_id AND p.account_id = a.id INNER JOIN \"transaction\" t ON t.workspace_id = p.workspace_id AND t.id = p.transaction_id INNER JOIN posting prim ON prim.workspace_id = t.workspace_id AND prim.transaction_id = t.id AND prim.\"primary\" = 1 INNER JOIN account pa ON pa.workspace_id = prim.workspace_id AND pa.id = prim.account_id WHERE a.workspace_id = ? AND a.deleted_at IS NULL AND pa.hidden = 0 AND (a.kind = 'income' OR a.kind = 'expense') AND p.pending = 0 AND t.voided = 0${date_clause} ORDER BY a.name ASC, a.id ASC, p.commodity ASC"
+        let query_sql: str = "SELECT a.id AS account_id, a.name AS name, a.kind AS kind, p.commodity AS commodity, p.base_amount AS base_amount FROM account a INNER JOIN posting p ON p.workspace_id = a.workspace_id AND p.account_id = a.id INNER JOIN \"transaction\" t ON t.workspace_id = p.workspace_id AND t.id = p.transaction_id WHERE a.workspace_id = ? AND a.deleted_at IS NULL AND (a.kind = 'income' OR a.kind = 'expense') AND p.pending = 0 AND t.voided = 0${date_clause} ORDER BY a.name ASC, a.id ASC, p.commodity ASC"
         let rows: Vec<LgSpendingRawRow> = lg_query_as<LgSpendingRawRow>(query_sql, params.view_of())?
         for i in 0u64..rows.len() {
             let r: LgSpendingRawRow = rows[i].clone()
@@ -7224,7 +7264,7 @@ priv fn lg_check_sensitive_batches(
     mut blocked_reasons: Vec<Option<str>>,
 ) -> () needs { sql.Db } fails { AppError } {
     let accounts: Vec<LgAccountTreeRow> = lg_query_as<LgAccountTreeRow>(
-        "SELECT id, parent_id, hidden, deleted_at FROM account WHERE workspace_id = ?",
+        "SELECT id, parent_id, source_account_id, deleted_at FROM account WHERE workspace_id = ?",
         [sql.text(ws_raw.clone())],
     )?
     let active_ext: Vec<LgTxExtRow> = lg_query_as<LgTxExtRow>(
@@ -7250,8 +7290,15 @@ priv fn lg_check_sensitive_batches(
             }
         }
     }
+    let has_redo_candidate: bool = false
+    for i in 0u64..rows.len() {
+        if undoable_flags[i] && new_actives[i] {
+            has_redo_candidate = true
+            break
+        }
+    }
     let live_tx_ids: Vec<str> = []
-    if has_deleted_acc {
+    if has_deleted_acc || has_redo_candidate {
         let live_rows: Vec<LgTextRow> = lg_query_as<LgTextRow>(
             "SELECT id AS val FROM \"transaction\" WHERE workspace_id = ?",
             [sql.text(ws_raw.clone())],
@@ -7271,7 +7318,7 @@ priv fn lg_check_sensitive_batches(
         let created_acc_ids: Vec<str> = []
         let created_tx_ids: Vec<str> = []
         let needs_full_plan: bool = false
-        if !sensitive_flags[i] && !has_deleted_acc {
+        if !sensitive_flags[i] && !has_deleted_acc && !nact {
             continue
         }
         for k in 0u64..all_acc_changes.len() {
@@ -7283,8 +7330,8 @@ priv fn lg_check_sensitive_batches(
                             needs_full_plan = true
                         }
                     }
-                    AccountOp.Update { parent_id, hidden, deleted_at, .. } => {
-                        if !(parent_id is Patch.Keep) || (hidden is Option.Some) || !(deleted_at is Patch.Keep) {
+                    AccountOp.Update { parent_id, deleted_at, .. } => {
+                        if !(parent_id is Patch.Keep) || !(deleted_at is Patch.Keep) {
                             needs_full_plan = true
                         }
                     }
@@ -7296,7 +7343,7 @@ priv fn lg_check_sensitive_batches(
             if all_tx_changes[k].batch_id.raw == rid {
                 let tid: str = all_tx_changes[k].transaction_id.raw.clone()
                 let ch_id: i64 = all_tx_changes[k].id
-                if has_deleted_acc && !lg_vec_contains(touched_tx_ids.clone(), tid.clone()) {
+                if (has_deleted_acc || nact) && !lg_vec_contains(touched_tx_ids.clone(), tid.clone()) {
                     touched_tx_ids.push(tid.clone())
                 }
                 match all_tx_changes[k].op.clone() {
@@ -7347,13 +7394,15 @@ priv fn lg_check_sensitive_batches(
                 }
             }
         }
-        if has_deleted_acc && !needs_full_plan {
+        if (has_deleted_acc || nact) && !needs_full_plan {
             for k in 0u64..touched_tx_ids.len() {
                 let tid: str = touched_tx_ids[k].clone()
                 let is_redone_create: bool = nact && lg_vec_contains(created_tx_ids.clone(), tid.clone())
-                if !is_redone_create && !lg_vec_contains(live_tx_ids.clone(), tid) {
-                    needs_full_plan = true
-                    break
+                if !is_redone_create && !lg_vec_contains(live_tx_ids.clone(), tid.clone()) {
+                    if has_deleted_acc || !tx_changes_is_manual(lg_filter_tx_changes(all_tx_changes, tid)) {
+                        needs_full_plan = true
+                        break
+                    }
                 }
             }
         }
@@ -7538,6 +7587,7 @@ pub fn ledger_list_batches(
         let new_actives: Vec<bool> = []
         let sensitive_flags: Vec<bool> = []
         let any_sensitive: bool = false
+        let any_redo_tx: bool = false
         for i in 0u64..rows.len() {
             if !undoable_flags[i] {
                 root_ids.push("".clone())
@@ -7565,16 +7615,20 @@ pub fn ledger_list_batches(
             let touched_accs: Vec<str> = []
             let touched_txs: Vec<str> = []
             let is_sensitive: bool = false
+            let has_inactive_root: bool = false
             for k in 0u64..all_acc_changes.len() {
                 if all_acc_changes[k].batch_id.raw == rid {
+                    if !nact && !all_acc_changes[k].active {
+                        has_inactive_root = true
+                    }
                     let aid: str = all_acc_changes[k].account_id.raw.clone()
                     if !lg_vec_contains(touched_accs.clone(), aid.clone()) {
                         touched_accs.push(aid)
                     }
                     match all_acc_changes[k].op.clone() {
                         AccountOp.Create { .. } => { is_sensitive = true },
-                        AccountOp.Update { parent_id, hidden, deleted_at, .. } => {
-                            if !(parent_id is Patch.Keep) || (hidden is Option.Some) || !(deleted_at is Patch.Keep) {
+                        AccountOp.Update { parent_id, deleted_at, .. } => {
+                            if !(parent_id is Patch.Keep) || !(deleted_at is Patch.Keep) {
                                 is_sensitive = true
                             }
                         }
@@ -7583,6 +7637,9 @@ pub fn ledger_list_batches(
             }
             for k in 0u64..all_tx_changes.len() {
                 if all_tx_changes[k].batch_id.raw == rid {
+                    if !nact && !all_tx_changes[k].active {
+                        has_inactive_root = true
+                    }
                     let tid: str = all_tx_changes[k].transaction_id.raw.clone()
                     if !lg_vec_contains(touched_txs.clone(), tid.clone()) {
                         touched_txs.push(tid)
@@ -7601,17 +7658,24 @@ pub fn ledger_list_batches(
                     }
                 }
             }
-            let conflict: Option<str> = Option<str>.None
-            for k in 0u64..touched_accs.len() {
-                let chgs: Vec<AccountChange> = lg_filter_account_changes(all_acc_changes.view_of(), touched_accs[k].clone())
-                match check_acc_batch_toggle_conflict_seq(chgs, rid_tag.clone(), target_seq, active_since.clone(), nact) {
-                    Option.Some(reason) => {
-                        conflict = Option.Some(reason)
-                        break
+            let conflict: Option<str> = if has_inactive_root {
+                Option.Some("transaction was removed when its account was deleted".clone())
+            } else {
+                Option<str>.None
+            }
+            if conflict is Option.None {
+                for k in 0u64..touched_accs.len() {
+                    let chgs: Vec<AccountChange> = lg_filter_account_changes(all_acc_changes.view_of(), touched_accs[k].clone())
+                    match check_acc_batch_toggle_conflict_seq(chgs, rid_tag.clone(), target_seq, active_since.clone(), nact) {
+                        Option.Some(reason) => {
+                            conflict = Option.Some(reason)
+                            break
+                        }
+                        Option.None => (),
                     }
-                    Option.None => (),
                 }
             }
+
             if conflict is Option.None {
                 for k in 0u64..touched_txs.len() {
                     let chgs: Vec<LedgerChange> = lg_filter_tx_changes(all_tx_changes.view_of(), touched_txs[k].clone())
@@ -7635,10 +7699,13 @@ pub fn ledger_list_batches(
                     if is_sensitive {
                         any_sensitive = true
                     }
+                    if nact && touched_txs.len() > 0u64 {
+                        any_redo_tx = true
+                    }
                 }
             }
         }
-        if any_sensitive || has_deleted_acc_hint {
+        if any_sensitive || has_deleted_acc_hint || any_redo_tx {
             lg_check_sensitive_batches(
                 ws_raw.clone(),
                 rows.view_of(),

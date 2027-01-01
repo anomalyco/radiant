@@ -1,7 +1,6 @@
 import { createMemo, createResource, createSignal, For, Show } from "solid-js"
 import { Avatar } from "@opencode/ui/avatar"
 import { Button } from "@opencode/ui/button"
-import { Switch } from "@opencode/ui/switch"
 import { wsApi, wsRead } from "../api"
 import type { BootWorkspace } from "../boot"
 import { formatAgo, formatMoney } from "../format"
@@ -61,8 +60,10 @@ export function Accounts(props: Props) {
     wsRead<ReadonlyArray<Connection>>(id, "/connections"),
   )
   const [accounts, { refetch: refetchAccounts }] = createResource(ws, (id) =>
-    wsRead<ReadonlyArray<Account>>(id, "/accounts?include_closed=true&include_hidden=true"),
+    wsRead<ReadonlyArray<Account>>(id, "/accounts?include_closed=true&include_deleted=true"),
   )
+  const activeAccounts = createMemo(() => (accounts.latest ?? []).filter((a) => !a.deleted_at))
+  const deletedAccounts = createMemo(() => (accounts.latest ?? []).filter((a) => Boolean(a.deleted_at)))
   const [sourceAccounts, { refetch: refetchSourceAccounts }] = createResource(ws, (id) =>
     wsRead<ReadonlyArray<SourceAccountRef>>(id, "/source/accounts"),
   )
@@ -209,14 +210,29 @@ export function Accounts(props: Props) {
     }
   }
 
-  const toggle = async (account: Account, included: boolean) => {
+  const deleteAccount = async (account: Account) => {
+    const count = account.transaction_count ?? 0
+    const noun = count === 1 ? "transaction" : "transactions"
+    const msg =
+      count > 0 && account.source_account_id
+        ? `Delete ${account.name}? This will remove all ${count} existing ${noun} for this account. You can restore it later to start syncing again.`
+        : count > 0
+          ? `Delete ${account.name}? This will remove all ${count} existing ${noun} for this account.`
+          : account.source_account_id
+            ? `Delete ${account.name}? It will stop syncing until you restore it.`
+            : `Delete ${account.name}?`
+    if (!confirm(msg)) return
     const ok = await attempt(
-      () =>
-        wsApi(ws(), `/accounts/${encodeURIComponent(account.id)}`, {
-          method: "PATCH",
-          body: { hidden: !included },
-        }),
-      included ? "Account shown" : "Account hidden",
+      () => wsApi(ws(), `/accounts/${encodeURIComponent(account.id)}`, { method: "DELETE" }),
+      "Account deleted",
+    )
+    if (ok) await refetchAccounts()
+  }
+
+  const restoreAccount = async (account: Account) => {
+    const ok = await attempt(
+      () => wsApi(ws(), `/accounts/${encodeURIComponent(account.id)}/restore`, { method: "POST", body: {} }),
+      "Account restored — sync to reload transactions",
     )
     if (ok) await refetchAccounts()
   }
@@ -264,7 +280,7 @@ export function Accounts(props: Props) {
             </div>
           </Show>
         </div>
-        <p class="page-lede">Hidden accounts keep syncing but are left out of totals and queries.</p>
+        <p class="page-lede">Connected bank accounts and manual accounts. Deleted synced accounts stop syncing until you restore them.</p>
       </section>
 
       <Show when={(connections.latest?.length ?? 0) === 0 && !connections.loading}>
@@ -343,16 +359,16 @@ export function Accounts(props: Props) {
                   Book balance
                 </th>
                 <th scope="col" class="end">
-                  Included
+                  <span class="sr-only">Actions</span>
                 </th>
               </tr>
             </thead>
             <tbody>
-              <For each={accounts.latest ?? []}>
+              <For each={activeAccounts()}>
                 {(account) => {
                   const syncing = () => isAccountSyncing(account)
                   return (
-                    <tr data-dim={account.hidden || account.closed ? "" : undefined}>
+                    <tr data-dim={account.closed ? "" : undefined}>
                       <td>
                         <span class="cell-title">
                           <div class="cell-title-row">
@@ -388,14 +404,14 @@ export function Accounts(props: Props) {
                         </Show>
                       </td>
                       <td class="end">
-                        <Switch
-                          checked={!account.hidden}
+                        <Button
+                          variant="ghost-danger"
+                          size="small"
                           disabled={!admin() && props.workspace.role !== "member"}
-                          onChange={(value) => void toggle(account, value)}
-                          hideLabel
+                          onClick={() => void deleteAccount(account)}
                         >
-                          Include {account.name}
-                        </Switch>
+                          Delete
+                        </Button>
                       </td>
                     </tr>
                   )
@@ -403,11 +419,68 @@ export function Accounts(props: Props) {
               </For>
             </tbody>
           </table>
-          <Show when={!accounts.loading && (accounts.latest?.length ?? 0) === 0}>
+          <Show when={!accounts.loading && activeAccounts().length === 0}>
             <p class="table-empty">{busy() === "connect" ? "Waiting for accounts…" : "No accounts yet"}</p>
           </Show>
         </div>
       </section>
+
+      <Show when={deletedAccounts().length > 0}>
+        <section class="section">
+          <div class="section-heading">
+            <h2>Deleted synced accounts</h2>
+          </div>
+          <p class="page-lede">Still reported by your bank, but deleted locally and not syncing. Restore one to sync it again.</p>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Account</th>
+                  <th scope="col" class="hide-narrow">
+                    Kind
+                  </th>
+                  <th scope="col" class="num">
+                    Bank balance
+                  </th>
+                  <th scope="col" class="end">
+                    <span class="sr-only">Actions</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <For each={deletedAccounts()}>
+                  {(account) => (
+                    <tr>
+                      <td>
+                        <span class="cell-title">
+                          <strong>{account.name}</strong>
+                          <Show when={account.institution_name}>
+                            <span>{account.institution_name}</span>
+                          </Show>
+                        </span>
+                      </td>
+                      <td class="hide-narrow muted">{account.kind}</td>
+                      <td class="num muted">
+                        {formatMoney(account.bank_balance, account.bank_currency ?? account.commodity ?? props.workspace.currency)}
+                      </td>
+                      <td class="end">
+                        <Button
+                          variant="neutral"
+                          size="small"
+                          disabled={!admin() && props.workspace.role !== "member"}
+                          onClick={() => void restoreAccount(account)}
+                        >
+                          Restore
+                        </Button>
+                      </td>
+                    </tr>
+                  )}
+                </For>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </Show>
     </main>
   )
 }
