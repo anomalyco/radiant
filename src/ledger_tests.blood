@@ -417,14 +417,11 @@ test "reduce_transaction rejects empty, missing create, too few, and unbalanced"
             ],
         },
     ], 2i64)
-    let dup_create: bool = try {
-        let _ = reduce_transaction(t_id("tx_1"), no_src(), second_create)?
-        false
-    } catch {
-        LedgerError.InvalidInput { message } => message == "Create must be the first change",
-        _ => false,
-    }
-    assert dup_create
+    let second_reduced: ReducedTransaction = reduce_transaction(t_id("tx_1"), no_src(), second_create)?
+    assert second_reduced.date.raw == "2026-01-16"
+    assert second_reduced.postings.len() == 2u64
+    assert second_reduced.postings[0u64].id.raw == "p3"
+    assert second_reduced.postings[1u64].id.raw == "p4"
 
     let one_posting: Vec<LedgerChange> = []
     one_posting.push(chg(1i64, "tx_1", "b1", BatchSource.User, TransactionOp.Create {
@@ -3005,4 +3002,309 @@ test "R1-H2: check_tx/acc_batch_toggle_conflict_seq blocks B1 -> U1 -> B2 -> U2 
     assert check_acc_batch_toggle_conflict_seq(state_acc.clone(), b_id("b2_edit"), 4i64, [("b1_edit".clone(), 5i64)], true) == Option.Some("later edit modified name")
     assert check_acc_batch_toggle_conflict_seq(state_acc.clone(), b_id("b2_edit"), 4i64, [("b1_edit".clone(), 1i64)], true) is Option.None
     assert check_acc_batch_toggle_conflict_seq(state_acc, b_id("b2_edit"), 4i64, [("b1_edit".clone(), 5i64)], false) is Option.None
+}
+
+test "re-import manual tx: latest active Create is base, user edit wins, undo/redo conflicts" {
+    let b1_ops: Vec<TransactionOp> = decide_create_manual(
+        a_id("assets:checking"),
+        a_id("system:uncategorized"),
+        "USD",
+        iso("2026-02-01"),
+        di(-50i64),
+        Option.Some("AMZN MKT"),
+        Option.Some("orig note"),
+        p_id("p1"),
+        p_id("p2"),
+        Option.Some("ext_1"),
+    )?
+    let c1: Vec<LedgerChange> = append_ops([], "tx_r1", "b1", BatchSource.User, b1_ops, 1i64)
+    let c2: Vec<LedgerChange> = append_ops(c1, "tx_r1", "b2", BatchSource.User, [
+        TransactionOp.Update { payee: Patch.Set { value: "Amazon" } },
+    ], 2i64)
+
+    let b3_ops: Vec<TransactionOp> = decide_reimport_manual(
+        c2.clone(),
+        iso("2026-02-02"),
+        di(-55i64),
+        "USD",
+        Option.Some("AMAZON.COM"),
+        Option<str>.None,
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    assert b3_ops.len() == 1u64
+    let c3: Vec<LedgerChange> = append_ops(c2, "tx_r1", "b3", BatchSource.User, b3_ops, 3i64)
+
+    // Reduces to -55, user rename "Amazon" wins, notes and external_id preserved.
+    let r3: ReducedTransaction = reduce_transaction_with_sys(
+        t_id("tx_r1"),
+        no_src(),
+        c3.clone(),
+        Option.Some(a_id("system:uncategorized")),
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    assert r3.date.raw == "2026-02-02"
+    assert r3.payee == Option.Some("Amazon")
+    assert r3.notes == Option.Some("orig note")
+    assert r3.external_id == Option.Some("ext_1")
+    assert r3.postings.len() == 2u64
+    assert r3.postings[0u64] == post_primary("p1", "assets:checking", -55i64)
+    assert r3.postings[1u64] == post("p2", "system:uncategorized", 55i64)
+
+    // Re-importing identical {-55, "AMAZON.COM"} returns [] (no-op).
+    let noop: Vec<TransactionOp> = decide_reimport_manual(
+        c3.clone(),
+        iso("2026-02-02"),
+        di(-55i64),
+        "USD",
+        Option.Some("AMAZON.COM"),
+        Option<str>.None,
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    assert noop.len() == 0u64
+
+    // Commodity mismatch rejected.
+    let bad_comm: bool = try {
+        let _ = decide_reimport_manual(
+            c3.clone(),
+            iso("2026-02-02"),
+            di(-55i64),
+            "EUR",
+            Option.Some("AMAZON.COM"),
+            Option<str>.None,
+            Option<Id<LedgerAccountTag>>.None,
+        )?
+        false
+    } catch {
+        LedgerError.InvalidInput { message } => message == "cannot change commodity of existing manual transaction on re-import",
+        _ => false,
+    }
+    assert bad_comm
+
+    // Undoing B2 is NOT blocked by B3, and falls back to B3's payee "AMAZON.COM".
+    assert check_tx_batch_toggle_conflict_seq(c3.clone(), b_id("b2"), 0i64, [], false) is Option.None
+    let c3_no_b2: Vec<LedgerChange> = set_tx_batch_active(c3.clone(), "b2", false)
+    let r_no_b2: ReducedTransaction = reduce_transaction_with_sys(
+        t_id("tx_r1"),
+        no_src(),
+        c3_no_b2.clone(),
+        Option.Some(a_id("system:uncategorized")),
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    assert r_no_b2.payee == Option.Some("AMAZON.COM")
+    assert r_no_b2.postings[0u64].amount == di(-55i64)
+
+    // Undoing B1 while B3 is active IS blocked (both with B2 active and with B2 inactive).
+    assert check_tx_batch_toggle_conflict_seq(c3.clone(), b_id("b1"), 0i64, [], false) is Option.Some
+    assert check_tx_batch_toggle_conflict_seq(c3_no_b2, b_id("b1"), 0i64, [], false) is Option.Some
+
+    // Undoing B3 (B2 active) is NOT blocked, and falls back to -50 with payee "Amazon".
+    assert check_tx_batch_toggle_conflict_seq(c3.clone(), b_id("b3"), 0i64, [], false) is Option.None
+    let c3_no_b3: Vec<LedgerChange> = set_tx_batch_active(c3.clone(), "b3", false)
+    let r_no_b3: ReducedTransaction = reduce_transaction_with_sys(
+        t_id("tx_r1"),
+        no_src(),
+        c3_no_b3,
+        Option.Some(a_id("system:uncategorized")),
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    assert r_no_b3.date.raw == "2026-02-01"
+    assert r_no_b3.payee == Option.Some("Amazon")
+    assert r_no_b3.postings[0u64].amount == di(-50i64)
+
+    // Adding B4 (Update payee) after B3 blocks undoing B3.
+    let c4_edit: Vec<LedgerChange> = append_ops(c3.clone(), "tx_r1", "b4", BatchSource.User, [
+        TransactionOp.Update { payee: Patch.Set { value: "Shop" } },
+    ], 4i64)
+    assert check_tx_batch_toggle_conflict_seq(c4_edit, b_id("b3"), 0i64, [], false) == Option.Some("later edit modified payee")
+
+    // Adding B4 (another re-import Create) after B3 blocks undoing B3.
+    let b4_re_ops: Vec<TransactionOp> = decide_reimport_manual(
+        c3.clone(),
+        iso("2026-02-02"),
+        di(-60i64),
+        "USD",
+        Option.Some("AMAZON.COM"),
+        Option<str>.None,
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    let c4_re: Vec<LedgerChange> = append_ops(c3, "tx_r1", "b4", BatchSource.User, b4_re_ops, 4i64)
+    assert check_tx_batch_toggle_conflict_seq(c4_re, b_id("b3"), 0i64, [], false) is Option.Some
+}
+
+test "re-import manual tx: split auto-balances delta to Uncategorized and materializes delta on edit" {
+    let uncat: Id<LedgerAccountTag> = a_id("system:uncategorized")
+    let c1: Vec<LedgerChange> = manual_changes_on("tx_sp", -50i64, "assets:checking", "system:uncategorized")?
+    let r1: ReducedTransaction = reduce_transaction(t_id("tx_sp"), no_src(), c1.clone())?
+    let split_ops: Vec<TransactionOp> = decide_set_splits(
+        r1,
+        [
+            SplitInput { account_id: a_id("expenses:food"), amount: di(-30i64) },
+            SplitInput { account_id: a_id("expenses:gas"), amount: di(-20i64) },
+        ],
+        uncat.clone(),
+        [p_id("ps1"), p_id("ps2")],
+    )?
+    let c2: Vec<LedgerChange> = append_ops(c1, "tx_sp", "b2", BatchSource.User, split_ops, 2i64)
+    let re_ops: Vec<TransactionOp> = decide_reimport_manual(
+        c2.clone(),
+        iso("2026-01-15"),
+        di(-55i64),
+        "USD",
+        Option<str>.None,
+        Option<str>.None,
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    let c3: Vec<LedgerChange> = append_ops(c2, "tx_sp", "b3", BatchSource.User, re_ops, 10i64)
+
+    let r3: ReducedTransaction = reduce_transaction_with_sys(
+        t_id("tx_sp"),
+        no_src(),
+        c3.clone(),
+        Option.Some(uncat.clone()),
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    assert r3.postings.len() == 4u64
+    assert r3.postings[0u64] == post_primary("p1", "assets:checking", -55i64)
+    assert r3.postings[1u64] == post("ps1", "expenses:food", 30i64)
+    assert r3.postings[2u64] == post("ps2", "expenses:gas", 20i64)
+    assert r3.postings[3u64] == post("p_sp_delta", "system:uncategorized", 5i64)
+
+    let prim_acc: Option<Id<LedgerAccountTag>> = reduce_transaction_primary_account_with_sys(
+        t_id("tx_sp"),
+        no_src(),
+        c3.clone(),
+        Option.Some(uncat.clone()),
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    assert prim_acc == Option.Some(a_id("assets:checking"))
+
+    // Editing p_sp_delta materializes it on a re-imported manual tx.
+    let c4: Vec<LedgerChange> = append_ops(c3, "tx_sp", "b4", BatchSource.User, [
+        TransactionOp.UpdatePosting {
+            posting_id: p_id("p_sp_delta"),
+            account_id: Option.Some(a_id("expenses:tip")),
+        },
+    ], 11i64)
+    let r4: ReducedTransaction = reduce_transaction_with_sys(
+        t_id("tx_sp"),
+        no_src(),
+        c4,
+        Option.Some(uncat),
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    assert r4.postings.len() == 4u64
+    assert r4.postings[3u64] == post("p_sp_delta", "expenses:tip", 5i64)
+}
+
+test "re-import manual tx: linked transfer keeps TransfersInTransit and routes delta to Uncategorized" {
+    let uncat: Id<LedgerAccountTag> = a_id("system:uncategorized")
+    let c1: Vec<LedgerChange> = manual_changes_on("tx_tr1", -50i64, "assets:checking", "system:uncategorized")?
+    let d1: Vec<LedgerChange> = manual_changes_on("tx_tr2", 50i64, "assets:savings", "system:uncategorized")?
+    let r_from: ReducedTransaction = reduce_transaction(t_id("tx_tr1"), no_src(), c1.clone())?
+    let r_to: ReducedTransaction = reduce_transaction(t_id("tx_tr2"), no_src(), d1)?
+    let (from_ops, _to_ops) = decide_link_transfer(
+        r_from,
+        r_to,
+        a_id("system:transfers_in_transit"),
+        a_id("system:conversions"),
+        tr_id("t1"),
+        [p_id("pt1"), p_id("pt2")],
+    )?
+    let c2: Vec<LedgerChange> = append_ops(c1, "tx_tr1", "b2", BatchSource.User, from_ops, 2i64)
+    let re_ops: Vec<TransactionOp> = decide_reimport_manual(
+        c2.clone(),
+        iso("2026-01-15"),
+        di(-55i64),
+        "USD",
+        Option<str>.None,
+        Option<str>.None,
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    let c3: Vec<LedgerChange> = append_ops(c2, "tx_tr1", "b3", BatchSource.User, re_ops, 10i64)
+    let r3: ReducedTransaction = reduce_transaction_with_sys(
+        t_id("tx_tr1"),
+        no_src(),
+        c3,
+        Option.Some(uncat),
+        Option.Some(a_id("system:conversions")),
+    )?
+    assert r3.postings.len() == 3u64
+    assert r3.postings[0u64] == post_primary("p1", "assets:checking", -55i64)
+    assert r3.postings[1u64] == post_transfer("pt1", "system:transfers_in_transit", 50i64, "t1")
+    assert r3.postings[2u64] == post("p_tr1_delta", "system:uncategorized", 5i64)
+}
+
+test "re-import manual tx: categorized tx stays Food at new amount" {
+    let uncat: Id<LedgerAccountTag> = a_id("system:uncategorized")
+    let c1: Vec<LedgerChange> = manual_changes_on("tx_cat", -50i64, "assets:checking", "system:uncategorized")?
+    let r1: ReducedTransaction = reduce_transaction(t_id("tx_cat"), no_src(), c1.clone())?
+    let cat_ops: Vec<TransactionOp> = decide_categorize(r1, a_id("expenses:food"), p_id("pc1"))?
+    let c2: Vec<LedgerChange> = append_ops(c1, "tx_cat", "b2", BatchSource.User, cat_ops, 2i64)
+    let re_ops: Vec<TransactionOp> = decide_reimport_manual(
+        c2.clone(),
+        iso("2026-01-15"),
+        di(-55i64),
+        "USD",
+        Option<str>.None,
+        Option<str>.None,
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    let c3: Vec<LedgerChange> = append_ops(c2, "tx_cat", "b3", BatchSource.User, re_ops, 10i64)
+    let r3: ReducedTransaction = reduce_transaction_with_sys(
+        t_id("tx_cat"),
+        no_src(),
+        c3,
+        Option.Some(uncat),
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+    assert r3.postings.len() == 2u64
+    assert r3.postings[0u64] == post_primary("p1", "assets:checking", -55i64)
+    assert r3.postings[1u64] == post("p2", "expenses:food", 55i64)
+}
+
+test "single-Create unbalanced manual tx still fails Unbalanced with uncat_id Some, synced rejects Create" {
+    let uncat: Id<LedgerAccountTag> = a_id("system:uncategorized")
+    let bad_manual: Vec<LedgerChange> = [
+        chg(1i64, "tx_u1", "b1", BatchSource.User, TransactionOp.Create {
+            date: iso("2026-01-15"),
+            payee: Option<str>.None,
+            notes: Option<str>.None,
+            pending: false,
+            postings: [
+                post_primary("p1", "assets:checking", -50i64),
+                post("p2", "expenses:food", 40i64),
+            ],
+        }),
+    ]
+    let failed_unbal: bool = try {
+        let _ = reduce_transaction_with_sys(
+            t_id("tx_u1"),
+            no_src(),
+            bad_manual,
+            Option.Some(uncat.clone()),
+            Option<Id<LedgerAccountTag>>.None,
+        )?
+        false
+    } catch {
+        LedgerError.Unbalanced { .. } => true,
+        _ => false,
+    }
+    assert failed_unbal
+
+    let src: SourceTxBase = bank_source("2026-01-15", Option.Some("Shop"), -50i64, false)
+    let with_create: Vec<LedgerChange> = manual_changes("tx_s1", -50i64, Option<str>.None)?
+    let src_rejected: bool = try {
+        let _ = reduce_transaction_with_sys(
+            t_id("tx_s1"),
+            Option.Some(src),
+            with_create,
+            Option.Some(uncat),
+            Option<Id<LedgerAccountTag>>.None,
+        )?
+        false
+    } catch {
+        LedgerError.InvalidInput { message } => message == "source-backed transaction cannot have Create",
+        _ => false,
+    }
+    assert src_rejected
 }
