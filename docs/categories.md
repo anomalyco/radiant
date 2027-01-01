@@ -5,63 +5,74 @@ Seeded atomically into every new workspace (`v2_create_workspace`, and re-seeded
 ## Income (`kind: income`, flat — no parent group)
 
 - **Salary** — Paychecks, wages, and bonuses
-- **Refunds** — Consulting, contract, and side income
+- **Refunds** — Refunds, rebates, and reimbursements
 - **Interest & Dividends** — Bank interest, dividends, and investment payouts
-- **Other Income** — Gifts received, tax refunds, and miscellaneous inflows *(purchase refunds go back to the original expense category)*
+- **Other Income** — Gifts received, tax refunds, and miscellaneous income
 
 ---
 
 ## Expenses (`kind: expense`, 2 levels)
 
 ### Home
-- **Rent & Mortgage** — Rent, or full mortgage payment when not splitting principal and interest
+*Housing, rent, mortgage, and home upkeep*
+- **Rent & Mortgage** — Rent and mortgage payments
 - **Home Maintenance** — Repairs, cleaning, lawn care, and home improvement
-- **Home Insurance** - home insurane
+- **Home Insurance** — Homeowners and renters insurance premiums
 
 ### Bills & Utilities
-- **Power** — Power and heating
-- **Gas** - Gas
-- **Water** — Water, sewer, and garbage
-- **Trash** - Trash
-- **Internet** — Home internet and mobile plans
-- **Phone** - Phone
-- **Subscriptions** — Streaming, software, cloud storage, news, and recurring memberships
+*Recurring household utilities and bills*
+- **Power** — Electricity and electric utility bills
+- **Gas** — Natural gas and home heating
+- **Water** — Water and sewer service
+- **Trash** — Garbage, recycling, and waste collection
+- **Internet** — Home internet, broadband, and cable
+- **Phone** — Mobile and landline phone plans
+- **Subscriptions** — Streaming, software, cloud, and recurring memberships
 
 ### Food & Drink
+*Groceries, dining, and drinks*
 - **Groceries** — Supermarkets, farmers markets, and food staples
-- **Restaurants** — Dining out, takeout, and food delivery
+- **Restaurants** — Dining out, cafes, coffee, takeout, and delivery
 
 ### Transportation
-- **Gas** — Fuel and electric vehicle charging
-- **Auto Maintenance** — Repairs, oil changes, car wash, and registration
+*Driving, transit, rideshare, parking, and tolls*
+- **Gas** — Fuel, gasoline, and EV charging
+- **Auto Maintenance** — Car repairs, oil changes, car wash, and registration
 - **Auto Insurance** — Car insurance premiums
 
 ### Shopping
+*General retail, online orders, and everyday merchandise*
 - **Clothing** — Apparel, shoes, and accessories
 - **Electronics** — Computers, phones, gadgets, and gear
 
 ### Health
-- **Medical** — Doctors, hospitals, urgent care, therapy, and lab work
+*Healthcare, medical, and wellness*
+- **Medical** — Doctors, hospitals, pharmacy, therapy, and lab work
 - **Dental & Vision** — Dentists, optometrists, glasses, and contacts
 - **Fitness** — Gyms, studios, sports, and wellness
-- **Health Insurance** -- health insurnace premiums
+- **Health Insurance** — Health, dental, and vision insurance premiums
 
 ### Entertainment
+*Fun, leisure, and recreation*
 - **Events** — Concerts, movies, sports, and museums
-- **Media** — Books, audiobooks, and one-off digital purchases
+- **Media** — Books, music, games, and digital purchases
 
 ### Travel
-- **Flights** — Airfare and airline fees
-- **Lodging** — Hotels, Airbnbs, and vacation rentals
+*Trips, vacations, and travel transit*
+- **Flights** — Airfare and airline tickets
+- **Lodging** — Hotels, motels, and vacation rentals
 
 ### Personal
-- **Kids** — Daycare, babysitting, and kids' expenses
-- **Pets** — Vet visits, pet food, and supplies
+*Personal care, education, and household life*
+- **Kids** — Childcare, daycare, babysitting, and kids' expenses
+- **Pets** — Vet visits, pet food, and pet supplies
 
 ### Gifts & Giving
+*Gifts and charitable giving*
 - **Gifts** — Birthdays, holidays, and presents
 - **Donations** — Charity and nonprofit contributions
 
 ### Financial & Taxes
+*Taxes, fees, and financial services*
 - **Taxes** — Federal, state, local, and property taxes
-- **Fees** — Bank fees, ATM fees, and credit card or loan interest
+- **Fees** — Bank fees, ATM fees, overdrafts, and interest charges

@@ -99,6 +99,7 @@ pub struct CategorizeResult {
     pub skipped_transfer_count: u64,
     pub skipped_ambiguous_count: u64,
     pub skipped_split_count: u64,
+    pub skipped_low_confidence_count: u64 = 0u64,
     pub unmatched_count: u64,
 }
 
@@ -4529,7 +4530,7 @@ pub fn ledger_import_manual_transactions(
     }
     let res: ImportTransactionsResult = pair.0
     if pair.1.len() > 0u64 {
-        let cat_res: CategorizeResult = ledger_auto_categorize(ws_id, Option.Some(pair.1), false)?
+        let cat_res: CategorizeResult = ledger_auto_categorize(ws_id, Option.Some(pair.1), false, false)?
         res.categorized_count = cat_res.categorized_count
     }
     res
@@ -4547,6 +4548,7 @@ priv struct LgCatAccountRow {
     kind: str,
     system_kind: Option<str>,
     closed: i64,
+    description: Option<str>,
 }
 
 @derive(sql.Row)
@@ -4589,6 +4591,7 @@ priv fn lg_cat_empty_result() -> CategorizeResult {
         skipped_transfer_count: 0u64,
         skipped_ambiguous_count: 0u64,
         skipped_split_count: 0u64,
+        skipped_low_confidence_count: 0u64,
         unmatched_count: 0u64,
     }
 }
@@ -4663,7 +4666,7 @@ priv fn lg_build_categorize_input(
     only_tx_ids: Option<Vec<str>>,
 ) -> LgCatInput needs { sql.Db } fails { AppError } {
     let acc_rows: Vec<LgCatAccountRow> = lg_query_as<LgCatAccountRow>(
-        "SELECT id, parent_id, name, kind, system_kind, closed FROM account WHERE workspace_id = ? AND deleted_at IS NULL",
+        "SELECT id, parent_id, name, kind, system_kind, closed, description FROM account WHERE workspace_id = ? AND deleted_at IS NULL",
         [sql.text(ws_raw.clone())],
     )?
     let options: Vec<CatOption> = []
@@ -4675,7 +4678,7 @@ priv fn lg_build_categorize_input(
             cat_kind_ids.push(a.id.clone())
         }
         if a.closed == 0i64 && (a.system_kind is Option.None) && inc_or_exp {
-            let label: str = match a.parent_id.clone() {
+            let parent_name: Option<str> = match a.parent_id.clone() {
                 Option.Some(pid) => {
                     let found: Option<str> = Option<str>.None
                     for j in 0u64..acc_rows.len() {
@@ -4684,15 +4687,24 @@ priv fn lg_build_categorize_input(
                             break
                         }
                     }
-                    match found {
-                        Option.Some(pname) => "${pname} > ${a.name.clone()}",
-                        Option.None => a.name.clone(),
-                    }
+                    found
                 }
+                Option.None => Option<str>.None,
+            }
+            let label: str = match parent_name.clone() {
+                Option.Some(pname) => "${pname} > ${a.name.clone()}",
                 Option.None => a.name.clone(),
             }
             let kind: AccountKind = lg_parse_account_kind(a.kind)?
-            options.push(CatOption { id: a.id, label: label, kind: kind })
+            options.push(CatOption {
+                id: a.id,
+                label: label,
+                kind: kind,
+                name: a.name,
+                parent_id: a.parent_id,
+                parent_name: parent_name,
+                description: a.description,
+            })
         }
     }
     let tx_rows: Vec<LgCatTxRow> = lg_query_as<LgCatTxRow>(
@@ -4781,7 +4793,6 @@ priv fn lg_build_categorize_input(
                     direction: direction,
                     merchant_id: t.merchant_id.clone(),
                     descriptor_key: dkey,
-                    category_detailed: t.category_detailed.clone(),
                     vote: CatVote.Category { account_id: non_primary[0u64].account_id.clone() },
                     user_owned: flags.1,
                 })
@@ -4792,7 +4803,6 @@ priv fn lg_build_categorize_input(
                     direction: direction,
                     merchant_id: t.merchant_id.clone(),
                     descriptor_key: dkey,
-                    category_detailed: t.category_detailed.clone(),
                     vote: CatVote.Split,
                     user_owned: flags.1,
                 })
@@ -4906,6 +4916,7 @@ pub fn ledger_auto_categorize(
     ws_id: Id<WorkspaceTag>,
     only_tx_ids: Option<Vec<str>>,
     dry_run: bool,
+    guess: bool,
 ) -> CategorizeResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
     match only_tx_ids.clone() {
         Option.Some(ids) => {
@@ -4920,13 +4931,14 @@ pub fn ledger_auto_categorize(
         let input: LgCatInput = lg_build_categorize_input(
             ws_id.raw.clone(), sys.uncategorized.raw.clone(), sys.in_transit.raw.clone(), only_tx_ids,
         )?
-        let plan: CatPlan = plan_categorize(input.targets, input.history, input.options)
+        let plan: CatPlan = plan_categorize(input.targets, input.history, input.options, guess)
         return CategorizeResult {
             batch_id: Option<Id<BatchTag>>.None,
             categorized_count: plan.decisions.len(),
             skipped_transfer_count: plan.skipped_transfer_count,
             skipped_ambiguous_count: plan.skipped_ambiguous_count,
             skipped_split_count: plan.skipped_split_count,
+            skipped_low_confidence_count: plan.skipped_low_confidence_count,
             unmatched_count: plan.unmatched_count,
         }
     }
@@ -4952,7 +4964,7 @@ pub fn ledger_auto_categorize(
                             let input: LgCatInput = lg_build_categorize_input(
                                 ws_in.clone(), uncat_in.raw.clone(), transit_in.clone(), only_in.clone(),
                             )?
-                            let plan: CatPlan = plan_categorize(input.targets.clone(), input.history.clone(), input.options.clone())
+                            let plan: CatPlan = plan_categorize(input.targets.clone(), input.history.clone(), input.options.clone(), guess)
                             let applied_batch: Option<Id<BatchTag>> = if plan.decisions.len() > 0u64 {
                                 lg_apply_categorize_plan(
                                     ws_in.clone(), uncat_in.clone(), batch_in.clone(), now_in.clone(),
@@ -4968,6 +4980,7 @@ pub fn ledger_auto_categorize(
                                 skipped_transfer_count: plan.skipped_transfer_count,
                                 skipped_ambiguous_count: plan.skipped_ambiguous_count,
                                 skipped_split_count: plan.skipped_split_count,
+                                skipped_low_confidence_count: plan.skipped_low_confidence_count,
                                 unmatched_count: plan.unmatched_count,
                             }
                         }

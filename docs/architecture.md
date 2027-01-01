@@ -203,24 +203,38 @@ Auto-categorization (`src/categorize.blood`, deterministic, zero-AI):
 - **Triggers:** runs automatically after bank sync (`run_sync`, scoped to that sync's touched
   transactions) and after batch manual import (`POST /accounts/{id}/transactions/import` and MCP
   `transactions_import`, scoped to newly added transactions), plus on demand via
-  `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional `{ dry_run?: bool }`) and MCP
-  `transactions_categorize`.
+  `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional `{ dry_run?: bool, guess?: bool }`)
+  and MCP `transactions_categorize`.
 - **No AI / no payee cleanup:** `transaction.payee` is never mutated; `descriptor_key` is
   matching-only.
 - **Eligible targets:** active, non-transfer, single `Uncategorized` counter-posting, with zero
   prior posting-touching `change` rows (active or undone, so undoing a categorization is never
   re-applied). Pending rows are categorized, never used as evidence. Skips `TRANSFER_IN`,
   `TRANSFER_OUT`, `LOAN_PAYMENTS`, and `LOAN_DISBURSEMENTS`.
-- **3-tier matching** (first tier with candidates decides; never falls through on
-  ambiguous/`SPLIT`):
-  1. `source_transaction.merchant_id` (Cost's 3-row window rule: 1 row or 2 newest agree →
-     apply; `SPLIT` or disagree → leave `Uncategorized`).
-  2. Normalized `descriptor_key` (same 3-row window rule).
-  3. `source_transaction.category_detailed` (excluding `*_OTHER` / `OTHER` / transfer / loan):
-     requires `>= 2` earlier **user-owned** settled rows and unanimous agreement across the
-     newest `min(len, 3)` (prevents pipeline feedback loops).
-- **Writes:** `UpdatePosting` + `TransactionOp.Log` (`"Category: Parent > Child (...)"`) in one
-  undoable `pipeline` batch (`"Categorized N transaction(s)"`).
+- **3-tier matching** (stops at the first tier with `>= 1` match; never falls through on
+  mixed/`SPLIT`):
+  - **Tier 1 (`merchant_id`)** and **Tier 2 (`descriptor_key`):** all-dates (past, same-day,
+    and future; no `row.date < target.date` restriction), **3 closest in date**, no in-batch
+    self-chaining (order-independent), and **`user_owned` beats `pipeline`** whenever any
+    user-owned match exists. Stops at the first tier with `>= 1` match.
+  - **Tier 3 (IDF-weighted word & synonym match, no history needed; replaces the old
+    `category_detailed`-history tier):** scores provider `category_detailed` suffix (`3.0`),
+    `category_primary` (`1.5`), official PFCv2 description (`1.0`, from `src/pfc_taxonomy.blood`),
+    and `descriptor_key` (`0.5`) against each open direction-eligible workspace category's `name`
+    (`4.0`), `parent.name` (`2.5`), and `description` (`1.2`) with stemming, ~33 synonym groups
+    (`0.65×`), IDF weighting, and parent fallback when a child has 0 own hits. Works on any
+    custom categories (zero hardcoded category IDs). Computes
+    `confidence = min(1, best / 35) * (best / (best + runner_up))` (excluding `best`'s own parent
+    from `runner_up`), logged in `TransactionOp.Log`.
+- **Inbox gate (`guess: bool`):** `guess: false` (default, ongoing syncs) leaves mixed/`SPLIT`
+  history and Tier 3 matches with `confidence < 0.70` as `Uncategorized`
+  (`skipped_low_confidence_count`). `guess: true` (automatically set on initial bank sync when
+  `cursor_before IS NULL`, or passed to `POST /transactions/categorize` / MCP
+  `transactions_categorize`) forces a decision: picks the closest match on mixed history (still
+  skips `SPLIT`) and takes the top Tier 3 match whenever `score > 0` (still skips
+  `TRANSFER_*`/`LOAN_*`).
+- **Writes:** `UpdatePosting` + `TransactionOp.Log` (`"Category: Parent > Child (...)"`, including
+  Tier 3 `confidence`) in one undoable `pipeline` batch (`"Categorized N transaction(s)"`).
 
 Multi-currency & FX (Phase 0 + Phase 1):
 - **Per-commodity balance invariant:** `∀c: SUM(amount) == 0` in every transaction. Categories,
@@ -300,7 +314,8 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `AppError`, and prefixed UUIDv7 `new_id`.
 - `src/domain.blood` — typed provider-neutral domain core and normalized sync records.
 - `src/default_categories.blood` — 46 default income/expense categories seeded into new workspaces and on `dev/reset`.
-- `src/categorize.blood` — pure, zero-AI, deterministic 3-tier history auto-categorizer.
+- `src/pfc_taxonomy.blood` — 127 official Plaid PFCv2 descriptions used by Tier 3 of `src/categorize.blood`.
+- `src/categorize.blood` — pure, zero-AI, deterministic 3-tier auto-categorizer (history + IDF-weighted word & synonym matching).
 - `src/schema_v2.blood` — 23-table idempotent SQLite DDL (`init_schema_v2`) and MySQL/Vitess
   DDL (`SCHEMA_V2_MYSQL_SQL`).
 - `src/planetscale_mysql.blood` — `PlanetScaleMySql` `sql.Db` adapter for PlanetScale
@@ -355,7 +370,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - Ergonomic personal-finance API under `/api/v1/workspaces/{ws}/`:
   `/accounts`, `POST /api/v1/workspaces/{ws}/accounts/{id}/transactions/import`,
   `/categories`, `/transactions`,
-  `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional `{ dry_run?: bool }`),
+  `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional `{ dry_run?: bool, guess?: bool }`),
   `DELETE /api/v1/workspaces/{ws}/transactions/{id}`,
   `POST /api/v1/workspaces/{ws}/transactions/{id}/restore`,
   `/transactions/{id}/splits`, `/transactions/{id}/journal`, `/transfers/link`,
