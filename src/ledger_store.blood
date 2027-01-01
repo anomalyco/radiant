@@ -885,7 +885,7 @@ pub fn lg_vec_contains(xs: Vec<str>, value: str) -> bool {
     false
 }
 
-priv fn lg_str_cmp(a: str, b: str) -> i64 {
+pub fn lg_str_cmp(a: str, b: str) -> i64 {
     let ab: Vec<u8> = std.bytes.of_str(a)
     let bb: Vec<u8> = std.bytes.of_str(b)
     let n: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
@@ -1541,7 +1541,7 @@ pub fn lg_sql_project_reduced_batch(ws_id: str, txs: Vec<ReducedTransaction>) ->
     }
 }
 
-priv fn lg_sql_apply_one(
+pub fn lg_sql_apply_one(
     ws_id: str,
     tx_id: Id<TransactionTag>,
     batch_id: Id<BatchTag>,
@@ -2615,7 +2615,7 @@ priv fn lg_tx_row_exists(ws_raw: str, tx_id_raw: str) -> bool needs { sql.Db } f
     n > 0i64
 }
 
-priv fn lg_load_existing_tx_state(
+pub fn lg_load_existing_tx_state(
     ws_raw: str,
     transaction_id: Id<TransactionTag>,
     uncat_id: Id<LedgerAccountTag>,
@@ -4552,6 +4552,7 @@ pub fn ledger_import_manual_transactions(
     let res: ImportTransactionsResult = pair.0
     if pair.1.len() > 0u64 {
         let _ = ledger_match_transfers(ws_id.clone(), false)?
+        let _ = ledger_match_loans(ws_id.clone(), false)?
         let cat_res: CategorizeResult = ledger_auto_categorize(ws_id, Option.Some(pair.1), false, Option<CategorizeMode>.None, false)?
         res.categorized_count = cat_res.categorized_count
     }
@@ -4606,6 +4607,7 @@ priv struct LgCatInput {
     target_has_source: Vec<(str, bool)>,
     all_changes: Vec<LedgerChange>,
     rule_holds: Vec<(str, str)>,
+    rule_asks: Vec<(str, str)>,
     skipped_rule_count: u64,
     refund_outflows: Vec<RefundOutflow>,
     target_primaries: Vec<(str, str, str, decimal.Decimal)>,
@@ -4778,7 +4780,7 @@ priv fn lg_cat_raw_key_text(t: LgCatTxRow) -> str {
     "".clone()
 }
 
-priv fn lg_cat_change_flags(all_changes: [LedgerChange], tx_id: str, uncat_id: str) -> (bool, bool) {
+pub fn lg_cat_change_flags(all_changes: [LedgerChange], tx_id: str, uncat_id: str) -> (bool, bool) {
     let has_any_posting_edit: bool = false
     let user_owned: bool = false
     for i in 0u64..all_changes.len() {
@@ -4876,7 +4878,14 @@ priv fn lg_build_categorize_input(
         [sql.text(ws_raw.clone())],
     )?
     let enabled_rules: Vec<Rule> = ledger_load_enabled_rules(ws_raw.clone())?
-    let tm_accs: Vec<TmAccount> = lg_load_tm_accounts(ws_raw.clone())?
+    let loan_ids: Vec<str> = ln_load_loan_ids(ws_raw.clone())?
+    let raw_tm_accs: Vec<TmAccount> = lg_load_tm_accounts(ws_raw.clone())?
+    let tm_accs: Vec<TmAccount> = []
+    for i in 0u64..raw_tm_accs.len() {
+        if !lg_vec_contains(loan_ids.clone(), raw_tm_accs[i].id.clone()) {
+            tm_accs.push(raw_tm_accs[i].clone())
+        }
+    }
     let all_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_raw)?
 
     let targets: Vec<CatTarget> = []
@@ -4884,6 +4893,7 @@ priv fn lg_build_categorize_input(
     let target_uncat_postings: Vec<(str, str)> = []
     let target_has_source: Vec<(str, bool)> = []
     let rule_holds: Vec<(str, str)> = []
+    let rule_asks: Vec<(str, str)> = []
     let skipped_rule_count: u64 = 0u64
     let refund_outflows: Vec<RefundOutflow> = []
     let target_primaries: Vec<(str, str, str, decimal.Decimal)> = []
@@ -4935,6 +4945,9 @@ priv fn lg_build_categorize_input(
                 Option.Some(ids) => lg_vec_contains(ids, t.id.clone()),
             }
             if in_scope && !flags.0 {
+                if lg_vec_contains(loan_ids.clone(), prim.account_id.clone()) {
+                    continue
+                }
                 let hold_text: str = lg_cat_hold_raw_text(t.clone())
                 if enabled_rules.len() > 0u64 {
                     let rule_in: RuleInput = RuleInput {
@@ -4952,6 +4965,7 @@ priv fn lg_build_categorize_input(
                                 }
                                 RuleAction.Ask => {
                                     skipped_rule_count += 1u64
+                                    rule_asks.push((t.id.clone(), rule.name.clone()))
                                 }
                                 RuleAction.Transfer { account_id: target_aid } => {
                                     let target_name: Option<str> = Option<str>.None
@@ -5039,6 +5053,7 @@ priv fn lg_build_categorize_input(
         target_has_source: target_has_source,
         all_changes: all_changes,
         rule_holds: rule_holds,
+        rule_asks: rule_asks,
         skipped_rule_count: skipped_rule_count,
         refund_outflows: refund_outflows,
         target_primaries: target_primaries,
@@ -5391,6 +5406,63 @@ priv fn lg_apply_categorize_plan(
     }
 }
 
+priv fn lg_cat_sync_proposals(
+    ws_raw: str,
+    rule_asks: Vec<(str, str)>,
+    suggestions: Vec<CatSuggestion>,
+    resolved_tx_ids: Vec<str>,
+    now: str,
+) -> () needs { sql.Db } fails { AppError } {
+    let incoming: Vec<Proposal> = []
+    for i in 0u64..rule_asks.len() {
+        let (tx_id, rname) = rule_asks[i].clone()
+        incoming.push(Proposal {
+            id: category_proposal_id(tx_id.clone(), Option<str>.None),
+            kind: ProposalKind.Category,
+            status: ProposalStatus.Open,
+            tx_ids: [tx_id.clone()],
+            payload: ProposalPayload.SetCategory { tx_id: tx_id, category_id: Option<str>.None },
+            evidence: ["Rule '${rname}': ask"],
+            score: 0i64,
+        })
+    }
+    for i in 0u64..suggestions.len() {
+        let s: CatSuggestion = suggestions[i].clone()
+        if s.split {
+            incoming.push(Proposal {
+                id: split_proposal_id(s.tx_id.clone()),
+                kind: ProposalKind.Split,
+                status: ProposalStatus.Open,
+                tx_ids: [s.tx_id.clone()],
+                payload: ProposalPayload.SplitNeeded { tx_id: s.tx_id },
+                evidence: [s.evidence],
+                score: s.score,
+            })
+        } else {
+            incoming.push(Proposal {
+                id: category_proposal_id(s.tx_id.clone(), s.category_id.clone()),
+                kind: ProposalKind.Category,
+                status: ProposalStatus.Open,
+                tx_ids: [s.tx_id.clone()],
+                payload: ProposalPayload.SetCategory { tx_id: s.tx_id, category_id: s.category_id },
+                evidence: [s.evidence],
+                score: s.score,
+            })
+        }
+    }
+    try {
+        if incoming.len() > 0u64 {
+            let _ = ib_sql_sync_proposals(ws_raw.clone(), incoming, [], [], now.clone())?
+        }
+        if resolved_tx_ids.len() > 0u64 {
+            ib_sql_withdraw_for_txs(ws_raw, resolved_tx_ids, ["category".clone(), "split".clone()], now)?
+        }
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    ()
+}
+
 pub fn ledger_auto_categorize(
     ws_id: Id<WorkspaceTag>,
     only_tx_ids: Option<Vec<str>>,
@@ -5479,6 +5551,17 @@ pub fn ledger_auto_categorize_with_emb(
                             let refund_n: u64 = rf_plan.refund_ops.len()
                             let rf_unmatched: u64 = rf_plan.unmatched_count
                             let plan: CatPlan = lg_run_cat_plan(rf_plan.remaining_targets, input.history.clone(), input.options.clone(), policy)
+                            let rule_asks_copy: Vec<(str, str)> = input.rule_asks.clone()
+                            let resolved_ids: Vec<str> = []
+                            for ri in 0u64..plan.decisions.len() {
+                                resolved_ids.push(plan.decisions[ri].tx_id.clone())
+                            }
+                            for ri in 0u64..rf_plan.refund_ops.len() {
+                                resolved_ids.push(rf_plan.refund_ops[ri].0.clone())
+                            }
+                            for ri in 0u64..input.rule_holds.len() {
+                                resolved_ids.push(input.rule_holds[ri].0.clone())
+                            }
                             let applied_batch: Option<Id<BatchTag>> = if plan.decisions.len() + refund_n + hold_n > 0u64 {
                                 lg_apply_categorize_plan(
                                     ws_in.clone(), uncat_in.clone(), transit_in.clone(), batch_in.clone(), now_in.clone(),
@@ -5488,6 +5571,7 @@ pub fn ledger_auto_categorize_with_emb(
                             } else {
                                 Option<Id<BatchTag>>.None
                             }
+                            lg_cat_sync_proposals(ws_in.clone(), rule_asks_copy, plan.suggestions.clone(), resolved_ids, now_in.clone())?
                             CategorizeResult {
                                 batch_id: applied_batch,
                                 categorized_count: plan.decisions.len() + refund_n,
@@ -5623,7 +5707,7 @@ priv fn lg_load_tm_accounts(ws_raw: str) -> Vec<TmAccount> needs { sql.Db } fail
     out
 }
 
-priv fn lg_tm_seen_pairs(all_changes: [LedgerChange]) -> Vec<(str, str)> {
+pub fn lg_tm_seen_pairs(all_changes: [LedgerChange]) -> Vec<(str, str)> {
     let refs: Vec<(str, str)> = []
     for i in 0u64..all_changes.len() {
         let ch: LedgerChange = all_changes[i].clone()
@@ -5977,6 +6061,107 @@ priv fn lg_tm_apply_plan(
     applied
 }
 
+priv fn lg_tm_add_closed_proposal_pairs(seen_pairs: Vec<(str, str)>, props: Vec<Proposal>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = seen_pairs.clone()
+    for i in 0u64..props.len() {
+        let p: Proposal = props[i].clone()
+        if p.status == ProposalStatus.Open {
+            continue
+        }
+        match p.payload {
+            ProposalPayload.LinkTransfer { from_tx_id, to_tx_id, .. } => {
+                out.push((from_tx_id, to_tx_id))
+            }
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn lg_tm_cand_account(candidates: [TmCandidate], tx_id: str) -> str {
+    for i in 0u64..candidates.len() {
+        if candidates[i].tx_id == tx_id {
+            return candidates[i].account_id.clone()
+        }
+    }
+    "".clone()
+}
+
+priv fn lg_tm_filter_loan_suggestions(
+    suggestions: Vec<TmPair>,
+    candidates: [TmCandidate],
+    loan_ids: Vec<str>,
+) -> Vec<TmPair> {
+    if loan_ids.len() == 0u64 {
+        return suggestions.clone()
+    }
+    let out: Vec<TmPair> = []
+    for i in 0u64..suggestions.len() {
+        let s: TmPair = suggestions[i].clone()
+        let fa: str = lg_tm_cand_account(candidates, s.from_tx_id.clone())
+        let ta: str = lg_tm_cand_account(candidates, s.to_tx_id.clone())
+        if lg_vec_contains(loan_ids.clone(), fa) || lg_vec_contains(loan_ids.clone(), ta) {
+            continue
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn lg_tm_make_proposal(pair: TmPair, status: ProposalStatus) -> Proposal {
+    let fx: bool = pair.kind == "cross_currency"
+    Proposal {
+        id: transfer_proposal_id(pair.from_tx_id.clone(), pair.to_tx_id.clone()),
+        kind: ProposalKind.Transfer,
+        status: status,
+        tx_ids: [pair.from_tx_id.clone(), pair.to_tx_id.clone()],
+        payload: ProposalPayload.LinkTransfer {
+            from_tx_id: pair.from_tx_id.clone(),
+            to_tx_id: pair.to_tx_id.clone(),
+            cross_currency: fx,
+        },
+        evidence: [pair.reason.clone()],
+        score: if fx { 700i64 } else { 600i64 },
+    }
+}
+
+priv fn lg_tm_sync_proposals(
+    ws_raw: str,
+    applied: Vec<TmPair>,
+    suggestions: Vec<TmPair>,
+    batch_id: str,
+    now: str,
+) -> () needs { sql.Db } fails { AppError } {
+    let applied_ids: Vec<str> = []
+    let linked_txs: Vec<str> = []
+    let open_incoming: Vec<Proposal> = []
+    for i in 0u64..suggestions.len() {
+        open_incoming.push(lg_tm_make_proposal(suggestions[i].clone(), ProposalStatus.Open))
+    }
+    try {
+        for i in 0u64..applied.len() {
+            let pair: TmPair = applied[i].clone()
+            let ap: Proposal = lg_tm_make_proposal(pair.clone(), ProposalStatus.Applied)
+            applied_ids.push(ap.id.clone())
+            linked_txs.push(pair.from_tx_id)
+            linked_txs.push(pair.to_tx_id)
+            ib_sql_record_applied_proposal(ws_raw.clone(), ap, batch_id.clone(), now.clone())?
+        }
+        let _ = ib_sql_sync_proposals(ws_raw.clone(), open_incoming, ["transfer".clone()], applied_ids, now.clone())?
+        if linked_txs.len() > 0u64 {
+            ib_sql_withdraw_for_txs(
+                ws_raw,
+                linked_txs,
+                ["category".clone(), "split".clone(), "loan".clone(), "loan_change".clone()],
+                now,
+            )?
+        }
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    ()
+}
+
 pub fn ledger_match_transfers(
     ws_id: Id<WorkspaceTag>,
     dry_run: bool,
@@ -5986,8 +6171,13 @@ pub fn ledger_match_transfers(
     let now: str = lg_now()
     if dry_run {
         let mode: CategorizeMode = lg_load_cat_policy(ws_id.raw.clone(), Option<CategorizeMode>.None, false)?.mode
+        let loan_ids: Vec<str> = ln_load_loan_ids(ws_id.raw.clone())?
+        let existing_props: Vec<Proposal> = ib_load_proposals(ws_id.raw.clone(), Option<ProposalStatus>.None, Option.Some(ProposalKind.Transfer))?
         let input: LgTmInput = lg_tm_build_input(ws_id.raw.clone(), sys)?
-        let plan: TransferMatchPlan = match_transfers(input.accounts, input.candidates, input.seen_pairs, mode)
+        let seen_pairs: Vec<(str, str)> = lg_tm_add_closed_proposal_pairs(input.seen_pairs, existing_props)
+        let cands_copy: Vec<TmCandidate> = input.candidates.clone()
+        let plan: TransferMatchPlan = match_transfers(input.accounts, input.candidates, seen_pairs, mode)
+        let filtered_sugs: Vec<TmPair> = lg_tm_filter_loan_suggestions(plan.suggestions, cands_copy.view_of(), loan_ids)
         let cnt: u64 = plan.links.len()
         return MatchTransfersResult {
             batch_id: Option<Id<BatchTag>>.None,
@@ -5996,7 +6186,7 @@ pub fn ledger_match_transfers(
             cross_currency_count: plan.cross_currency_count,
             vetoed_count: plan.vetoed_count,
             linked: plan.links,
-            suggestions: plan.suggestions,
+            suggestions: filtered_sugs,
         }
     }
     let ws_in: str = ws_id.raw.clone()
@@ -6015,15 +6205,21 @@ pub fn ledger_match_transfers(
                     Result<MatchTransfersResult, AppError>.Ok {
                         value: provide { sql.InTx(tx.id()) } {
                             let mode: CategorizeMode = lg_load_cat_policy(ws_in.clone(), Option<CategorizeMode>.None, false)?.mode
+                            let loan_ids: Vec<str> = ln_load_loan_ids(ws_in.clone())?
+                            let existing_props: Vec<Proposal> = ib_load_proposals(ws_in.clone(), Option<ProposalStatus>.None, Option.Some(ProposalKind.Transfer))?
                             let input: LgTmInput = lg_tm_build_input(ws_in.clone(), sys_in.clone())?
+                            let seen_pairs: Vec<(str, str)> = lg_tm_add_closed_proposal_pairs(input.seen_pairs.clone(), existing_props)
+                            let cands_copy: Vec<TmCandidate> = input.candidates.clone()
                             let plan: TransferMatchPlan = match_transfers(
-                                input.accounts.clone(), input.candidates.clone(), input.seen_pairs.clone(), mode,
+                                input.accounts.clone(), input.candidates.clone(), seen_pairs, mode,
                             )
+                            let filtered_sugs: Vec<TmPair> = lg_tm_filter_loan_suggestions(plan.suggestions.clone(), cands_copy.view_of(), loan_ids)
                             let applied: Vec<TmPair> = if plan.links.len() > 0u64 {
                                 lg_tm_apply_plan(ws_in.clone(), sys_in.clone(), batch_in.clone(), now_in.clone(), input, plan.clone())?
                             } else {
                                 []
                             }
+                            lg_tm_sync_proposals(ws_in.clone(), applied.clone(), filtered_sugs.clone(), batch_in.raw.clone(), now_in.clone())?
                             let applied_batch: Option<Id<BatchTag>> = if applied.len() > 0u64 {
                                 Option.Some(batch_in.clone())
                             } else {
@@ -6037,7 +6233,7 @@ pub fn ledger_match_transfers(
                                 cross_currency_count: plan.cross_currency_count,
                                 vetoed_count: plan.vetoed_count,
                                 linked: applied,
-                                suggestions: plan.suggestions,
+                                suggestions: filtered_sugs,
                             }
                         }
                     }
@@ -6112,6 +6308,7 @@ priv fn lg_plan_delete_account(
         fail .BadRequest { message: "cannot delete system account" }
     }
     lg_guard_not_default_category(ws_raw.clone(), account_id.raw.clone())?
+    ln_guard_not_loan_category(ws_raw.clone(), account_id.raw.clone())?
     let target_id: Id<LedgerAccountTag> = match reassign_to.clone() {
         Option.Some(rid) => {
             if rid.raw == account_id.raw {
@@ -6401,6 +6598,9 @@ pub fn ledger_delete_account(
                     acc_cnt += 1u64
                     total_ops += dlen
                 }
+                let _ = sql.exec("DELETE FROM loan WHERE workspace_id = ? AND account_id = ?", [sql.text(ws_in.clone()), sql.text(account_in.raw.clone())])?
+                let _ = sql.exec("DELETE FROM rule WHERE workspace_id = ? AND id = ?", [sql.text(ws_in.clone()), sql.text(loan_rule_id(account_in.raw.clone()))])?
+                ln_sql_withdraw_for_loan(ws_in.clone(), account_in.raw.clone(), now_in.clone())?
                 lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, acc_cnt, tx_cnt, total_ops, now_in.clone())?
             }
             Result<DeleteAccountResult, AppError>.Ok {
@@ -6905,6 +7105,11 @@ priv fn lg_patch_transaction_inner(
                     }
                 }
                 lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 0u64, tx_cnt, total_ops, now_in.clone())?
+                if deleted_in == Option.Some(true) {
+                    ib_sql_withdraw_for_txs(ws_in.clone(), [tx_in.raw.clone()], ["category".clone(), "split".clone(), "transfer".clone(), "loan".clone(), "loan_change".clone()], now_in.clone())?
+                } else if category_in is Option.Some {
+                    ib_sql_withdraw_for_txs(ws_in.clone(), [tx_in.raw.clone()], ["category".clone(), "split".clone()], now_in.clone())?
+                }
             }
             Result<bool, AppError>.Ok { value: true }
         })?
@@ -7180,6 +7385,11 @@ pub fn ledger_batch_patch_transactions(
                     }
                 }
                 lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 0u64, seen_tx_ids.len(), total_ops, now_in.clone())?
+                if deleted_in == Option.Some(true) {
+                    ib_sql_withdraw_for_txs(ws_in.clone(), exclude_tx_ids.clone(), ["category".clone(), "split".clone(), "transfer".clone(), "loan".clone(), "loan_change".clone()], now_in.clone())?
+                } else if category_in is Option.Some {
+                    ib_sql_withdraw_for_txs(ws_in.clone(), exclude_tx_ids.clone(), ["category".clone(), "split".clone()], now_in.clone())?
+                }
             }
             Result<bool, AppError>.Ok { value: true }
         })?
@@ -7266,6 +7476,7 @@ pub fn ledger_set_splits(
                     }
                 }
                 lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 0u64, tx_cnt, total_ops, now_in.clone())?
+                ib_sql_withdraw_for_txs(ws_in.clone(), [tx_in.raw.clone()], ["category".clone(), "split".clone()], now_in.clone())?
             }
             Result<bool, AppError>.Ok { value: true }
         })?
@@ -7403,6 +7614,7 @@ pub fn ledger_set_journal(
                     }
                 }
                 lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 0u64, tx_cnt, total_ops, now_in.clone())?
+                ib_sql_withdraw_for_txs(ws_in.clone(), [tx_in.raw.clone()], ["category".clone(), "split".clone()], now_in.clone())?
             }
             Result<bool, AppError>.Ok { value: true }
         })?
@@ -7513,6 +7725,7 @@ pub fn ledger_link_transfer(
                     }
                 }
                 lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 0u64, seen_tx_ids.len(), total_ops, now_in.clone())?
+                ib_sql_withdraw_for_txs(ws_in.clone(), [from_in.raw.clone(), to_in.raw.clone()], ["category".clone(), "split".clone(), "transfer".clone(), "loan".clone(), "loan_change".clone()], now_in.clone())?
             }
             Result<bool, AppError>.Ok { value: true }
         })?
@@ -8703,6 +8916,9 @@ pub fn ledger_undo_batch(
                 lg_sql_delete_tx_batch(ws_in.clone(), plan.drop_tx_ids)?
                 lg_sql_delete_account_batch(ws_in.clone(), plan.delete_acc_ids)?
                 lg_sql_project_reduced_batch(ws_in.clone(), plan.upsert_txs)?
+                if !plan.new_active {
+                    ln_sql_strip_batch_metadata(ws_in.clone(), plan.root_batch_id.clone(), now_in.clone())?
+                }
                 let op_cnt: u64 = if plan.root_op_count > 0u64 { plan.root_op_count } else { 1u64 }
                 let verb: str = if plan.new_active { "Redid" } else { "Undid" }
                 let summary: str = lg_format_batch_summary_verb(verb, plan.acc_count, plan.tx_count)
@@ -10558,6 +10774,8 @@ pub fn ledger_reset_workspace(ws_id: Id<WorkspaceTag>) -> () needs { sql.Db } fa
                 let _ = sql.exec("DELETE FROM \"transaction\" WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
                 let _ = sql.exec("DELETE FROM \"change\" WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
                 let _ = sql.exec("DELETE FROM batch WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
+                let _ = sql.exec("DELETE FROM proposal WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
+                let _ = sql.exec("DELETE FROM loan WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
                 let _ = sql.exec("DELETE FROM rule WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
                 let _ = sql.exec("DELETE FROM account WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
                 let _ = sql.exec("DELETE FROM source_transaction WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?

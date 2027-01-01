@@ -123,3 +123,80 @@ export interface ApiToken {
   readonly revoked_at: string | null
   readonly created_at: string
 }
+
+export type ProposalKind = "transfer" | "category" | "split" | "loan" | "loan_change"
+
+export type ProposalStatus = "open" | "applied" | "accepted" | "rejected" | "withdrawn"
+
+export type LoanChangeReason = "escrow_changed" | "rate_changed" | "recast" | "one_time" | "other"
+
+export type ProposalPayload =
+  | {
+      readonly LinkTransfer: {
+        readonly from_tx_id: string
+        readonly to_tx_id: string
+        readonly cross_currency: boolean
+      }
+    }
+  | {
+      readonly SetCategory: {
+        readonly tx_id: string
+        readonly category_id: string | null
+      }
+    }
+  | {
+      readonly SplitNeeded: {
+        readonly tx_id: string
+      }
+    }
+  | {
+      readonly LinkLoanPayment: {
+        readonly loan_account_id: string
+        readonly credit_tx_id: string
+        readonly payment_tx_id: string
+        readonly extra_principal: boolean
+      }
+    }
+  | {
+      readonly ExplainLoanChange: {
+        readonly loan_account_id: string
+        readonly credit_tx_id: string
+        readonly payment_tx_id: string
+        readonly from_total: string
+        readonly to_total: string
+        readonly suggested_reason: string | null
+        readonly suggested_escrow: string | null
+        readonly covered_credit_ids: ReadonlyArray<string>
+      }
+    }
+
+export interface Proposal {
+  readonly id: string
+  readonly kind: ProposalKind
+  readonly status: ProposalStatus
+  readonly tx_ids: ReadonlyArray<string>
+  readonly payload: ProposalPayload
+  readonly evidence: ReadonlyArray<string>
+  readonly score: number
+  readonly batch_id?: string | null
+  readonly created_at: string
+  readonly updated_at: string
+}
+
+export interface InboxItem {
+  readonly transaction_id: string
+  readonly account_id: string
+  readonly date: string
+  readonly payee: string | null
+  readonly bank_text: string | null
+  readonly commodity: string
+  readonly amount: string
+  readonly pending: boolean
+  readonly reasons: ReadonlyArray<string>
+  readonly proposals: ReadonlyArray<Proposal>
+}
+
+export interface InboxResult {
+  readonly items: ReadonlyArray<InboxItem>
+  readonly total: number
+}

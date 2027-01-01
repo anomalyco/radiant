@@ -1,0 +1,596 @@
+/// Unit tests for the pure loans and escrow core.
+namespace radiant.blood
+
+priv fn lnt_dec(s: str) -> decimal.Decimal {
+    try {
+        parse_decimal_str(s)?
+    } catch {
+        _e => decimal.Decimal.ZERO
+    }
+}
+
+priv fn lnt_date(s: str) -> IsoDate {
+    try {
+        IsoDate.parse(s)?
+    } catch {
+        _e => IsoDate { raw: "1970-01-01" }
+    }
+}
+
+priv fn lnt_dec_eq(a: decimal.Decimal, b: decimal.Decimal) -> bool {
+    !a.lt(b) && !a.gt(b)
+}
+
+priv fn lnt_source_tx(
+    src_id: str,
+    acc_id: str,
+    comm: str,
+    date: str,
+    amt: str,
+    pending: bool,
+) -> SourceTxBase {
+    SourceTxBase {
+        source_transaction_id: Id.new<TxTag>(src_id),
+        account_id: Id.new<LedgerAccountTag>(acc_id),
+        uncategorized_account_id: Id.new<LedgerAccountTag>("acc_uncat"),
+        commodity: comm.clone(),
+        date: lnt_date(date),
+        payee: Option.Some("Bank"),
+        amount: lnt_dec(amt),
+        pending: pending,
+    }
+}
+
+priv fn lnt_reduce(tx_id: str, src: SourceTxBase, changes: Vec<LedgerChange>) -> ReducedTransaction {
+    try {
+        reduce_transaction(Id.new<TransactionTag>(tx_id), Option.Some(src.clone()), changes.clone())?
+    } catch {
+        _e => ReducedTransaction {
+            id: Id.new<TransactionTag>("ERR"),
+            source_transaction_id: Option<Id<TxTag>>.None,
+            date: lnt_date("1970-01-01"),
+            payee: Option<str>.None,
+            notes: Option<str>.None,
+            pending: false,
+            postings: [],
+            account_id: Id.new<LedgerAccountTag>("ERR"),
+        }
+    }
+}
+
+priv fn lnt_ops_to_changes(
+    tx_id: str,
+    batch_id: str,
+    start_id: i64,
+    ops: Vec<TransactionOp>,
+) -> Vec<LedgerChange> {
+    let out: Vec<LedgerChange> = []
+    let id: i64 = start_id
+    for i in 0u64..ops.len() {
+        out.push(LedgerChange {
+            id: id,
+            transaction_id: Id.new<TransactionTag>(tx_id),
+            batch_id: Id.new<BatchTag>(batch_id),
+            batch_source: BatchSource.User,
+            op: ops[i].clone(),
+            active: true,
+        })
+        id += 1i64
+    }
+    out
+}
+
+priv fn lnt_postings_sum(postings: Vec<Posting>) -> decimal.Decimal {
+    let sum: decimal.Decimal = decimal.Decimal.ZERO
+    for i in 0u64..postings.len() {
+        sum = try { sum.checked_add(postings[i].amount)? } catch { _e => decimal.Decimal.ZERO }
+    }
+    sum
+}
+
+priv fn lnt_base_loan(with_escrow: bool) -> Loan {
+    let steps: Vec<EscrowStep> = if with_escrow {
+        [
+            EscrowStep { from: "2026-01-01", amount: lnt_dec("400.00") },
+            EscrowStep { from: "2027-01-01", amount: lnt_dec("450.00") },
+        ]
+    } else {
+        []
+    }
+    let ecat: Option<str> = if with_escrow { Option.Some("cat_escrow") } else { Option<str>.None }
+    Loan {
+        account_id: "acc_loan",
+        interest_category_id: "cat_interest",
+        escrow_category_id: ecat,
+        escrow: steps,
+        changes: [],
+    }
+}
+
+priv fn lnt_credit(id: str, date: str, amt: str, text: str) -> LoanCredit {
+    LoanCredit {
+        tx_id: id.clone(),
+        account_id: "acc_loan",
+        date: date.clone(),
+        commodity: "USD",
+        amount: lnt_dec(amt),
+        bank_text: text.clone(),
+    }
+}
+
+priv fn lnt_payment(id: str, acc: str, date: str, amt: str, text: str) -> LoanPayment {
+    LoanPayment {
+        tx_id: id.clone(),
+        account_id: acc.clone(),
+        date: date.clone(),
+        commodity: "USD",
+        amount: lnt_dec(amt),
+        bank_text: text.clone(),
+    }
+}
+
+priv fn lnt_accounts() -> Vec<LoanAccountInfo> {
+    [
+        LoanAccountInfo {
+            id: "acc_loan",
+            name: "Home Mortgage",
+            mask: Option.Some("3367"),
+            institution_name: Option.Some("Chase Bank"),
+        },
+        LoanAccountInfo {
+            id: "acc_chk",
+            name: "Everyday Checking",
+            mask: Option.Some("1111"),
+            institution_name: Option.Some("Ally Bank"),
+        },
+        LoanAccountInfo {
+            id: "acc_sav",
+            name: "Savings",
+            mask: Option.Some("2222"),
+            institution_name: Option.Some("Ally Bank"),
+        },
+    ]
+}
+
+test "LoanChangeReason as_str, parse, and JSON round-trip" {
+    let cases: Vec<(LoanChangeReason, str)> = [
+        (LoanChangeReason.EscrowChanged, "escrow_changed"),
+        (LoanChangeReason.RateChanged, "rate_changed"),
+        (LoanChangeReason.Recast, "recast"),
+        (LoanChangeReason.OneTime, "one_time"),
+        (LoanChangeReason.Other, "other"),
+    ]
+    for i in 0u64..cases.len() {
+        let (reason, wire) = cases[i].clone()
+        assert LoanChangeReason.as_str(reason) == wire
+        match LoanChangeReason.parse(wire) {
+            Result.Ok { value } => assert value == reason,
+            Result.Err { error: _ } => assert false,
+        }
+        let enc: str = std.json.encode<LoanChangeReason>(reason)
+        assert enc == "\"${wire}\""
+        let dec: LoanChangeReason = try {
+            std.json.decode<LoanChangeReason>(enc)?
+        } catch {
+            _e => {
+                assert false
+                LoanChangeReason.Other
+            }
+        }
+        assert dec == reason
+    }
+    assert LoanChangeReason.parse("bogus") is Result.Err
+}
+
+test "loan_escrow_on handles empty, before first, stepped, and unsorted steps" {
+    let empty_loan: Loan = lnt_base_loan(false)
+    match loan_escrow_on(empty_loan, "2026-06-01") {
+        Option.Some(v) => assert v.is_zero(),
+        Option.None => assert false,
+    }
+
+    let loan: Loan = Loan {
+        account_id: "acc_loan",
+        interest_category_id: "cat_interest",
+        escrow_category_id: Option.Some("cat_escrow"),
+        escrow: [
+            EscrowStep { from: "2027-04-01", amount: lnt_dec("460.00") },
+            EscrowStep { from: "2026-03-01", amount: lnt_dec("400.00") },
+        ],
+    }
+    assert loan_escrow_on(loan.clone(), "2026-02-28") is Option.None
+    match loan_escrow_on(loan.clone(), "2026-03-01") {
+        Option.Some(v) => assert lnt_dec_eq(v, lnt_dec("400")),
+        Option.None => assert false,
+    }
+    match loan_escrow_on(loan.clone(), "2027-03-31") {
+        Option.Some(v) => assert lnt_dec_eq(v, lnt_dec("400")),
+        Option.None => assert false,
+    }
+    match loan_escrow_on(loan.clone(), "2027-04-01") {
+        Option.Some(v) => assert lnt_dec_eq(v, lnt_dec("460")),
+        Option.None => assert false,
+    }
+    match loan_escrow_on(loan, "2030-01-01") {
+        Option.Some(v) => assert lnt_dec_eq(v, lnt_dec("460")),
+        Option.None => assert false,
+    }
+}
+
+test "loan_set_escrow_step, loan_has_nonzero_escrow, and loan_rule_id" {
+    assert !loan_has_nonzero_escrow([])
+    assert !loan_has_nonzero_escrow([EscrowStep { from: "2026-01-01", amount: decimal.Decimal.ZERO }])
+
+    let s1: Vec<EscrowStep> = match loan_set_escrow_step([], EscrowStep { from: "2027-04-01", amount: lnt_dec("460") }) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => [],
+    }
+    let s2: Vec<EscrowStep> = match loan_set_escrow_step(s1, EscrowStep { from: "2026-03-01", amount: lnt_dec("400") }) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => [],
+    }
+    let s3: Vec<EscrowStep> = match loan_set_escrow_step(s2, EscrowStep { from: "2026-03-01", amount: lnt_dec("410"), batch_id: Option.Some("b1") }) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => [],
+    }
+    assert s3.len() == 2u64
+    assert s3[0u64].from == "2026-03-01"
+    assert lnt_dec_eq(s3[0u64].amount, lnt_dec("410"))
+    assert s3[0u64].batch_id == Option.Some("b1")
+    assert s3[1u64].from == "2027-04-01"
+    assert loan_has_nonzero_escrow(s3.clone())
+
+    assert loan_set_escrow_step(s3.clone(), EscrowStep { from: "bad-date", amount: lnt_dec("10") }) is Result.Err
+    assert loan_set_escrow_step(s3, EscrowStep { from: "2026-05-01", amount: lnt_dec("-1") }) is Result.Err
+
+    let rid1: str = loan_rule_id("acc_loan_1")
+    let rid2: str = loan_rule_id("acc_loan_1")
+    let rid3: str = loan_rule_id("acc_loan_2")
+    assert rid1 == rid2
+    assert rid1 != rid3
+    assert rid1.starts_with("rule_loan_")
+    assert rid1.len() == 34u64
+}
+
+test "decide_link_loan_payment with escrow balances and replaces prior category" {
+    let loan: Loan = lnt_base_loan(true)
+    let c_src: SourceTxBase = lnt_source_tx("sc1", "acc_loan", "USD", "2026-03-03", "600.00", false)
+    let p_src: SourceTxBase = lnt_source_tx("sp1", "acc_chk", "USD", "2026-03-01", "-2000.00", false)
+    let c0: ReducedTransaction = lnt_reduce("tx_c1", c_src.clone(), [])
+    let p0: ReducedTransaction = lnt_reduce("tx_p1", p_src.clone(), [])
+
+    // Categorize payment first to verify prior category is replaced.
+    let cat_ops: Vec<TransactionOp> = try {
+        decide_categorize(p0.clone(), Id.new<LedgerAccountTag>("cat_old"), Id.new<PostingTag>("p_old_cat"))?
+    } catch {
+        _e => []
+    }
+    assert cat_ops.len() > 0u64
+    let p_changes: Vec<LedgerChange> = lnt_ops_to_changes("tx_p1", "b0", 1i64, cat_ops)
+    let p1: ReducedTransaction = lnt_reduce("tx_p1", p_src.clone(), p_changes.clone())
+
+    let res = decide_link_loan_payment(
+        loan,
+        c0,
+        p1,
+        Id.new<LedgerAccountTag>("acc_transit"),
+        Id.new<TransferTag>("tr_1"),
+        Id.new<PostingTag>("p_cr"),
+        Id.new<PostingTag>("p_pr"),
+        Id.new<PostingTag>("p_in"),
+        Id.new<PostingTag>("p_es"),
+    )
+    match res {
+        Result.Ok { value: (c_ops, p_ops, principal, escrow, interest) } => {
+            assert lnt_dec_eq(principal, lnt_dec("600"))
+            assert lnt_dec_eq(escrow, lnt_dec("400"))
+            assert lnt_dec_eq(interest, lnt_dec("1000"))
+
+            let c_ch: Vec<LedgerChange> = lnt_ops_to_changes("tx_c1", "b1", 10i64, c_ops)
+            let p_more: Vec<LedgerChange> = lnt_ops_to_changes("tx_p1", "b1", 20i64, p_ops)
+            for i in 0u64..p_more.len() {
+                p_changes.push(p_more[i].clone())
+            }
+            let c_red: ReducedTransaction = lnt_reduce("tx_c1", c_src, c_ch)
+            let p_red: ReducedTransaction = lnt_reduce("tx_p1", p_src, p_changes)
+            assert c_red.id.raw == "tx_c1"
+            assert p_red.id.raw == "tx_p1"
+            assert c_red.postings.len() == 2u64
+            assert p_red.postings.len() == 4u64
+            assert lnt_postings_sum(c_red.postings.clone()).is_zero()
+            assert lnt_postings_sum(p_red.postings.clone()).is_zero()
+            for i in 0u64..p_red.postings.len() {
+                assert p_red.postings[i].account_id.raw != "cat_old"
+            }
+        }
+        Result.Err { error: _ } => assert false,
+    }
+}
+
+test "decide_link_loan_payment without escrow omits escrow posting and balances" {
+    let loan: Loan = lnt_base_loan(false)
+    let c_src: SourceTxBase = lnt_source_tx("sc2", "acc_loan", "USD", "2026-03-03", "350.00", false)
+    let p_src: SourceTxBase = lnt_source_tx("sp2", "acc_chk", "USD", "2026-03-01", "-420.00", false)
+    let c0: ReducedTransaction = lnt_reduce("tx_c2", c_src.clone(), [])
+    let p0: ReducedTransaction = lnt_reduce("tx_p2", p_src.clone(), [])
+
+    let res = decide_link_loan_payment(
+        loan,
+        c0,
+        p0,
+        Id.new<LedgerAccountTag>("acc_transit"),
+        Id.new<TransferTag>("tr_2"),
+        Id.new<PostingTag>("p_cr2"),
+        Id.new<PostingTag>("p_pr2"),
+        Id.new<PostingTag>("p_in2"),
+        Id.new<PostingTag>("p_es2"),
+    )
+    match res {
+        Result.Ok { value: (c_ops, p_ops, principal, escrow, interest) } => {
+            assert lnt_dec_eq(principal, lnt_dec("350"))
+            assert escrow.is_zero()
+            assert lnt_dec_eq(interest, lnt_dec("70"))
+            let c_red: ReducedTransaction = lnt_reduce("tx_c2", c_src, lnt_ops_to_changes("tx_c2", "b1", 1i64, c_ops))
+            let p_red: ReducedTransaction = lnt_reduce("tx_p2", p_src, lnt_ops_to_changes("tx_p2", "b1", 10i64, p_ops))
+            assert c_red.postings.len() == 2u64
+            assert p_red.postings.len() == 3u64
+            assert lnt_postings_sum(c_red.postings).is_zero()
+            assert lnt_postings_sum(p_red.postings).is_zero()
+        }
+        Result.Err { error: _ } => assert false,
+    }
+}
+
+test "decide_link_loan_payment rejects invalid cases" {
+    let loan: Loan = lnt_base_loan(true)
+    let c_ok: ReducedTransaction = lnt_reduce("tx_c", lnt_source_tx("sc", "acc_loan", "USD", "2026-03-03", "600", false), [])
+    let p_ok: ReducedTransaction = lnt_reduce("tx_p", lnt_source_tx("sp", "acc_chk", "USD", "2026-03-01", "-2000", false), [])
+    let tr: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("acc_transit")
+    let tid: Id<TransferTag> = Id.new<TransferTag>("tr_x")
+    let p1: Id<PostingTag> = Id.new<PostingTag>("p1")
+    let p2: Id<PostingTag> = Id.new<PostingTag>("p2")
+    let p3: Id<PostingTag> = Id.new<PostingTag>("p3")
+    let p4: Id<PostingTag> = Id.new<PostingTag>("p4")
+
+    // I <= 0 (600 + 400 == 1000 -> I = 0; and 900 -> I = -100)
+    let p_zero_i: ReducedTransaction = lnt_reduce("tx_pz", lnt_source_tx("spz", "acc_chk", "USD", "2026-03-01", "-1000", false), [])
+    match decide_link_loan_payment(loan.clone(), c_ok.clone(), p_zero_i, tr.clone(), tid.clone(), p1.clone(), p2.clone(), p3.clone(), p4.clone()) {
+        Result.Err { error } => assert error == "loan split implausible: interest remainder must be positive",
+        Result.Ok { value: _ } => assert false,
+    }
+    let p_neg_i: ReducedTransaction = lnt_reduce("tx_pn", lnt_source_tx("spn", "acc_chk", "USD", "2026-03-01", "-900", false), [])
+    assert decide_link_loan_payment(loan.clone(), c_ok.clone(), p_neg_i, tr.clone(), tid.clone(), p1.clone(), p2.clone(), p3.clone(), p4.clone()) is Result.Err
+
+    // No escrow entry in effect on payment date
+    let p_early: ReducedTransaction = lnt_reduce("tx_pe", lnt_source_tx("spe", "acc_chk", "USD", "2025-12-31", "-2000", false), [])
+    match decide_link_loan_payment(loan.clone(), c_ok.clone(), p_early, tr.clone(), tid.clone(), p1.clone(), p2.clone(), p3.clone(), p4.clone()) {
+        Result.Err { error } => assert error == "no escrow entry in effect on payment date",
+        Result.Ok { value: _ } => assert false,
+    }
+
+    // Missing escrow_category_id when escrow > 0
+    let loan_no_ecat: Loan = loan.clone()
+    loan_no_ecat.escrow_category_id = Option<str>.None
+    match decide_link_loan_payment(loan_no_ecat, c_ok.clone(), p_ok.clone(), tr.clone(), tid.clone(), p1.clone(), p2.clone(), p3.clone(), p4.clone()) {
+        Result.Err { error } => assert error == "loan requires escrow_category_id when escrow is nonzero",
+        Result.Ok { value: _ } => assert false,
+    }
+
+    // Pending
+    let c_pend: ReducedTransaction = lnt_reduce("tx_cp", lnt_source_tx("scp", "acc_loan", "USD", "2026-03-03", "600", true), [])
+    assert decide_link_loan_payment(loan.clone(), c_pend, p_ok.clone(), tr.clone(), tid.clone(), p1.clone(), p2.clone(), p3.clone(), p4.clone()) is Result.Err
+
+    // Cross-currency
+    let p_eur: ReducedTransaction = lnt_reduce("tx_peu", lnt_source_tx("speu", "acc_chk", "EUR", "2026-03-01", "-2000", false), [])
+    match decide_link_loan_payment(loan.clone(), c_ok.clone(), p_eur, tr.clone(), tid.clone(), p1.clone(), p2.clone(), p3.clone(), p4.clone()) {
+        Result.Err { error } => assert error == "loan payment and credit must share the same commodity",
+        Result.Ok { value: _ } => assert false,
+    }
+
+    // Already linked
+    let p_linked: ReducedTransaction = p_ok.clone()
+    p_linked.postings[1u64].transfer_id = Option.Some(Id.new<TransferTag>("tr_existing"))
+    assert decide_link_loan_payment(loan.clone(), c_ok.clone(), p_linked, tr.clone(), tid.clone(), p1.clone(), p2.clone(), p3.clone(), p4.clone()) is Result.Err
+
+    // Duplicate posting ID
+    assert decide_link_loan_payment(loan, c_ok, p_ok, tr, tid, p1.clone(), p1, p3, p4) is Result.Err
+}
+
+test "plan_loans with no anchor produces 0 auto-links and top 3 ranked suggestions" {
+    let loan: Loan = lnt_base_loan(true)
+    let credits: Vec<LoanCredit> = [lnt_credit("c1", "2026-03-05", "600.00", "PRINCIPAL")]
+    let payments: Vec<LoanPayment> = [
+        lnt_payment("p_best", "acc_chk", "2026-03-01", "-2000.00", "CHASE MORTGAGE 3367"),
+        lnt_payment("p_mid", "acc_chk", "2026-03-02", "-2000.00", "ONLINE MORTGAGE PMT"),
+        lnt_payment("p_near", "acc_chk", "2026-03-05", "-2000.00", "ACH DEBIT"),
+        lnt_payment("p_far", "acc_chk", "2026-02-28", "-2000.00", "ACH DEBIT"),
+        lnt_payment("p_out", "acc_chk", "2026-02-20", "-2000.00", "CHASE MORTGAGE 3367"),
+    ]
+    let plan: LoanPlan = plan_loans([loan], lnt_accounts(), credits, payments, [], [])
+    assert plan.links.len() == 0u64
+    assert plan.changes.len() == 0u64
+    assert plan.suggestions.len() == 3u64
+    assert plan.suggestions[0u64].payment_tx_id == "p_best"
+    assert plan.suggestions[1u64].payment_tx_id == "p_mid"
+    assert plan.suggestions[2u64].payment_tx_id == "p_near"
+}
+
+test "plan_loans link-one links earlier and later amortizing months and skips exclusions" {
+    let loan: Loan = lnt_base_loan(true)
+    // ~0.5%/month principal growth (6% APR): Jan 594.04, Feb 597.01, Mar 600.00 (anchor), Apr 603.00, May 606.02
+    let anchor: LinkedLoanPair = LinkedLoanPair {
+        transfer_id: "tr_mar",
+        loan_account_id: "acc_loan",
+        credit_tx_id: "c_mar",
+        credit_date: "2026-03-03",
+        principal: lnt_dec("600.00"),
+        payment_tx_id: "p_mar",
+        payment_account_id: "acc_chk",
+        payment_date: "2026-03-01",
+        total: lnt_dec("2000.00"),
+        by_person: true,
+    }
+    let c_jun_person: LoanCredit = lnt_credit("c_jun", "2026-06-03", "609.05", "PRINCIPAL")
+    c_jun_person.person_set = true
+
+    let credits: Vec<LoanCredit> = [
+        lnt_credit("c_jan", "2026-01-03", "594.04", "PRINCIPAL"),
+        lnt_credit("c_feb", "2026-02-03", "597.01", "PRINCIPAL"),
+        lnt_credit("c_apr", "2026-04-03", "603.00", "PRINCIPAL"),
+        lnt_credit("c_may", "2026-05-03", "606.02", "PRINCIPAL"),
+        c_jun_person,
+        lnt_credit("c_jul", "2026-07-03", "612.09", "PRINCIPAL"),
+        lnt_credit("c_aug", "2026-08-15", "615.15", "PRINCIPAL"),
+        lnt_credit("c_sep", "2026-09-03", "618.23", "PRINCIPAL"),
+    ]
+    let payments: Vec<LoanPayment> = [
+        lnt_payment("p_jan", "acc_chk", "2026-01-02", "-2000.00", "CHASE MTG"),
+        // Month-wrap: Jan 30 vs anchor day 1 = 2 days!
+        lnt_payment("p_feb", "acc_chk", "2026-01-30", "-2000.00", "CHASE MTG"),
+        lnt_payment("p_apr", "acc_chk", "2026-04-01", "-2000.00", "CHASE MTG"),
+        lnt_payment("p_may", "acc_chk", "2026-05-01", "-2000.00", "CHASE MTG"),
+        lnt_payment("p_jun", "acc_chk", "2026-06-01", "-2000.00", "CHASE MTG"),
+        // Blocked pair
+        lnt_payment("p_jul", "acc_chk", "2026-07-01", "-2000.00", "CHASE MTG"),
+        // Wrong day of month (14 vs 1)
+        lnt_payment("p_aug", "acc_chk", "2026-08-14", "-2000.00", "CHASE MTG"),
+        // Wrong amount
+        lnt_payment("p_sep", "acc_chk", "2026-09-01", "-1999.00", "CHASE MTG"),
+    ]
+    let blocked: Vec<(str, str)> = [("c_jul", "p_jul")]
+    let plan: LoanPlan = plan_loans([loan], lnt_accounts(), credits, payments, [anchor], blocked)
+
+    assert plan.links.len() == 4u64
+    assert plan.links[0u64].credit_tx_id == "c_apr"
+    assert plan.links[1u64].credit_tx_id == "c_feb"
+    assert plan.links[2u64].credit_tx_id == "c_jan"
+    assert plan.links[3u64].credit_tx_id == "c_may"
+    for i in 0u64..plan.suggestions.len() {
+        assert !(plan.suggestions[i].credit_tx_id == "c_jul" && plan.suggestions[i].payment_tx_id == "p_jul")
+    }
+}
+
+test "plan_loans suggests extra principal and never auto-links it" {
+    let loan: Loan = lnt_base_loan(false)
+    let anchor: LinkedLoanPair = LinkedLoanPair {
+        transfer_id: "tr_1",
+        loan_account_id: "acc_loan",
+        credit_tx_id: "c_1",
+        credit_date: "2026-03-03",
+        principal: lnt_dec("500.00"),
+        payment_tx_id: "p_1",
+        payment_account_id: "acc_chk",
+        payment_date: "2026-03-01",
+        total: lnt_dec("500.00"),
+        by_person: true,
+    }
+    let credits: Vec<LoanCredit> = [lnt_credit("c_extra", "2026-04-03", "500.00", "EXTRA PRINCIPAL")]
+    let payments: Vec<LoanPayment> = [lnt_payment("p_extra", "acc_chk", "2026-04-01", "-500.00", "CHASE LOAN")]
+    let plan: LoanPlan = plan_loans([loan], lnt_accounts(), credits, payments, [anchor], [])
+    assert plan.links.len() == 0u64
+    assert plan.suggestions.len() == 1u64
+    assert plan.suggestions[0u64].extra_principal
+    assert plan.suggestions[0u64].payment_tx_id == "p_extra"
+}
+
+test "plan_loans detects escrow bump +50 and collapses later months" {
+    let loan: Loan = lnt_base_loan(true)
+    let linked: Vec<LinkedLoanPair> = [
+        LinkedLoanPair {
+            transfer_id: "tr_jan",
+            loan_account_id: "acc_loan",
+            credit_tx_id: "c_jan",
+            credit_date: "2026-01-03",
+            principal: lnt_dec("594.04"),
+            payment_tx_id: "p_jan",
+            payment_account_id: "acc_chk",
+            payment_date: "2026-01-01",
+            total: lnt_dec("2000.00"),
+            by_person: true,
+        },
+        LinkedLoanPair {
+            transfer_id: "tr_feb",
+            loan_account_id: "acc_loan",
+            credit_tx_id: "c_feb",
+            credit_date: "2026-02-03",
+            principal: lnt_dec("597.01"),
+            payment_tx_id: "p_feb",
+            payment_account_id: "acc_chk",
+            payment_date: "2026-02-01",
+            total: lnt_dec("2000.00"),
+            by_person: false,
+        },
+    ]
+    let credits: Vec<LoanCredit> = [
+        lnt_credit("c_mar", "2026-03-03", "600.00", "PRINCIPAL"),
+        lnt_credit("c_apr", "2026-04-03", "603.00", "PRINCIPAL"),
+        lnt_credit("c_may", "2026-05-03", "606.02", "PRINCIPAL"),
+    ]
+    let payments: Vec<LoanPayment> = [
+        lnt_payment("p_mar", "acc_chk", "2026-03-01", "-2050.00", "CHASE MORTGAGE"),
+        lnt_payment("p_apr", "acc_chk", "2026-04-01", "-2050.00", "CHASE MORTGAGE"),
+        lnt_payment("p_may", "acc_chk", "2026-05-01", "-2050.00", "CHASE MORTGAGE"),
+    ]
+    let plan: LoanPlan = plan_loans([loan], lnt_accounts(), credits, payments, linked, [])
+    assert plan.links.len() == 0u64
+    assert plan.changes.len() == 1u64
+    let ch: LoanChangeSuggestion = plan.changes[0u64].clone()
+    assert ch.credit_tx_id == "c_mar"
+    assert ch.payment_tx_id == "p_mar"
+    assert lnt_dec_eq(ch.from_total, lnt_dec("2000"))
+    assert lnt_dec_eq(ch.to_total, lnt_dec("2050"))
+    assert ch.suggested_reason == Option.Some(LoanChangeReason.EscrowChanged)
+    match ch.suggested_escrow {
+        Option.Some(e) => assert lnt_dec_eq(e, lnt_dec("450")),
+        Option.None => assert false,
+    }
+    assert ch.covered_credit_ids == ["c_apr", "c_may"]
+    assert plan.suggestions.len() == 0u64
+}
+
+test "plan_loans is deterministic and independent of input order" {
+    let loan: Loan = lnt_base_loan(true)
+    let anchor: LinkedLoanPair = LinkedLoanPair {
+        transfer_id: "tr_mar",
+        loan_account_id: "acc_loan",
+        credit_tx_id: "c_mar",
+        credit_date: "2026-03-03",
+        principal: lnt_dec("600.00"),
+        payment_tx_id: "p_mar",
+        payment_account_id: "acc_chk",
+        payment_date: "2026-03-01",
+        total: lnt_dec("2000.00"),
+        by_person: true,
+    }
+    let c1: LoanCredit = lnt_credit("c_feb", "2026-02-03", "597.01", "PRINCIPAL")
+    let c2: LoanCredit = lnt_credit("c_apr", "2026-04-03", "603.00", "PRINCIPAL")
+    let c3: LoanCredit = lnt_credit("c_may", "2026-05-03", "606.02", "PRINCIPAL")
+    let c4: LoanCredit = lnt_credit("c_jun", "2026-06-15", "609.05", "PRINCIPAL")
+
+    let p1: LoanPayment = lnt_payment("p_feb", "acc_chk", "2026-02-01", "-2000.00", "CHASE MTG")
+    let p2: LoanPayment = lnt_payment("p_apr", "acc_chk", "2026-04-01", "-2000.00", "CHASE MTG")
+    let p3: LoanPayment = lnt_payment("p_may", "acc_chk", "2026-05-01", "-2050.00", "CHASE MTG")
+    let p4a: LoanPayment = lnt_payment("p_jun_a", "acc_chk", "2026-06-14", "-2000.00", "ACH")
+    let p4b: LoanPayment = lnt_payment("p_jun_b", "acc_chk", "2026-06-14", "-2000.00", "CHASE LOAN")
+
+    let accs: Vec<LoanAccountInfo> = lnt_accounts()
+    let accs_rev: Vec<LoanAccountInfo> = [accs[2u64].clone(), accs[0u64].clone(), accs[1u64].clone()]
+
+    let plan_a: LoanPlan = plan_loans(
+        [loan.clone()],
+        accs,
+        [c1.clone(), c2.clone(), c3.clone(), c4.clone()],
+        [p1.clone(), p2.clone(), p3.clone(), p4a.clone(), p4b.clone()],
+        [anchor.clone()],
+        [],
+    )
+    let plan_b: LoanPlan = plan_loans(
+        [loan],
+        accs_rev,
+        [c4, c2, c3, c1],
+        [p4b, p3, p1, p4a, p2],
+        [anchor],
+        [],
+    )
+    assert plan_a == plan_b
+}

@@ -1,0 +1,503 @@
+/// End-to-end store tests for Wave C: inbox, proposals, loans, escrow,
+/// link-one -> link-all, loan-change undo metadata stripping, rebuild, and reset.
+namespace radiant.blood
+
+@derive(sql.Row)
+priv struct IltPostingRow {
+    id: str,
+    transaction_id: str,
+    account_id: str,
+    commodity: str,
+    amount: str,
+    transfer_id: Option<str>,
+    primary_col: bool,
+}
+
+priv fn ilt_init() needs { sql.Db } {
+    try { init_schema_v2()? } catch { _e => assert false }
+}
+
+priv fn ilt_dec(s: str) -> decimal.Decimal {
+    try { parse_decimal_str(s)? } catch { _e => decimal.Decimal.ZERO }
+}
+
+priv fn ilt_dec_eq(a: decimal.Decimal, b: decimal.Decimal) -> bool {
+    !a.lt(b) && !b.lt(a)
+}
+
+priv fn ilt_iso(s: str) -> IsoDate {
+    IsoDate { raw: s.clone() }
+}
+
+priv fn ilt_ws(s: str) -> Id<WorkspaceTag> {
+    Id.new<WorkspaceTag>(s)
+}
+
+priv fn ilt_create_acct(
+    ws: Id<WorkspaceTag>,
+    name: str,
+    kind: AccountKind,
+) -> LedgerAccountRow needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    ledger_create_account(
+        ws, name, kind,
+        Option<Id<LedgerAccountTag>>.None,
+        Option<str>.None,
+        Option<decimal.Decimal>.None,
+        Option<IsoDate>.None,
+        Option<str>.None,
+    )?
+}
+
+priv fn ilt_create_tx(
+    ws: Id<WorkspaceTag>,
+    acct: Id<LedgerAccountTag>,
+    ext_id: str,
+    date: str,
+    amount: str,
+    payee: str,
+    cat: Option<Id<LedgerAccountTag>>,
+) -> Id<TransactionTag> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let w: LedgerWriteResult = ledger_create_manual_transaction(
+        ws, acct, ext_id, ilt_iso(date), ilt_dec(amount),
+        Option.Some(payee.clone()), cat, Option<str>.None, Option<str>.None,
+    )?
+    w.transaction.id
+}
+
+priv fn ilt_insert_src_tx(
+    ws_raw: str,
+    sacc_id: str,
+    stx_id: str,
+    ext_id: str,
+    date: str,
+    amount: str,
+    currency: str,
+    merchant_raw: str,
+    merchant_id: Option<str>,
+    cat_primary: Option<str>,
+    cat_detailed: Option<str>,
+) -> Id<TransactionTag> needs { sql.Db } fails { sql.Error } {
+    let status_json: str = std.json.encode<TxStatus>(TxStatus.Posted { replaces_pending_ext_id: Option<str>.None })
+    let _ = sql.exec(
+        "INSERT INTO source_transaction (workspace_id, id, source_account_id, connection_id, provider, external_id, status_json, amount, currency, date, authorized_date, merchant_name_raw, merchant_name, merchant_id, category_primary, category_detailed, created_at, updated_at) VALUES (?, ?, ?, 'conn_ilt', 'plaid', ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+        [
+            sql.text(ws_raw), sql.text(stx_id), sql.text(sacc_id), sql.text(ext_id.clone()),
+            sql.text(status_json), sql.text(amount), sql.text(currency), sql.text(date),
+            sql.text(merchant_raw), rb_opt_text(merchant_id),
+            rb_opt_text(cat_primary), rb_opt_text(cat_detailed),
+        ],
+    )?
+    Id.new<TransactionTag>(ledger_tx_id_for_source("plaid", ext_id, Option<str>.None))
+}
+
+priv fn ilt_find_item(inbox: InboxResult, tx_id: str) -> Option<InboxItem> {
+    for i in 0u64..inbox.items.len() {
+        if inbox.items[i].transaction_id == tx_id {
+            return Option.Some(inbox.items[i].clone())
+        }
+    }
+    Option<InboxItem>.None
+}
+
+priv fn ilt_find_prop(props: Vec<Proposal>, id: str) -> Option<Proposal> {
+    for i in 0u64..props.len() {
+        if props[i].id == id {
+            return Option.Some(props[i].clone())
+        }
+    }
+    Option<Proposal>.None
+}
+
+priv fn ilt_load_postings(ws_raw: str) -> Vec<IltPostingRow> needs { sql.Db } fails { AppError } {
+    lg_query_as<IltPostingRow>(
+        "SELECT id, transaction_id, account_id, commodity, amount, transfer_id, \"primary\" AS primary_col FROM posting WHERE workspace_id = ? ORDER BY transaction_id ASC, id ASC",
+        [sql.text(ws_raw)],
+    )?
+}
+
+priv fn ilt_tx_postings(ws_raw: str, tx_id: str) -> Vec<IltPostingRow> needs { sql.Db } fails { AppError } {
+    lg_query_as<IltPostingRow>(
+        "SELECT id, transaction_id, account_id, commodity, amount, transfer_id, \"primary\" AS primary_col FROM posting WHERE workspace_id = ? AND transaction_id = ? ORDER BY id ASC",
+        [sql.text(ws_raw), sql.text(tx_id)],
+    )?
+}
+
+test "inbox and proposals: tier3 low-conf, mixed history, split history, ask rule, wait_for_link, accept & manual withdraw" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ilt_init()
+                let ws_raw: str = "ws_ilt_inbox"
+                let ws: Id<WorkspaceTag> = ilt_ws(ws_raw.clone())
+                let _sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                ledger_seed_default_categories(ws.clone())?
+
+                let _ = sql.exec(
+                    "INSERT INTO source_account (workspace_id, id, connection_id, provider, external_id, institution_id, institution_name, name, type, currency, current_balance, created_at, updated_at) VALUES (?, 'sacc_chk', 'conn_ilt', 'plaid', 'ext_sa_chk', 'ins_1', 'Bank', 'Checking', 'depository', 'USD', '5000.00', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+                    [sql.text(ws_raw.clone())],
+                )?
+                let chk: LedgerAccountRow = ilt_create_acct(ws.clone(), "Manual Checking", AccountKind.Asset)?
+                let groc_id: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("cat_groceries_${ws_raw.clone()}")
+                let rest_id: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("cat_restaurants_${ws_raw.clone()}")
+
+                // 1. Low-confidence Tier 3 (GENERAL_SERVICES_INSURANCE).
+                let ins_tx: Id<TransactionTag> = ilt_insert_src_tx(
+                    ws_raw.clone(), "sacc_chk", "stx_ins", "ext_ins", "2026-04-10", "-120.00", "USD",
+                    "ACME INS", Option.Some("m_acme".clone()),
+                    Option.Some("GENERAL_SERVICES".clone()), Option.Some("GENERAL_SERVICES_INSURANCE".clone()),
+                )?
+                let _ = sync_source_to_ledger(ws.clone())?
+
+                // 2. Mixed history (Target -> Groceries then Restaurants, then new uncategorized Target).
+                let _ = ilt_create_tx(ws.clone(), chk.id.clone(), "mix1", "2026-04-01", "-40.00", "Target", Option.Some(groc_id.clone()))?
+                let _ = ilt_create_tx(ws.clone(), chk.id.clone(), "mix2", "2026-04-05", "-50.00", "Target", Option.Some(rest_id.clone()))?
+                let mix_tx: Id<TransactionTag> = ilt_create_tx(ws.clone(), chk.id.clone(), "mix3", "2026-04-11", "-60.00", "Target", Option<Id<LedgerAccountTag>>.None)?
+
+                // 3. Split history (Costco split, then new uncategorized Costco).
+                let sp_hist: Id<TransactionTag> = ilt_create_tx(ws.clone(), chk.id.clone(), "sp1", "2026-04-02", "-100.00", "Costco", Option<Id<LedgerAccountTag>>.None)?
+                let _ = ledger_set_splits(ws.clone(), sp_hist, [
+                    SplitInput { account_id: groc_id.clone(), amount: ilt_dec("-60.00") },
+                    SplitInput { account_id: rest_id.clone(), amount: ilt_dec("-40.00") },
+                ])?
+                let sp_tx: Id<TransactionTag> = ilt_create_tx(ws.clone(), chk.id.clone(), "sp2", "2026-04-12", "-90.00", "Costco", Option<Id<LedgerAccountTag>>.None)?
+
+                // 4. Ask rule + wait_for_link rule.
+                let _ = ledger_create_rule(ws.clone(), "Ask Venmo", RuleMatch { payee: Option.Some("Venmo".clone()) }, RuleAction.Ask, 10i64, true)?
+                let _ = ledger_create_rule(ws.clone(), "Wait Broker", RuleMatch { payee: Option.Some("Fidelity".clone()) }, RuleAction.WaitForLink, 10i64, true)?
+                let ask_tx: Id<TransactionTag> = ilt_create_tx(ws.clone(), chk.id.clone(), "ask1", "2026-04-13", "-25.00", "Venmo", Option<Id<LedgerAccountTag>>.None)?
+                let wait_tx: Id<TransactionTag> = ilt_create_tx(ws.clone(), chk.id.clone(), "wait1", "2026-04-14", "-200.00", "Fidelity", Option<Id<LedgerAccountTag>>.None)?
+
+                let cat_res: CategorizeResult = ledger_auto_categorize(ws.clone(), Option<Vec<str>>.None, false, Option<CategorizeMode>.None, false)?
+                assert cat_res.skipped_low_confidence_count == 1u64
+                assert cat_res.skipped_ambiguous_count == 1u64
+                assert cat_res.skipped_split_count == 1u64
+                assert cat_res.skipped_rule_count == 2u64
+
+                let open_props: Vec<Proposal> = ledger_list_proposals(ws.clone(), Option.Some(ProposalStatus.Open), Option<ProposalKind>.None)?
+                assert open_props.len() == 4u64
+
+                let inbox: InboxResult = ledger_get_inbox(ws.clone())?
+                // wait_for_link hides wait_tx from inbox!
+                assert ilt_find_item(inbox.clone(), wait_tx.raw.clone()) is Option.None
+
+                let ins_item: InboxItem = match ilt_find_item(inbox.clone(), ins_tx.raw.clone()) {
+                    Option.Some(it) => it,
+                    Option.None => { assert false; return () },
+                }
+                assert lg_vec_contains(ins_item.reasons.clone(), "proposal".clone())
+                assert ins_item.proposals.len() == 1u64
+
+                let mix_item: InboxItem = match ilt_find_item(inbox.clone(), mix_tx.raw.clone()) {
+                    Option.Some(it) => it,
+                    Option.None => { assert false; return () },
+                }
+                assert lg_vec_contains(mix_item.reasons.clone(), "proposal".clone())
+                assert mix_item.proposals.len() == 1u64
+                let mix_pid: str = mix_item.proposals[0u64].id.clone()
+
+                let sp_item: InboxItem = match ilt_find_item(inbox.clone(), sp_tx.raw.clone()) {
+                    Option.Some(it) => it,
+                    Option.None => { assert false; return () },
+                }
+                assert lg_vec_contains(sp_item.reasons.clone(), "split".clone())
+                let sp_pid: str = sp_item.proposals[0u64].id.clone()
+
+                let ask_item: InboxItem = match ilt_find_item(inbox, ask_tx.raw.clone()) {
+                    Option.Some(it) => it,
+                    Option.None => { assert false; return () },
+                }
+                assert lg_vec_contains(ask_item.reasons.clone(), "ask_rule".clone())
+                assert ask_item.proposals.len() == 1u64
+                let ask_pid: str = ask_item.proposals[0u64].id.clone()
+
+                // Accepting SplitNeeded returns 400.
+                let sp_err: bool = try {
+                    let _ = ledger_accept_proposal(ws.clone(), sp_pid, Option<str>.None, Option<LoanChangeReason>.None, Option<decimal.Decimal>.None)?
+                    false
+                } catch {
+                    e => e is AppError.BadRequest
+                }
+                assert sp_err
+
+                // Accepting Ask proposal without category_id returns 400.
+                let ask_err: bool = try {
+                    let _ = ledger_accept_proposal(ws.clone(), ask_pid.clone(), Option<str>.None, Option<LoanChangeReason>.None, Option<decimal.Decimal>.None)?
+                    false
+                } catch {
+                    e => e is AppError.BadRequest
+                }
+                assert ask_err
+
+                // Accepting mixed-history category proposal categorizes tx, marks accepted, clears from inbox.
+                let acc_res: ProposalActionResult = ledger_accept_proposal(ws.clone(), mix_pid.clone(), Option<str>.None, Option<LoanChangeReason>.None, Option<decimal.Decimal>.None)?
+                assert acc_res.proposal.status == ProposalStatus.Accepted
+                assert acc_res.batch_id is Option.Some
+                let mix_view: LedgerTransactionView = ledger_get_transaction(ws.clone(), mix_tx.clone(), false)?
+                assert mix_view.category_id == Option.Some(rest_id.clone())
+
+                // Manually categorizing ask_tx withdraws its open category proposal.
+                let _ = ledger_patch_transaction(
+                    ws.clone(), ask_tx.clone(),
+                    Option<IsoDate>.None, false, Option<str>.None, false, Option<str>.None,
+                    Option.Some(groc_id), Option<bool>.None,
+                )?
+                let all_props: Vec<Proposal> = ledger_list_proposals(ws.clone(), Option<ProposalStatus>.None, Option<ProposalKind>.None)?
+                let ask_after: Proposal = match ilt_find_prop(all_props, ask_pid) {
+                    Option.Some(p) => p,
+                    Option.None => { assert false; return () },
+                }
+                assert ask_after.status == ProposalStatus.Withdrawn
+
+                let inbox2: InboxResult = ledger_get_inbox(ws)?
+                assert ilt_find_item(inbox2.clone(), mix_tx.raw) is Option.None
+                assert ilt_find_item(inbox2, ask_tx.raw) is Option.None
+            }
+        }
+    }
+}
+
+test "inbox and proposals: ambiguous and cross-currency transfer reject-sticks and accept links 2+4 postings" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ilt_init()
+                let ws_raw: str = "ws_ilt_fx"
+                let ws: Id<WorkspaceTag> = ilt_ws(ws_raw.clone())
+                let _sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+
+                let _ = sql.exec(
+                    "INSERT INTO source_account (workspace_id, id, connection_id, provider, external_id, institution_id, institution_name, name, type, currency, current_balance, created_at, updated_at) VALUES (?, 'sacc_usd', 'conn_ilt', 'plaid', 'ext_usd', 'ins_1', 'Chase', 'USD Checking', 'depository', 'USD', '5000.00', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+                    [sql.text(ws_raw.clone())],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO source_account (workspace_id, id, connection_id, provider, external_id, institution_id, institution_name, name, type, currency, current_balance, created_at, updated_at) VALUES (?, 'sacc_sav', 'conn_ilt', 'plaid', 'ext_sav', 'ins_1', 'Chase', 'USD Savings', 'depository', 'USD', '5000.00', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+                    [sql.text(ws_raw.clone())],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO source_account (workspace_id, id, connection_id, provider, external_id, institution_id, institution_name, name, type, currency, current_balance, created_at, updated_at) VALUES (?, 'sacc_eur', 'conn_ilt', 'plaid', 'ext_eur', 'ins_2', 'Wise', 'EUR Account', 'depository', 'EUR', '2000.00', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+                    [sql.text(ws_raw.clone())],
+                )?
+
+                // Ambiguous same-currency pair: 1 outflow of -250 vs 2 inflows of +250 on same day.
+                let amb_out: Id<TransactionTag> = ilt_insert_src_tx(ws_raw.clone(), "sacc_usd", "stx_ao", "ao", "2026-04-10", "-250.00", "USD", "TRANSFER OUT", Option<str>.None, Option.Some("TRANSFER_OUT".clone()), Option<str>.None)?
+                let _amb_in1: Id<TransactionTag> = ilt_insert_src_tx(ws_raw.clone(), "sacc_sav", "stx_ai1", "ai1", "2026-04-10", "250.00", "USD", "TRANSFER IN", Option<str>.None, Option.Some("TRANSFER_IN".clone()), Option<str>.None)?
+                let _amb_in2: Id<TransactionTag> = ilt_insert_src_tx(ws_raw.clone(), "sacc_sav", "stx_ai2", "ai2", "2026-04-10", "250.00", "USD", "TRANSFER IN", Option<str>.None, Option.Some("TRANSFER_IN".clone()), Option<str>.None)?
+
+                // Cross-currency pair: -$1000 USD <-> +€910 EUR (rate 1.10).
+                let _ = fx_upsert_rates([
+                    FxRate { from_commodity: "EUR".clone(), to_commodity: "USD".clone(), date: "2026-04-22".clone(), rate: ilt_dec("1.10") },
+                ], "2026-04-22T00:00:00Z".clone())?
+                let fx_out: Id<TransactionTag> = ilt_insert_src_tx(ws_raw.clone(), "sacc_usd", "stx_fxo", "fxo", "2026-04-22", "-1000.00", "USD", "WISE TRANSFER OUT", Option<str>.None, Option.Some("TRANSFER_OUT".clone()), Option<str>.None)?
+                let fx_in: Id<TransactionTag> = ilt_insert_src_tx(ws_raw.clone(), "sacc_eur", "stx_fxi", "fxi", "2026-04-22", "910.00", "EUR", "WISE TRANSFER IN", Option<str>.None, Option.Some("TRANSFER_IN".clone()), Option<str>.None)?
+                let _ = sync_source_to_ledger(ws.clone())?
+
+                let r1: MatchTransfersResult = ledger_match_transfers(ws.clone(), false)?
+                assert r1.linked_count == 0u64
+                assert r1.ambiguous_count == 1u64
+                assert r1.cross_currency_count == 1u64
+
+                let open_tr: Vec<Proposal> = ledger_list_proposals(ws.clone(), Option.Some(ProposalStatus.Open), Option.Some(ProposalKind.Transfer))?
+                assert open_tr.len() == 2u64
+
+                let inbox1: InboxResult = ledger_get_inbox(ws.clone())?
+                let fx_item: InboxItem = match ilt_find_item(inbox1.clone(), fx_out.raw.clone()) {
+                    Option.Some(it) => it,
+                    Option.None => { assert false; return () },
+                }
+                assert lg_vec_contains(fx_item.reasons, "cross_currency_transfer".clone())
+                let amb_item: InboxItem = match ilt_find_item(inbox1, amb_out.raw.clone()) {
+                    Option.Some(it) => it,
+                    Option.None => { assert false; return () },
+                }
+                assert lg_vec_contains(amb_item.reasons, "transfer".clone())
+                assert amb_item.proposals.len() == 1u64
+
+                // Reject the ambiguous proposal; re-running match_transfers must NOT re-propose it.
+                let rej_id: str = amb_item.proposals[0u64].id.clone()
+                let rej: Proposal = ledger_reject_proposal(ws.clone(), rej_id.clone())?
+                assert rej.status == ProposalStatus.Rejected
+
+                let r2: MatchTransfersResult = ledger_match_transfers(ws.clone(), false)?
+                for si in 0u64..r2.suggestions.len() {
+                    let sp: TmPair = r2.suggestions[si].clone()
+                    assert transfer_proposal_id(sp.from_tx_id, sp.to_tx_id) != rej_id
+                }
+                let all_tr: Vec<Proposal> = ledger_list_proposals(ws.clone(), Option<ProposalStatus>.None, Option.Some(ProposalKind.Transfer))?
+                let rej_after: Proposal = match ilt_find_prop(all_tr, rej_id) {
+                    Option.Some(p) => p,
+                    Option.None => { assert false; return () },
+                }
+                assert rej_after.status == ProposalStatus.Rejected
+
+                // Accept cross-currency proposal -> 2 + 4 postings and cleared from inbox!
+                let fx_pid: str = transfer_proposal_id(fx_out.raw.clone(), fx_in.raw.clone())
+                let acc_fx: ProposalActionResult = ledger_accept_proposal(ws.clone(), fx_pid, Option<str>.None, Option<LoanChangeReason>.None, Option<decimal.Decimal>.None)?
+                assert acc_fx.proposal.status == ProposalStatus.Accepted
+                let out_ps: Vec<IltPostingRow> = ilt_tx_postings(ws_raw.clone(), fx_out.raw.clone())?
+                let in_ps: Vec<IltPostingRow> = ilt_tx_postings(ws_raw, fx_in.raw.clone())?
+                assert out_ps.len() + in_ps.len() == 6u64
+                assert (out_ps.len() == 2u64 && in_ps.len() == 4u64) || (out_ps.len() == 4u64 && in_ps.len() == 2u64)
+
+                let inbox2: InboxResult = ledger_get_inbox(ws)?
+                assert ilt_find_item(inbox2.clone(), fx_out.raw) is Option.None
+                assert ilt_find_item(inbox2, fx_in.raw) is Option.None
+            }
+        }
+    }
+}
+
+test "loans and escrow end-to-end: match, link-one -> link-all, rule sync, escrow bump, undo, rebuild, reset" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ilt_init()
+                let ws_raw: str = "ws_ilt_loans"
+                let ws: Id<WorkspaceTag> = ilt_ws(ws_raw.clone())
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+
+                let chk: LedgerAccountRow = ilt_create_acct(ws.clone(), "Checking", AccountKind.Asset)?
+                let mtg: LedgerAccountRow = ilt_create_acct(ws.clone(), "Home Mortgage", AccountKind.Liability)?
+                let int_cat: LedgerAccountRow = ilt_create_acct(ws.clone(), "Mortgage Interest", AccountKind.Expense)?
+                let esc_cat: LedgerAccountRow = ilt_create_acct(ws.clone(), "Mortgage Escrow", AccountKind.Expense)?
+
+                // 1. Set up loan + escrow step 2026-01-01 = 300.00.
+                let _ = ledger_set_loan(ws.clone(), mtg.id.raw.clone(), int_cat.id.raw.clone(), Option.Some(esc_cat.id.raw.clone()))?
+                let loan1: Loan = ledger_set_loan_escrow(ws.clone(), mtg.id.raw.clone(), "2026-01-01".clone(), ilt_dec("300.00"))?
+                assert loan1.escrow.len() == 1u64
+
+                // Deleting interest/escrow category while referenced by loan fails with 409.
+                let del_cat_conflict: bool = try {
+                    let _ = ledger_delete_account(ws.clone(), int_cat.id.clone(), Option<Id<LedgerAccountTag>>.None)?
+                    false
+                } catch {
+                    e => e is AppError.Conflict
+                }
+                assert del_cat_conflict
+
+                // 2. 3 monthly checking payments (-2000.00) and 3 growing mortgage credits.
+                let p_jan: Id<TransactionTag> = ilt_create_tx(ws.clone(), chk.id.clone(), "p1", "2026-01-01", "-2000.00", "Home Mortgage Servicer", Option<Id<LedgerAccountTag>>.None)?
+                let p_feb: Id<TransactionTag> = ilt_create_tx(ws.clone(), chk.id.clone(), "p2", "2026-02-01", "-2000.00", "Home Mortgage Servicer", Option<Id<LedgerAccountTag>>.None)?
+                let p_mar: Id<TransactionTag> = ilt_create_tx(ws.clone(), chk.id.clone(), "p3", "2026-03-01", "-2000.00", "Home Mortgage Servicer", Option<Id<LedgerAccountTag>>.None)?
+                let c_jan: Id<TransactionTag> = ilt_create_tx(ws.clone(), mtg.id.clone(), "c1", "2026-01-01", "500.00", "Principal Payment", Option<Id<LedgerAccountTag>>.None)?
+                let c_feb: Id<TransactionTag> = ilt_create_tx(ws.clone(), mtg.id.clone(), "c2", "2026-02-01", "502.50", "Principal Payment", Option<Id<LedgerAccountTag>>.None)?
+                let c_mar: Id<TransactionTag> = ilt_create_tx(ws.clone(), mtg.id.clone(), "c3", "2026-03-01", "505.01", "Principal Payment", Option<Id<LedgerAccountTag>>.None)?
+
+                // 3. No anchor yet -> 0 auto-links, 3 open loan proposals.
+                let m1: LoanMatchResult = ledger_match_loans(ws.clone(), false)?
+                assert m1.linked_count == 0u64
+                assert m1.proposed_count == 3u64
+
+                let inbox1: InboxResult = ledger_get_inbox(ws.clone())?
+                for cid in [c_jan.raw.clone(), c_feb.raw.clone(), c_mar.raw.clone()] {
+                    let it: InboxItem = match ilt_find_item(inbox1.clone(), cid) {
+                        Option.Some(v) => v,
+                        Option.None => { assert false; return () },
+                    }
+                    assert lg_vec_contains(it.reasons.clone(), "loan_payment".clone())
+                    assert !lg_vec_contains(it.reasons, "uncategorized".clone())
+                }
+                for pid in [p_jan.raw.clone(), p_feb.raw.clone(), p_mar.raw.clone()] {
+                    match ilt_find_item(inbox1.clone(), pid) {
+                        Option.Some(it) => {
+                            assert !lg_vec_contains(it.reasons.clone(), "loan_payment".clone())
+                            assert !lg_vec_contains(it.reasons, "loan_payment_changed".clone())
+                        }
+                        Option.None => (),
+                    }
+                }
+
+                // 4. Accept Jan's proposal -> splits Jan AND auto-links Feb & Mar (auto_linked_loans == 2) + creates loan rule!
+                let jan_pid: str = loan_proposal_id(c_jan.raw.clone(), p_jan.raw.clone())
+                let acc_jan: ProposalActionResult = ledger_accept_proposal(ws.clone(), jan_pid, Option<str>.None, Option<LoanChangeReason>.None, Option<decimal.Decimal>.None)?
+                assert acc_jan.proposal.status == ProposalStatus.Accepted
+                assert acc_jan.auto_linked_loans == Option.Some(2u64)
+
+                let jan_p_rows: Vec<IltPostingRow> = ilt_tx_postings(ws_raw.clone(), p_jan.raw.clone())?
+                assert jan_p_rows.len() == 4u64
+                let saw_prin: bool = false
+                let saw_esc: bool = false
+                let saw_int: bool = false
+                for i in 0u64..jan_p_rows.len() {
+                    let pr: IltPostingRow = jan_p_rows[i].clone()
+                    let a: decimal.Decimal = lg_parse_dec(pr.amount)?
+                    if pr.account_id == sys.in_transit.raw && ilt_dec_eq(a, ilt_dec("500.00")) && (pr.transfer_id is Option.Some) {
+                        saw_prin = true
+                    }
+                    if pr.account_id == esc_cat.id.raw && ilt_dec_eq(a, ilt_dec("300.00")) {
+                        saw_esc = true
+                    }
+                    if pr.account_id == int_cat.id.raw && ilt_dec_eq(a, ilt_dec("1200.00")) {
+                        saw_int = true
+                    }
+                }
+                assert saw_prin && saw_esc && saw_int
+
+                let rules: Vec<Rule> = ledger_list_rules(ws.clone())?
+                assert rules.len() == 1u64
+                assert rules[0u64].id == loan_rule_id(mtg.id.raw.clone())
+                assert rules[0u64].action == RuleAction.WaitForLink
+                assert rules[0u64].origin == RuleOrigin.Loan { account_id: mtg.id.raw.clone() }
+
+                // 5. Apr payment with escrow bump (-2050.00, credit +507.54).
+                let p_apr: Id<TransactionTag> = ilt_create_tx(ws.clone(), chk.id.clone(), "p4", "2026-04-01", "-2050.00", "Home Mortgage Servicer", Option<Id<LedgerAccountTag>>.None)?
+                let _c_apr: Id<TransactionTag> = ilt_create_tx(ws.clone(), mtg.id.clone(), "c4", "2026-04-01", "507.54", "Principal Payment", Option<Id<LedgerAccountTag>>.None)?
+
+                let m2: LoanMatchResult = ledger_match_loans(ws.clone(), false)?
+                assert m2.linked_count == 0u64
+                assert m2.change_proposed_count == 1u64
+
+                let chg_props: Vec<Proposal> = ledger_list_proposals(ws.clone(), Option.Some(ProposalStatus.Open), Option.Some(ProposalKind.LoanChange))?
+                assert chg_props.len() == 1u64
+                let chg_p: Proposal = chg_props[0u64].clone()
+                match chg_p.payload.clone() {
+                    ProposalPayload.ExplainLoanChange { suggested_reason, suggested_escrow, .. } => {
+                        assert suggested_reason == Option.Some("escrow_changed".clone())
+                        match suggested_escrow {
+                            Option.Some(se) => assert ilt_dec_eq(se, ilt_dec("350.00")),
+                            Option.None => assert false,
+                        }
+                    }
+                    _ => assert false,
+                }
+
+                // Accept loan_change proposal -> adds escrow step, links Apr.
+                let acc_apr: ProposalActionResult = ledger_accept_proposal(ws.clone(), chg_p.id, Option<str>.None, Option<LoanChangeReason>.None, Option<decimal.Decimal>.None)?
+                assert acc_apr.proposal.status == ProposalStatus.Accepted
+                let apr_batch: str = match acc_apr.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => { assert false; return () },
+                }
+                let loans_after_apr: Vec<Loan> = ledger_list_loans(ws.clone())?
+                assert loans_after_apr[0u64].escrow.len() == 2u64
+                assert loans_after_apr[0u64].changes.len() == 1u64
+                assert ilt_tx_postings(ws_raw.clone(), p_apr.raw.clone())?.len() == 4u64
+
+                // Undo Apr batch -> strips tagged escrow step & LoanChange!
+                let _ = ledger_undo_batch(ws.clone(), Id.new<BatchTag>(apr_batch))?
+                let loans_after_undo: Vec<Loan> = ledger_list_loans(ws.clone())?
+                assert loans_after_undo[0u64].escrow.len() == 1u64
+                assert loans_after_undo[0u64].changes.len() == 0u64
+
+                // 6. rebuild_workspace_ledger preserves loan & proposal and matches stored postings.
+                let before_ps: Vec<IltPostingRow> = ilt_load_postings(ws_raw.clone())?
+                let before_props_n: u64 = ledger_list_proposals(ws.clone(), Option<ProposalStatus>.None, Option<ProposalKind>.None)?.len()
+                let _ = rebuild_workspace_ledger(ws.clone())?
+                let after_ps: Vec<IltPostingRow> = ilt_load_postings(ws_raw)?
+                assert before_ps.len() == after_ps.len()
+                for i in 0u64..before_ps.len() {
+                    assert before_ps[i].id == after_ps[i].id
+                    assert before_ps[i].account_id == after_ps[i].account_id
+                    assert before_ps[i].amount == after_ps[i].amount
+                    assert before_ps[i].transfer_id == after_ps[i].transfer_id
+                }
+                assert ledger_list_loans(ws.clone())?.len() == 1u64
+                assert ledger_list_proposals(ws.clone(), Option<ProposalStatus>.None, Option<ProposalKind>.None)?.len() == before_props_n
+
+                // ledger_reset_workspace clears both!
+                ledger_reset_workspace(ws.clone())?
+                assert ledger_list_loans(ws.clone())?.len() == 0u64
+                assert ledger_list_proposals(ws, Option<ProposalStatus>.None, Option<ProposalKind>.None)?.len() == 0u64
+            }
+        }
+    }
+}

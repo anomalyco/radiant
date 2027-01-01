@@ -9,6 +9,7 @@ import { attempt, toastSuccess } from "../ui/feedback"
 import { Frame } from "../ui/frame"
 import { Accounts } from "./accounts"
 import { Activity } from "./activity"
+import { Inbox } from "./inbox"
 import { Settings } from "./settings"
 import { Transactions } from "./transactions"
 
@@ -16,6 +17,7 @@ type Props = { boot: Extract<Boot, { page: "app" }> }
 
 const LABELS: Record<Tab, string> = {
   accounts: "Accounts",
+  inbox: "Inbox",
   transactions: "Transactions",
   activity: "Activity",
   settings: "Settings",
@@ -125,6 +127,9 @@ export function App(props: Props) {
               </Match>
               <Match when={tab() === "accounts"}>
                 <Accounts workspace={current()} devMode={devMode()} />
+              </Match>
+              <Match when={tab() === "inbox"}>
+                <Inbox workspace={current()} />
               </Match>
               <Match when={tab() === "transactions"}>
                 <Transactions workspace={current()} />

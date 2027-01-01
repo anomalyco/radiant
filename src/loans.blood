@@ -1,0 +1,1875 @@
+/// Pure loans and escrow core: tracked loan model, escrow schedule helpers,
+/// loan-payment link decision, and deterministic loan-matching planner.
+/// Zero I/O, zero SQL, zero clocks, zero randomness, zero effects.
+namespace radiant.blood
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+priv const LOAN_WINDOW_BEFORE_DAYS: i64 = 6i64
+priv const LOAN_WINDOW_AFTER_DAYS: i64 = 1i64
+priv const LOAN_DAY_SLACK: i64 = 4i64
+priv const LOAN_MAX_SUGGESTIONS: u64 = 3u64
+
+priv const LOAN_PATTERN_SCORE: i64 = 1000i64
+priv const LOAN_CLUE_SCORE: i64 = 100i64
+priv const LOAN_EARLIER_ACCOUNT_SCORE: i64 = 10i64
+
+priv const LOAN_MAX_MONTHLY_GROWTH: f64 = 1.01
+priv const LOAN_EPSILON: f64 = 0.000000001
+priv const LOAN_LN2: f64 = 0.6931471805599453
+priv const LOAN_SQRT2: f64 = 1.4142135623730951
+priv const LOAN_I64_BIG: i64 = 9000000000000000000i64
+
+// ---------------------------------------------------------------------------
+// Core domain types
+// ---------------------------------------------------------------------------
+
+/// Why a tracked loan's monthly payment total changed.
+@derive(Eq, Show, Copy)
+pub enum LoanChangeReason {
+    EscrowChanged
+    RateChanged
+    Recast
+    OneTime
+    Other
+}
+
+pub fn LoanChangeReason.as_str(reason: LoanChangeReason) -> str {
+    match reason {
+        LoanChangeReason.EscrowChanged => "escrow_changed",
+        LoanChangeReason.RateChanged => "rate_changed",
+        LoanChangeReason.Recast => "recast",
+        LoanChangeReason.OneTime => "one_time",
+        LoanChangeReason.Other => "other",
+    }
+}
+
+pub fn LoanChangeReason.parse(s: str) -> Result<LoanChangeReason, str> {
+    if s == "escrow_changed" {
+        Result<LoanChangeReason, str>.Ok { value: LoanChangeReason.EscrowChanged }
+    } else if s == "rate_changed" {
+        Result<LoanChangeReason, str>.Ok { value: LoanChangeReason.RateChanged }
+    } else if s == "recast" {
+        Result<LoanChangeReason, str>.Ok { value: LoanChangeReason.Recast }
+    } else if s == "one_time" {
+        Result<LoanChangeReason, str>.Ok { value: LoanChangeReason.OneTime }
+    } else if s == "other" {
+        Result<LoanChangeReason, str>.Ok { value: LoanChangeReason.Other }
+    } else {
+        Result<LoanChangeReason, str>.Err { error: "invalid loan change reason: ${s}" }
+    }
+}
+
+impl std.Json for LoanChangeReason {
+    fn to_json(x: LoanChangeReason, mut out: [u8], mut at: u64) {
+        let s: str = LoanChangeReason.as_str(x)
+        std.json.put_str(mut out, mut at, s)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> LoanChangeReason fails { std.json.Bad } {
+        let start: u64 = at
+        let raw: str = std.Json.from_json(bytes, mut at)?
+        match LoanChangeReason.parse(raw) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => fail std.json.Bad {
+                at: start,
+                field: Option<str>.None,
+                expected: "loan change reason",
+                found: std.json.Token.Str,
+            },
+        }
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> LoanChangeReason fails { std.json.Bad } {
+        let start: u64 = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        match LoanChangeReason.parse(raw) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => fail std.json.Bad {
+                at: start,
+                field: Option<str>.None,
+                expected: "loan change reason",
+                found: std.json.Token.Str,
+            },
+        }
+    }
+
+    fn absent() -> LoanChangeReason fails { std.json.Bad } {
+        fail std.json.Bad {
+            at: 0u64,
+            field: Option<str>.None,
+            expected: "loan change reason",
+            found: std.json.Token.Missing,
+        }
+    }
+}
+
+/// The escrow amount a payment on or after `from` (YYYY-MM-DD) carries.
+@derive(Eq, Show, std.Json)
+pub struct EscrowStep {
+    pub from: str,
+    pub amount: decimal.Decimal,
+    @std.Json(omit_empty: true) pub batch_id: Option<str> = Option.None,
+}
+
+/// One payment change as a person explained it.
+@derive(Eq, Show, std.Json)
+pub struct LoanChange {
+    pub date: str,
+    pub payment_tx_id: str,
+    pub from_total: decimal.Decimal,
+    pub to_total: decimal.Decimal,
+    pub reason: LoanChangeReason,
+    @std.Json(omit_empty: true) pub batch_id: Option<str> = Option.None,
+}
+
+/// A tracked loan account, its interest and optional escrow categories,
+/// its dated escrow schedule, and its recorded payment-change explanations.
+@derive(Eq, Show, std.Json)
+pub struct Loan {
+    pub account_id: str,
+    pub interest_category_id: str,
+    pub escrow_category_id: Option<str> = Option.None,
+    pub escrow: Vec<EscrowStep> = [],
+    pub changes: Vec<LoanChange> = [],
+    pub created_at: str = "",
+    pub updated_at: str = "",
+}
+
+// ---------------------------------------------------------------------------
+// Planner public types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct LoanAccountInfo {
+    pub id: str,
+    pub name: str,
+    pub mask: Option<str> = Option.None,
+    pub institution_name: Option<str> = Option.None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LoanCredit {
+    pub tx_id: str,
+    pub account_id: str,
+    pub date: str,
+    pub commodity: str,
+    pub amount: decimal.Decimal,
+    pub bank_text: str,
+    pub person_set: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LoanPayment {
+    pub tx_id: str,
+    pub account_id: str,
+    pub date: str,
+    pub commodity: str,
+    pub amount: decimal.Decimal,
+    pub bank_text: str,
+    pub person_set: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LinkedLoanPair {
+    pub transfer_id: str,
+    pub loan_account_id: str,
+    pub credit_tx_id: str,
+    pub credit_date: str,
+    pub principal: decimal.Decimal,
+    pub payment_tx_id: str,
+    pub payment_account_id: str,
+    pub payment_date: str,
+    pub total: decimal.Decimal,
+    pub by_person: bool,
+    pub one_time: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LoanSuggestion {
+    pub loan_account_id: str,
+    pub credit_tx_id: str,
+    pub payment_tx_id: str,
+    pub extra_principal: bool,
+    pub score: i64,
+    pub evidence: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LoanChangeSuggestion {
+    pub loan_account_id: str,
+    pub credit_tx_id: str,
+    pub payment_tx_id: str,
+    pub from_total: decimal.Decimal,
+    pub to_total: decimal.Decimal,
+    pub suggested_reason: Option<LoanChangeReason>,
+    pub suggested_escrow: Option<decimal.Decimal>,
+    pub covered_credit_ids: Vec<str>,
+    pub evidence: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LoanPlan {
+    pub links: Vec<LoanSuggestion>,
+    pub suggestions: Vec<LoanSuggestion>,
+    pub changes: Vec<LoanChangeSuggestion>,
+}
+
+// ---------------------------------------------------------------------------
+// Internal planner types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct LoanPatternPoint {
+    pub credit_date: str,
+    pub principal: decimal.Decimal,
+}
+
+@derive(Eq, Show)
+priv struct LoanCand {
+    pub payment_idx: u64,
+    pub score: i64,
+    pub gap_days: i64,
+    pub extra_principal: bool,
+    pub pattern: bool,
+    pub clues: Vec<str>,
+}
+
+@derive(Eq, Show)
+priv struct LoanPlannerCtx {
+    pub loans: Vec<Loan>,
+    pub accounts: Vec<LoanAccountInfo>,
+    pub credits: Vec<LoanCredit>,
+    pub payments: Vec<LoanPayment>,
+    pub patterns: Vec<LinkedLoanPair>,
+    pub anchors: Vec<LinkedLoanPair>,
+    pub linked_credits: Vec<str>,
+    pub linked_payments: Vec<str>,
+    pub blocked_pairs: Vec<(str, str)>,
+    pub added: Vec<(u64, u64)>,
+}
+
+// ---------------------------------------------------------------------------
+// Escrow schedule & rule-id helpers
+// ---------------------------------------------------------------------------
+
+/// Escrow amount in effect on `date` (YYYY-MM-DD).
+/// Empty schedule means no escrow (`Some(0)`). Before the first step returns `None`.
+pub fn loan_escrow_on(loan: Loan, date: str) -> Option<decimal.Decimal> {
+    let n: u64 = loan.escrow.len()
+    if n == 0u64 {
+        return Option.Some(decimal.Decimal.ZERO)
+    }
+    let best_from: str = ""
+    let best_amt: Option<decimal.Decimal> = Option<decimal.Decimal>.None
+    for i in 0u64..n {
+        let step: EscrowStep = loan.escrow[i].clone()
+        if loan_str_cmp(step.from, date) <= 0i64 {
+            let take: bool = match best_amt {
+                Option.None => true,
+                Option.Some(_) => loan_str_cmp(step.from, best_from) >= 0i64,
+            }
+            if take {
+                best_from = step.from.clone()
+                best_amt = Option.Some(step.amount)
+            }
+        }
+    }
+    best_amt
+}
+
+/// Validate and insert (or replace by `from`) an escrow step, keeping `from ASC` order.
+pub fn loan_set_escrow_step(steps: Vec<EscrowStep>, step: EscrowStep) -> Result<Vec<EscrowStep>, str> {
+    let date_ok: bool = try {
+        let _d: IsoDate = IsoDate.parse(step.from.clone())?
+        true
+    } catch {
+        _e => false
+    }
+    if !date_ok {
+        return Result<Vec<EscrowStep>, str>.Err { error: "invalid escrow effective date: ${step.from}" }
+    }
+    let norm_res: Result<decimal.Decimal, str> = try {
+        let n: decimal.Decimal = validate_amount_decimal(step.amount)?
+        Result<decimal.Decimal, str>.Ok { value: n }
+    } catch {
+        _e => Result<decimal.Decimal, str>.Err { error: "invalid escrow amount" }
+    }
+    let norm: decimal.Decimal = match norm_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result<Vec<EscrowStep>, str>.Err { error: error },
+    }
+    if norm.is_negative() {
+        return Result<Vec<EscrowStep>, str>.Err { error: "escrow amount cannot be negative" }
+    }
+    let clean: EscrowStep = EscrowStep {
+        from: step.from.clone(),
+        amount: norm,
+        batch_id: step.batch_id.clone(),
+    }
+    let out: Vec<EscrowStep> = []
+    let replaced: bool = false
+    for i in 0u64..steps.len() {
+        if steps[i].from == clean.from {
+            if !replaced {
+                out.push(clean.clone())
+                replaced = true
+            }
+        } else {
+            out.push(steps[i].clone())
+        }
+    }
+    if !replaced {
+        out.push(clean)
+    }
+    loan_sort_escrow_steps(mut out)
+    Result<Vec<EscrowStep>, str>.Ok { value: out }
+}
+
+/// Whether any escrow step carries a nonzero amount.
+pub fn loan_has_nonzero_escrow(steps: Vec<EscrowStep>) -> bool {
+    for i in 0u64..steps.len() {
+        if !steps[i].amount.is_zero() {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic rule ID for a tracked loan's wait-for-link rule.
+pub fn loan_rule_id(account_id: str) -> str {
+    let key: str = "loan/${account_id}"
+    let hex: str = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key)))
+    let prefix: str = hex[0u64..24u64].clone()
+    "rule_loan_${prefix}"
+}
+
+// ---------------------------------------------------------------------------
+// Decision: link a loan credit to its checking-side payment
+// ---------------------------------------------------------------------------
+
+priv fn loan_has_linked_posting(tx: ReducedTransaction) -> bool {
+    for i in 0u64..tx.postings.len() {
+        if tx.postings[i].transfer_id is Option.Some {
+            return true
+        }
+    }
+    false
+}
+
+priv fn loan_remove_non_primary_ops(tx: ReducedTransaction, pidx: u64) -> Vec<TransactionOp> {
+    let ops: Vec<TransactionOp> = []
+    for i in 0u64..tx.postings.len() {
+        if i != pidx {
+            ops.push(TransactionOp.RemovePosting { posting_id: tx.postings[i].id.clone() })
+        }
+    }
+    for i in 0u64..tx.hidden_posting_ids.len() {
+        ops.push(TransactionOp.RemovePosting { posting_id: tx.hidden_posting_ids[i].clone() })
+    }
+    ops
+}
+
+priv fn loan_check_distinct_pids(
+    new_pids: Vec<str>,
+    credit_primary_id: str,
+    payment_primary_id: str,
+) -> Result<(), str> {
+    for i in 0u64..new_pids.len() {
+        let id: str = new_pids[i].clone()
+        if id == credit_primary_id || id == payment_primary_id {
+            return Result<(), str>.Err { error: "duplicate posting id: ${id}" }
+        }
+        for j in 0u64..i {
+            if id == new_pids[j] {
+                return Result<(), str>.Err { error: "duplicate posting id: ${id}" }
+            }
+        }
+    }
+    Result<(), str>.Ok { value: () }
+}
+
+priv fn loan_link_err(
+    msg: str,
+) -> Result<(Vec<TransactionOp>, Vec<TransactionOp>, decimal.Decimal, decimal.Decimal, decimal.Decimal), str> {
+    Result<(Vec<TransactionOp>, Vec<TransactionOp>, decimal.Decimal, decimal.Decimal, decimal.Decimal), str>.Err {
+        error: msg.clone(),
+    }
+}
+
+/// Decide the change ops to link a settled loan-account credit (principal) to a
+/// settled outflow payment on another account, splitting the payment into
+/// principal (in transit), optional escrow, and interest remainder.
+pub fn decide_link_loan_payment(
+    loan: Loan,
+    credit: ReducedTransaction,
+    payment: ReducedTransaction,
+    in_transit_id: Id<LedgerAccountTag>,
+    transfer_id: Id<TransferTag>,
+    credit_pid: Id<PostingTag>,
+    principal_pid: Id<PostingTag>,
+    interest_pid: Id<PostingTag>,
+    escrow_pid: Id<PostingTag>,
+) -> Result<(Vec<TransactionOp>, Vec<TransactionOp>, decimal.Decimal, decimal.Decimal, decimal.Decimal), str> {
+    if (credit.deleted_at is Option.Some) || (payment.deleted_at is Option.Some) {
+        return loan_link_err("cannot link deleted transaction")
+    }
+    if credit.pending || payment.pending {
+        return loan_link_err("cannot link pending transaction")
+    }
+    if credit.account_id.raw != loan.account_id {
+        return loan_link_err("credit transaction is not on the loan account")
+    }
+    if payment.account_id.raw == loan.account_id {
+        return loan_link_err("payment transaction must be on a different account than the loan")
+    }
+    if loan_has_linked_posting(credit.clone()) || loan_has_linked_posting(payment.clone()) {
+        return loan_link_err("transaction is already linked to a transfer")
+    }
+
+    let cidx: u64 = match find_primary_idx(credit.postings.clone()) {
+        Option.Some(i) => i,
+        Option.None => return loan_link_err("credit transaction has no primary posting"),
+    }
+    let pidx: u64 = match find_primary_idx(payment.postings.clone()) {
+        Option.Some(i) => i,
+        Option.None => return loan_link_err("payment transaction has no primary posting"),
+    }
+    let credit_primary: Posting = credit.postings[cidx].clone()
+    let payment_primary: Posting = payment.postings[pidx].clone()
+    let c_amt: decimal.Decimal = credit_primary.amount
+    let p_amt: decimal.Decimal = payment_primary.amount
+    if !c_amt.is_positive() {
+        return loan_link_err("loan credit primary amount must be positive")
+    }
+    if !p_amt.is_negative() {
+        return loan_link_err("loan payment primary amount must be negative")
+    }
+    if credit_primary.commodity != payment_primary.commodity {
+        return loan_link_err("loan payment and credit must share the same commodity")
+    }
+
+    let total: decimal.Decimal = p_amt.abs()
+    let escrow: decimal.Decimal = match loan_escrow_on(loan.clone(), payment.date.raw.clone()) {
+        Option.Some(e) => e,
+        Option.None => return loan_link_err("no escrow entry in effect on payment date"),
+    }
+    if escrow.is_negative() {
+        return loan_link_err("escrow amount cannot be negative")
+    }
+    let has_escrow: bool = escrow.is_positive()
+    let escrow_cat: str = if has_escrow {
+        match loan.escrow_category_id.clone() {
+            Option.Some(cat) => cat,
+            Option.None => return loan_link_err("loan requires escrow_category_id when escrow is nonzero"),
+        }
+    } else {
+        ""
+    }
+
+    let interest_opt: Option<decimal.Decimal> = try {
+        let after_p: decimal.Decimal = total.checked_sub(c_amt)?
+        let rem: decimal.Decimal = after_p.checked_sub(escrow)?
+        Option.Some(rem)
+    } catch {
+        _e => Option<decimal.Decimal>.None
+    }
+    let interest: decimal.Decimal = match interest_opt {
+        Option.Some(v) => v,
+        Option.None => return loan_link_err("loan split implausible: interest remainder must be positive"),
+    }
+    if !c_amt.lt(total) || !interest.is_positive() {
+        return loan_link_err("loan split implausible: interest remainder must be positive")
+    }
+
+    let new_pids: Vec<str> = [credit_pid.raw.clone(), principal_pid.raw.clone(), interest_pid.raw.clone()]
+    if has_escrow {
+        new_pids.push(escrow_pid.raw.clone())
+    }
+    match loan_check_distinct_pids(new_pids, credit_primary.id.raw.clone(), payment_primary.id.raw.clone()) {
+        Result.Ok { value: _ } => {},
+        Result.Err { error } => return loan_link_err(error),
+    }
+
+    let balanced: bool = try {
+        let c_sum: decimal.Decimal = c_amt.checked_add(c_amt.neg())?
+        let pe: decimal.Decimal = c_amt.checked_add(escrow)?
+        let pei: decimal.Decimal = pe.checked_add(interest)?
+        let p_sum: decimal.Decimal = p_amt.checked_add(pei)?
+        c_sum.is_zero() && p_sum.is_zero() && loan_dec_eq(pei, total)
+    } catch {
+        _e => false
+    }
+    if !balanced {
+        return loan_link_err("loan split does not balance to zero")
+    }
+
+    let comm: str = credit_primary.commodity.clone()
+    let credit_ops: Vec<TransactionOp> = loan_remove_non_primary_ops(credit, cidx)
+    credit_ops.push(TransactionOp.AddPosting {
+        posting: Posting {
+            id: credit_pid.clone(),
+            account_id: in_transit_id.clone(),
+            commodity: comm.clone(),
+            amount: c_amt.neg(),
+            transfer_id: Option.Some(transfer_id.clone()),
+            primary: false,
+        },
+    })
+
+    let payment_ops: Vec<TransactionOp> = loan_remove_non_primary_ops(payment, pidx)
+    payment_ops.push(TransactionOp.AddPosting {
+        posting: Posting {
+            id: principal_pid.clone(),
+            account_id: in_transit_id.clone(),
+            commodity: comm.clone(),
+            amount: c_amt,
+            transfer_id: Option.Some(transfer_id.clone()),
+            primary: false,
+        },
+    })
+    if has_escrow {
+        payment_ops.push(TransactionOp.AddPosting {
+            posting: Posting {
+                id: escrow_pid.clone(),
+                account_id: Id.new<LedgerAccountTag>(escrow_cat),
+                commodity: comm.clone(),
+                amount: escrow,
+                transfer_id: Option<Id<TransferTag>>.None,
+                primary: false,
+            },
+        })
+    }
+    payment_ops.push(TransactionOp.AddPosting {
+        posting: Posting {
+            id: interest_pid.clone(),
+            account_id: Id.new<LedgerAccountTag>(loan.interest_category_id),
+            commodity: comm,
+            amount: interest,
+            transfer_id: Option<Id<TransferTag>>.None,
+            primary: false,
+        },
+    })
+
+    Result<(Vec<TransactionOp>, Vec<TransactionOp>, decimal.Decimal, decimal.Decimal, decimal.Decimal), str>.Ok {
+        value: (credit_ops, payment_ops, c_amt, escrow, interest),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Numeric, decimal, string, and date helpers
+// ---------------------------------------------------------------------------
+
+priv fn loan_abs_i64(x: i64) -> i64 {
+    if x < 0i64 { 0i64 - x } else { x }
+}
+
+priv fn loan_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn loan_dec_eq(a: decimal.Decimal, b: decimal.Decimal) -> bool {
+    !a.lt(b) && !a.gt(b)
+}
+
+priv fn loan_dec_cmp(a: decimal.Decimal, b: decimal.Decimal) -> i64 {
+    if a.lt(b) { -1i64 }
+    else if a.gt(b) { 1i64 }
+    else { 0i64 }
+}
+
+priv fn loan_dec_to_f64(d: decimal.Decimal) -> Option<f64> {
+    let s: str = d.normalize().to_str()
+    try {
+        let v: f64 = std.num.parse_f64(s)?
+        Option.Some(v)
+    } catch {
+        _e => Option<f64>.None
+    }
+}
+
+/// Natural log for x > 0 via range reduction by 2 and atanh series.
+priv fn loan_ln(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let m: f64 = x
+    let k: f64 = 0.0
+    while m >= 2.0 {
+        m = m * 0.5
+        k = k + 1.0
+    }
+    while m < 1.0 {
+        m = m * 2.0
+        k = k - 1.0
+    }
+    if m > LOAN_SQRT2 {
+        m = m * 0.5
+        k = k + 1.0
+    }
+    let y: f64 = (m - 1.0) / (m + 1.0)
+    let y2: f64 = y * y
+    let y3: f64 = y * y2
+    let y5: f64 = y3 * y2
+    let y7: f64 = y5 * y2
+    let y9: f64 = y7 * y2
+    let y11: f64 = y9 * y2
+    let y13: f64 = y11 * y2
+    k * LOAN_LN2 + 2.0 * (y + y3 / 3.0 + y5 / 5.0 + y7 / 7.0 + y9 / 9.0 + y11 / 11.0 + y13 / 13.0)
+}
+
+/// Exponential e^x via range reduction by ln(2) and Taylor series.
+priv fn loan_exp(x: f64) -> f64 {
+    if x > 700.0 { return 1.0e300 }
+    if x < -700.0 { return 0.0 }
+    let r: f64 = x
+    let k: i64 = 0i64
+    let half_ln2: f64 = LOAN_LN2 * 0.5
+    while r > half_ln2 {
+        r = r - LOAN_LN2
+        k += 1i64
+    }
+    while r < 0.0 - half_ln2 {
+        r = r + LOAN_LN2
+        k -= 1i64
+    }
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    let i: u64 = 1u64
+    while i <= 14u64 {
+        term = term * r / i.to_f64()
+        sum = sum + term
+        i += 1u64
+    }
+    while k > 0i64 {
+        sum = sum * 2.0
+        k -= 1i64
+    }
+    while k < 0i64 {
+        sum = sum * 0.5
+        k += 1i64
+    }
+    sum
+}
+
+priv fn loan_str_cmp(a: str, b: str) -> i64 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let limit: u64 = if na < nb { na } else { nb }
+    for i in 0u64..limit {
+        let ba: u8 = std.text.byte(a, i)
+        let bb: u8 = std.text.byte(b, i)
+        if ba < bb { return -1i64 }
+        if ba > bb { return 1i64 }
+    }
+    if na < nb { -1i64 }
+    else if na > nb { 1i64 }
+    else { 0i64 }
+}
+
+priv fn loan_vec_contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn loan_push_unique_sorted(mut items: Vec<str>, val: str) {
+    if loan_vec_contains(items.clone(), val) {
+        return
+    }
+    items.push(val.clone())
+    let i: u64 = items.len() - 1u64
+    while i > 0u64 && loan_str_cmp(items[i - 1u64], items[i]) > 0i64 {
+        let tmp: str = items[i - 1u64].clone()
+        items[i - 1u64] = items[i].clone()
+        items[i] = tmp
+        i -= 1u64
+    }
+}
+
+priv fn loan_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn loan_ascii_lower_alpha(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn loan_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn loan_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn loan_ascii_lower(raw: str) -> str {
+    let n: u64 = raw.len()
+    let out: str = std.text.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(loan_lower_byte(std.text.byte(raw, i)))
+    }
+    out
+}
+
+priv fn loan_digit_i64(s: str, idx: u64) -> i64 {
+    let b: u8 = std.text.byte(s, idx)
+    (b - '0').to_i64()
+}
+
+priv fn loan_date_parts(date: str) -> Option<(i64, i64, i64)> {
+    if date.len() != 10u64 {
+        return Option<(i64, i64, i64)>.None
+    }
+    if std.text.byte(date, 4u64) != '-' || std.text.byte(date, 7u64) != '-' {
+        return Option<(i64, i64, i64)>.None
+    }
+    for i in 0u64..10u64 {
+        if i == 4u64 || i == 7u64 { continue }
+        if !loan_ascii_digit(std.text.byte(date, i)) {
+            return Option<(i64, i64, i64)>.None
+        }
+    }
+    let y: i64 = loan_digit_i64(date, 0u64) * 1000i64
+        + loan_digit_i64(date, 1u64) * 100i64
+        + loan_digit_i64(date, 2u64) * 10i64
+        + loan_digit_i64(date, 3u64)
+    let m: i64 = loan_digit_i64(date, 5u64) * 10i64 + loan_digit_i64(date, 6u64)
+    let d: i64 = loan_digit_i64(date, 8u64) * 10i64 + loan_digit_i64(date, 9u64)
+    if m < 1i64 || m > 12i64 || d < 1i64 || d > 31i64 {
+        return Option<(i64, i64, i64)>.None
+    }
+    Option.Some((y, m, d))
+}
+
+priv fn loan_days_in_month(year: i64, month: i64) -> i64 {
+    if month == 1i64 || month == 3i64 || month == 5i64 || month == 7i64
+        || month == 8i64 || month == 10i64 || month == 12i64
+    {
+        31i64
+    } else if month == 4i64 || month == 6i64 || month == 9i64 || month == 11i64 {
+        30i64
+    } else if (year % 4i64 == 0i64 && year % 100i64 != 0i64) || year % 400i64 == 0i64 {
+        29i64
+    } else {
+        28i64
+    }
+}
+
+priv fn loan_days_from_civil(y0: i64, m0: i64, d: i64) -> i64 {
+    let y: i64 = if m0 <= 2i64 { y0 - 1i64 } else { y0 }
+    let era: i64 = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if m0 > 2i64 { m0 - 3i64 } else { m0 + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn loan_month_index(date: str) -> Option<i64> {
+    match loan_date_parts(date) {
+        Option.Some((y, m, _d)) => Option.Some(y * 12i64 + m - 1i64),
+        Option.None => Option<i64>.None,
+    }
+}
+
+/// Month-wrap-aware distance between `date`'s day of month and `pattern_date`'s
+/// day of month (checks previous, same, and next month; e.g. Mar 30 vs Apr 2 = 3).
+priv fn loan_day_gap(date: str, pattern_date: str) -> i64 {
+    let (y, m, d) = match loan_date_parts(date) {
+        Option.Some(v) => v,
+        Option.None => return LOAN_I64_BIG,
+    }
+    let (_py, _pm, pd) = match loan_date_parts(pattern_date) {
+        Option.Some(v) => v,
+        Option.None => return LOAN_I64_BIG,
+    }
+    let target: i64 = loan_days_from_civil(y, m, d)
+    let best: i64 = LOAN_I64_BIG
+    let offsets: Vec<i64> = [-1i64, 0i64, 1i64]
+    for i in 0u64..offsets.len() {
+        let cm: i64 = m + offsets[i]
+        let cy: i64 = y
+        if cm < 1i64 {
+            cm = 12i64
+            cy -= 1i64
+        } else if cm > 12i64 {
+            cm = 1i64
+            cy += 1i64
+        }
+        let dim: i64 = loan_days_in_month(cy, cm)
+        let cd: i64 = if pd < dim { pd } else { dim }
+        let gap: i64 = loan_abs_i64(target - loan_days_from_civil(cy, cm, cd))
+        if gap < best {
+            best = gap
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Text clue helpers
+// ---------------------------------------------------------------------------
+
+priv fn loan_has_word(text_lower: str, word_lower: str) -> bool {
+    let hn: u64 = text_lower.len()
+    let wn: u64 = word_lower.len()
+    if wn == 0u64 || wn > hn { return false }
+    let limit: u64 = hn - wn
+    let i: u64 = 0u64
+    while i <= limit {
+        let left_ok: bool = i == 0u64 || !loan_ascii_alnum(std.text.byte(text_lower, i - 1u64))
+        let right_ok: bool = i + wn == hn || !loan_ascii_alnum(std.text.byte(text_lower, i + wn))
+        if left_ok && right_ok {
+            let ok: bool = true
+            for j in 0u64..wn {
+                if std.text.byte(text_lower, i + j) != std.text.byte(word_lower, j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn loan_has_last4(text_lower: str, last4: str) -> bool {
+    let hn: u64 = text_lower.len()
+    if last4.len() != 4u64 || hn < 4u64 { return false }
+    let limit: u64 = hn - 4u64
+    let i: u64 = 0u64
+    while i <= limit {
+        let left_ok: bool = i == 0u64 || !loan_ascii_digit(std.text.byte(text_lower, i - 1u64))
+        let right_ok: bool = i + 4u64 == hn || !loan_ascii_digit(std.text.byte(text_lower, i + 4u64))
+        if left_ok && right_ok {
+            let ok: bool = true
+            for j in 0u64..4u64 {
+                if std.text.byte(text_lower, i + j) != std.text.byte(last4, j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn loan_account_last4(acc: LoanAccountInfo) -> Option<str> {
+    match acc.mask.clone() {
+        Option.Some(raw_mask) => {
+            let digits: str = std.text.with_capacity(raw_mask.len())
+            for i in 0u64..raw_mask.len() {
+                let b: u8 = std.text.byte(raw_mask, i)
+                if loan_ascii_digit(b) {
+                    digits.push_byte(b)
+                }
+            }
+            if digits.len() >= 4u64 {
+                let start: u64 = digits.len() - 4u64
+                return Option.Some(digits[start..digits.len()].clone())
+            }
+        }
+        Option.None => {}
+    }
+    let name: str = acc.name.clone()
+    let n: u64 = name.len()
+    let found: Option<str> = Option<str>.None
+    let i: u64 = 0u64
+    while i < n {
+        if loan_ascii_digit(std.text.byte(name, i)) {
+            let start: u64 = i
+            while i < n && loan_ascii_digit(std.text.byte(name, i)) {
+                i += 1u64
+            }
+            if i - start == 4u64 {
+                found = Option.Some(name[start..i].clone())
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    found
+}
+
+priv fn loan_generic_issuer_word(w: str) -> bool {
+    let words: Vec<str> = [
+        "checking", "savings", "credit", "card", "bank", "account",
+        "my", "the", "joint", "personal", "business", "cash",
+        "money", "market", "loan", "mortgage", "mtg", "auto", "home",
+        "student", "high", "yield", "online", "total", "premier",
+        "platinum", "gold", "rewards", "everyday", "interest", "360",
+    ]
+    loan_vec_contains(words, w)
+}
+
+priv fn loan_first_issuer_word(raw: str) -> Option<str> {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n && !loan_ascii_alnum(std.text.byte(raw, i)) {
+        i += 1u64
+    }
+    let start: u64 = i
+    let all_alpha: bool = true
+    let out: str = std.text.with_capacity(16u64)
+    while i < n && loan_ascii_alnum(std.text.byte(raw, i)) {
+        let lb: u8 = loan_lower_byte(std.text.byte(raw, i))
+        if !loan_ascii_lower_alpha(lb) {
+            all_alpha = false
+        }
+        out.push_byte(lb)
+        i += 1u64
+    }
+    if i - start < 3u64 || !all_alpha || loan_generic_issuer_word(out) {
+        return Option<str>.None
+    }
+    Option.Some(out)
+}
+
+priv fn loan_text_clues(ctx: LoanPlannerCtx, loan: Loan, payment: LoanPayment) -> Vec<str> {
+    let found: Vec<str> = []
+    let text: str = loan_ascii_lower(payment.bank_text)
+    match loan_find_account(ctx.accounts, loan.account_id) {
+        Option.Some(acc) => {
+            match loan_account_last4(acc.clone()) {
+                Option.Some(l4) => {
+                    if loan_has_last4(text, l4) {
+                        loan_push_unique_sorted(mut found, "mentions last four ${l4}")
+                    }
+                }
+                Option.None => {}
+            }
+            match acc.institution_name.clone() {
+                Option.Some(inst) => match loan_first_issuer_word(inst) {
+                    Option.Some(w) => {
+                        if loan_has_word(text, w) {
+                            loan_push_unique_sorted(mut found, "mentions issuer ${w}")
+                        }
+                    }
+                    Option.None => {}
+                },
+                Option.None => {}
+            }
+            match loan_first_issuer_word(acc.name) {
+                Option.Some(w) => {
+                    if loan_has_word(text, w) {
+                        loan_push_unique_sorted(mut found, "mentions issuer ${w}")
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    let words: Vec<str> = ["mortgage", "mtg", "loan"]
+    for i in 0u64..words.len() {
+        let w: str = words[i].clone()
+        if loan_has_word(text, w) {
+            loan_push_unique_sorted(mut found, "payee says ${w}")
+        }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic sorting helpers (insertion sort)
+// ---------------------------------------------------------------------------
+
+priv fn loan_sort_escrow_steps(mut items: Vec<EscrowStep>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && loan_str_cmp(items[j - 1u64].from, items[j].from) > 0i64 {
+            let tmp: EscrowStep = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn loan_sort_loans(mut items: Vec<Loan>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && loan_str_cmp(items[j - 1u64].account_id, items[j].account_id) > 0i64 {
+            let tmp: Loan = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn loan_sort_accounts(mut items: Vec<LoanAccountInfo>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && loan_str_cmp(items[j - 1u64].id, items[j].id) > 0i64 {
+            let tmp: LoanAccountInfo = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn loan_credit_cmp(a: LoanCredit, b: LoanCredit) -> i64 {
+    let dc: i64 = loan_str_cmp(a.date, b.date)
+    if dc != 0i64 { dc } else { loan_str_cmp(a.tx_id, b.tx_id) }
+}
+
+priv fn loan_sort_credits(mut items: Vec<LoanCredit>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && loan_credit_cmp(items[j - 1u64].clone(), items[j].clone()) > 0i64 {
+            let tmp: LoanCredit = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn loan_payment_cmp(a: LoanPayment, b: LoanPayment) -> i64 {
+    let dc: i64 = loan_str_cmp(a.date, b.date)
+    if dc != 0i64 { dc } else { loan_str_cmp(a.tx_id, b.tx_id) }
+}
+
+priv fn loan_sort_payments(mut items: Vec<LoanPayment>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && loan_payment_cmp(items[j - 1u64].clone(), items[j].clone()) > 0i64 {
+            let tmp: LoanPayment = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn loan_linked_cmp(a: LinkedLoanPair, b: LinkedLoanPair) -> i64 {
+    let dc: i64 = loan_str_cmp(a.credit_date, b.credit_date)
+    if dc != 0i64 { return dc }
+    let cc: i64 = loan_str_cmp(a.credit_tx_id, b.credit_tx_id)
+    if cc != 0i64 { return cc }
+    loan_str_cmp(a.transfer_id, b.transfer_id)
+}
+
+priv fn loan_sort_linked(mut items: Vec<LinkedLoanPair>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && loan_linked_cmp(items[j - 1u64].clone(), items[j].clone()) > 0i64 {
+            let tmp: LinkedLoanPair = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn loan_sort_points(mut items: Vec<LoanPatternPoint>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 {
+            let dc: i64 = loan_str_cmp(items[j - 1u64].credit_date, items[j].credit_date)
+            let cmp: i64 = if dc != 0i64 { dc } else { loan_dec_cmp(items[j - 1u64].principal, items[j].principal) }
+            if cmp <= 0i64 { break }
+            let tmp: LoanPatternPoint = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn loan_suggestion_cmp(a: LoanSuggestion, b: LoanSuggestion) -> i64 {
+    let lc: i64 = loan_str_cmp(a.loan_account_id, b.loan_account_id)
+    if lc != 0i64 { return lc }
+    let cc: i64 = loan_str_cmp(a.credit_tx_id, b.credit_tx_id)
+    if cc != 0i64 { return cc }
+    loan_str_cmp(a.payment_tx_id, b.payment_tx_id)
+}
+
+priv fn loan_sort_suggestions_by_id(mut items: Vec<LoanSuggestion>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && loan_suggestion_cmp(items[j - 1u64].clone(), items[j].clone()) > 0i64 {
+            let tmp: LoanSuggestion = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Planner lookup & predicate helpers
+// ---------------------------------------------------------------------------
+
+priv fn loan_find_loan(loans: Vec<Loan>, account_id: str) -> Option<Loan> {
+    for i in 0u64..loans.len() {
+        if loans[i].account_id == account_id {
+            return Option.Some(loans[i].clone())
+        }
+    }
+    Option<Loan>.None
+}
+
+priv fn loan_find_account(accounts: Vec<LoanAccountInfo>, account_id: str) -> Option<LoanAccountInfo> {
+    for i in 0u64..accounts.len() {
+        if accounts[i].id == account_id {
+            return Option.Some(accounts[i].clone())
+        }
+    }
+    Option<LoanAccountInfo>.None
+}
+
+priv fn loan_recorded_one_time(loans: Vec<Loan>, loan_account_id: str, payment_tx_id: str) -> bool {
+    match loan_find_loan(loans, loan_account_id) {
+        Option.Some(l) => {
+            for i in 0u64..l.changes.len() {
+                if l.changes[i].payment_tx_id == payment_tx_id
+                    && l.changes[i].reason == LoanChangeReason.OneTime
+                {
+                    return true
+                }
+            }
+            false
+        }
+        Option.None => false,
+    }
+}
+
+priv fn loan_change_recorded(loan: Loan, payment_tx_id: str) -> bool {
+    for i in 0u64..loan.changes.len() {
+        if loan.changes[i].payment_tx_id == payment_tx_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn loan_pair_blocked(blocked: Vec<(str, str)>, credit_tx_id: str, payment_tx_id: str) -> bool {
+    for i in 0u64..blocked.len() {
+        let (bc, bp) = blocked[i].clone()
+        if bc == credit_tx_id && bp == payment_tx_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn loan_credit_linked(ctx: LoanPlannerCtx, credit_idx: u64) -> bool {
+    if loan_vec_contains(ctx.linked_credits, ctx.credits[credit_idx].tx_id) {
+        return true
+    }
+    for i in 0u64..ctx.added.len() {
+        let (ci, _pi) = ctx.added[i]
+        if ci == credit_idx { return true }
+    }
+    false
+}
+
+priv fn loan_payment_used(ctx: LoanPlannerCtx, payment_idx: u64) -> bool {
+    if loan_vec_contains(ctx.linked_payments, ctx.payments[payment_idx].tx_id) {
+        return true
+    }
+    for i in 0u64..ctx.added.len() {
+        let (_ci, pi) = ctx.added[i]
+        if pi == payment_idx { return true }
+    }
+    false
+}
+
+priv fn loan_in_window(ctx: LoanPlannerCtx, credit: LoanCredit, payment: LoanPayment) -> bool {
+    if !credit.amount.is_positive() || !payment.amount.is_negative() {
+        return false
+    }
+    if payment.account_id == credit.account_id {
+        return false
+    }
+    if payment.commodity != credit.commodity {
+        return false
+    }
+    if loan_vec_contains(ctx.linked_payments, payment.tx_id) {
+        return false
+    }
+    if loan_pair_blocked(ctx.blocked_pairs, credit.tx_id, payment.tx_id) {
+        return false
+    }
+    if payment.amount.abs().lt(credit.amount) {
+        return false
+    }
+    match iso_date_diff_days(payment.date, credit.date) {
+        Option.Some(gap) => gap >= (0i64 - LOAN_WINDOW_BEFORE_DAYS) && gap <= LOAN_WINDOW_AFTER_DAYS,
+        Option.None => false,
+    }
+}
+
+priv fn loan_nearest_anchor(ctx: LoanPlannerCtx, loan_id: str, date: str, only_before: bool) -> Option<LinkedLoanPair> {
+    let best: Option<LinkedLoanPair> = Option<LinkedLoanPair>.None
+    let best_dist: i64 = LOAN_I64_BIG
+    for i in 0u64..ctx.anchors.len() {
+        let a: LinkedLoanPair = ctx.anchors[i].clone()
+        if a.loan_account_id != loan_id { continue }
+        if only_before && loan_str_cmp(a.credit_date, date) >= 0i64 { continue }
+        let dist: i64 = match iso_date_diff_days(a.credit_date, date) {
+            Option.Some(d) => loan_abs_i64(d),
+            Option.None => LOAN_I64_BIG,
+        }
+        let better: bool = match best.clone() {
+            Option.None => true,
+            Option.Some(cur) => {
+                if dist != best_dist {
+                    dist < best_dist
+                } else {
+                    let dc: i64 = loan_str_cmp(a.credit_date, cur.credit_date)
+                    if dc != 0i64 { dc < 0i64 } else { loan_str_cmp(a.transfer_id, cur.transfer_id) < 0i64 }
+                }
+            }
+        }
+        if better {
+            best_dist = dist
+            best = Option.Some(a)
+        }
+    }
+    best
+}
+
+priv fn loan_outward_dist(ctx: LoanPlannerCtx, credit: LoanCredit) -> i64 {
+    let best: i64 = LOAN_I64_BIG
+    for i in 0u64..ctx.anchors.len() {
+        let a: LinkedLoanPair = ctx.anchors[i].clone()
+        if a.loan_account_id != credit.account_id { continue }
+        match iso_date_diff_days(a.credit_date, credit.date) {
+            Option.Some(d) => {
+                let ad: i64 = loan_abs_i64(d)
+                if ad < best { best = ad }
+            }
+            Option.None => {}
+        }
+    }
+    best
+}
+
+priv fn loan_pattern_points(ctx: LoanPlannerCtx, loan_id: str, total: decimal.Decimal) -> Vec<LoanPatternPoint> {
+    let pts: Vec<LoanPatternPoint> = []
+    for i in 0u64..ctx.patterns.len() {
+        let p: LinkedLoanPair = ctx.patterns[i].clone()
+        if p.loan_account_id == loan_id && loan_dec_eq(p.total.abs(), total) {
+            pts.push(LoanPatternPoint {
+                credit_date: p.credit_date.clone(),
+                principal: p.principal.abs(),
+            })
+        }
+    }
+    for i in 0u64..ctx.added.len() {
+        let (ci, pi) = ctx.added[i]
+        let c: LoanCredit = ctx.credits[ci].clone()
+        let p: LoanPayment = ctx.payments[pi].clone()
+        if c.account_id == loan_id && loan_dec_eq(p.amount.abs(), total) {
+            pts.push(LoanPatternPoint {
+                credit_date: c.date.clone(),
+                principal: c.amount.abs(),
+            })
+        }
+    }
+    loan_sort_points(mut pts)
+    pts
+}
+
+/// Check whether `credit.amount` matches the principal growth curve implied by `pts`.
+priv fn loan_growth_fits(credit: LoanCredit, pts: Vec<LoanPatternPoint>) -> bool {
+    if pts.len() == 0u64 {
+        return false
+    }
+    let cm: i64 = match loan_month_index(credit.date) {
+        Option.Some(v) => v,
+        Option.None => return false,
+    }
+    let nearest_idx: u64 = 0u64
+    let nearest_k: i64 = 0i64
+    let nearest_abs: i64 = LOAN_I64_BIG
+    let found: bool = false
+    for i in 0u64..pts.len() {
+        let pm: i64 = match loan_month_index(pts[i].credit_date) {
+            Option.Some(v) => v,
+            Option.None => continue,
+        }
+        let k: i64 = cm - pm
+        let ak: i64 = loan_abs_i64(k)
+        let better: bool = !found || ak < nearest_abs
+            || (ak == nearest_abs && loan_str_cmp(pts[i].credit_date, pts[nearest_idx].credit_date) < 0i64)
+        if better {
+            found = true
+            nearest_idx = i
+            nearest_k = k
+            nearest_abs = ak
+        }
+    }
+    if !found || nearest_k == 0i64 {
+        return false
+    }
+    let principal: f64 = match loan_dec_to_f64(pts[nearest_idx].principal) {
+        Option.Some(v) => v,
+        Option.None => return false,
+    }
+    let amount: f64 = match loan_dec_to_f64(credit.amount) {
+        Option.Some(v) => v,
+        Option.None => return false,
+    }
+    if principal <= 0.0 || amount <= 0.0 {
+        return false
+    }
+    let k_abs_f: f64 = nearest_abs.to_f64()
+    let k_f: f64 = nearest_k.to_f64()
+    let tol_a: f64 = 0.02 * k_abs_f
+    let tol_b: f64 = 0.002 * amount
+    let tolerance: f64 = if tol_a > tol_b { tol_a } else { tol_b }
+
+    let first: LoanPatternPoint = pts[0u64].clone()
+    let last: LoanPatternPoint = pts[pts.len() - 1u64].clone()
+    let span: i64 = match loan_month_index(first.credit_date) {
+        Option.Some(fm) => match loan_month_index(last.credit_date) {
+            Option.Some(lm) => lm - fm,
+            Option.None => 0i64,
+        },
+        Option.None => 0i64,
+    }
+    if pts.len() >= 2u64 && span > 0i64 {
+        let fp: f64 = match loan_dec_to_f64(first.principal) {
+            Option.Some(v) => v,
+            Option.None => return false,
+        }
+        let lp: f64 = match loan_dec_to_f64(last.principal) {
+            Option.Some(v) => v,
+            Option.None => return false,
+        }
+        if fp <= 0.0 || lp <= 0.0 { return false }
+        let ln_g: f64 = (loan_ln(lp) - loan_ln(fp)) / span.to_f64()
+        let predicted: f64 = principal * loan_exp(ln_g * k_f)
+        loan_abs_f64(amount - predicted) <= tolerance + LOAN_EPSILON
+    } else {
+        let ln_ratio: f64 = if nearest_k > 0i64 {
+            (loan_ln(amount) - loan_ln(principal)) / k_abs_f
+        } else {
+            (loan_ln(principal) - loan_ln(amount)) / k_abs_f
+        }
+        let g: f64 = loan_exp(ln_ratio)
+        g >= 1.0 - LOAN_EPSILON && g <= LOAN_MAX_MONTHLY_GROWTH + LOAN_EPSILON
+    }
+}
+
+priv fn loan_earlier_account(ctx: LoanPlannerCtx, loan: Loan, credit: LoanCredit, payment: LoanPayment) -> bool {
+    for i in 0u64..ctx.patterns.len() {
+        let p: LinkedLoanPair = ctx.patterns[i].clone()
+        if p.loan_account_id == loan.account_id
+            && loan_str_cmp(p.credit_date, credit.date) < 0i64
+            && p.payment_account_id == payment.account_id
+        {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Planner stages: link-all, payment changes, ranked suggestions
+// ---------------------------------------------------------------------------
+
+priv fn loan_pattern_fits(ctx: LoanPlannerCtx, credit_idx: u64) -> Option<u64> {
+    if loan_credit_linked(ctx.clone(), credit_idx) {
+        return Option<u64>.None
+    }
+    let credit: LoanCredit = ctx.credits[credit_idx].clone()
+    if credit.person_set {
+        return Option<u64>.None
+    }
+    let loan: Loan = match loan_find_loan(ctx.loans.clone(), credit.account_id) {
+        Option.Some(l) => l,
+        Option.None => return Option<u64>.None,
+    }
+    let anchor: LinkedLoanPair = match loan_nearest_anchor(ctx.clone(), loan.account_id, credit.date, false) {
+        Option.Some(a) => a,
+        Option.None => return Option<u64>.None,
+    }
+    let total: decimal.Decimal = anchor.total.abs()
+    if !total.gt(credit.amount) {
+        return Option<u64>.None
+    }
+    let match_idx: Option<u64> = Option<u64>.None
+    for pi in 0u64..ctx.payments.len() {
+        if loan_payment_used(ctx.clone(), pi) { continue }
+        let p: LoanPayment = ctx.payments[pi].clone()
+        if p.account_id != anchor.payment_account_id { continue }
+        if !loan_dec_eq(p.amount.abs(), total) { continue }
+        if !loan_in_window(ctx.clone(), credit.clone(), p.clone()) { continue }
+        if loan_day_gap(p.date, anchor.payment_date) > LOAN_DAY_SLACK { continue }
+        if match_idx is Option.Some {
+            return Option<u64>.None
+        }
+        match_idx = Option.Some(pi)
+    }
+    let pi: u64 = match match_idx {
+        Option.Some(v) => v,
+        Option.None => return Option<u64>.None,
+    }
+    let pay: LoanPayment = ctx.payments[pi].clone()
+    if pay.person_set {
+        return Option<u64>.None
+    }
+    let escrow: decimal.Decimal = match loan_escrow_on(loan.clone(), pay.date) {
+        Option.Some(e) => e,
+        Option.None => return Option<u64>.None,
+    }
+    let interest_ok: bool = try {
+        let rem: decimal.Decimal = total.checked_sub(credit.amount)?.checked_sub(escrow)?
+        rem.is_positive()
+    } catch {
+        _e => false
+    }
+    if !interest_ok {
+        return Option<u64>.None
+    }
+    let pts: Vec<LoanPatternPoint> = loan_pattern_points(ctx, loan.account_id, total)
+    if !loan_growth_fits(credit, pts) {
+        return Option<u64>.None
+    }
+    Option.Some(pi)
+}
+
+priv fn loan_link_all(mut ctx: LoanPlannerCtx) {
+    let nc: u64 = ctx.credits.len()
+    loop {
+        let fits: Vec<Option<u64>> = []
+        for ci in 0u64..nc {
+            fits.push(loan_pattern_fits(ctx.clone(), ci))
+        }
+        let chosen: Option<(u64, u64)> = Option<(u64, u64)>.None
+        let chosen_dist: i64 = LOAN_I64_BIG
+        for ci in 0u64..nc {
+            let pi: u64 = match fits[ci] {
+                Option.Some(v) => v,
+                Option.None => continue,
+            }
+            let claims: u64 = 0u64
+            for other in 0u64..nc {
+                match fits[other] {
+                    Option.Some(op) => {
+                        if op == pi { claims += 1u64 }
+                    }
+                    Option.None => {}
+                }
+            }
+            if claims != 1u64 { continue }
+            let dist: i64 = loan_outward_dist(ctx.clone(), ctx.credits[ci].clone())
+            let better: bool = match chosen {
+                Option.None => true,
+                Option.Some((bci, _bpi)) => {
+                    if dist != chosen_dist {
+                        dist < chosen_dist
+                    } else {
+                        loan_credit_cmp(ctx.credits[ci].clone(), ctx.credits[bci].clone()) < 0i64
+                    }
+                }
+            }
+            if better {
+                chosen_dist = dist
+                chosen = Option.Some((ci, pi))
+            }
+        }
+        match chosen {
+            Option.Some(pair) => ctx.added.push(pair),
+            Option.None => return,
+        }
+    }
+}
+
+priv fn loan_build_candidate(ctx: LoanPlannerCtx, credit_idx: u64, payment_idx: u64, force_pattern: bool) -> Option<LoanCand> {
+    let credit: LoanCredit = ctx.credits[credit_idx].clone()
+    let payment: LoanPayment = ctx.payments[payment_idx].clone()
+    let loan: Loan = match loan_find_loan(ctx.loans.clone(), credit.account_id) {
+        Option.Some(l) => l,
+        Option.None => return Option<LoanCand>.None,
+    }
+    if !loan_in_window(ctx.clone(), credit.clone(), payment.clone()) {
+        return Option<LoanCand>.None
+    }
+    let gap_days: i64 = match iso_date_diff_days(payment.date, credit.date) {
+        Option.Some(g) => g,
+        Option.None => return Option<LoanCand>.None,
+    }
+    let extra: bool = loan_dec_eq(payment.amount.abs(), credit.amount)
+    let clues: Vec<str> = loan_text_clues(ctx.clone(), loan.clone(), payment.clone())
+    let score: i64 = 0i64
+    if force_pattern && !extra {
+        score += LOAN_PATTERN_SCORE
+    }
+    score += LOAN_CLUE_SCORE * clues.len().to_i64()
+    if loan_earlier_account(ctx, loan, credit, payment) {
+        score += LOAN_EARLIER_ACCOUNT_SCORE
+    }
+    score -= loan_abs_i64(gap_days)
+    Option.Some(LoanCand {
+        payment_idx: payment_idx,
+        score: score,
+        gap_days: gap_days,
+        extra_principal: extra,
+        pattern: force_pattern && !extra,
+        clues: clues,
+    })
+}
+
+priv fn loan_make_suggestion(ctx: LoanPlannerCtx, credit_idx: u64, cand: LoanCand) -> LoanSuggestion {
+    let credit: LoanCredit = ctx.credits[credit_idx].clone()
+    let payment: LoanPayment = ctx.payments[cand.payment_idx].clone()
+    let total: decimal.Decimal = payment.amount.abs()
+    let gap_abs: i64 = loan_abs_i64(cand.gap_days)
+    let ev: Vec<str> = ["${gap_abs} calendar days apart"]
+    for i in 0u64..cand.clues.len() {
+        ev.push(cand.clues[i].clone())
+    }
+    match loan_find_account(ctx.accounts.clone(), payment.account_id) {
+        Option.Some(acc) => ev.push("leaves ${acc.name}"),
+        Option.None => {}
+    }
+    if cand.extra_principal {
+        ev.push("extra principal: payment equals the credit")
+    } else {
+        if cand.pattern {
+            match loan_nearest_anchor(ctx.clone(), credit.account_id, credit.date, false) {
+                Option.Some(anchor) => {
+                    let ts: str = format_decimal_db(total)
+                    ev.push("fits the person's ${ts} link of ${anchor.credit_date}: same total, same day of the month")
+                }
+                Option.None => {}
+            }
+        }
+        match loan_find_loan(ctx.loans, credit.account_id) {
+            Option.Some(loan) => {
+                let escrow: decimal.Decimal = match loan_escrow_on(loan, payment.date) {
+                    Option.Some(e) => e,
+                    Option.None => decimal.Decimal.ZERO,
+                }
+                let interest: decimal.Decimal = try {
+                    total.checked_sub(credit.amount)?.checked_sub(escrow)?
+                } catch {
+                    _e => decimal.Decimal.ZERO
+                }
+                let ps: str = format_decimal_db(credit.amount)
+                let int_s: str = format_decimal_db(interest)
+                let es: str = format_decimal_db(escrow)
+                let ts: str = format_decimal_db(total)
+                ev.push("${ps} principal, ${int_s} interest and ${es} escrow of ${ts}")
+            }
+            Option.None => {}
+        }
+    }
+    LoanSuggestion {
+        loan_account_id: credit.account_id.clone(),
+        credit_tx_id: credit.tx_id.clone(),
+        payment_tx_id: payment.tx_id.clone(),
+        extra_principal: cand.extra_principal,
+        score: cand.score,
+        evidence: ev,
+    }
+}
+
+priv fn loan_single_total_on_account(
+    ctx: LoanPlannerCtx,
+    credit: LoanCredit,
+    account_id: str,
+    total: decimal.Decimal,
+) -> bool {
+    let count: u64 = 0u64
+    for pi in 0u64..ctx.payments.len() {
+        if loan_payment_used(ctx.clone(), pi) { continue }
+        let p: LoanPayment = ctx.payments[pi].clone()
+        if p.account_id != account_id || p.person_set { continue }
+        if !loan_dec_eq(p.amount.abs(), total) { continue }
+        if !loan_in_window(ctx.clone(), credit.clone(), p) { continue }
+        count += 1u64
+        if count > 1u64 { return false }
+    }
+    count == 1u64
+}
+
+priv fn loan_detect_change_for_loan(ctx: LoanPlannerCtx, loan: Loan) -> Option<LoanChangeSuggestion> {
+    for ci in 0u64..ctx.credits.len() {
+        let credit: LoanCredit = ctx.credits[ci].clone()
+        if credit.account_id != loan.account_id { continue }
+        if loan_credit_linked(ctx.clone(), ci) || credit.person_set { continue }
+        let anchor: LinkedLoanPair = match loan_nearest_anchor(ctx.clone(), loan.account_id, credit.date, true) {
+            Option.Some(a) => a,
+            Option.None => continue,
+        }
+        let fitting: Vec<u64> = []
+        for pi in 0u64..ctx.payments.len() {
+            if loan_payment_used(ctx.clone(), pi) { continue }
+            let p: LoanPayment = ctx.payments[pi].clone()
+            if p.account_id != anchor.payment_account_id { continue }
+            if !loan_in_window(ctx.clone(), credit.clone(), p.clone()) { continue }
+            if loan_day_gap(p.date, anchor.payment_date) > LOAN_DAY_SLACK { continue }
+            fitting.push(pi)
+        }
+        if fitting.len() != 1u64 { continue }
+        let pay: LoanPayment = ctx.payments[fitting[0u64]].clone()
+        if pay.person_set { continue }
+        let from_total: decimal.Decimal = anchor.total.abs()
+        let to_total: decimal.Decimal = pay.amount.abs()
+        if loan_dec_eq(to_total, from_total) || !to_total.gt(credit.amount) { continue }
+        if loan_change_recorded(loan.clone(), pay.tx_id) { continue }
+
+        let covered: Vec<str> = []
+        for oi in 0u64..ctx.credits.len() {
+            let oc: LoanCredit = ctx.credits[oi].clone()
+            if oc.account_id != loan.account_id { continue }
+            if loan_str_cmp(oc.date, credit.date) <= 0i64 { continue }
+            if loan_credit_linked(ctx.clone(), oi) || oc.person_set { continue }
+            if loan_single_total_on_account(ctx.clone(), oc.clone(), anchor.payment_account_id, to_total) {
+                covered.push(oc.tx_id)
+            }
+        }
+
+        let (reason, sug_escrow, why) = loan_suggest_change_answer(
+            ctx,
+            loan.clone(),
+            credit.clone(),
+            pay.clone(),
+            from_total,
+            to_total,
+        )
+        let fs: str = format_decimal_db(from_total)
+        let ts: str = format_decimal_db(to_total)
+        let ev: Vec<str> = [
+            "payment changed from ${fs} to ${ts} on ${pay.date}",
+            why,
+        ]
+        return Option.Some(LoanChangeSuggestion {
+            loan_account_id: loan.account_id.clone(),
+            credit_tx_id: credit.tx_id,
+            payment_tx_id: pay.tx_id,
+            from_total: from_total,
+            to_total: to_total,
+            suggested_reason: reason,
+            suggested_escrow: sug_escrow,
+            covered_credit_ids: covered,
+            evidence: ev,
+        })
+    }
+    Option<LoanChangeSuggestion>.None
+}
+
+priv fn loan_suggest_change_answer(
+    ctx: LoanPlannerCtx,
+    loan: Loan,
+    credit: LoanCredit,
+    payment: LoanPayment,
+    from_total: decimal.Decimal,
+    to_total: decimal.Decimal,
+) -> (Option<LoanChangeReason>, Option<decimal.Decimal>, str) {
+    let pts: Vec<LoanPatternPoint> = loan_pattern_points(ctx, loan.account_id, from_total)
+    if !loan_growth_fits(credit, pts) {
+        return (
+            Option<LoanChangeReason>.None,
+            Option<decimal.Decimal>.None,
+            "the principal is off the loan's growth curve: no reason suggested",
+        )
+    }
+    let escrow: decimal.Decimal = match loan_escrow_on(loan, payment.date) {
+        Option.Some(e) => e,
+        Option.None => return (
+            Option<LoanChangeReason>.None,
+            Option<decimal.Decimal>.None,
+            "no escrow entry is in effect: no reason suggested",
+        ),
+    }
+    let next_opt: Option<decimal.Decimal> = try {
+        let diff: decimal.Decimal = to_total.checked_sub(from_total)?
+        let next_e: decimal.Decimal = escrow.checked_add(diff)?
+        Option.Some(next_e)
+    } catch {
+        _e => Option<decimal.Decimal>.None
+    }
+    match next_opt {
+        Option.Some(next_e) => {
+            if next_e.is_negative() {
+                (
+                    Option<LoanChangeReason>.None,
+                    Option<decimal.Decimal>.None,
+                    "the escrow would be negative: no reason suggested",
+                )
+            } else {
+                let ns: str = format_decimal_db(next_e)
+                (
+                    Option.Some(LoanChangeReason.EscrowChanged),
+                    Option.Some(next_e),
+                    "the principal grows at the loan's rate: suggests escrow_changed, escrow ${ns}",
+                )
+            }
+        }
+        Option.None => (
+            Option<LoanChangeReason>.None,
+            Option<decimal.Decimal>.None,
+            "the escrow would overflow: no reason suggested",
+        ),
+    }
+}
+
+priv fn loan_cand_better(payments: Vec<LoanPayment>, a: LoanCand, b: LoanCand) -> bool {
+    if a.score != b.score {
+        return a.score > b.score
+    }
+    let ga: i64 = loan_abs_i64(a.gap_days)
+    let gb: i64 = loan_abs_i64(b.gap_days)
+    if ga != gb {
+        return ga < gb
+    }
+    loan_str_cmp(payments[a.payment_idx].tx_id, payments[b.payment_idx].tx_id) < 0i64
+}
+
+priv fn loan_sort_cands(payments: Vec<LoanPayment>, mut cands: Vec<LoanCand>) {
+    let n: u64 = cands.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && loan_cand_better(payments.clone(), cands[j].clone(), cands[j - 1u64].clone()) {
+            let tmp: LoanCand = cands[j - 1u64].clone()
+            cands[j - 1u64] = cands[j].clone()
+            cands[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Pure, deterministic loan-matching planner, independent of input order.
+pub fn plan_loans(
+    loans: Vec<Loan>,
+    accounts: Vec<LoanAccountInfo>,
+    credits: Vec<LoanCredit>,
+    payments: Vec<LoanPayment>,
+    linked: Vec<LinkedLoanPair>,
+    blocked_pairs: Vec<(str, str)>,
+) -> LoanPlan {
+    let s_loans: Vec<Loan> = loans.clone()
+    let s_accounts: Vec<LoanAccountInfo> = accounts.clone()
+    let s_credits: Vec<LoanCredit> = credits.clone()
+    let s_payments: Vec<LoanPayment> = payments.clone()
+    let s_linked: Vec<LinkedLoanPair> = linked.clone()
+    loan_sort_loans(mut s_loans)
+    loan_sort_accounts(mut s_accounts)
+    loan_sort_credits(mut s_credits)
+    loan_sort_payments(mut s_payments)
+    loan_sort_linked(mut s_linked)
+
+    let patterns: Vec<LinkedLoanPair> = []
+    let anchors: Vec<LinkedLoanPair> = []
+    let linked_credits: Vec<str> = []
+    let linked_payments: Vec<str> = []
+    for i in 0u64..s_linked.len() {
+        let pair: LinkedLoanPair = s_linked[i].clone()
+        linked_credits.push(pair.credit_tx_id.clone())
+        linked_payments.push(pair.payment_tx_id.clone())
+        let extra: bool = loan_dec_eq(pair.total.abs(), pair.principal.abs())
+        let one_time: bool = pair.one_time
+            || loan_recorded_one_time(s_loans.clone(), pair.loan_account_id, pair.payment_tx_id)
+        if !extra && !one_time {
+            patterns.push(pair.clone())
+            if pair.by_person {
+                anchors.push(pair)
+            }
+        }
+    }
+
+    let ctx: LoanPlannerCtx = LoanPlannerCtx {
+        loans: s_loans,
+        accounts: s_accounts,
+        credits: s_credits,
+        payments: s_payments,
+        patterns: patterns,
+        anchors: anchors,
+        linked_credits: linked_credits,
+        linked_payments: linked_payments,
+        blocked_pairs: blocked_pairs.clone(),
+        added: [],
+    }
+
+    loan_link_all(mut ctx)
+
+    let links: Vec<LoanSuggestion> = []
+    for i in 0u64..ctx.added.len() {
+        let (ci, pi) = ctx.added[i]
+        match loan_build_candidate(ctx.clone(), ci, pi, true) {
+            Option.Some(cand) => links.push(loan_make_suggestion(ctx.clone(), ci, cand)),
+            Option.None => {}
+        }
+    }
+    loan_sort_suggestions_by_id(mut links)
+
+    let changes: Vec<LoanChangeSuggestion> = []
+    let covered_ids: Vec<str> = []
+    for i in 0u64..ctx.loans.len() {
+        match loan_detect_change_for_loan(ctx.clone(), ctx.loans[i].clone()) {
+            Option.Some(ch) => {
+                covered_ids.push(ch.credit_tx_id.clone())
+                for j in 0u64..ch.covered_credit_ids.len() {
+                    covered_ids.push(ch.covered_credit_ids[j].clone())
+                }
+                changes.push(ch)
+            }
+            Option.None => {}
+        }
+    }
+
+    let suggestions: Vec<LoanSuggestion> = []
+    for ci in 0u64..ctx.credits.len() {
+        if loan_credit_linked(ctx.clone(), ci) { continue }
+        if loan_vec_contains(covered_ids.clone(), ctx.credits[ci].tx_id) { continue }
+        let cands: Vec<LoanCand> = []
+        for pi in 0u64..ctx.payments.len() {
+            if loan_payment_used(ctx.clone(), pi) { continue }
+            match loan_build_candidate(ctx.clone(), ci, pi, false) {
+                Option.Some(c) => cands.push(c),
+                Option.None => {}
+            }
+        }
+        loan_sort_cands(ctx.payments.clone(), mut cands)
+        let take: u64 = if cands.len() < LOAN_MAX_SUGGESTIONS { cands.len() } else { LOAN_MAX_SUGGESTIONS }
+        for k in 0u64..take {
+            suggestions.push(loan_make_suggestion(ctx.clone(), ci, cands[k].clone()))
+        }
+    }
+
+    LoanPlan {
+        links: links,
+        suggestions: suggestions,
+        changes: changes,
+    }
+}
