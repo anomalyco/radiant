@@ -2913,7 +2913,7 @@ test "ledger_store rebuild_workspace_ledger recreates account transaction and po
     }
 }
 
-test "ledger_store delete synced bank account drops primary txns unlinks transfer reassigns split and undoes cleanly" {
+test "ledger_store delete synced bank account drops primary txns unlinks transfer reassigns split and rejects undo" {
     provide { std.sys.MemFs } {
         provide { RbTestEnv } {
             provide { sql.sqlite.Memory } {
@@ -3071,39 +3071,16 @@ test "ledger_store delete synced bank account drops primary txns unlinks transfe
                 assert ledger_list_accounts(ws.clone(), false, true)?.len() == 1u64
                 assert sql.scalar<i64>("SELECT COUNT(*) FROM \"transaction\" WHERE workspace_id = 'ws_del_bank'", [])? == 2i64
 
-                // Undo restores acc_1, re-projects synced & manual & voided txns, re-links transfer, restores split leg.
-                let _ = ledger_undo_batch(ws.clone(), del_batch)?
-                let accs_restored: Vec<LedgerAccountRow> = ledger_list_accounts(ws.clone(), false, false)?
-                let acc1_restored: LedgerAccountRow = ls_find_account(accs_restored, "acc_1")?
-                assert !acc1_restored.closed
-                assert acc1_restored.source_account_id == Option.Some(Id.new<AccountTag>("sacc_1"))
-
-                let s1_restored: LedgerTransactionView = ledger_get_transaction(ws.clone(), stx1_id, false)?
-                assert s1_restored.category_id == Option.Some(food.id.clone())
-                assert s1_restored.notes == Option.Some("yum")
-                let s2_restored: LedgerTransactionView = ledger_get_transaction(ws.clone(), stx2_id, false)?
-                assert s2_restored.amount == ls_d(-2000i64)
-                let stx3_id: Id<TransactionTag> = Id.new<TransactionTag>(ledger_tx_id_for_source("plaid", "ext_s3", Option<str>.None))
-                assert ledger_get_transaction(ws.clone(), stx3_id, false)?.amount == ls_d(-3000i64)
-                let man_restored: LedgerTransactionView = ledger_get_transaction(ws.clone(), man_tx.transaction.id, false)?
-                assert man_restored.category_id == Option.Some(food.id.clone())
-                assert man_restored.notes == Option.Some("note-m")
-                let void_restored: LedgerTransactionView = ledger_get_transaction(ws.clone(), void_tx.transaction.id, false)?
-                assert void_restored.voided
-
-                let tr_to_restored: LedgerTransactionView = ledger_get_transaction(ws.clone(), tr_to.transaction.id, false)?
-                match tr_to_restored.transfer {
-                    Option.Some(tv) => assert tv.transfer_id == linked.transfer_id,
-                    Option.None => fail AppError.Internal { message: "expected transfer re-linked" },
+                // Deleting a synced account purged its earlier source_transactions (only newly inserted stx_3 remains) and cannot be undone.
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM source_transaction WHERE workspace_id = 'ws_del_bank' AND source_account_id = 'sacc_1'", [])? == 1i64
+                let undo_conflict: bool = try {
+                    let _ = ledger_undo_batch(ws.clone(), del_batch)?
+                    false
+                } catch {
+                    AppError.Conflict { .. } => true,
+                    _ => false,
                 }
-                assert ledger_balances_summary(ws.clone(), Option.None)?.in_transit == ls_d(0i64)
-
-                let mort_restored: LedgerTransactionView = ledger_get_transaction(ws.clone(), mort.transaction.id, false)?
-                let mort_splits_r: Vec<SplitView> = match mort_restored.splits {
-                    Option.Some(s) => s,
-                    Option.None => fail AppError.Internal { message: "expected restored mortgage splits" },
-                }
-                assert ls_find_split(mort_splits_r, "acc_1")?.amount == ls_d(-4000i64)
+                assert undo_conflict
             }
         }
     }
@@ -3413,7 +3390,8 @@ test "ledger_store wipe projections rebuilds identically and wipe change resets 
                 let _ = sql.exec("DROP TRIGGER IF EXISTS trg_change_no_delete", [])?
                 let _ = sql.exec("DELETE FROM \"change\" WHERE workspace_id = 'ws_wipe'", [])?
                 let _ = sql.exec("CREATE TRIGGER IF NOT EXISTS trg_change_no_delete BEFORE DELETE ON change BEGIN SELECT RAISE(ABORT, 'change table is insert-only'); END;", [])?
-                assert rebuild_workspace_ledger(ws.clone())? == 3u64
+                // Deleting synced acc_del purged stx_del from source_transaction, leaving the 2 sacc_keep bank txns.
+                assert rebuild_workspace_ledger(ws.clone())? == 2u64
                 let bank_accs: Vec<LedgerAccountRow> = ledger_list_accounts(ws.clone(), false, true)?
                 assert bank_accs.len() == 2u64
                 assert ledger_list_categories(ws.clone(), false, true)?.len() == 0u64
@@ -3421,7 +3399,14 @@ test "ledger_store wipe projections rebuilds identically and wipe change resets 
                 assert reset_edit.payee == Option.Some("ORIG NAME")
                 assert reset_edit.category_id == Option.Some(sys.uncategorized)
                 let del_tx_id: Id<TransactionTag> = Id.new<TransactionTag>(ledger_tx_id_for_source("plaid", "ext_del_tx", Option<str>.None))
-                assert ledger_get_transaction(ws.clone(), del_tx_id, false)?.amount == ls_d(-400i64)
+                let del_tx_gone: bool = try {
+                    let _ = ledger_get_transaction(ws.clone(), del_tx_id, false)?
+                    false
+                } catch {
+                    AppError.NotFound { .. } => true,
+                    _ => false,
+                }
+                assert del_tx_gone
             }
         }
     }
@@ -5929,6 +5914,208 @@ test "ledger_store R1-H6 stale Jan FX rate does not price Aug tx until Aug rate 
                 assert updated == 1u64
                 let got: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx.transaction.id.clone(), false)?
                 assert got.base_amount == Option.Some(ls_dec("-60.00"))
+            }
+        }
+    }
+}
+
+test "ledger_store synced account delete purge, include_deleted, undo parity, and restore" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let ws_raw: str = "ws_s17a_ls".clone()
+                let ws: Id<WorkspaceTag> = ls_ws(ws_raw.clone())
+                let _ = ensure_system_accounts(ws.clone())?
+                let conn_status: str = std.json.encode<ConnectionStatus>(ConnectionStatus.Healthy { last_synced_at: Option.None })
+                let _ = sql.exec(
+                    "INSERT INTO connection (workspace_id, id, provider, external_id, institution_id, institution_name, status_json, sync_cursor_json, sync_dirty, sync_leased_until, last_synced_at, consent_expires_at, created_at, updated_at, disconnected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, NULL)",
+                    [
+                        sql.text(ws_raw.clone()), sql.text("conn_s17a"), sql.text("plaid"),
+                        sql.text("item_s17a"), sql.text("ins_s17a"), sql.text("Test Bank"),
+                        sql.text(conn_status), sql.text("{\"cursor\":\"c1\"}"),
+                        sql.text("2026-01-01T00:00:00Z"), sql.text("2026-01-01T00:00:00Z"),
+                    ],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO source_account (workspace_id, id, connection_id, provider, external_id, institution_id, institution_name, name, type, currency, current_balance, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        sql.text(ws_raw.clone()), sql.text("sacc_s17a"), sql.text("conn_s17a"),
+                        sql.text("plaid"), sql.text("ext_s17a"), sql.text("ins_s17a"),
+                        sql.text("Test Bank"), sql.text("Checking"), sql.text("depository"),
+                        sql.text("USD"), sql.text("1000"),
+                        sql.text("2026-01-01T00:00:00Z"), sql.text("2026-01-01T00:00:00Z"),
+                    ],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO balance_snapshot (workspace_id, id, source_account_id, captured_at, currency, current_balance, available_balance, credit_limit) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                    [
+                        sql.text(ws_raw.clone()), sql.text("bs_s17a_1"), sql.text("sacc_s17a"),
+                        sql.text("2026-01-01T00:00:00Z"), sql.text("USD"), sql.text("1000"), sql.text("1000"),
+                    ],
+                )?
+                let posted_json: str = std.json.encode<TxStatus>(TxStatus.Posted { replaces_pending_ext_id: Option<str>.None })
+                let ins_tx: str = "INSERT INTO source_transaction (workspace_id, id, source_account_id, connection_id, provider, external_id, status_json, amount, currency, date, authorized_date, merchant_name_raw, merchant_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)"
+                let _ = sql.exec(ins_tx.clone(), [
+                    sql.text(ws_raw.clone()), sql.text("stx_1"), sql.text("sacc_s17a"),
+                    sql.text("conn_s17a"), sql.text("plaid"), sql.text("ext_t1"),
+                    sql.text(posted_json.clone()), sql.text("-10.00"), sql.text("USD"),
+                    sql.text("2026-01-02"), sql.text("Coffee"),
+                    sql.text("2026-01-02T00:00:00Z"), sql.text("2026-01-02T00:00:00Z"),
+                ])?
+                let _ = sql.exec(ins_tx, [
+                    sql.text(ws_raw.clone()), sql.text("stx_2"), sql.text("sacc_s17a"),
+                    sql.text("conn_s17a"), sql.text("plaid"), sql.text("ext_t2"),
+                    sql.text(posted_json), sql.text("-20.00"), sql.text("USD"),
+                    sql.text("2026-01-03"), sql.text("Lunch"),
+                    sql.text("2026-01-03T00:00:00Z"), sql.text("2026-01-03T00:00:00Z"),
+                ])?
+                assert sync_source_to_ledger(ws.clone())? == 2u64
+
+                let acc_id: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("acc_s17a")
+                let tx1_id: Id<TransactionTag> = Id.new<TransactionTag>(ledger_tx_id_for_source("plaid", "ext_t1", Option<str>.None))
+                let tx2_id: Id<TransactionTag> = Id.new<TransactionTag>(ledger_tx_id_for_source("plaid", "ext_t2", Option<str>.None))
+
+                // 1. transaction_count == 2 and institution_name populated.
+                let before: Vec<LedgerAccountRow> = ledger_list_accounts(ws.clone(), false, false)?
+                assert before.len() == 1u64
+                assert before[0u64].transaction_count == 2u64
+                assert before[0u64].institution_name == Option.Some("Test Bank".clone())
+                assert before[0u64].deleted_at is Option.None
+
+                // Edit tx1 (active edit) and edit+undo tx2 (redo candidate).
+                let edit1: LedgerWriteResult = ledger_patch_transaction(
+                    ws.clone(), tx1_id.clone(), Option.None, false, Option.None,
+                    true, Option.Some("edited-1".clone()), Option.None, Option.None, Option.None,
+                )?
+                let edit2: LedgerWriteResult = ledger_patch_transaction(
+                    ws.clone(), tx2_id.clone(), Option.None, false, Option.None,
+                    true, Option.Some("edited-2".clone()), Option.None, Option.None, Option.None,
+                )?
+                let undo2: UndoBatchResult = ledger_undo_batch(ws.clone(), edit2.batch_id.clone())?
+
+                // 6a. Restore on non-deleted account -> 409 Conflict.
+                let not_del_409: bool = try {
+                    let _ = ledger_restore_account(ws.clone(), acc_id.clone())?
+                    false
+                } catch {
+                    AppError.Conflict { .. } => true,
+                    _ => false,
+                }
+                assert not_del_409
+
+                // 2. Delete synced account purges source_transaction, balance_snapshot, transaction, posting, and deactivates tx changes.
+                let del: DeleteAccountResult = ledger_delete_account(ws.clone(), acc_id.clone(), Option.None)?
+                let del_batch: Id<BatchTag> = match del.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected delete batch" },
+                }
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM source_transaction WHERE workspace_id = 'ws_s17a_ls'", [])? == 0i64
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM balance_snapshot WHERE workspace_id = 'ws_s17a_ls'", [])? == 0i64
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM \"transaction\" WHERE workspace_id = 'ws_s17a_ls'", [])? == 0i64
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM posting WHERE workspace_id = 'ws_s17a_ls'", [])? == 0i64
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM \"change\" WHERE workspace_id = 'ws_s17a_ls' AND entity_type = 'transaction'", [])? >= 2i64
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM \"change\" WHERE workspace_id = 'ws_s17a_ls' AND entity_type = 'transaction' AND active = 1", [])? == 0i64
+                assert rebuild_workspace_ledger(ws.clone())? == 0u64
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM \"transaction\" WHERE workspace_id = 'ws_s17a_ls'", [])? == 0i64
+
+                // 3. ledger_list_accounts_filtered with include_deleted and removed_at / disconnected_at filtering.
+                assert ledger_list_accounts_filtered(ws.clone(), false, false, false)?.len() == 0u64
+                let with_del: Vec<LedgerAccountRow> = ledger_list_accounts_filtered(ws.clone(), false, false, true)?
+                assert with_del.len() == 1u64
+                assert with_del[0u64].deleted_at is Option.Some
+                assert with_del[0u64].institution_name == Option.Some("Test Bank".clone())
+                assert with_del[0u64].transaction_count == 0u64
+                assert with_del[0u64].book_balance == ls_dec("0.00")
+
+                let _ = sql.exec("UPDATE source_account SET removed_at = '2026-01-10T00:00:00Z' WHERE workspace_id = 'ws_s17a_ls' AND id = 'sacc_s17a'", [])?
+                assert ledger_list_accounts_filtered(ws.clone(), false, false, true)?.len() == 0u64
+                let _ = sql.exec("UPDATE source_account SET removed_at = NULL WHERE workspace_id = 'ws_s17a_ls' AND id = 'sacc_s17a'", [])?
+
+                let _ = sql.exec("UPDATE connection SET disconnected_at = '2026-01-10T00:00:00Z' WHERE workspace_id = 'ws_s17a_ls' AND id = 'conn_s17a'", [])?
+                assert ledger_list_accounts_filtered(ws.clone(), false, false, true)?.len() == 0u64
+                let disc_409: bool = try {
+                    let _ = ledger_restore_account(ws.clone(), acc_id.clone())?
+                    false
+                } catch {
+                    AppError.Conflict { .. } => true,
+                    _ => false,
+                }
+                assert disc_409
+                let _ = sql.exec("UPDATE connection SET disconnected_at = NULL WHERE workspace_id = 'ws_s17a_ls' AND id = 'conn_s17a'", [])?
+
+                // 4. Delete batch, earlier edit batch, and undone edit (redo) batch are undoable: false and 409 Conflict.
+                let b_before: LedgerBatchList = ledger_list_batches(ws.clone(), 50u64)?
+                for i in 0u64..b_before.batches.len() {
+                    let b: LedgerBatchSummary = b_before.batches[i].clone()
+                    if b.id.raw == del_batch.raw || b.id.raw == edit1.batch_id.raw || b.id.raw == undo2.undo_batch_id.raw {
+                        assert !b.undoable
+                        assert b.undo_blocked_reason is Option.Some
+                    }
+                }
+                let check_ids_1: Vec<Id<BatchTag>> = [del_batch.clone(), edit1.batch_id.clone(), undo2.undo_batch_id.clone()]
+                for i in 0u64..check_ids_1.len() {
+                    let c: bool = try {
+                        let _ = ledger_undo_batch(ws.clone(), check_ids_1[i].clone())?
+                        false
+                    } catch {
+                        AppError.Conflict { .. } => true,
+                        _ => false,
+                    }
+                    assert c
+                }
+
+                // 5. Restore resets cursor/dirty; restore batch and old edit/redo batches remain undoable: false / 409.
+                let restored: LedgerAccountRow = ledger_restore_account(ws.clone(), acc_id.clone())?
+                assert restored.deleted_at is Option.None
+                assert !restored.closed
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM connection WHERE workspace_id = 'ws_s17a_ls' AND id = 'conn_s17a' AND sync_cursor_json IS NULL AND sync_dirty = 1", [])? == 1i64
+                let b_after: LedgerBatchList = ledger_list_batches(ws.clone(), 50u64)?
+                let restore_batch: Id<BatchTag> = b_after.batches[0u64].id.clone()
+                for i in 0u64..b_after.batches.len() {
+                    let b: LedgerBatchSummary = b_after.batches[i].clone()
+                    if b.id.raw == restore_batch.raw || b.id.raw == edit1.batch_id.raw || b.id.raw == undo2.undo_batch_id.raw {
+                        assert !b.undoable
+                        assert b.undo_blocked_reason is Option.Some
+                    }
+                }
+                let check_ids_2: Vec<Id<BatchTag>> = [restore_batch, edit1.batch_id, undo2.undo_batch_id]
+                for i in 0u64..check_ids_2.len() {
+                    let c: bool = try {
+                        let _ = ledger_undo_batch(ws.clone(), check_ids_2[i].clone())?
+                        false
+                    } catch {
+                        AppError.Conflict { .. } => true,
+                        _ => false,
+                    }
+                    assert c
+                }
+
+                // 6b & 7. Manual account delete cannot be restored via ledger_restore_account, and undo still restores it + its tx.
+                let man: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Cash", .Asset, Option.None, Option.None,
+                    Option<decimal.Decimal>.None, Option.None, Option.Some("USD".clone()),
+                )?
+                let mtx: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), man.id.clone(), "s17a-man-1", ls_iso("2026-01-05"),
+                    ls_dec("-15.00"), Option.Some("Snack".clone()), Option.None, Option.None, Option.None,
+                )?
+                let mdel: DeleteAccountResult = ledger_delete_account(ws.clone(), man.id.clone(), Option.None)?
+                let mdel_batch: Id<BatchTag> = match mdel.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected manual delete batch" },
+                }
+                let man_restore_409: bool = try {
+                    let _ = ledger_restore_account(ws.clone(), man.id.clone())?
+                    false
+                } catch {
+                    AppError.Conflict { .. } => true,
+                    _ => false,
+                }
+                assert man_restore_409
+                let _ = ledger_undo_batch(ws.clone(), mdel_batch)?
+                let mtx_back: LedgerTransactionView = ledger_get_transaction(ws, mtx.transaction.id, false)?
+                assert mtx_back.amount == ls_dec("-15.00")
             }
         }
     }

@@ -34,6 +34,9 @@ export interface Account {
   readonly system_kind: string | null
   readonly description: string | null
   readonly closed: boolean
+  readonly transaction_count?: number
+  readonly deleted_at?: string | null
+  readonly institution_name?: string | null
   readonly book_balance: string
   readonly base_balance?: string | null
   readonly balances?: ReadonlyArray<CommodityBalance>
