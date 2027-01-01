@@ -6022,3 +6022,157 @@ test "ledger_store default categories seeded on workspace create, idempotent, ed
         }
     }
 }
+
+priv fn ls_cat_insert_src_tx(
+    ws_raw: str,
+    stx_id: str,
+    ext_id: str,
+    date: str,
+    amount: str,
+    pending: bool,
+    merchant_raw: str,
+    merchant_name: Option<str>,
+    merchant_id: Option<str>,
+    cat_primary: Option<str>,
+    cat_detailed: Option<str>,
+) -> Id<TransactionTag> needs { sql.Db } fails { sql.Error } {
+    let status: TxStatus = if pending {
+        TxStatus.Pending
+    } else {
+        TxStatus.Posted { replaces_pending_ext_id: Option<str>.None }
+    }
+    let status_json: str = std.json.encode<TxStatus>(status)
+    let _ = sql.exec(
+        "INSERT INTO source_transaction (workspace_id, id, source_account_id, connection_id, provider, external_id, status_json, amount, currency, date, authorized_date, merchant_name_raw, merchant_name, merchant_id, category_primary, category_detailed, created_at, updated_at) VALUES (?, ?, 'sacc_cat', 'conn_cat', 'plaid', ?, ?, ?, 'USD', ?, NULL, ?, ?, ?, ?, ?, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+        [
+            sql.text(ws_raw), sql.text(stx_id), sql.text(ext_id.clone()),
+            sql.text(status_json), sql.text(amount), sql.text(date),
+            sql.text(merchant_raw), rb_opt_text(merchant_name), rb_opt_text(merchant_id),
+            rb_opt_text(cat_primary), rb_opt_text(cat_detailed),
+        ],
+    )?
+    Id.new<TransactionTag>(ledger_tx_id_for_source("plaid", ext_id, Option<str>.None))
+}
+
+test "ledger_auto_categorize 3-tier, transfer skip, pending, undo, and rebuild" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let ws_raw: str = "ws_auto_cat"
+                let ws: Id<WorkspaceTag> = ls_ws(ws_raw.clone())
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+
+                // Empty only_tx_ids returns all zeros immediately.
+                let empty_res: CategorizeResult = ledger_auto_categorize(ws.clone(), Option.Some([]), false)?
+                assert empty_res.batch_id is Option.None
+                assert empty_res.categorized_count == 0u64
+
+                let _ = sql.exec(
+                    "INSERT INTO source_account (workspace_id, id, connection_id, provider, external_id, institution_id, institution_name, name, type, currency, current_balance, created_at, updated_at) VALUES (?, 'sacc_cat', 'conn_cat', 'plaid', 'ext_sa_cat', 'ins_1', 'Bank', 'Checking', 'depository', 'USD', '1000.00', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+                    [sql.text(ws_raw.clone())],
+                )?
+                let food_parent: LedgerAccountRow = ledger_create_account(ws.clone(), "Food & Drink", .Expense, Option.None, Option.None, Option<decimal.Decimal>.None, Option.None, Option<str>.None)?
+                let groc: LedgerAccountRow = ledger_create_account(ws.clone(), "Groceries", .Expense, Option.Some(food_parent.id.clone()), Option.None, Option<decimal.Decimal>.None, Option.None, Option<str>.None)?
+                let rest: LedgerAccountRow = ledger_create_account(ws.clone(), "Restaurants", .Expense, Option.Some(food_parent.id.clone()), Option.None, Option<decimal.Decimal>.None, Option.None, Option<str>.None)?
+                let books: LedgerAccountRow = ledger_create_account(ws.clone(), "Books", .Expense, Option.None, Option.None, Option<decimal.Decimal>.None, Option.None, Option<str>.None)?
+
+                // Seed prior rows + target rows.
+                let k1: Id<TransactionTag> = ls_cat_insert_src_tx(ws_raw.clone(), "stx_k1", "k1", "2026-04-01", "-40.00", false, "KROGER #100", Option.Some("Kroger".clone()), Option.Some("m_kroger".clone()), Option.Some("FOOD_AND_DRINK".clone()), Option.Some("FOOD_AND_DRINK_GROCERIES".clone()))?
+                let k2: Id<TransactionTag> = ls_cat_insert_src_tx(ws_raw.clone(), "stx_k2", "k2", "2026-04-05", "-55.00", false, "KROGER #999", Option<str>.None, Option.Some("m_kroger".clone()), Option.Some("FOOD_AND_DRINK".clone()), Option.Some("FOOD_AND_DRINK_GROCERIES".clone()))?
+                let k_pend: Id<TransactionTag> = ls_cat_insert_src_tx(ws_raw.clone(), "stx_kp", "kp", "2026-04-08", "-12.00", true, "KROGER #777", Option<str>.None, Option.Some("m_kroger".clone()), Option.Some("FOOD_AND_DRINK".clone()), Option.Some("FOOD_AND_DRINK_GROCERIES".clone()))?
+
+                let bb1: Id<TransactionTag> = ls_cat_insert_src_tx(ws_raw.clone(), "stx_bb1", "bb1", "2026-04-01", "-6.50", false, "SQ *BLUE BOTTLE #12", Option<str>.None, Option<str>.None, Option<str>.None, Option<str>.None)?
+                let bb2: Id<TransactionTag> = ls_cat_insert_src_tx(ws_raw.clone(), "stx_bb2", "bb2", "2026-04-05", "-7.00", false, "SQ *BLUE BOTTLE #99", Option<str>.None, Option<str>.None, Option<str>.None, Option<str>.None)?
+
+                // Tier 3 probes: ALDI (only 1 user-owned + 1 pipeline-owned GROCERIES so far -> must NOT match yet)
+                // and BOOK2 (only 1 user-owned BOOKSTORES -> must NOT match).
+                let aldi: Id<TransactionTag> = ls_cat_insert_src_tx(ws_raw.clone(), "stx_aldi", "aldi", "2026-04-10", "-33.00", false, "ALDI #44", Option<str>.None, Option.Some("m_aldi".clone()), Option.Some("FOOD_AND_DRINK".clone()), Option.Some("FOOD_AND_DRINK_GROCERIES".clone()))?
+                let bk1: Id<TransactionTag> = ls_cat_insert_src_tx(ws_raw.clone(), "stx_bk1", "bk1", "2026-04-01", "-18.00", false, "INDIE BOOKS", Option<str>.None, Option.Some("m_bk1".clone()), Option.Some("GENERAL_MERCHANDISE".clone()), Option.Some("GENERAL_MERCHANDISE_BOOKSTORES".clone()))?
+                let bk2: Id<TransactionTag> = ls_cat_insert_src_tx(ws_raw.clone(), "stx_bk2", "bk2", "2026-04-07", "-22.00", false, "OTHER BOOKS", Option<str>.None, Option.Some("m_bk2".clone()), Option.Some("GENERAL_MERCHANDISE".clone()), Option.Some("GENERAL_MERCHANDISE_BOOKSTORES".clone()))?
+
+                // Transfer-out row -> skipped_transfer_count == 1.
+                let xfer: Id<TransactionTag> = ls_cat_insert_src_tx(ws_raw.clone(), "stx_xf", "xf", "2026-04-06", "-200.00", false, "ZELLE OUT", Option<str>.None, Option<str>.None, Option.Some("TRANSFER_OUT".clone()), Option.Some("TRANSFER_OUT_ACCOUNT_TRANSFER".clone()))?
+
+                // Pending user-categorized row must NOT serve as evidence for a later tx.
+                let nc_pend: Id<TransactionTag> = ls_cat_insert_src_tx(ws_raw.clone(), "stx_nc1", "nc1", "2026-04-02", "-5.00", true, "NEWCAFE #1", Option<str>.None, Option.Some("m_newcafe".clone()), Option<str>.None, Option<str>.None)?
+                let nc2: Id<TransactionTag> = ls_cat_insert_src_tx(ws_raw.clone(), "stx_nc2", "nc2", "2026-04-09", "-5.50", false, "NEWCAFE #2", Option<str>.None, Option.Some("m_newcafe".clone()), Option<str>.None, Option<str>.None)?
+
+                let _ = sync_source_to_ledger(ws.clone())?
+
+                // User categorizes k1 -> Groceries, bb1 -> Restaurants (+ renames payee to "Blue Bottle"),
+                // bk1 -> Books, and pending nc_pend -> Restaurants.
+                let _ = ledger_patch_transaction(ws.clone(), k1, Option.None, false, Option.None, false, Option.None, Option.Some(groc.id.clone()), Option.None)?
+                let _ = ledger_patch_transaction(ws.clone(), bb1, Option.None, true, Option.Some("Blue Bottle".clone()), false, Option.None, Option.Some(rest.id.clone()), Option.None)?
+                let _ = ledger_patch_transaction(ws.clone(), bk1, Option.None, false, Option.None, false, Option.None, Option.Some(books.id.clone()), Option.None)?
+                let _ = ledger_patch_transaction(ws.clone(), nc_pend, Option.None, false, Option.None, false, Option.None, Option.Some(rest.id.clone()), Option.None)?
+
+                // Run 1: expects k2 (Tier 1), bb2 (Tier 2), k_pend (Tier 1 pending) = 3 categorized;
+                // xfer = 1 skipped_transfer; aldi, bk2, nc2 = 3 unmatched.
+                let r1: CategorizeResult = ledger_auto_categorize(ws.clone(), Option<Vec<str>>.None, false)?
+                assert r1.categorized_count == 3u64
+                assert r1.skipped_transfer_count == 1u64
+                assert r1.unmatched_count == 3u64
+                let b1: Id<BatchTag> = match r1.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected batch_id for r1" },
+                }
+                let b1_sum: LedgerBatchSummary = ls_find_batch(ledger_list_batches(ws.clone(), 20u64)?, b1.clone())?
+                assert b1_sum.source == BatchSource.Pipeline
+                assert b1_sum.summary == Option.Some("Categorized 3 transactions".clone())
+
+                let k2_v: LedgerTransactionView = ledger_get_transaction(ws.clone(), k2.clone(), false)?
+                assert k2_v.category_id == Option.Some(groc.id.clone())
+                assert k2_v.payee == Option.Some("KROGER #999".clone())
+                let k2_log: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ? AND entity_id = ? AND batch_id = ? AND op_json LIKE '%\"Log\"%' AND op_json LIKE '%Food & Drink > Groceries%'",
+                    [sql.text(ws_raw.clone()), sql.text(k2.raw.clone()), sql.text(b1.raw.clone())],
+                )?
+                assert k2_log == 1i64
+
+                assert ledger_get_transaction(ws.clone(), bb2, false)?.category_id == Option.Some(rest.id.clone())
+                assert ledger_get_transaction(ws.clone(), k_pend, false)?.category_id == Option.Some(groc.id.clone())
+                assert ledger_get_transaction(ws.clone(), aldi.clone(), false)?.category_id == Option.Some(sys.uncategorized.clone())
+                assert ledger_get_transaction(ws.clone(), bk2, false)?.category_id == Option.Some(sys.uncategorized.clone())
+                assert ledger_get_transaction(ws.clone(), xfer, false)?.category_id == Option.Some(sys.uncategorized.clone())
+                assert ledger_get_transaction(ws.clone(), nc2, false)?.category_id == Option.Some(sys.uncategorized.clone())
+
+                // Also verify re-running does NOT count persisted pipeline-owned k2 toward Tier 3 for ALDI.
+                let r1b: CategorizeResult = ledger_auto_categorize(ws.clone(), Option<Vec<str>>.None, false)?
+                assert r1b.categorized_count == 0u64
+                assert r1b.batch_id is Option.None
+
+                // Add a 2nd user-categorized FOOD_AND_DRINK_GROCERIES merchant (Publix) -> now ALDI matches Tier 3!
+                let publix: Id<TransactionTag> = ls_cat_insert_src_tx(ws_raw.clone(), "stx_pub", "pub", "2026-04-06", "-60.00", false, "PUBLIX #12", Option<str>.None, Option.Some("m_publix".clone()), Option.Some("FOOD_AND_DRINK".clone()), Option.Some("FOOD_AND_DRINK_GROCERIES".clone()))?
+                let _ = sync_source_to_ledger(ws.clone())?
+                let _ = ledger_patch_transaction(ws.clone(), publix, Option.None, false, Option.None, false, Option.None, Option.Some(groc.id.clone()), Option.None)?
+
+                let r2: CategorizeResult = ledger_auto_categorize(ws.clone(), Option<Vec<str>>.None, false)?
+                assert r2.categorized_count == 1u64
+                let b2: Id<BatchTag> = match r2.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected batch_id for r2" },
+                }
+                assert ledger_get_transaction(ws.clone(), aldi.clone(), false)?.category_id == Option.Some(groc.id.clone())
+
+                // Undo pipeline batch b2 -> ALDI reverts to Uncategorized, and re-running does NOT re-apply it!
+                let _ = ledger_undo_batch(ws.clone(), b2)?
+                assert ledger_get_transaction(ws.clone(), aldi, false)?.category_id == Option.Some(sys.uncategorized.clone())
+                let r3: CategorizeResult = ledger_auto_categorize(ws.clone(), Option<Vec<str>>.None, false)?
+                assert r3.categorized_count == 0u64
+                assert r3.batch_id is Option.None
+
+                // rebuild_workspace_ledger matches stored transaction and posting rows exactly.
+                let tx_snap_sql: str = "SELECT COALESCE(GROUP_CONCAT(line, ';'), '') FROM (SELECT id || '|' || COALESCE(source_transaction_id,'') || '|' || account_id || '|' || date || '|' || COALESCE(payee,'') || '|' || pending || '|' || COALESCE(deleted_at,'') AS line FROM \"transaction\" WHERE workspace_id = ? ORDER BY id ASC)"
+                let p_snap_sql: str = "SELECT COALESCE(GROUP_CONCAT(line, ';'), '') FROM (SELECT id || '|' || transaction_id || '|' || account_id || '|' || commodity || '|' || amount || '|' || pending || '|' || COALESCE(transfer_id,'') || '|' || \"primary\" AS line FROM posting WHERE workspace_id = ? ORDER BY id ASC)"
+                let tx_before: str = sql.scalar<str>(tx_snap_sql.clone(), [sql.text(ws_raw.clone())])?
+                let p_before: str = sql.scalar<str>(p_snap_sql.clone(), [sql.text(ws_raw.clone())])?
+                let _ = rebuild_workspace_ledger(ws)?
+                let tx_after: str = sql.scalar<str>(tx_snap_sql, [sql.text(ws_raw.clone())])?
+                let p_after: str = sql.scalar<str>(p_snap_sql, [sql.text(ws_raw)])?
+                assert tx_before == tx_after
+                assert p_before == p_after
+            }
+        }
+    }
+}

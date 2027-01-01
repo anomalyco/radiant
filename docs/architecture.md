@@ -98,8 +98,9 @@ Both transactions and accounts follow a unified `change` log + `reduce(source?, 
   `changes[0] = Create*`. The 5 system accounts are seeded directly.
 
 **Bank syncs are NOT undoable** and never write to `batch` or `change` (sync history lives in
-`sync_run`). User and agent mutations write to `batch` and `change`. Undo/redo toggles
-`change.active` (`0` on undo, `1` on redo) on the root user batch and re-projects — **zero**
+`sync_run`; post-sync auto-categorization writes a separate undoable `pipeline` batch). User,
+agent, and pipeline mutations write to `batch` and `change`. Undo/redo toggles
+`change.active` (`0` on undo, `1` on redo) on the root `user` or `pipeline` batch and re-projects — **zero**
 inverse `change` rows and **zero** side-effect `change` rows; every undo/redo still inserts a
 `batch` row (`source = 'undo'`, `reverts_batch_id`) for the Activity log. Every batch can be
 undone at most once (`409` on double-undo); redo is undoing the undo batch. An inactive `Create`
@@ -115,8 +116,8 @@ active child account, deleted parent/cycle, deleted category or orphaned transfe
 active transfer counterpart on remove, duplicate `external_id`) returns `409 Conflict`
 and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
 
-- `batch` — header table with 1 row per user/agent mutation or undo/redo action:
-  `workspace_id`, `id`, `seq`, `source` (`user | undo`), `summary`, `reverts_batch_id`,
+- `batch` — header table with 1 row per user/agent mutation, pipeline run, or undo/redo action:
+  `workspace_id`, `id`, `seq`, `source` (`user | undo | pipeline`), `summary`, `reverts_batch_id`,
   `undone_by_batch_id`, `entity_count`, `op_count`, and `created_at`. Indexed by
   `idx_batch_seq (workspace_id, seq)` and unique `uq_batch_reverts (workspace_id,
   reverts_batch_id)`.
@@ -124,8 +125,9 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   (indexed on `(workspace_id, entity_type, entity_id, id)`), `batch_id`, `batch_source`,
   `op_json`, and `active` (`1` = active, `0` = undone; all other columns remain immutable, rows
   are never deleted). Covers `transaction` (projects to `"transaction"` and `posting`) and
-  `account` (projects to `account`). `BatchSource` is `user | undo` only (no `import`, no
-  `system`). `TransactionOp` has **6** variants: `Create`, `Update` (with
+  `account` (projects to `account`). `BatchSource` has 3 variants: `user`, `undo`, and `pipeline`
+  (no schema change; no `import`, no `system`; `pipeline` batches are undoable in Activity).
+  `TransactionOp` has **6** variants: `Create`, `Update` (with
   `deleted_at: Patch<str>` for delete/restore), `AddPosting`,
   `UpdatePosting`, `RemovePosting`, and `Log`. `AccountOp` has **2** variants: `Create` (for
   manual `asset`/`liability` accounts and categories) and `Update` (with
@@ -196,6 +198,29 @@ Manual re-import (Option 1 — `reduce_transaction_with_sys` / `decide_reimport_
   changed (same commodity; `409` on commodity mismatch), appends a new `TransactionOp.Create`
   reusing the original `p1`/`p2` posting IDs so user edits (`payee`, `notes`, `date`, category,
   splits, transfers) stay intact and the re-import batch itself is undoable.
+
+Auto-categorization (`src/categorize.blood`, deterministic, zero-AI):
+- **Triggers:** runs automatically after bank sync (`run_sync`, scoped to that sync's touched
+  transactions) and after batch manual import (`POST /accounts/{id}/transactions/import` and MCP
+  `transactions_import`, scoped to newly added transactions), plus on demand via
+  `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional `{ dry_run?: bool }`) and MCP
+  `transactions_categorize`.
+- **No AI / no payee cleanup:** `transaction.payee` is never mutated; `descriptor_key` is
+  matching-only.
+- **Eligible targets:** active, non-transfer, single `Uncategorized` counter-posting, with zero
+  prior posting-touching `change` rows (active or undone, so undoing a categorization is never
+  re-applied). Pending rows are categorized, never used as evidence. Skips `TRANSFER_IN`,
+  `TRANSFER_OUT`, `LOAN_PAYMENTS`, and `LOAN_DISBURSEMENTS`.
+- **3-tier matching** (first tier with candidates decides; never falls through on
+  ambiguous/`SPLIT`):
+  1. `source_transaction.merchant_id` (Cost's 3-row window rule: 1 row or 2 newest agree →
+     apply; `SPLIT` or disagree → leave `Uncategorized`).
+  2. Normalized `descriptor_key` (same 3-row window rule).
+  3. `source_transaction.category_detailed` (excluding `*_OTHER` / `OTHER` / transfer / loan):
+     requires `>= 2` earlier **user-owned** settled rows and unanimous agreement across the
+     newest `min(len, 3)` (prevents pipeline feedback loops).
+- **Writes:** `UpdatePosting` + `TransactionOp.Log` (`"Category: Parent > Child (...)"`) in one
+  undoable `pipeline` batch (`"Categorized N transaction(s)"`).
 
 Multi-currency & FX (Phase 0 + Phase 1):
 - **Per-commodity balance invariant:** `∀c: SUM(amount) == 0` in every transaction. Categories,
@@ -275,6 +300,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `AppError`, and prefixed UUIDv7 `new_id`.
 - `src/domain.blood` — typed provider-neutral domain core and normalized sync records.
 - `src/default_categories.blood` — 46 default income/expense categories seeded into new workspaces and on `dev/reset`.
+- `src/categorize.blood` — pure, zero-AI, deterministic 3-tier history auto-categorizer.
 - `src/schema_v2.blood` — 23-table idempotent SQLite DDL (`init_schema_v2`) and MySQL/Vitess
   DDL (`SCHEMA_V2_MYSQL_SQL`).
 - `src/planetscale_mysql.blood` — `PlanetScaleMySql` `sql.Db` adapter for PlanetScale
@@ -301,16 +327,16 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/web_shell.blood` — static assets from `web/dist`, HTML shell boot injection
   (`radiant-boot`), `/__RADIANT_BASE__` rewriting, Markdown negotiation/agent quickstart
   (`/index.md`), and security headers.
-- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 25 clean, unprefixed tools
+- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 26 clean, unprefixed tools
   (no `ledger_` prefix, no source mirror reads): sync (5), accounts (5), categories (4),
-  transactions (7), and transfers/undo/reports (4).
+  transactions (8), and transfers/undo/reports (4).
 - `src/main.blood` — native entrypoint wiring `PlanetScaleMySql` (when `DATABASE_URL` is set)
   or local `SqlitePool`, `ClientFetch`, `PlaidClientLive`, `FxClientLive`, OIDC client, `PlaidWebhookCacheLive`,
   schema init, and `http.serve_service` serving both the API and the built web shell.
 
 ## HTTP surface
 
-72 REST routes (`0..71`):
+73 REST routes (`0..72`):
 
 - `GET /health` — `{"ok":true,"service":"radiant-blood"}`.
 - `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
@@ -329,6 +355,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - Ergonomic personal-finance API under `/api/v1/workspaces/{ws}/`:
   `/accounts`, `POST /api/v1/workspaces/{ws}/accounts/{id}/transactions/import`,
   `/categories`, `/transactions`,
+  `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional `{ dry_run?: bool }`),
   `DELETE /api/v1/workspaces/{ws}/transactions/{id}`,
   `POST /api/v1/workspaces/{ws}/transactions/{id}/restore`,
   `/transactions/{id}/splits`, `/transactions/{id}/journal`, `/transfers/link`,
@@ -338,7 +365,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `ActivityItem.skipped_deleted_count`, rendered as `N skipped (deleted)` and kept visible when
   `include_empty=false`),
   `POST /api/v1/workspaces/{ws}/activity/{id}/undo` (at most once per batch; toggles
-  `change.active` on the root user batch; `409` on double-undo, overlapping later active edit or
+  `change.active` on the root `user` or `pipeline` batch; `409` on double-undo, overlapping later active edit or
   cross-entity conflict, or sync run ID; redo is undoing the undo batch),
   `POST /api/v1/workspaces/{ws}/fx/refresh` (global ECB via Frankfurter v2),
   `/balances/summary`, and `/spending`.
@@ -411,17 +438,17 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   - Static assets (`scheme.js`, `favicon.svg`, `/assets/*`), one-click Plaid connect at
     `/connect/{token}`, and agent quickstart Markdown at `/index.md` (also returned when
     `Accept` prefers `text/markdown`).
-- `POST /mcp` — exposes 25 clean, unprefixed tools:
+- `POST /mcp` — exposes 26 clean, unprefixed tools:
   - Sync (5): `workspaces_list`, `connections_list`, `connection_create_handoff`,
     `connection_sync`, `activity_list`.
   - Accounts (5): `accounts_list` (with `include_deleted`), `account_create`, `account_update`,
     `account_delete`, `account_restore`.
   - Categories (4): `categories_list`, `category_create`, `category_update`,
     `category_delete`.
-  - Transactions (7): `transactions_list` (with `include_deleted` and `expand_splits`, default
+  - Transactions (8): `transactions_list` (with `include_deleted` and `expand_splits`, default
     `false`), `transaction_get`, `transaction_create`, `transaction_update` (with `deleted: bool`),
     `transaction_split`, `transactions_batch_update` (with `deleted: bool`),
-    `transactions_import`.
+    `transactions_import`, `transactions_categorize`.
   - Transfers, Undo & Reports (4): `transfer_link`, `batch_undo`, `balances_summary`,
     `spending`.
 
