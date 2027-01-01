@@ -20,7 +20,7 @@ Items deliberately postponed so the core bank-syncing server stays small and cle
 - **What's kept now:** Workspace membership exists with role-based access, but inviting a user into an existing workspace is not yet implemented. OAuth 2.1 (PKCE S256 + DCR + `rdm1.` tokens) and Device Flow are now implemented.
 
 ## 5. Multi-currency ledger & FX (Phase 2 & Phase 3)
-- **Status:** Multi-currency fiat (Phase 0 + Phase 1) is **implemented** (`DECIMAL(28, 10)` major-unit amounts, `DECIMAL(28, 12)` FX rates, per-commodity balance invariant, `Conversions` system account, global `fx` table with global ECB via Frankfurter v2 +, cross-currency transfers, and `base_amount` / `as_of` spot valuation).
+- **Status:** Multi-currency fiat (Phase 0 + Phase 1) is **implemented** (`DECIMAL(28, 10)` major-unit amounts, `DECIMAL(28, 12)` FX rates, per-commodity balance invariant, `Conversions` system account, global `fx` table with global ECB via Frankfurter v2, cross-currency transfers, and `base_amount` / `as_of` spot valuation).
 - **Still deferred — Phase 2 (Plaid Investments):** `commodity` catalog table, `source_holding`, and `/investments/*` sync.
 - **Still deferred — Phase 3 (Tax lots & high-precision crypto):** tax-lot projection / FIFO cost basis and crypto 18-dp wei precision.
 

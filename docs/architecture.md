@@ -130,7 +130,7 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   `deleted_at: Patch<str>` for delete/restore; same pattern for future CRUD entities like
   `RuleOp`). Nullable fields use `Patch<T> = Keep | Clear | Set(T)` (unchanged fields are
   omitted in JSON; `Clear` is encoded as `null`). There are no bank-update or source-account-relink ops.
-  Reconciling a transaction pins `ReconcileLock { amount, commodity, date, base_amount? }`
+  Reconciling a transaction pins `ReconcileLock { amount, commodity, date, base_amount?, base_commodity? }`
   against later bank edits (and ignores source `Removed` while reconciled); unreconciling
   un-pins back to `source_transaction`.
 - `account` — rebuildable unified chart of accounts projected via `reduce(source?, changes)`,
@@ -147,14 +147,14 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   external_account_id, external_id)` for active `voided = 0` rows via
   `uq_transaction_manual_ext`; MySQL uses virtual column `active_external_id`), `date`,
   `payee`, `notes`, `pending`, `reconciled` (`bool`, default `false`, rejected while `pending`
-  or `voided`; pins `ReconcileLock { amount, commodity, date, base_amount? }` against later bank
+  or `voided`; pins `ReconcileLock { amount, commodity, date, base_amount?, base_commodity? }` against later bank
   edits and locks `date`, `voided`, and posting edits until unreconciled, while `payee`/`notes`
   remain editable), and `voided`; there is no `refund_of` column and no `source_txn` table.
 - `posting` — rebuildable balanced postings with `id`, `transaction_id`, `account_id`
   (pointing to ledger `account.id`), `amount` (`DECIMAL(28, 10)`), required `commodity`
   (`VARCHAR(64)`), nullable `base_amount` (`DECIMAL(28, 10)`, store-projected in
   `workspace.currency`), `date`, `pending`, `primary`
-  (boolean `0 | 1`, partial unique index `WHERE "primary" = 1`), and optional `transfer_id`,
+  (boolean `0 | 1`, partial unique index `WHERE "primary" = 1`; MySQL uses virtual column `primary_flag`), and optional `transfer_id`,
   plus `idx_posting_acc_comm (workspace_id, account_id, commodity, pending)`. There is no
   `line_no` and no per-posting `status` column (reconciliation lives on
   `transaction.reconciled`); `id` and `account_id` are never `NULL`; and every transaction
@@ -190,9 +190,10 @@ Multi-currency & FX (Phase 0 + Phase 1):
   `Transfers in transit`. Cross-currency transfers write 6 postings total: 2 on the clearing leg
   via `Transfers in transit`, and 4 on the swap leg closing `Transfers in transit` and swapping
   through `Conversions` (avoiding any in-flight net-worth dip).
-- **Valuation:** `GET /spending` sums `base_amount` (historical `tx.date` rate, reporting
-  `unpriced_commodities`). `GET /accounts` and `GET /balances/summary` value assets and
-  liabilities at the `as_of` spot rate (never `SUM(base_amount)`).
+- **Valuation:** `GET /spending` and `GET /categories` sum historical `base_amount` (`tx.date`
+  rate; `GET /spending` also reports `unpriced_commodities`). `GET /accounts` values assets and
+  liabilities at the latest spot rate (no `as_of` param), while `GET /balances/summary` accepts
+  `?as_of=` for spot-rate valuation (neither uses `SUM(base_amount)`).
 
 Account delete vs. category delete (both soft-delete via `AccountOp.Update` setting
 `deleted_at`, undoable in one atomic batch, and return `409` if any affected transaction is
@@ -230,9 +231,12 @@ Business logic depends only on injected services declared in `needs { ... }`:
   otherwise it wires local `sql_sqlite.SqlitePool(path, 4)` (`bsqlite`). Tests use
   `sql_sqlite.MemoryDb` with `std.sys.MemFs`. Parameterized `sql.*` helpers and
   `sql.tx`/`sql.tx_write` keep sync writes atomic.
-- `http.Client` — outbound HTTP for Plaid and upstream OIDC discovery/token/JWKS calls.
-  Production wires `PlaidClientLive` and `OidcClientLive` over `http.ClientFetch`; tests use
-  `PlaidClientStub` and `OidcClientStub`.
+- `http.Client` — outbound HTTP for Plaid, Frankfurter v2 FX rates, and upstream OIDC
+  discovery/token/JWKS calls. Production wires `PlaidClientLive`, `FxClientLive`, and
+  `OidcClientLive` over `http.ClientFetch`; tests use `PlaidClientStub`, `FxClientStub`, and
+  `OidcClientStub`.
+- `FxClient` — FX rate provider boundary (`FxClientLive` in production for ECB rates via
+  Frankfurter v2; `FxClientStub` in tests).
 - `std.sys.Clock` — timestamps, expiry checks, and UUIDv7 time bits.
 - `std.sys.Random` — UUIDv7 entropy, opaque tokens, and encryption IVs.
 - `PlaidWebhookCache` — shared in-memory JWK cache (`PlaidWebhookCacheLive`) used by
@@ -261,6 +265,8 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/plaid_client.blood` / `src/provider_plaid.blood` — typed Plaid HTTP client and the
   provider boundary: typed connect start/finish, normalized sync pull, and disconnect.
 - `src/plaid_webhook.blood` — ES256 Plaid webhook verification and shared JWK cache service.
+- `src/fx_client.blood` / `src/fx.blood` — `FxClient` service (`FxClientLive` / `FxClientStub`)
+  for Frankfurter v2 ECB rates, and global `fx` rate storage, lookup, and refresh logic.
 - `src/sync.blood` — pure sync planner, connection handoff/save, linear `SyncLease` lifecycle
   (`acquire_sync_lease`, `commit_sync`, `fail_sync`, `v2_disconnect_connection`), webhook/cron
   dirty helpers, `run_sync`, and `drain_dirty_connections`.
@@ -276,7 +282,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   (no `ledger_` prefix, no source mirror reads): sync (5), accounts (4), categories (4),
   transactions (6), and transfers/undo/reports (4).
 - `src/main.blood` — native entrypoint wiring `PlanetScaleMySql` (when `DATABASE_URL` is set)
-  or local `SqlitePool`, `ClientFetch`, `PlaidClientLive`, OIDC client, `PlaidWebhookCacheLive`,
+  or local `SqlitePool`, `ClientFetch`, `PlaidClientLive`, `FxClientLive`, OIDC client, `PlaidWebhookCacheLive`,
   schema init, and `http.serve_service` serving both the API and the built web shell.
 
 ## HTTP surface
@@ -307,10 +313,10 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `POST /api/v1/workspaces/{ws}/fx/refresh` (global ECB via Frankfurter v2),
   `/balances/summary`, and `/spending`.
   All REST and MCP monetary amounts are strict JSON decimal strings in major units
-  (e.g. `"-50.00"`). `GET /spending` sums `base_amount` at the
-  historical `tx.date` rate and reports `unpriced_commodities`; `GET /accounts` and
-  `GET /balances/summary` value assets/liabilities at the `as_of` spot rate (never
-  `SUM(base_amount)`).
+  (e.g. `"-50.00"`). `GET /spending` and `GET /categories` sum historical `base_amount` at the
+  `tx.date` rate (`GET /spending` also reports `unpriced_commodities`); `GET /accounts` values
+  assets/liabilities at the latest spot rate (no `as_of` param), while `GET /balances/summary`
+  accepts `?as_of=` for spot-rate valuation (never `SUM(base_amount)`).
   `POST /transactions` (and MCP `transaction_create`) requires a stable `external_id`
   (`<= 191` chars), stored in `TransactionOp.Create` and projected onto nullable
   `transaction.external_account_id` + `transaction.external_id`, unique per `(workspace_id,
@@ -366,7 +372,7 @@ injects `<script id="radiant-boot" type="application/json">` with the page/user/
 boot payload before `</head>`, serves hashed assets with immutable caching, and sets
 hardened HTML headers (CSP, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy`).
 
-Pages cover the landing page, workspace app (Accounts, Activity, Settings), one-click
+Pages cover the landing page, workspace app (Accounts, Activity, Settings, plus a dev-mode Transactions tab), one-click
 `/connect/{token}` handoff, OAuth consent (`/oauth/authorize`), Device Flow approval
 (`/device`), and notices. `/index.md` serves the agent Markdown quickstart.
 
@@ -379,9 +385,10 @@ removed (there is no vendored `pkg/` or `vendor` directory). `blood pkg lock` pi
 official package trees in `package.lock` and `blood pkg fetch` materializes them under
 `.blood/pkgs/` for `blood check`, `blood test`, and `blood build`.
 
-All 8 dependencies (`sql`, `sql.sqlite`, `bsqlite`, `http`, `tls`, `tls.io`, `schedule`, and
-`verify`) resolve via `source: .Blood` from `https://github.com/anomalyco/blood.git`
-(`v0.0.21`) in `package.lock`. In `package.blood`, `deps` declares `sql` (`[.Clock]`),
+All 9 dependencies (`decimal`, `sql`, `sql.sqlite`, `bsqlite`, `http`, `tls`, `tls.io`,
+`schedule`, and `verify`) resolve via `source: .Blood` from
+`https://github.com/anomalyco/blood.git` (`v0.0.21`) in `package.lock`. In `package.blood`,
+`deps` declares `decimal` (with no capabilities), `sql` (`[.Clock]`),
 `sql.sqlite` and `bsqlite` (`[.Clock, .Fs, .Stdio]`), `http`
 (`[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`), `tls` (`[.Fs]`), and `tls.io`
 (`[.Fs, .Net]`), `grants` declares `Grant { via: ["http", "schedule"], caps: [.Clock] }` for

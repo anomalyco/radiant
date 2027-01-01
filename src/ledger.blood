@@ -297,6 +297,7 @@ pub struct ReconcileLock {
     pub commodity: str,
     pub date: IsoDate,
     pub base_amount: Option<decimal.Decimal> = Option.None,
+    pub base_commodity: Option<str> = Option.None,
 }
 
 priv fn json_put_sep(mut out: [u8], mut at: u64, mut first: bool) {
@@ -357,6 +358,7 @@ pub struct ReducedTransaction {
     pub external_id: Option<str> = Option.None,
     pub hidden_posting_ids: Vec<Id<PostingTag>> = [],
     pub locked_base_amount: Option<decimal.Decimal> = Option.None,
+    pub locked_base_commodity: Option<str> = Option.None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -386,6 +388,7 @@ pub struct SourceTxBase {
     pub amount: decimal.Decimal,
     pub pending: bool,
     pub removed: bool = false,
+    pub conversions_account_id: Option<Id<LedgerAccountTag>> = Option.None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -612,6 +615,7 @@ priv struct ReduceState {
     reconciled_lock: Option<ReconcileLock>,
     external_account_id: Option<Id<LedgerAccountTag>> = Option.None,
     external_id: Option<str> = Option.None,
+    p2_commodity_explicit: bool = false,
 }
 
 priv struct FinalizedState {
@@ -866,16 +870,32 @@ priv fn ensure_posting_or_materialize_delta(
             match source.clone() {
                 Option.Some(base) => {
                     if is_delta_posting_id(posting_id.clone(), stem) {
+                        let eff_comm: str = match s.reconciled_lock.clone() {
+                            Option.Some(lk) => lk.commodity.clone(),
+                            Option.None => base.commodity.clone(),
+                        }
+                        let eff_posts: Vec<Posting> = s.postings.clone()
+                        match s.reconciled_lock.clone() {
+                            Option.Some(lk) => {
+                                if lk.commodity != base.commodity && !s.p2_commodity_explicit {
+                                    match posting_index(eff_posts.clone(), Id.new<PostingTag>("p_${stem}_2")) {
+                                        Option.Some(p2_idx) => { eff_posts[p2_idx].commodity = lk.commodity.clone() }
+                                        Option.None => (),
+                                    }
+                                }
+                            }
+                            Option.None => (),
+                        }
                         let sum: decimal.Decimal = effective_postings_sum_commodity(
-                            s.postings.clone(),
+                            eff_posts,
                             s.reconciled_lock.clone(),
-                            base.commodity.clone(),
+                            eff_comm.clone(),
                         )?
                         let amt: decimal.Decimal = sum.neg()
                         s.postings.push(Posting {
                             id: posting_id.clone(),
                             account_id: base.uncategorized_account_id.clone(),
-                            commodity: base.commodity.clone(),
+                            commodity: eff_comm,
                             amount: amt,
                             transfer_id: Option<Id<TransferTag>>.None,
                             primary: false,
@@ -926,6 +946,10 @@ priv fn apply_op(
                         Option.Some(ba) => { validate_amount(ba)? }
                         Option.None => (),
                     }
+                    match lk.base_commodity.clone() {
+                        Option.Some(bc) => { validate_commodity(bc)? }
+                        Option.None => (),
+                    }
                 }
                 _ => (),
             }
@@ -964,7 +988,12 @@ priv fn apply_op(
                 Option.None => (),
             }
             match commodity {
-                Option.Some(c) => { s2.postings[idx].commodity = c.clone() }
+                Option.Some(c) => {
+                    s2.postings[idx].commodity = c.clone()
+                    if s2.postings[idx].id.raw == "p_${stem}_2" {
+                        s2.p2_commodity_explicit = true
+                    }
+                }
                 Option.None => (),
             }
             match amount {
@@ -1119,6 +1148,10 @@ priv fn reduce_state(
     if !effective_voided {
         match source.clone() {
             Option.Some(base) => {
+                let eff_comm: str = match current.reconciled_lock.clone() {
+                    Option.Some(lk) => lk.commodity.clone(),
+                    Option.None => base.commodity.clone(),
+                }
                 match current.reconciled_lock.clone() {
                     Option.Some(lk) => {
                         match find_primary_idx(posts.clone()) {
@@ -1128,18 +1161,26 @@ priv fn reduce_state(
                             }
                             Option.None => (),
                         }
+                        if lk.commodity != base.commodity && !current.p2_commodity_explicit {
+                            match posting_index(posts.clone(), Id.new<PostingTag>("p_${stem}_2")) {
+                                Option.Some(p2_idx) => {
+                                    posts[p2_idx].commodity = lk.commodity.clone()
+                                }
+                                Option.None => (),
+                            }
+                        }
                     }
                     Option.None => (),
                 }
                 if posts.len() >= 1u64 {
-                    let base_sum: decimal.Decimal = postings_sum_commodity(posts.clone(), base.commodity.clone())?
+                    let base_sum: decimal.Decimal = postings_sum_commodity(posts.clone(), eff_comm.clone())?
                     if !base_sum.is_zero() {
                         let delta: decimal.Decimal = base_sum.neg()
                         let base_comm_count: u64 = 0u64
                         let base_primary_idx: Option<u64> = Option<u64>.None
                         let base_counter_idx: Option<u64> = Option<u64>.None
                         for i in 0u64..posts.len() {
-                            if posts[i].commodity == base.commodity {
+                            if posts[i].commodity == eff_comm {
                                 base_comm_count += 1u64
                                 if posts[i].primary {
                                     base_primary_idx = Option.Some(i)
@@ -1153,8 +1194,15 @@ priv fn reduce_state(
                             match base_primary_idx {
                                 Option.Some(pi) => match base_counter_idx {
                                     Option.Some(ci) => {
-                                        posts[ci].amount = posts[pi].amount.neg()
-                                        handled = true
+                                        let can_rewrite: bool = (posts[ci].transfer_id is Option.None)
+                                            || match base.conversions_account_id.clone() {
+                                                Option.Some(cid) => posts[ci].account_id.raw == cid.raw,
+                                                Option.None => false,
+                                            }
+                                        if can_rewrite {
+                                            posts[ci].amount = posts[pi].amount.neg()
+                                            handled = true
+                                        }
                                     }
                                     Option.None => (),
                                 },
@@ -1165,7 +1213,7 @@ priv fn reduce_state(
                             let found_idx: Option<u64> = Option<u64>.None
                             for i in 0u64..posts.len() {
                                 if !posts[i].primary
-                                    && posts[i].commodity == base.commodity
+                                    && posts[i].commodity == eff_comm
                                     && posts[i].account_id.raw == base.uncategorized_account_id.raw
                                 {
                                     match found_idx.clone() {
@@ -1200,7 +1248,7 @@ priv fn reduce_state(
                                     posts.push(Posting {
                                         id: candidate,
                                         account_id: base.uncategorized_account_id.clone(),
-                                        commodity: base.commodity.clone(),
+                                        commodity: eff_comm.clone(),
                                         amount: delta,
                                         transfer_id: Option<Id<TransferTag>>.None,
                                         primary: false,
@@ -1253,9 +1301,13 @@ pub fn reduce_transaction(
         external_account_id: st.raw.external_account_id.clone(),
         external_id: st.raw.external_id.clone(),
         hidden_posting_ids: hidden,
-        locked_base_amount: match st.raw.reconciled_lock {
+        locked_base_amount: match st.raw.reconciled_lock.clone() {
             Option.Some(lk) => lk.base_amount,
             Option.None => Option<decimal.Decimal>.None,
+        },
+        locked_base_commodity: match st.raw.reconciled_lock {
+            Option.Some(lk) => lk.base_commodity,
+            Option.None => Option<str>.None,
         },
     }
 }
@@ -1699,6 +1751,7 @@ pub fn decide_set_reconciled(
     reduced: ReducedTransaction,
     reconciled: bool,
     current_base_amount: Option<decimal.Decimal>,
+    current_base_commodity: Option<str>,
 ) -> Vec<TransactionOp> fails { LedgerError } {
     if reconciled {
         if reduced.pending {
@@ -1711,9 +1764,18 @@ pub fn decide_set_reconciled(
             let empty: Vec<TransactionOp> = []
             return empty
         }
-        match current_base_amount {
-            Option.Some(ba) => { validate_amount(ba)? }
-            Option.None => (),
+        let lock_base_comm: Option<str> = match current_base_amount {
+            Option.Some(ba) => {
+                validate_amount(ba)?
+                match current_base_commodity.clone() {
+                    Option.Some(bc) => {
+                        validate_commodity(bc.clone())?
+                        Option.Some(bc)
+                    }
+                    Option.None => Option<str>.None,
+                }
+            }
+            Option.None => Option<str>.None,
         }
         let pidx: u64 = primary_index(reduced.clone())?
         [TransactionOp.Update {
@@ -1723,6 +1785,7 @@ pub fn decide_set_reconciled(
                     commodity: reduced.postings[pidx].commodity.clone(),
                     date: reduced.date.clone(),
                     base_amount: current_base_amount,
+                    base_commodity: lock_base_comm,
                 },
             },
         }]
@@ -1893,10 +1956,10 @@ pub fn decide_link_transfer(
         }
         let pid0: Id<PostingTag> = new_pids[0u64].clone()
         let pid1: Id<PostingTag> = new_pids[1u64].clone()
-        if pid0.raw == pid1.raw || pid0.raw == from_primary.id.raw {
+        if pid0.raw == pid1.raw || pid0.raw == from_primary.id.raw || pid0.raw == to_primary.id.raw {
             fail .DuplicatePostingId { posting_id: pid0.raw.clone() }
         }
-        if pid1.raw == to_primary.id.raw {
+        if pid1.raw == from_primary.id.raw || pid1.raw == to_primary.id.raw {
             fail .DuplicatePostingId { posting_id: pid1.raw.clone() }
         }
         let from_ops: Vec<TransactionOp> = remove_non_primary_ops(from_reduced, fidx)
@@ -1929,6 +1992,9 @@ pub fn decide_link_transfer(
         fail .InvalidInput { message: "cross-currency transfer requires 4 new posting ids" }
     }
     for i in 0u64..4u64 {
+        if new_pids[i].raw == from_primary.id.raw || new_pids[i].raw == to_primary.id.raw {
+            fail .DuplicatePostingId { posting_id: new_pids[i].raw.clone() }
+        }
         for j in 0u64..4u64 {
             if i != j && new_pids[i].raw == new_pids[j].raw {
                 fail .DuplicatePostingId { posting_id: new_pids[i].raw.clone() }
@@ -2015,18 +2081,32 @@ pub fn decide_link_transfer(
 
 pub fn decide_unlink_transfer(
     reduced: ReducedTransaction,
+    transfer_id: Id<TransferTag>,
     uncat_id: Id<LedgerAccountTag>,
     new_pid: Id<PostingTag>,
 ) -> Vec<TransactionOp> fails { LedgerError } {
     if reduced.reconciled {
         fail .ReconciledLocked
     }
+    let matched_idx: Vec<u64> = []
+    let removed_posts: Vec<Posting> = []
+    for i in 0u64..reduced.postings.len() {
+        let p: Posting = reduced.postings[i].clone()
+        if !p.primary && p.transfer_id == Option.Some(transfer_id.clone()) {
+            matched_idx.push(i)
+            removed_posts.push(p)
+        }
+    }
+    if matched_idx.len() == 0u64 {
+        let empty: Vec<TransactionOp> = []
+        return empty
+    }
     if reduced.postings.len() < 2u64 {
         fail .TooFewPostings
     }
     let pidx: u64 = primary_index(reduced.clone())?
     if reduced.postings.len() == 2u64 {
-        let cidx: u64 = if pidx == 0u64 { 1u64 } else { 0u64 }
+        let cidx: u64 = matched_idx[0u64]
         let ops: Vec<TransactionOp> = []
         for i in 0u64..reduced.hidden_posting_ids.len() {
             ops.push(TransactionOp.RemovePosting { posting_id: reduced.hidden_posting_ids[i].clone() })
@@ -2039,20 +2119,75 @@ pub fn decide_unlink_transfer(
         ops
     } else {
         let primary: Posting = reduced.postings[pidx].clone()
-        if new_pid.raw == primary.id.raw {
-            fail .DuplicatePostingId { posting_id: new_pid.raw.clone() }
+        let comms: Vec<str> = distinct_commodities(removed_posts.clone())
+        let ops: Vec<TransactionOp> = []
+        let reused_ids: Vec<str> = []
+        let primary_residual: Option<decimal.Decimal> = Option<decimal.Decimal>.None
+        for ci in 0u64..comms.len() {
+            let c: str = comms[ci].clone()
+            let removed_sum_c: decimal.Decimal = postings_sum_commodity(removed_posts.clone(), c.clone())?
+            if c == primary.commodity {
+                for ri in 0u64..removed_posts.len() {
+                    if removed_posts[ri].commodity == c {
+                        ops.push(TransactionOp.RemovePosting { posting_id: removed_posts[ri].id.clone() })
+                    }
+                }
+                if !removed_sum_c.is_zero() {
+                    primary_residual = Option.Some(removed_sum_c)
+                }
+            } else if removed_sum_c.is_zero() {
+                for ri in 0u64..removed_posts.len() {
+                    if removed_posts[ri].commodity == c {
+                        ops.push(TransactionOp.RemovePosting { posting_id: removed_posts[ri].id.clone() })
+                    }
+                }
+            } else {
+                let updated_first: bool = false
+                for ri in 0u64..removed_posts.len() {
+                    if removed_posts[ri].commodity == c {
+                        if !updated_first {
+                            reused_ids.push(removed_posts[ri].id.raw.clone())
+                            ops.push(TransactionOp.UpdatePosting {
+                                posting_id: removed_posts[ri].id.clone(),
+                                account_id: Option.Some(uncat_id.clone()),
+                                amount: Option.Some(removed_sum_c),
+                                transfer_id: Patch.Clear,
+                            })
+                            updated_first = true
+                        } else {
+                            ops.push(TransactionOp.RemovePosting { posting_id: removed_posts[ri].id.clone() })
+                        }
+                    }
+                }
+            }
         }
-        let ops: Vec<TransactionOp> = remove_non_primary_ops(reduced, pidx)
-        ops.push(TransactionOp.AddPosting {
-            posting: Posting {
-                id: new_pid.clone(),
-                account_id: uncat_id.clone(),
-                commodity: primary.commodity.clone(),
-                amount: primary.amount.neg(),
-                transfer_id: Option<Id<TransferTag>>.None,
-                primary: false,
-            },
-        })
+        match primary_residual {
+            Option.Some(rem_amt) => {
+                for i in 0u64..reduced.postings.len() {
+                    let p: Posting = reduced.postings[i].clone()
+                    let is_matched: bool = !p.primary && p.transfer_id == Option.Some(transfer_id.clone())
+                    if !is_matched && p.id.raw == new_pid.raw {
+                        fail .DuplicatePostingId { posting_id: new_pid.raw.clone() }
+                    }
+                }
+                for i in 0u64..reused_ids.len() {
+                    if reused_ids[i] == new_pid.raw {
+                        fail .DuplicatePostingId { posting_id: new_pid.raw.clone() }
+                    }
+                }
+                ops.push(TransactionOp.AddPosting {
+                    posting: Posting {
+                        id: new_pid.clone(),
+                        account_id: uncat_id.clone(),
+                        commodity: primary.commodity.clone(),
+                        amount: rem_amt,
+                        transfer_id: Option<Id<TransferTag>>.None,
+                        primary: false,
+                    },
+                })
+            }
+            Option.None => (),
+        }
         ops
     }
 }
@@ -2138,9 +2273,21 @@ pub fn tx_slots_conflict(a: TxSlots, b: TxSlots) -> Option<str> {
     Option<str>.None
 }
 
-pub fn check_tx_batch_toggle_conflict(
+priv fn lookup_batch_seq(active_since: Vec<(str, i64)>, batch_id: str) -> i64 {
+    for i in 0u64..active_since.len() {
+        let (bid, seq) = active_since[i].clone()
+        if bid == batch_id {
+            return seq
+        }
+    }
+    -1i64
+}
+
+pub fn check_tx_batch_toggle_conflict_seq(
     all_changes: Vec<LedgerChange>,
     root_batch_id: Id<BatchTag>,
+    target_seq: i64,
+    active_since: Vec<(str, i64)>,
     new_active: bool,
 ) -> Option<str> {
     let found: bool = false
@@ -2168,7 +2315,9 @@ pub fn check_tx_batch_toggle_conflict(
     }
     for i in 0u64..all_changes.len() {
         let ch: LedgerChange = all_changes[i].clone()
-        if ch.active && ch.batch_id.raw != root_batch_id.raw && ch.id > min_id {
+        let later: bool = ch.id > min_id
+            || (new_active && lookup_batch_seq(active_since.clone(), ch.batch_id.raw.clone()) > target_seq)
+        if ch.active && ch.batch_id.raw != root_batch_id.raw && later {
             match tx_slots_conflict(target_slots.clone(), tx_op_slots(ch.op.clone())) {
                 Option.Some(field) => return Option.Some("later edit modified ${field}"),
                 Option.None => (),
@@ -2176,6 +2325,14 @@ pub fn check_tx_batch_toggle_conflict(
         }
     }
     Option<str>.None
+}
+
+pub fn check_tx_batch_toggle_conflict(
+    all_changes: Vec<LedgerChange>,
+    root_batch_id: Id<BatchTag>,
+    new_active: bool,
+) -> Option<str> {
+    check_tx_batch_toggle_conflict_seq(all_changes, root_batch_id, 0i64, [], new_active)
 }
 
 // ---------------------------------------------------------------------------
@@ -2628,9 +2785,11 @@ pub fn acc_slots_conflict(a: AccountSlots, b: AccountSlots) -> Option<str> {
     Option<str>.None
 }
 
-pub fn check_acc_batch_toggle_conflict(
+pub fn check_acc_batch_toggle_conflict_seq(
     all_changes: Vec<AccountChange>,
     root_batch_id: Id<BatchTag>,
+    target_seq: i64,
+    active_since: Vec<(str, i64)>,
     new_active: bool,
 ) -> Option<str> {
     let found: bool = false
@@ -2658,7 +2817,9 @@ pub fn check_acc_batch_toggle_conflict(
     }
     for i in 0u64..all_changes.len() {
         let ch: AccountChange = all_changes[i].clone()
-        if ch.active && ch.batch_id.raw != root_batch_id.raw && ch.id > min_id {
+        let later: bool = ch.id > min_id
+            || (new_active && lookup_batch_seq(active_since.clone(), ch.batch_id.raw.clone()) > target_seq)
+        if ch.active && ch.batch_id.raw != root_batch_id.raw && later {
             match acc_slots_conflict(target_slots.clone(), acc_op_slots(ch.op.clone())) {
                 Option.Some(field) => return Option.Some("later edit modified ${field}"),
                 Option.None => (),
@@ -2666,4 +2827,12 @@ pub fn check_acc_batch_toggle_conflict(
         }
     }
     Option<str>.None
+}
+
+pub fn check_acc_batch_toggle_conflict(
+    all_changes: Vec<AccountChange>,
+    root_batch_id: Id<BatchTag>,
+    new_active: bool,
+) -> Option<str> {
+    check_acc_batch_toggle_conflict_seq(all_changes, root_batch_id, 0i64, [], new_active)
 }
