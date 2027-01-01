@@ -61,7 +61,7 @@ export function Accounts(props: Props) {
     wsRead<ReadonlyArray<Connection>>(id, "/connections"),
   )
   const [accounts, { refetch: refetchAccounts }] = createResource(ws, (id) =>
-    wsRead<ReadonlyArray<Account>>(id, "/accounts?include_closed=true"),
+    wsRead<ReadonlyArray<Account>>(id, "/accounts?include_closed=true&include_hidden=true"),
   )
   const [sourceAccounts, { refetch: refetchSourceAccounts }] = createResource(ws, (id) =>
     wsRead<ReadonlyArray<SourceAccountRef>>(id, "/source/accounts"),
@@ -214,9 +214,9 @@ export function Accounts(props: Props) {
       () =>
         wsApi(ws(), `/accounts/${encodeURIComponent(account.id)}`, {
           method: "PATCH",
-          body: { closed: !included },
+          body: { hidden: !included },
         }),
-      included ? "Account reopened" : "Account closed",
+      included ? "Account shown" : "Account hidden",
     )
     if (ok) await refetchAccounts()
   }
@@ -264,7 +264,7 @@ export function Accounts(props: Props) {
             </div>
           </Show>
         </div>
-        <p class="page-lede">Closed accounts keep their history but are left out of totals and queries.</p>
+        <p class="page-lede">Hidden accounts keep syncing but are left out of totals and queries.</p>
       </section>
 
       <Show when={(connections.latest?.length ?? 0) === 0 && !connections.loading}>
@@ -352,7 +352,7 @@ export function Accounts(props: Props) {
                 {(account) => {
                   const syncing = () => isAccountSyncing(account)
                   return (
-                    <tr data-dim={account.closed ? "" : undefined}>
+                    <tr data-dim={account.hidden || account.closed ? "" : undefined}>
                       <td>
                         <span class="cell-title">
                           <div class="cell-title-row">
@@ -389,7 +389,7 @@ export function Accounts(props: Props) {
                       </td>
                       <td class="end">
                         <Switch
-                          checked={!account.closed}
+                          checked={!account.hidden}
                           disabled={!admin() && props.workspace.role !== "member"}
                           onChange={(value) => void toggle(account, value)}
                           hideLabel
