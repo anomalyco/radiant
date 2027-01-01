@@ -812,17 +812,17 @@ priv fn is_delta_posting_id(posting_id: Id<PostingTag>, stem: str) -> bool {
 priv fn ensure_posting_or_materialize_delta(
     state: ReduceState,
     posting_id: Id<PostingTag>,
-    source: Option<SourceTxBase>,
+    delta_base: Option<(str, Id<LedgerAccountTag>)>,
     stem: str,
 ) -> (ReduceState, u64) fails { LedgerError } {
     let s: ReduceState = state.clone()
     match posting_index(s.postings.clone(), posting_id.clone()) {
         Option.Some(idx) => (s, idx),
         Option.None => {
-            match source.clone() {
-                Option.Some(base) => {
+            match delta_base.clone() {
+                Option.Some(db) => {
+                    let (eff_comm, uncat_id) = db
                     if is_delta_posting_id(posting_id.clone(), stem) {
-                        let eff_comm: str = base.commodity.clone()
                         let sum: decimal.Decimal = postings_sum_commodity(
                             s.postings.clone(),
                             eff_comm.clone(),
@@ -830,7 +830,7 @@ priv fn ensure_posting_or_materialize_delta(
                         let amt: decimal.Decimal = sum.neg()
                         s.postings.push(Posting {
                             id: posting_id.clone(),
-                            account_id: base.uncategorized_account_id.clone(),
+                            account_id: uncat_id.clone(),
                             commodity: eff_comm,
                             amount: amt,
                             transfer_id: Option<Id<TransferTag>>.None,
@@ -852,6 +852,7 @@ priv fn apply_op(
     state: ReduceState,
     op: TransactionOp,
     source: Option<SourceTxBase>,
+    delta_base: Option<(str, Id<LedgerAccountTag>)>,
     stem: str,
 ) -> ReduceState fails { LedgerError } {
     let s: ReduceState = state.clone()
@@ -898,7 +899,7 @@ priv fn apply_op(
                 Option.Some(c) => { validate_commodity(c)? }
                 Option.None => (),
             }
-            let (next_s, idx) = ensure_posting_or_materialize_delta(s, posting_id, source, stem)?
+            let (next_s, idx) = ensure_posting_or_materialize_delta(s, posting_id, delta_base, stem)?
             let s2: ReduceState = next_s
             match account_id {
                 Option.Some(aid) => { s2.postings[idx].account_id = aid.clone() }
@@ -925,7 +926,7 @@ priv fn apply_op(
                     s
                 }
                 Option.None => {
-                    if (source is Option.Some) && is_delta_posting_id(posting_id.clone(), stem) {
+                    if (delta_base is Option.Some) && is_delta_posting_id(posting_id.clone(), stem) {
                         s
                     } else {
                         fail .PostingNotFound { posting_id: posting_id.raw.clone() }
@@ -947,14 +948,115 @@ priv fn tx_changes(all_changes: Vec<LedgerChange>, transaction_id: Id<Transactio
     out
 }
 
+priv fn auto_balance_postings(
+    postings: Vec<Posting>,
+    eff_comm: str,
+    uncat_id: Id<LedgerAccountTag>,
+    conv_id: Option<Id<LedgerAccountTag>>,
+    stem: str,
+) -> (Vec<Posting>, Vec<Id<PostingTag>>) fails { LedgerError } {
+    let posts: Vec<Posting> = postings.clone()
+    let hidden: Vec<Id<PostingTag>> = []
+    if posts.len() >= 1u64 {
+        let base_sum: decimal.Decimal = postings_sum_commodity(posts.clone(), eff_comm.clone())?
+        if !base_sum.is_zero() {
+            let delta: decimal.Decimal = base_sum.neg()
+            let base_comm_count: u64 = 0u64
+            let base_primary_idx: Option<u64> = Option<u64>.None
+            let base_counter_idx: Option<u64> = Option<u64>.None
+            for i in 0u64..posts.len() {
+                if posts[i].commodity == eff_comm {
+                    base_comm_count += 1u64
+                    if posts[i].primary {
+                        base_primary_idx = Option.Some(i)
+                    } else {
+                        base_counter_idx = Option.Some(i)
+                    }
+                }
+            }
+            let handled: bool = false
+            if base_comm_count == 2u64 {
+                match base_primary_idx {
+                    Option.Some(pi) => match base_counter_idx {
+                        Option.Some(ci) => {
+                            let can_rewrite: bool = (posts[ci].transfer_id is Option.None)
+                                || match conv_id.clone() {
+                                    Option.Some(cid) => posts[ci].account_id.raw == cid.raw,
+                                    Option.None => false,
+                                }
+                            if can_rewrite {
+                                posts[ci].amount = posts[pi].amount.neg()
+                                handled = true
+                            }
+                        }
+                        Option.None => (),
+                    },
+                    Option.None => (),
+                }
+            }
+            if !handled {
+                let found_idx: Option<u64> = Option<u64>.None
+                for i in 0u64..posts.len() {
+                    if !posts[i].primary
+                        && posts[i].commodity == eff_comm
+                        && posts[i].account_id.raw == uncat_id.raw
+                    {
+                        match found_idx.clone() {
+                            Option.None => { found_idx = Option.Some(i) }
+                            Option.Some(_) => (),
+                        }
+                    }
+                }
+                match found_idx {
+                    Option.Some(j) => {
+                        let next_amt: decimal.Decimal = checked_add_dec(posts[j].amount, delta)?
+                        if next_amt.is_zero() && base_comm_count > 2u64 {
+                            hidden.push(posts[j].id.clone())
+                            posts = remove_at(posts.clone(), j)
+                        } else {
+                            posts[j].amount = next_amt
+                        }
+                    }
+                    Option.None => {
+                        let candidate: Id<PostingTag> = Id.new<PostingTag>("p_${stem}_delta")
+                        let suffix: u64 = 2u64
+                        let done: bool = false
+                        while !done {
+                            match posting_index(posts.clone(), candidate.clone()) {
+                                Option.Some(_) => {
+                                    candidate = Id.new<PostingTag>("p_${stem}_delta_${suffix}")
+                                    suffix = suffix + 1u64
+                                }
+                                Option.None => { done = true }
+                            }
+                        }
+                        posts.push(Posting {
+                            id: candidate,
+                            account_id: uncat_id.clone(),
+                            commodity: eff_comm.clone(),
+                            amount: delta,
+                            transfer_id: Option<Id<TransferTag>>.None,
+                            primary: false,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    (posts, hidden)
+}
+
 priv fn reduce_state(
     transaction_id: Id<TransactionTag>,
     source: Option<SourceTxBase>,
     changes: Vec<LedgerChange>,
+    uncategorized_account_id: Option<Id<LedgerAccountTag>>,
+    conversions_account_id: Option<Id<LedgerAccountTag>>,
 ) -> FinalizedState fails { LedgerError } {
     let filtered: Vec<LedgerChange> = tx_changes(changes.clone(), transaction_id.clone())
     let stem: str = tx_id_stem(transaction_id.clone())
-    let start_idx: u64 = 0u64
+    let create_count: u64 = 0u64
+    let base_create_commodity: Option<str> = Option<str>.None
     let current: ReduceState = match source.clone() {
         Option.Some(base) => {
             validate_amount(base.amount)?
@@ -975,7 +1077,6 @@ priv fn reduce_state(
                 transfer_id: Option<Id<TransferTag>>.None,
                 primary: false,
             }
-            start_idx = 0u64
             ReduceState {
                 source_transaction_id: Option.Some(base.source_transaction_id.clone()),
                 date: base.date.clone(),
@@ -991,9 +1092,18 @@ priv fn reduce_state(
             if filtered.len() == 0u64 {
                 fail .EmptyChanges
             }
-            let first: LedgerChange = filtered[0u64].clone()
-            start_idx = 1u64
-            match first.op.clone() {
+            if !(filtered[0u64].op is TransactionOp.Create) {
+                fail .InvalidInput { message: "manual transaction must start with Create" }
+            }
+            let last_create_idx: u64 = 0u64
+            for i in 0u64..filtered.len() {
+                if filtered[i].op is TransactionOp.Create {
+                    create_count += 1u64
+                    last_create_idx = i
+                }
+            }
+            let last_create: LedgerChange = filtered[last_create_idx].clone()
+            match last_create.op.clone() {
                 TransactionOp.Create {
                     date,
                     payee,
@@ -1011,6 +1121,12 @@ priv fn reduce_state(
                         validate_amount(postings[i].amount)?
                         validate_commodity(postings[i].commodity.clone())?
                     }
+                    match find_primary_idx(postings.clone()) {
+                        Option.Some(pidx) => {
+                            base_create_commodity = Option.Some(postings[pidx].commodity.clone())
+                        }
+                        Option.None => (),
+                    }
                     ReduceState {
                         source_transaction_id: Option<Id<TxTag>>.None,
                         date: date.clone(),
@@ -1026,9 +1142,40 @@ priv fn reduce_state(
             }
         }
     }
-    for i in start_idx..filtered.len() {
+
+    let auto_bal: Option<(str, Id<LedgerAccountTag>, Option<Id<LedgerAccountTag>>)> = match source.clone() {
+        Option.Some(base) => Option.Some((
+            base.commodity.clone(),
+            base.uncategorized_account_id.clone(),
+            base.conversions_account_id.clone(),
+        )),
+        Option.None => {
+            if create_count >= 2u64 {
+                match base_create_commodity.clone() {
+                    Option.Some(c) => match uncategorized_account_id.clone() {
+                        Option.Some(u) => Option.Some((c, u, conversions_account_id.clone())),
+                        Option.None => Option<(str, Id<LedgerAccountTag>, Option<Id<LedgerAccountTag>>)>.None,
+                    },
+                    Option.None => Option<(str, Id<LedgerAccountTag>, Option<Id<LedgerAccountTag>>)>.None,
+                }
+            } else {
+                Option<(str, Id<LedgerAccountTag>, Option<Id<LedgerAccountTag>>)>.None
+            }
+        }
+    }
+    let delta_base: Option<(str, Id<LedgerAccountTag>)> = match auto_bal.clone() {
+        Option.Some(ab) => {
+            let (c, u, _cv) = ab
+            Option.Some((c, u))
+        }
+        Option.None => Option<(str, Id<LedgerAccountTag>)>.None,
+    }
+
+    for i in 0u64..filtered.len() {
         let ch: LedgerChange = filtered[i].clone()
-        current = apply_op(current, ch.op.clone(), source.clone(), stem.clone())?
+        if !((source is Option.None) && (ch.op is TransactionOp.Create)) {
+            current = apply_op(current, ch.op.clone(), source.clone(), delta_base.clone(), stem.clone())?
+        }
     }
 
     let posts: Vec<Posting> = current.postings.clone()
@@ -1044,95 +1191,12 @@ priv fn reduce_state(
 
     let hidden: Vec<Id<PostingTag>> = []
     if effective_deleted_at is Option.None {
-        match source.clone() {
-            Option.Some(base) => {
-                let eff_comm: str = base.commodity.clone()
-                if posts.len() >= 1u64 {
-                    let base_sum: decimal.Decimal = postings_sum_commodity(posts.clone(), eff_comm.clone())?
-                    if !base_sum.is_zero() {
-                        let delta: decimal.Decimal = base_sum.neg()
-                        let base_comm_count: u64 = 0u64
-                        let base_primary_idx: Option<u64> = Option<u64>.None
-                        let base_counter_idx: Option<u64> = Option<u64>.None
-                        for i in 0u64..posts.len() {
-                            if posts[i].commodity == eff_comm {
-                                base_comm_count += 1u64
-                                if posts[i].primary {
-                                    base_primary_idx = Option.Some(i)
-                                } else {
-                                    base_counter_idx = Option.Some(i)
-                                }
-                            }
-                        }
-                        let handled: bool = false
-                        if base_comm_count == 2u64 {
-                            match base_primary_idx {
-                                Option.Some(pi) => match base_counter_idx {
-                                    Option.Some(ci) => {
-                                        let can_rewrite: bool = (posts[ci].transfer_id is Option.None)
-                                            || match base.conversions_account_id.clone() {
-                                                Option.Some(cid) => posts[ci].account_id.raw == cid.raw,
-                                                Option.None => false,
-                                            }
-                                        if can_rewrite {
-                                            posts[ci].amount = posts[pi].amount.neg()
-                                            handled = true
-                                        }
-                                    }
-                                    Option.None => (),
-                                },
-                                Option.None => (),
-                            }
-                        }
-                        if !handled {
-                            let found_idx: Option<u64> = Option<u64>.None
-                            for i in 0u64..posts.len() {
-                                if !posts[i].primary
-                                    && posts[i].commodity == eff_comm
-                                    && posts[i].account_id.raw == base.uncategorized_account_id.raw
-                                {
-                                    match found_idx.clone() {
-                                        Option.None => { found_idx = Option.Some(i) }
-                                        Option.Some(_) => (),
-                                    }
-                                }
-                            }
-                            match found_idx {
-                                Option.Some(j) => {
-                                    let next_amt: decimal.Decimal = checked_add_dec(posts[j].amount, delta)?
-                                    if next_amt.is_zero() && base_comm_count > 2u64 {
-                                        hidden.push(posts[j].id.clone())
-                                        posts = remove_at(posts.clone(), j)
-                                    } else {
-                                        posts[j].amount = next_amt
-                                    }
-                                }
-                                Option.None => {
-                                    let candidate: Id<PostingTag> = Id.new<PostingTag>("p_${stem}_delta")
-                                    let suffix: u64 = 2u64
-                                    let done: bool = false
-                                    while !done {
-                                        match posting_index(posts.clone(), candidate.clone()) {
-                                            Option.Some(_) => {
-                                                candidate = Id.new<PostingTag>("p_${stem}_delta_${suffix}")
-                                                suffix = suffix + 1u64
-                                            }
-                                            Option.None => { done = true }
-                                        }
-                                    }
-                                    posts.push(Posting {
-                                        id: candidate,
-                                        account_id: base.uncategorized_account_id.clone(),
-                                        commodity: eff_comm.clone(),
-                                        amount: delta,
-                                        transfer_id: Option<Id<TransferTag>>.None,
-                                        primary: false,
-                                    })
-                                }
-                            }
-                        }
-                    }
-                }
+        match auto_bal.clone() {
+            Option.Some(ab) => {
+                let (eff_comm, uncat_id, conv_id) = ab
+                let (next_posts, next_hidden) = auto_balance_postings(posts, eff_comm, uncat_id, conv_id, stem.clone())?
+                posts = next_posts
+                hidden = next_hidden
             }
             Option.None => (),
         }
@@ -1154,12 +1218,20 @@ priv fn reduce_state(
     }
 }
 
-pub fn reduce_transaction(
+pub fn reduce_transaction_with_sys(
     transaction_id: Id<TransactionTag>,
     source: Option<SourceTxBase>,
     changes: Vec<LedgerChange>,
+    uncategorized_account_id: Option<Id<LedgerAccountTag>>,
+    conversions_account_id: Option<Id<LedgerAccountTag>>,
 ) -> ReducedTransaction fails { LedgerError } {
-    let st: FinalizedState = reduce_state(transaction_id.clone(), source, changes)?
+    let st: FinalizedState = reduce_state(
+        transaction_id.clone(),
+        source,
+        changes,
+        uncategorized_account_id,
+        conversions_account_id,
+    )?
     let primary_account_id: Id<LedgerAccountTag> = match find_primary_idx(st.postings.clone()) {
         Option.Some(idx) => st.postings[idx].account_id.clone(),
         Option.None => match find_primary_idx(st.raw.postings.clone()) {
@@ -1185,16 +1257,52 @@ pub fn reduce_transaction(
     }
 }
 
+pub fn reduce_transaction(
+    transaction_id: Id<TransactionTag>,
+    source: Option<SourceTxBase>,
+    changes: Vec<LedgerChange>,
+) -> ReducedTransaction fails { LedgerError } {
+    reduce_transaction_with_sys(
+        transaction_id,
+        source,
+        changes,
+        Option<Id<LedgerAccountTag>>.None,
+        Option<Id<LedgerAccountTag>>.None,
+    )?
+}
+
+pub fn reduce_transaction_primary_account_with_sys(
+    transaction_id: Id<TransactionTag>,
+    source: Option<SourceTxBase>,
+    changes: Vec<LedgerChange>,
+    uncategorized_account_id: Option<Id<LedgerAccountTag>>,
+    conversions_account_id: Option<Id<LedgerAccountTag>>,
+) -> Option<Id<LedgerAccountTag>> fails { LedgerError } {
+    let st: FinalizedState = reduce_state(
+        transaction_id,
+        source,
+        changes,
+        uncategorized_account_id,
+        conversions_account_id,
+    )?
+    match find_primary_idx(st.raw.postings.clone()) {
+        Option.Some(idx) => Option.Some(st.raw.postings[idx].account_id.clone()),
+        Option.None => Option<Id<LedgerAccountTag>>.None,
+    }
+}
+
 pub fn reduce_transaction_primary_account(
     transaction_id: Id<TransactionTag>,
     source: Option<SourceTxBase>,
     changes: Vec<LedgerChange>,
 ) -> Option<Id<LedgerAccountTag>> fails { LedgerError } {
-    let st: FinalizedState = reduce_state(transaction_id, source, changes)?
-    match find_primary_idx(st.raw.postings.clone()) {
-        Option.Some(idx) => Option.Some(st.raw.postings[idx].account_id.clone()),
-        Option.None => Option<Id<LedgerAccountTag>>.None,
-    }
+    reduce_transaction_primary_account_with_sys(
+        transaction_id,
+        source,
+        changes,
+        Option<Id<LedgerAccountTag>>.None,
+        Option<Id<LedgerAccountTag>>.None,
+    )?
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,6 +1535,118 @@ pub fn decide_create_manual(
         postings: [p1, p2],
         external_id: external_id.clone(),
     }]
+}
+
+pub fn latest_active_create(changes: Vec<LedgerChange>) -> Option<TransactionOp> {
+    let best_id: Option<i64> = Option<i64>.None
+    let best_op: Option<TransactionOp> = Option<TransactionOp>.None
+    for i in 0u64..changes.len() {
+        let ch: LedgerChange = changes[i].clone()
+        if ch.active && (ch.op is TransactionOp.Create) {
+            let take: bool = match best_id.clone() {
+                Option.None => true,
+                Option.Some(bid) => ch.id >= bid,
+            }
+            if take {
+                best_id = Option.Some(ch.id)
+                best_op = Option.Some(ch.op.clone())
+            }
+        }
+    }
+    best_op
+}
+
+pub fn decide_reimport_manual(
+    existing: Vec<LedgerChange>,
+    date: IsoDate,
+    amount: decimal.Decimal,
+    commodity: str,
+    payee: Option<str>,
+    notes: Option<str>,
+    category_id: Option<Id<LedgerAccountTag>>,
+) -> Vec<TransactionOp> fails { LedgerError } {
+    validate_amount(amount)?
+    validate_commodity(commodity.clone())?
+    let prev_op: TransactionOp = match latest_active_create(existing) {
+        Option.Some(op) => op,
+        Option.None => fail .InvalidInput { message: "manual transaction has no active Create" },
+    }
+    match prev_op {
+        TransactionOp.Create {
+            date: prev_date,
+            payee: prev_payee,
+            notes: prev_notes,
+            postings: prev_posts,
+            external_id: prev_ext,
+            ..
+        } => {
+            if prev_posts.len() != 2u64 {
+                fail .InvalidInput { message: "cannot re-import manual transaction with non-standard Create postings" }
+            }
+            let prev_primary_opt: Option<Posting> = Option<Posting>.None
+            let prev_counter_opt: Option<Posting> = Option<Posting>.None
+            for i in 0u64..prev_posts.len() {
+                if prev_posts[i].primary {
+                    prev_primary_opt = Option.Some(prev_posts[i].clone())
+                } else {
+                    prev_counter_opt = Option.Some(prev_posts[i].clone())
+                }
+            }
+            let prev_primary: Posting = match prev_primary_opt {
+                Option.Some(p) => p,
+                Option.None => fail .InvalidInput { message: "cannot re-import manual transaction with non-standard Create postings" },
+            }
+            let prev_counter: Posting = match prev_counter_opt {
+                Option.Some(p) => p,
+                Option.None => fail .InvalidInput { message: "cannot re-import manual transaction with non-standard Create postings" },
+            }
+            if commodity != prev_primary.commodity {
+                fail .InvalidInput { message: "cannot change commodity of existing manual transaction on re-import" }
+            }
+            let new_notes: Option<str> = match notes.clone() {
+                Option.Some(n) => Option.Some(n.clone()),
+                Option.None => prev_notes.clone(),
+            }
+            let new_counter_id: Id<LedgerAccountTag> = match category_id.clone() {
+                Option.Some(cid) => cid.clone(),
+                Option.None => prev_counter.account_id.clone(),
+            }
+            if date.raw == prev_date.raw
+                && opt_str_eq(payee.clone(), prev_payee.clone())
+                && opt_str_eq(new_notes.clone(), prev_notes.clone())
+                && amount == prev_primary.amount
+                && new_counter_id.raw == prev_counter.account_id.raw
+            {
+                return []
+            }
+            [TransactionOp.Create {
+                date: date.clone(),
+                payee: payee.clone(),
+                notes: new_notes,
+                pending: false,
+                postings: [
+                    Posting {
+                        id: prev_primary.id.clone(),
+                        account_id: prev_primary.account_id.clone(),
+                        commodity: commodity.clone(),
+                        amount: amount,
+                        transfer_id: Option<Id<TransferTag>>.None,
+                        primary: true,
+                    },
+                    Posting {
+                        id: prev_counter.id.clone(),
+                        account_id: new_counter_id,
+                        commodity: commodity.clone(),
+                        amount: amount.neg(),
+                        transfer_id: Option<Id<TransferTag>>.None,
+                        primary: false,
+                    },
+                ],
+                external_id: prev_ext.clone(),
+            }]
+        }
+        _ => fail .InvalidInput { message: "manual transaction has no active Create" },
+    }
 }
 
 pub fn decide_edit_header(
@@ -2087,8 +2307,19 @@ pub fn check_tx_batch_toggle_conflict_seq(
     let min_id: i64 = 0i64
     let target_slots: TxSlots = TxSlots {}
     let has_create: bool = false
+    let first_active_create_id: Option<i64> = Option<i64>.None
     for i in 0u64..all_changes.len() {
         let ch: LedgerChange = all_changes[i].clone()
+        if ch.active && (ch.op is TransactionOp.Create) {
+            match first_active_create_id.clone() {
+                Option.None => { first_active_create_id = Option.Some(ch.id) }
+                Option.Some(fc) => {
+                    if ch.id < fc {
+                        first_active_create_id = Option.Some(ch.id)
+                    }
+                }
+            }
+        }
         if ch.batch_id.raw == root_batch_id.raw {
             if !found || ch.id < min_id {
                 min_id = ch.id
@@ -2111,9 +2342,15 @@ pub fn check_tx_batch_toggle_conflict_seq(
         let later: bool = ch.id > min_id
             || (new_active && lookup_batch_seq(active_since.clone(), ch.batch_id.raw.clone()) > target_seq)
         if ch.active && ch.batch_id.raw != root_batch_id.raw && later {
-            match tx_slots_conflict(target_slots.clone(), tx_op_slots(ch.op.clone())) {
-                Option.Some(field) => return Option.Some("later edit modified ${field}"),
-                Option.None => (),
+            let reimport_create: bool = (ch.op is TransactionOp.Create) && match first_active_create_id.clone() {
+                Option.Some(fc) => ch.id > fc,
+                Option.None => false,
+            }
+            if !(reimport_create && !has_create) {
+                match tx_slots_conflict(target_slots.clone(), tx_op_slots(ch.op.clone())) {
+                    Option.Some(field) => return Option.Some("later edit modified ${field}"),
+                    Option.None => (),
+                }
             }
         }
     }

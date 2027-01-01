@@ -11,8 +11,8 @@ surfaces. The database runs on PlanetScale MySQL/Vitess over HTTPS JSON in produ
 through `sql.Db`, never to either adapter or `bsqlite` directly.
 
 Deferred work (downstream incremental feeds, additional providers, native TCP `sql.mysql`
-driver, multi-user workspace invites, Plaid Investments, tax-lot/crypto projections, and bulk
-manual transaction import) lives in [docs/deferred.md](deferred.md).
+driver, multi-user workspace invites, Plaid Investments, and tax-lot/crypto projections)
+lives in [docs/deferred.md](deferred.md).
 
 ## Database: 23 provider-neutral tables
 
@@ -180,6 +180,19 @@ and `p_<stem>_2`. `Posted` always beats `Pending` (including a late `Pending` ar
 later sync, marked `Superseded`); `Removed` only sets `deleted_at` (`TxStatus.Removed.at`) when no active `Posted`/`Pending` row
 remains; split amount deltas route to `Uncategorized`.
 
+Manual re-import (Option 1 — `reduce_transaction_with_sys` / `decide_reimport_manual`):
+- For manual transactions (`source = None`), `reduce` uses the **latest active
+  `TransactionOp.Create`** as the base (the first active op must still be a `Create`), replays
+  all active non-`Create` ops on top in `id` order, and when there are `2+` active `Create`s
+  runs the same auto-balance step as `source_transaction` (routing amount deltas on
+  splits/transfers to `Uncategorized`).
+- Re-importing an existing `(account_id, external_id)` via `POST /transactions` or
+  `POST /accounts/{id}/transactions/import`: if already deleted (`deleted_at IS NOT NULL`),
+  quiet no-op; if unchanged vs the latest active `Create`, quiet no-op (0 `change` rows); if
+  changed (same commodity; `409` on commodity mismatch), appends a new `TransactionOp.Create`
+  reusing the original `p1`/`p2` posting IDs so user edits (`payee`, `notes`, `date`, category,
+  splits, transfers) stay intact and the re-import batch itself is undoable.
+
 Multi-currency & FX (Phase 0 + Phase 1):
 - **Per-commodity balance invariant:** `∀c: SUM(amount) == 0` in every transaction. Categories,
   system accounts, and brokerages have `account.commodity = NULL` (multi-commodity).
@@ -283,16 +296,16 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/web_shell.blood` — static assets from `web/dist`, HTML shell boot injection
   (`radiant-boot`), `/__RADIANT_BASE__` rewriting, Markdown negotiation/agent quickstart
   (`/index.md`), and security headers.
-- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 24 clean, unprefixed tools
+- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 25 clean, unprefixed tools
   (no `ledger_` prefix, no source mirror reads): sync (5), accounts (5), categories (4),
-  transactions (6), and transfers/undo/reports (4).
+  transactions (7), and transfers/undo/reports (4).
 - `src/main.blood` — native entrypoint wiring `PlanetScaleMySql` (when `DATABASE_URL` is set)
   or local `SqlitePool`, `ClientFetch`, `PlaidClientLive`, `FxClientLive`, OIDC client, `PlaidWebhookCacheLive`,
   schema init, and `http.serve_service` serving both the API and the built web shell.
 
 ## HTTP surface
 
-71 REST routes (`0..70`):
+72 REST routes (`0..71`):
 
 - `GET /health` — `{"ok":true,"service":"radiant-blood"}`.
 - `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
@@ -309,7 +322,8 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `POST /api/v1/workspaces/{ws}/connections/{id}/sync`,
   `DELETE /api/v1/workspaces/{ws}/connections/{id}`.
 - Ergonomic personal-finance API under `/api/v1/workspaces/{ws}/`:
-  `/accounts`, `/categories`, `/transactions`,
+  `/accounts`, `POST /api/v1/workspaces/{ws}/accounts/{id}/transactions/import`,
+  `/categories`, `/transactions`,
   `DELETE /api/v1/workspaces/{ws}/transactions/{id}`,
   `POST /api/v1/workspaces/{ws}/transactions/{id}/restore`,
   `/transactions/{id}/splits`, `/transactions/{id}/journal`, `/transfers/link`,
@@ -332,11 +346,24 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   (`<= 191` chars), stored in `TransactionOp.Create` (which carries no separate external account
   field and reads the primary posting's `account_id`) and projected onto `NOT NULL`
   `transaction.account_id` + nullable `transaction.external_id`, unique via
-  `uq_transaction_manual_ext` (`UNIQUE (workspace_id, account_id, external_id)`). A manual
-  `POST /transactions` matching an already-deleted `(account_id, external_id)` is a quiet no-op
-  returning the existing deleted transaction (matching bank sync, no `409`); undoing the original
-  `Create` batch deletes the row and frees `external_id` for clean re-import (`opening_balance`
-  still sets `account_id` to the primary ledger `account.id` and leaves `external_id` as `NULL`).
+  `uq_transaction_manual_ext` (`UNIQUE (workspace_id, account_id, external_id)`). Re-importing an
+  existing `(account_id, external_id)` via `POST /transactions` or
+  `POST /accounts/{id}/transactions/import` follows Option 1 (`decide_reimport_manual`): if
+  already deleted (`deleted_at IS NOT NULL`), it is a quiet no-op (matching bank sync, no `409`);
+  if unchanged vs the latest active `Create`, it is a quiet no-op (0 `change` rows); if changed
+  (same commodity; `409` on commodity mismatch), it appends a new `TransactionOp.Create` reusing
+  the original `p1`/`p2` posting IDs so user edits stay intact and the re-import batch is
+  undoable. Undoing the original `Create` batch deletes the row and frees `external_id` for clean
+  re-import (`opening_balance` still sets `account_id` to the primary ledger `account.id` and
+  leaves `external_id` as `NULL`).
+  `POST /api/v1/workspaces/{ws}/accounts/{id}/transactions/import` (and MCP
+  `transactions_import`) accepts
+  `{ transactions: [{ external_id, date, amount, commodity?, payee?, category_id?, notes? }] }`
+  (max `500` per request; posted-only — rejects `pending: true` with `400`; rejects duplicate
+  `external_id` within the same request with `400`; `category_id` only, no name
+  auto-resolution). It runs in one atomic DB transaction with batched SQL inserts under one
+  undoable `batch_id` (or `null` if 0 rows added/updated) and returns
+  `{ batch_id, added_count, updated_count, skipped_existing_count, skipped_deleted_count }`.
   `GET /accounts?include_deleted=true` includes deleted synced accounts still reported by an
   active connection (`deleted_at IS NOT NULL`, `source_account.removed_at IS NULL`,
   `connection.disconnected_at IS NULL`), with `deleted_at`, `transaction_count`, and
@@ -379,16 +406,17 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   - Static assets (`scheme.js`, `favicon.svg`, `/assets/*`), one-click Plaid connect at
     `/connect/{token}`, and agent quickstart Markdown at `/index.md` (also returned when
     `Accept` prefers `text/markdown`).
-- `POST /mcp` — exposes 24 clean, unprefixed tools:
+- `POST /mcp` — exposes 25 clean, unprefixed tools:
   - Sync (5): `workspaces_list`, `connections_list`, `connection_create_handoff`,
     `connection_sync`, `activity_list`.
   - Accounts (5): `accounts_list` (with `include_deleted`), `account_create`, `account_update`,
     `account_delete`, `account_restore`.
   - Categories (4): `categories_list`, `category_create`, `category_update`,
     `category_delete`.
-  - Transactions (6): `transactions_list` (with `include_deleted` and `expand_splits`, default
+  - Transactions (7): `transactions_list` (with `include_deleted` and `expand_splits`, default
     `false`), `transaction_get`, `transaction_create`, `transaction_update` (with `deleted: bool`),
-    `transaction_split`, `transactions_batch_update` (with `deleted: bool`).
+    `transaction_split`, `transactions_batch_update` (with `deleted: bool`),
+    `transactions_import`.
   - Transfers, Undo & Reports (4): `transfer_link`, `batch_undo`, `balances_summary`,
     `spending`.
 

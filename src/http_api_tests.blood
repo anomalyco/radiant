@@ -2953,7 +2953,7 @@ test "GET /activity exposes undo_blocked_reason for conflicted batch and externa
 }
 
 test "HTTP strict decimal strings, POST /fx/refresh, and PATCH workspace currency" {
-    assert api_routes().len() == 69u64
+    assert api_routes().len() == 72u64
     provide { std.sys.MemFs } {
         provide { RbTestEnv } {
             provide { sql.sqlite.Memory } {
@@ -3204,6 +3204,119 @@ test "HTTP DELETE /accounts synced purge, GET /accounts?include_deleted=true, an
                         assert list4.status == 200u16
                         let rows4: Vec<LedgerAccountRow> = std.json.decode<Vec<LedgerAccountRow>>(rb_body_text(list4))?
                         assert rows4.len() == 1u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "POST /accounts/{id}/transactions/import batch imports, re-imports, validates, and undoes" {
+    assert api_routes().len() == 72u64
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "imp1", "imp1@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Import WS", "import-ws", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+
+                        let chk_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Checking","kind":"asset"}"#),
+                        )
+                        assert chk_resp.status == 201u16
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(rb_body_text(chk_resp))?
+                        let imp_url: str = "${base}/accounts/${checking.id.raw}/transactions/import"
+
+                        // Initial batch import of 3 transactions.
+                        let r1: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, imp_url.clone(), cookie.clone(), r#"{"transactions":[{"external_id":"h1","date":"2026-04-01","amount":"-10.00","payee":"One"},{"external_id":"h2","date":"2026-04-02","amount":"-20.00","payee":"TWO RAW"},{"external_id":"h3","date":"2026-04-03","amount":"-30.00","payee":"Three"}]}"#),
+                        )
+                        assert r1.status == 200u16
+                        let res1: ImportTransactionsResult = std.json.decode<ImportTransactionsResult>(rb_body_text(r1))?
+                        assert res1.added_count == 3u64
+                        assert res1.updated_count == 0u64
+                        assert res1.skipped_existing_count == 0u64
+                        assert res1.skipped_deleted_count == 0u64
+                        assert res1.batch_id is Option.Some
+
+                        // Rename h2 payee and delete h3.
+                        let h2_id: str = sql.scalar<str>("SELECT id FROM \"transaction\" WHERE workspace_id = ? AND external_id = 'h2'", [sql.text(ws.id.raw.clone())])?
+                        let h3_id: str = sql.scalar<str>("SELECT id FROM \"transaction\" WHERE workspace_id = ? AND external_id = 'h3'", [sql.text(ws.id.raw.clone())])?
+                        let ren_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Patch, "${base}/transactions/${h2_id}", cookie.clone(), r#"{"payee":"Two Clean"}"#),
+                        )
+                        assert ren_resp.status == 200u16
+                        let del_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Delete, "${base}/transactions/${h3_id}", cookie.clone(), ""),
+                        )
+                        assert del_resp.status == 200u16
+
+                        // Re-import: h1 unchanged, h2 updated (preserves user's renamed payee), h3 deleted, h4 new.
+                        let r2: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, imp_url.clone(), cookie.clone(), r#"{"transactions":[{"external_id":"h1","date":"2026-04-01","amount":"-10.00","payee":"One"},{"external_id":"h2","date":"2026-04-02","amount":"-25.00","payee":"TWO NEW"},{"external_id":"h3","date":"2026-04-03","amount":"-30.00","payee":"Three"},{"external_id":"h4","date":"2026-04-04","amount":"-40.00","payee":"Four"}]}"#),
+                        )
+                        assert r2.status == 200u16
+                        let res2: ImportTransactionsResult = std.json.decode<ImportTransactionsResult>(rb_body_text(r2))?
+                        assert res2.added_count == 1u64
+                        assert res2.updated_count == 1u64
+                        assert res2.skipped_existing_count == 1u64
+                        assert res2.skipped_deleted_count == 1u64
+                        let b2: Id<BatchTag> = match res2.batch_id {
+                            Option.Some(b) => b,
+                            Option.None => fail AppError.Internal { message: "expected batch_id for r2" },
+                        }
+
+                        let h2_get: http.Response = dispatch(cfg.clone(), api_request(http.Method.Get, "${base}/transactions/${h2_id}", cookie.clone(), ""))
+                        assert h2_get.status == 200u16
+                        let h2_view: LedgerTransactionView = std.json.decode<LedgerTransactionView>(rb_body_text(h2_get))?
+                        assert h2_view.payee == Option.Some("Two Clean".clone())
+                        assert h2_view.amount == parse_decimal_str("-25.00")?
+
+                        // Validation: pending: true -> 400 (both import and single create), duplicate external_id -> 400, raw JSON number -> 400.
+                        let pend_imp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, imp_url.clone(), cookie.clone(), r#"{"transactions":[{"external_id":"hp","date":"2026-04-05","amount":"-5.00","pending":true}]}"#),
+                        )
+                        assert pend_imp.status == 400u16
+                        let pend_one: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"external_id\":\"hp1\",\"date\":\"2026-04-05\",\"amount\":\"-5.00\",\"pending\":true}"),
+                        )
+                        assert pend_one.status == 400u16
+                        let dup_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, imp_url.clone(), cookie.clone(), r#"{"transactions":[{"external_id":"hd","date":"2026-04-05","amount":"-5.00"},{"external_id":"hd","date":"2026-04-05","amount":"-6.00"}]}"#),
+                        )
+                        assert dup_resp.status == 400u16
+                        let num_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, imp_url, cookie.clone(), r#"{"transactions":[{"external_id":"hn","date":"2026-04-05","amount":-5}]}"#),
+                        )
+                        assert num_resp.status == 400u16
+
+                        // Undo the re-import batch via POST /activity/{batch_id}/undo.
+                        let undo_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "${base}/activity/${b2.raw}/undo", cookie.clone(), ""),
+                        )
+                        assert undo_resp.status == 200u16
+                        assert sql.scalar<i64>("SELECT COUNT(*) FROM \"transaction\" WHERE workspace_id = ? AND external_id = 'h4'", [sql.text(ws.id.raw.clone())])? == 0i64
+                        let h2_after: http.Response = dispatch(cfg, api_request(http.Method.Get, "${base}/transactions/${h2_id}", cookie, ""))
+                        assert h2_after.status == 200u16
+                        let h2_after_v: LedgerTransactionView = std.json.decode<LedgerTransactionView>(rb_body_text(h2_after))?
+                        assert h2_after_v.amount == parse_decimal_str("-20.00")?
+                        assert h2_after_v.payee == Option.Some("Two Clean".clone())
                     }
                 }
             }

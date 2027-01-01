@@ -25,8 +25,7 @@ Items deliberately postponed so the core bank-syncing server stays small and cle
 - **Still deferred — Phase 3 (Tax lots & high-precision crypto):** tax-lot projection / FIFO cost basis and crypto 18-dp wei precision.
 
 ## 6. Bulk manual transaction import
-- **Status:** Deferred.
-- **What it covers:** `POST /transactions/import` (e.g. CSV or batch of manual transactions sharing one `batch_id`). Single-transaction `POST /transactions` with required per-account `external_id` is live.
+- **Status:** Done — `POST /api/v1/workspaces/{ws}/accounts/{id}/transactions/import` (and MCP `transactions_import`) imports up to `500` posted manual transactions per request in one atomic DB transaction under one undoable `batch_id`, with Option 1 manual re-import on existing `(account_id, external_id)` (see [docs/architecture.md](architecture.md)).
 
 ## 7. Statement reconciliation
 - **Status:** Deferred — statement reconciliation (e.g. balance assertions or per-posting `reconciled` on balance-sheet legs) is deferred; transactions currently track only `pending` (and `deleted_at`).

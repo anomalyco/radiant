@@ -3981,12 +3981,20 @@ test "ledger_store s4c #9 manual tx re-import safety for deleted split and trans
                 }
                 assert live_restore_conflict
 
-                // (b) unchanged payload succeeds idempotently and preserves existing category and notes.
-                let _tr: LedgerWriteResult = ledger_create_manual_transaction(ws.clone(), acc_a.id.clone(), "r1", ls_iso("2026-02-02"), ls_d(-2000i64), Option.Some("Orig"), Option.Some(food.id.clone()), Option.Some("orig note"), Option<str>.None)?
-                let tr_same: LedgerWriteResult = ledger_create_manual_transaction(ws.clone(), acc_a.id.clone(), "r1", ls_iso("2026-02-02"), ls_d(-2000i64), Option.Some("Orig"), Option.Some(rent.id.clone()), Option.Some("new note"), Option<str>.None)?
-                assert tr_same.transaction.amount == ls_d(-2000i64)
-                assert tr_same.transaction.category_id == Option.Some(food.id.clone())
-                assert tr_same.transaction.notes == Option.Some("orig note".clone())
+                // (b) Option 1: re-import updates unedited base Create fields, while preserving user-edited payee/category/notes.
+                let tr: LedgerWriteResult = ledger_create_manual_transaction(ws.clone(), acc_a.id.clone(), "r1", ls_iso("2026-02-02"), ls_d(-2000i64), Option.Some("Orig"), Option.Some(food.id.clone()), Option.Some("orig note"), Option<str>.None)?
+                let tr_base: LedgerWriteResult = ledger_create_manual_transaction(ws.clone(), acc_a.id.clone(), "r1", ls_iso("2026-02-02"), ls_d(-2000i64), Option.Some("Orig"), Option.Some(rent.id.clone()), Option.Some("new note"), Option<str>.None)?
+                assert tr_base.transaction.amount == ls_d(-2000i64)
+                assert tr_base.transaction.category_id == Option.Some(rent.id.clone())
+                assert tr_base.transaction.notes == Option.Some("new note".clone())
+                let _ = ledger_patch_transaction(
+                    ws.clone(), tr.transaction.id.clone(), Option.None, true, Option.Some("UserPayee".clone()), true, Option.Some("user note".clone()),
+                    Option.Some(food.id.clone()), Option.None,
+                )?
+                let tr_user: LedgerWriteResult = ledger_create_manual_transaction(ws.clone(), acc_a.id.clone(), "r1", ls_iso("2026-02-02"), ls_d(-2000i64), Option.Some("BankPayee"), Option.Some(rent.id.clone()), Option.Some("bank note"), Option<str>.None)?
+                assert tr_user.transaction.payee == Option.Some("UserPayee".clone())
+                assert tr_user.transaction.category_id == Option.Some(food.id.clone())
+                assert tr_user.transaction.notes == Option.Some("user note".clone())
 
                 // (c) split + category_id preserves splits; transfer-linked + category_id preserves transfer link.
                 let ts: LedgerWriteResult = ledger_create_manual_transaction(ws.clone(), acc_a.id.clone(), "s1", ls_iso("2026-02-03"), ls_d(-10000i64), Option.Some("Split"), Option.None, Option.None, Option<str>.None)?
@@ -5665,6 +5673,208 @@ test "ledger_store synced account delete purge, include_deleted, undo parity, an
                 let _ = ledger_undo_batch(ws.clone(), mdel_batch)?
                 let mtx_back: LedgerTransactionView = ledger_get_transaction(ws, mtx.transaction.id, false)?
                 assert mtx_back.amount == ls_dec("-15.00")
+            }
+        }
+    }
+}
+
+test "ledger_store batch manual import Option 1 re-import, undo, rebuild, and validation" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let keys: CryptoKeys = ls_keys()?
+                let owner: V2User = v2_upsert_user("iss", "s21", "s21@example.com", Option.None)?
+                let ws: Id<WorkspaceTag> = v2_create_workspace(owner.id, "S21", "s21", Currency.parse("USD")?)?.id
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let chk: LedgerAccountRow = ledger_create_account(ws.clone(), "Checking", .Asset, Option.None, Option.None, Option<decimal.Decimal>.None, Option.None, Option.Some("USD".clone()))?
+                let food: LedgerAccountRow = ledger_create_account(ws.clone(), "Food", .Expense, Option.None, Option.None, Option<decimal.Decimal>.None, Option.None, Option<str>.None)?
+                let gas: LedgerAccountRow = ledger_create_account(ws.clone(), "Gas", .Expense, Option.None, Option.None, Option<decimal.Decimal>.None, Option.None, Option<str>.None)?
+
+                // 1. Import 3 txs (m1, m2, m3)
+                let bat_before: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM batch WHERE workspace_id = ?", [sql.text(ws.raw.clone())])?
+                let imp1: ImportTransactionsResult = ledger_import_manual_transactions(ws.clone(), chk.id.clone(), [
+                    ManualImportItem { external_id: "m1".clone(), date: ls_iso("2026-03-01"), amount: ls_dec("-50.00"), payee: Option.Some("AMZN MKT".clone()) },
+                    ManualImportItem { external_id: "m2".clone(), date: ls_iso("2026-03-02"), amount: ls_dec("-50.00"), payee: Option.Some("Mart".clone()) },
+                    ManualImportItem { external_id: "m3".clone(), date: ls_iso("2026-03-03"), amount: ls_dec("-20.00"), payee: Option.Some("Drop".clone()) },
+                ])?
+                assert imp1.added_count == 3u64
+                assert imp1.updated_count == 0u64
+                assert imp1.skipped_existing_count == 0u64
+                assert imp1.skipped_deleted_count == 0u64
+                let b1: Id<BatchTag> = match imp1.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected batch_id for imp1" },
+                }
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM batch WHERE workspace_id = ?", [sql.text(ws.raw.clone())])? == bat_before + 1i64
+                let b1_sum: str = sql.scalar<str>("SELECT summary FROM batch WHERE workspace_id = ? AND id = ?", [sql.text(ws.raw.clone()), sql.text(b1.raw.clone())])?
+                assert b1_sum == "Imported 3 transactions"
+
+                let m1_id: Id<TransactionTag> = Id.new<TransactionTag>(sql.scalar<str>("SELECT id FROM \"transaction\" WHERE workspace_id = ? AND external_id = 'm1'", [sql.text(ws.raw.clone())])?)
+                let m2_id: Id<TransactionTag> = Id.new<TransactionTag>(sql.scalar<str>("SELECT id FROM \"transaction\" WHERE workspace_id = ? AND external_id = 'm2'", [sql.text(ws.raw.clone())])?)
+                let m3_id: Id<TransactionTag> = Id.new<TransactionTag>(sql.scalar<str>("SELECT id FROM \"transaction\" WHERE workspace_id = ? AND external_id = 'm3'", [sql.text(ws.raw.clone())])?)
+
+                // 2. Rename m1 payee to "Amazon", split m2 (-50 -> -30 Food, -20 Gas), delete m3.
+                let ren: LedgerWriteResult = ledger_patch_transaction(
+                    ws.clone(), m1_id.clone(), Option.None, true, Option.Some("Amazon".clone()), false, Option.None,
+                    Option.None, Option.None,
+                )?
+                let _ = ledger_set_splits(ws.clone(), m2_id.clone(), [
+                    SplitInput { account_id: food.id.clone(), amount: ls_dec("-30.00") },
+                    SplitInput { account_id: gas.id.clone(), amount: ls_dec("-20.00") },
+                ])?
+                let _ = ledger_patch_transaction(
+                    ws.clone(), m3_id.clone(), Option.None, false, Option.None, false, Option.None,
+                    Option.None, Option.Some(true),
+                )?
+
+                // 3. Re-import m1 (new amount -55, new payee "AMAZON.COM"), m2 (new amount -55), m3 (same), m4 (new -10)
+                let re_items: Vec<ManualImportItem> = [
+                    ManualImportItem { external_id: "m1".clone(), date: ls_iso("2026-03-01"), amount: ls_dec("-55.00"), payee: Option.Some("AMAZON.COM".clone()) },
+                    ManualImportItem { external_id: "m2".clone(), date: ls_iso("2026-03-02"), amount: ls_dec("-55.00"), payee: Option.Some("Mart".clone()) },
+                    ManualImportItem { external_id: "m3".clone(), date: ls_iso("2026-03-03"), amount: ls_dec("-20.00"), payee: Option.Some("Drop".clone()) },
+                    ManualImportItem { external_id: "m4".clone(), date: ls_iso("2026-03-04"), amount: ls_dec("-10.00"), payee: Option.Some("Coffee".clone()) },
+                ]
+                let imp2: ImportTransactionsResult = ledger_import_manual_transactions(ws.clone(), chk.id.clone(), re_items.clone())?
+                assert imp2.added_count == 1u64
+                assert imp2.updated_count == 2u64
+                assert imp2.skipped_existing_count == 0u64
+                assert imp2.skipped_deleted_count == 1u64
+                let b3: Id<BatchTag> = match imp2.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected batch_id for imp2" },
+                }
+                let b3_sum: str = sql.scalar<str>("SELECT summary FROM batch WHERE workspace_id = ? AND id = ?", [sql.text(ws.raw.clone()), sql.text(b3.raw.clone())])?
+                assert b3_sum == "Imported 1 transaction, 2 updated, 1 skipped (deleted)"
+
+                let m1_v: LedgerTransactionView = ledger_get_transaction(ws.clone(), m1_id.clone(), false)?
+                assert m1_v.amount == ls_dec("-55.00")
+                assert m1_v.payee == Option.Some("Amazon".clone())
+
+                let m2_v: LedgerTransactionView = ledger_get_transaction(ws.clone(), m2_id.clone(), true)?
+                assert m2_v.amount == ls_dec("-55.00")
+                let m2_posts: Vec<Posting> = match m2_v.postings {
+                    Option.Some(ps) => ps,
+                    Option.None => fail AppError.Internal { message: "expected m2 postings" },
+                }
+                assert m2_posts.len() == 4u64
+                let saw_food: bool = false
+                let saw_gas: bool = false
+                let saw_uncat: bool = false
+                for i in 0u64..m2_posts.len() {
+                    if m2_posts[i].account_id == food.id && m2_posts[i].amount == ls_dec("30.00") { saw_food = true }
+                    if m2_posts[i].account_id == gas.id && m2_posts[i].amount == ls_dec("20.00") { saw_gas = true }
+                    if m2_posts[i].account_id == sys.uncategorized && m2_posts[i].amount == ls_dec("5.00") { saw_uncat = true }
+                }
+                assert saw_food && saw_gas && saw_uncat
+
+                let m3_v: LedgerTransactionView = ledger_get_transaction(ws.clone(), m3_id.clone(), false)?
+                assert m3_v.deleted_at is Option.Some
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM posting WHERE workspace_id = ? AND transaction_id = ?", [sql.text(ws.raw.clone()), sql.text(m3_id.raw.clone())])? == 0i64
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM \"transaction\" WHERE workspace_id = ? AND external_id = 'm4'", [sql.text(ws.raw.clone())])? == 1i64
+
+                // 4. Re-import exact same 4 items -> pure no-op (0 new change rows)
+                let chg_before: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ?", [sql.text(ws.raw.clone())])?
+                let imp3: ImportTransactionsResult = ledger_import_manual_transactions(ws.clone(), chk.id.clone(), re_items)?
+                assert imp3.batch_id is Option.None
+                assert imp3.added_count == 0u64
+                assert imp3.updated_count == 0u64
+                assert imp3.skipped_existing_count == 3u64
+                assert imp3.skipped_deleted_count == 1u64
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ?", [sql.text(ws.raw.clone())])? == chg_before
+
+                // 5. Undo step 2's rename of m1 -> undoable: true in ledger_list_batches, payee becomes "AMAZON.COM"
+                let bl: LedgerBatchList = ledger_list_batches(ws.clone(), 20u64)?
+                let ren_undoable: bool = false
+                for i in 0u64..bl.batches.len() {
+                    if bl.batches[i].id == ren.batch_id {
+                        ren_undoable = bl.batches[i].undoable
+                    }
+                }
+                assert ren_undoable
+                let _ = ledger_undo_batch(ws.clone(), ren.batch_id.clone())?
+                let m1_after_unren: LedgerTransactionView = ledger_get_transaction(ws.clone(), m1_id.clone(), false)?
+                assert m1_after_unren.payee == Option.Some("AMAZON.COM".clone())
+
+                // 6. Undo step 3's re-import batch -> m4 deleted, m1 reverts to -50 / "AMZN MKT", m2 reverts to -50 (+30 Food, +20 Gas), m3 stays deleted
+                let _ = ledger_undo_batch(ws.clone(), b3)?
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM \"transaction\" WHERE workspace_id = ? AND external_id = 'm4'", [sql.text(ws.raw.clone())])? == 0i64
+                let m1_rev: LedgerTransactionView = ledger_get_transaction(ws.clone(), m1_id.clone(), false)?
+                assert m1_rev.amount == ls_dec("-50.00")
+                assert m1_rev.payee == Option.Some("AMZN MKT".clone())
+                let m2_rev: LedgerTransactionView = ledger_get_transaction(ws.clone(), m2_id.clone(), true)?
+                assert m2_rev.amount == ls_dec("-50.00")
+                let m2_rev_posts: Vec<Posting> = match m2_rev.postings {
+                    Option.Some(ps) => ps,
+                    Option.None => fail AppError.Internal { message: "expected m2_rev postings" },
+                }
+                assert m2_rev_posts.len() == 3u64
+                let m3_rev: LedgerTransactionView = ledger_get_transaction(ws.clone(), m3_id.clone(), false)?
+                assert m3_rev.deleted_at is Option.Some
+
+                // 7. rebuild_workspace_ledger matches stored transaction and posting rows
+                let tx_cnt_before: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM \"transaction\" WHERE workspace_id = ?", [sql.text(ws.raw.clone())])?
+                let post_cnt_before: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM posting WHERE workspace_id = ?", [sql.text(ws.raw.clone())])?
+                let _ = rebuild_workspace_ledger(ws.clone())?
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM \"transaction\" WHERE workspace_id = ?", [sql.text(ws.raw.clone())])? == tx_cnt_before
+                assert sql.scalar<i64>("SELECT COUNT(*) FROM posting WHERE workspace_id = ?", [sql.text(ws.raw.clone())])? == post_cnt_before
+                assert ledger_get_transaction(ws.clone(), m1_id, false)?.payee == Option.Some("AMZN MKT".clone())
+                assert ledger_get_transaction(ws.clone(), m2_id, false)?.amount == ls_dec("-50.00")
+
+                // 8. Validation: duplicate external_id -> BadRequest; > 500 items -> BadRequest; commodity mismatch -> Conflict
+                let dup_err: bool = try {
+                    let _ = ledger_import_manual_transactions(ws.clone(), chk.id.clone(), [
+                        ManualImportItem { external_id: "dup".clone(), date: ls_iso("2026-03-05"), amount: ls_dec("-1.00") },
+                        ManualImportItem { external_id: " dup ".clone(), date: ls_iso("2026-03-05"), amount: ls_dec("-2.00") },
+                    ])?
+                    false
+                } catch {
+                    AppError.BadRequest { .. } => true,
+                    _ => false,
+                }
+                assert dup_err
+
+                let big: Vec<ManualImportItem> = []
+                for i in 0u64..501u64 {
+                    big.push(ManualImportItem { external_id: "b-${i}", date: ls_iso("2026-03-05"), amount: ls_dec("-1.00") })
+                }
+                let big_err: bool = try {
+                    let _ = ledger_import_manual_transactions(ws.clone(), chk.id.clone(), big)?
+                    false
+                } catch {
+                    AppError.BadRequest { .. } => true,
+                    _ => false,
+                }
+                assert big_err
+
+                // Multi-commodity (investment, commodity=NULL) account for re-import commodity mismatch -> Conflict
+                let conn_id: str = v2_save_new_connection(
+                    ws.raw.clone(), owner.id.raw.clone(), .Plaid, "ext_item_s21", "ins_s21", "Broker",
+                    ProviderSecret.Plaid { access_token: "tok-s21".clone() }, Option<str>.None, keys,
+                )?
+                let inv_src: NormAccount = ls_norm_account("ext_inv_s21", "Brokerage", "investment", Option.Some(1000i64))
+                let lease: SyncLease = acquire_sync_lease(ws.raw.clone(), conn_id, .Manual, 60000u64, keys)?
+                let _ = commit_sync(move lease, SyncBatch {
+                    accounts: [inv_src],
+                    upserted: [],
+                    removed: [],
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-s21".clone()) },
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None },
+                })?
+                let inv_id: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>(sql.scalar<str>("SELECT id FROM account WHERE workspace_id = ? AND name = 'Brokerage'", [sql.text(ws.raw.clone())])?)
+                let _ = ledger_import_manual_transactions(ws.clone(), inv_id.clone(), [
+                    ManualImportItem { external_id: "inv-1".clone(), date: ls_iso("2026-03-06"), amount: ls_dec("-10.00"), commodity: Option.Some("USD".clone()) },
+                ])?
+                let comm_conflict: bool = try {
+                    let _ = ledger_import_manual_transactions(ws, inv_id, [
+                        ManualImportItem { external_id: "inv-1".clone(), date: ls_iso("2026-03-06"), amount: ls_dec("-10.00"), commodity: Option.Some("EUR".clone()) },
+                    ])?
+                    false
+                } catch {
+                    AppError.Conflict { .. } => true,
+                    _ => false,
+                }
+                assert comm_conflict
             }
         }
     }

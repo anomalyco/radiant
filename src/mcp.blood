@@ -1,10 +1,22 @@
-/// MCP JSON-RPC 2.0 surface exposing 24 tools: provider-neutral bank-sync and double-entry ledger tools.
+/// MCP JSON-RPC 2.0 surface exposing 25 tools: provider-neutral bank-sync and double-entry ledger tools.
 namespace radiant.blood
 
 @derive(std.Json)
 priv struct McpSplitArg {
     account_id: str,
     amount: str,
+}
+
+@derive(std.Json)
+priv struct McpImportTxArg {
+    external_id: Option<str> = Option.None,
+    date: Option<str> = Option.None,
+    amount: Option<str> = Option.None,
+    commodity: Option<str> = Option.None,
+    payee: Option<str> = Option.None,
+    category_id: Option<str> = Option.None,
+    notes: Option<str> = Option.None,
+    pending: Option<bool> = Option.None,
 }
 
 pub fn handle_mcp(
@@ -82,6 +94,7 @@ priv fn mcp_tools_json() -> str {
 {"name":"transactions_list","description":"List ledger transactions with optional filters","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"account_id":{"type":"string"},"category_id":{"type":"string"},"uncategorized":{"type":"boolean"},"date_from":{"type":"string"},"date_to":{"type":"string"},"pending":{"type":"boolean"},"include_deleted":{"type":"boolean"},"include_postings":{"type":"boolean"},"expand_splits":{"type":"boolean"},"limit":{"type":"integer"},"offset":{"type":"integer"}}}},
 {"name":"transaction_get","description":"Get one ledger transaction by id","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"transaction_id":{"type":"string"},"include_postings":{"type":"boolean"}},"required":["transaction_id"]}},
 {"name":"transaction_create","description":"Create a manual double-entry transaction","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"account_id":{"type":"string"},"external_id":{"type":"string"},"date":{"type":"string"},"amount":{"type":"string","description":"Decimal string in major units, e.g. \"-50.00\""},"commodity":{"type":"string"},"payee":{"type":"string"},"category_id":{"type":"string"},"notes":{"type":"string"}},"required":["account_id","external_id","date","amount"]}},
+{"name":"transactions_import","description":"Batch-import posted manual transactions for one account (idempotent by external_id, max 500 per call, one undoable batch; rejects pending transactions)","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"account_id":{"type":"string"},"transactions":{"type":"array","items":{"type":"object","properties":{"external_id":{"type":"string"},"date":{"type":"string"},"amount":{"type":"string","description":"Decimal string in major units, e.g. \"-50.00\""},"commodity":{"type":"string"},"payee":{"type":"string"},"category_id":{"type":"string"},"notes":{"type":"string"}},"required":["external_id","date","amount"]}}},"required":["account_id","transactions"]}},
 {"name":"transaction_update","description":"Patch a ledger transaction header, category, or deleted flag","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"transaction_id":{"type":"string"},"date":{"type":"string"},"payee":{"type":["string","null"]},"notes":{"type":["string","null"]},"category_id":{"type":"string"},"deleted":{"type":"boolean"}},"required":["transaction_id"]}},
 {"name":"transaction_split","description":"Set split postings for a ledger transaction","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"transaction_id":{"type":"string"},"splits":{"type":"array","items":{"type":"object","properties":{"account_id":{"type":"string"},"amount":{"type":"string","description":"Decimal string in major units, e.g. \"-50.00\""}},"required":["account_id","amount"]}}},"required":["transaction_id","splits"]}},
 {"name":"transactions_batch_update","description":"Atomically patch multiple ledger transactions under one batch","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"transaction_ids":{"type":"array","items":{"type":"string"}},"patch":{"type":"object","properties":{"date":{"type":"string"},"payee":{"type":["string","null"]},"notes":{"type":["string","null"]},"category_id":{"type":"string"},"deleted":{"type":"boolean"}}}},"required":["transaction_ids","patch"]}},
@@ -110,6 +123,7 @@ priv fn mcp_known_tool(name: str) -> bool {
         || name == "transactions_list"
         || name == "transaction_get"
         || name == "transaction_create"
+        || name == "transactions_import"
         || name == "transaction_update"
         || name == "transaction_split"
         || name == "transactions_batch_update"
@@ -311,6 +325,58 @@ priv fn arg_splits(args: std.json.Cursor, key: str) -> Vec<SplitInput> fails { A
                 out.push(SplitInput {
                     account_id: Id.new<LedgerAccountTag>(item.account_id.clone())
                     amount: mcp_parse_amount(item.amount, "amount")?
+                })
+            }
+            out
+        }
+    }
+}
+
+priv fn arg_import_transactions(args: std.json.Cursor, key: str) -> Vec<ManualImportItem> fails { AppError } {
+    let field_opt: Option<std.json.Cursor> = try {
+        args.opt_field(key)?
+    } catch {
+        _e => fail .BadRequest { message: "Invalid tool arguments for ${key}" }
+    }
+    match field_opt {
+        Option.None => fail .BadRequest { message: "Missing required tool argument: ${key}" },
+        Option.Some(c) => {
+            let parsed: Vec<McpImportTxArg> = try {
+                c.decode<Vec<McpImportTxArg>>()?
+            } catch {
+                _e => fail .BadRequest { message: "Invalid tool arguments for ${key}" }
+            }
+            let out: Vec<ManualImportItem> = []
+            for i in 0u64..parsed.len() {
+                let item: McpImportTxArg = parsed[i].clone()
+                if item.pending == Option.Some(true) {
+                    fail .BadRequest { message: "pending transactions cannot be imported manually" }
+                }
+                let external_id: str = match item.external_id.clone() {
+                    Option.Some(v) => if v.len() > 0u64 { v } else { fail .BadRequest { message: "Missing required tool argument: external_id" } },
+                    Option.None => fail .BadRequest { message: "Missing required tool argument: external_id" },
+                }
+                let date_raw: str = match item.date.clone() {
+                    Option.Some(v) => if v.len() > 0u64 { v } else { fail .BadRequest { message: "Missing required tool argument: date" } },
+                    Option.None => fail .BadRequest { message: "Missing required tool argument: date" },
+                }
+                let date: IsoDate = mcp_parse_date(date_raw, "date")?
+                let amount: decimal.Decimal = match item.amount.clone() {
+                    Option.Some(v) => mcp_parse_amount(v, "amount")?,
+                    Option.None => fail .BadRequest { message: "Missing required tool argument: amount" },
+                }
+                let category_id: Option<Id<LedgerAccountTag>> = match item.category_id.clone() {
+                    Option.Some(v) => if v.len() > 0u64 { Option.Some(Id.new<LedgerAccountTag>(v)) } else { Option<Id<LedgerAccountTag>>.None },
+                    Option.None => Option<Id<LedgerAccountTag>>.None,
+                }
+                out.push(ManualImportItem {
+                    external_id: external_id,
+                    date: date,
+                    amount: amount,
+                    commodity: item.commodity.clone(),
+                    payee: item.payee.clone(),
+                    category_id: category_id,
+                    notes: item.notes.clone(),
                 })
             }
             out
@@ -622,6 +688,9 @@ priv fn mcp_ledger_tool_call(
     }
     if tool_name == "transaction_create" {
         let ws: str = resolve_mcp_ws(auth, args, .Member)?
+        if arg_bool(args, "pending")? == Option.Some(true) {
+            fail .BadRequest { message: "pending transactions cannot be created manually" }
+        }
         let account_raw: str = arg_required_str(args, "account_id")?
         let external_id: str = arg_required_str(args, "external_id")?
         let date_raw: str = arg_required_str(args, "date")?
@@ -643,6 +712,17 @@ priv fn mcp_ledger_tool_call(
             commodity,
         )?
         return Option.Some(std.json.encode<LedgerWriteResult>(result))
+    }
+    if tool_name == "transactions_import" {
+        let ws: str = resolve_mcp_ws(auth, args, .Member)?
+        let account_raw: str = arg_required_str(args, "account_id")?
+        let items: Vec<ManualImportItem> = arg_import_transactions(args, "transactions")?
+        let result: ImportTransactionsResult = ledger_import_manual_transactions(
+            Id.new<WorkspaceTag>(ws),
+            Id.new<LedgerAccountTag>(account_raw),
+            items,
+        )?
+        return Option.Some(std.json.encode<ImportTransactionsResult>(result))
     }
     if tool_name == "transaction_update" {
         let ws: str = resolve_mcp_ws(auth, args, .Member)?
