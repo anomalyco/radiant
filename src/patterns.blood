@@ -1,0 +1,1157 @@
+/// Pure pattern records (`radiant.pattern/1`), extensible detector runner,
+/// `recurring` detector (emitting `recurring_series` and `installment`),
+/// installment/BNPL marker parsing, and per-commodity `recurring_totals`.
+/// Ported from Cost's `cost-core/src/patterns.rs`. Zero I/O, zero DB, zero clock.
+namespace radiant.blood
+
+/// The schema id every serialized `PatternRecord` carries.
+pub const PATTERN_SCHEMA: str = "radiant.pattern/1"
+
+// ---------------------------------------------------------------------------
+// Public schema & input types
+// ---------------------------------------------------------------------------
+
+/// The kind of a pattern, covering Cost's full taxonomy so future detectors plug in cleanly.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PatternKind {
+    RecurringSeries
+    Installment
+    DuplicateCharge
+    BillBunching
+    PriceStep
+    SubscriptionCreep
+    PeriodicAnomaly
+    CategoryDrift
+    Seasonality
+    Burst
+    EscalatingBurst
+    HabitStart
+    HabitStop
+    SplitPurchase
+    PairedCharges
+    WeekdayPaydayRhythm
+    Windfall
+    Other
+}
+
+pub fn PatternKind.as_str(k: PatternKind) -> str {
+    match k {
+        PatternKind.RecurringSeries => "recurring_series".clone(),
+        PatternKind.Installment => "installment".clone(),
+        PatternKind.DuplicateCharge => "duplicate_charge".clone(),
+        PatternKind.BillBunching => "bill_bunching".clone(),
+        PatternKind.PriceStep => "price_step".clone(),
+        PatternKind.SubscriptionCreep => "subscription_creep".clone(),
+        PatternKind.PeriodicAnomaly => "periodic_anomaly".clone(),
+        PatternKind.CategoryDrift => "category_drift".clone(),
+        PatternKind.Seasonality => "seasonality".clone(),
+        PatternKind.Burst => "burst".clone(),
+        PatternKind.EscalatingBurst => "escalating_burst".clone(),
+        PatternKind.HabitStart => "habit_start".clone(),
+        PatternKind.HabitStop => "habit_stop".clone(),
+        PatternKind.SplitPurchase => "split_purchase".clone(),
+        PatternKind.PairedCharges => "paired_charges".clone(),
+        PatternKind.WeekdayPaydayRhythm => "weekday_payday_rhythm".clone(),
+        PatternKind.Windfall => "windfall".clone(),
+        PatternKind.Other => "other".clone(),
+    }
+}
+
+pub fn PatternKind.parse(s: str) -> Option<PatternKind> {
+    if s == "recurring_series" { Option.Some(PatternKind.RecurringSeries) }
+    else if s == "installment" { Option.Some(PatternKind.Installment) }
+    else if s == "duplicate_charge" { Option.Some(PatternKind.DuplicateCharge) }
+    else if s == "bill_bunching" { Option.Some(PatternKind.BillBunching) }
+    else if s == "price_step" { Option.Some(PatternKind.PriceStep) }
+    else if s == "subscription_creep" { Option.Some(PatternKind.SubscriptionCreep) }
+    else if s == "periodic_anomaly" { Option.Some(PatternKind.PeriodicAnomaly) }
+    else if s == "category_drift" { Option.Some(PatternKind.CategoryDrift) }
+    else if s == "seasonality" { Option.Some(PatternKind.Seasonality) }
+    else if s == "burst" { Option.Some(PatternKind.Burst) }
+    else if s == "escalating_burst" { Option.Some(PatternKind.EscalatingBurst) }
+    else if s == "habit_start" { Option.Some(PatternKind.HabitStart) }
+    else if s == "habit_stop" { Option.Some(PatternKind.HabitStop) }
+    else if s == "split_purchase" { Option.Some(PatternKind.SplitPurchase) }
+    else if s == "paired_charges" { Option.Some(PatternKind.PairedCharges) }
+    else if s == "weekday_payday_rhythm" { Option.Some(PatternKind.WeekdayPaydayRhythm) }
+    else if s == "windfall" { Option.Some(PatternKind.Windfall) }
+    else if s == "other" { Option.Some(PatternKind.Other) }
+    else { Option<PatternKind>.None }
+}
+
+/// Returns true if `kind` is a known `PatternKind` name (active or reserved in the taxonomy).
+pub fn pattern_kind_valid(kind: str) -> bool {
+    PatternKind.parse(kind) is Option.Some
+}
+
+/// Flat transaction input view fed into pattern detectors.
+@derive(Eq, Show)
+pub struct PatternTxn {
+    pub id: str,
+    pub date: str,
+    pub amount: decimal.Decimal, // signed primary posting amount (< 0 outflow, > 0 inflow)
+    pub commodity: str,
+    pub account_id: str,
+    pub merchant_id: Option<str> = Option.None,
+    pub payee: Option<str> = Option.None,      // display payee (merchant_name ?? tx.payee)
+    pub raw_payee: Option<str> = Option.None,  // raw bank descriptor (for N/T & BNPL markers)
+    pub group_key: Option<str> = Option.None,  // optional precomputed descriptor_key (passed by store)
+    pub category_id: Option<str> = Option.None,
+    pub pending: bool = false,
+    pub transfer: bool = false,
+}
+
+/// What a pattern is about.
+@derive(Eq, Show, std.Json)
+pub struct PatternScope {
+    pub payee: Option<str> = Option.None,
+    pub account_id: Option<str> = Option.None,
+    pub category_id: Option<str> = Option.None,
+    pub commodity: Option<str> = Option.None,
+    pub direction: Option<str> = Option.None,
+}
+
+/// The period or phase of a repeating pattern.
+@derive(Eq, Show, std.Json)
+pub struct PatternPeriod {
+    pub cadence: Option<str> = Option.None,
+    pub phase: Option<str> = Option.None,
+    pub length_days: Option<i64> = Option.None,
+}
+
+/// The amount model of a pattern (positive magnitudes in major units, exact `Decimal`).
+@derive(Eq, Show, std.Json)
+pub enum PatternAmount {
+    Fixed { amount: decimal.Decimal }
+    Variable { min: decimal.Decimal, max: decimal.Decimal, median: decimal.Decimal }
+    Stepped { from: decimal.Decimal, to: decimal.Decimal }
+}
+
+pub fn PatternAmount.representative(a: PatternAmount) -> decimal.Decimal {
+    match a {
+        PatternAmount.Fixed { amount } => amount,
+        PatternAmount.Variable { min: _min, max: _max, median } => median,
+        PatternAmount.Stepped { from: _from, to } => to,
+    }
+}
+
+/// Structured receipt behind a pattern.
+@derive(Eq, Show, std.Json)
+pub struct PatternEvidence {
+    pub template: str,
+    pub observed: Option<str> = Option.None,
+    pub usual: Option<str> = Option.None,
+    pub member_ids: Vec<str> = [],
+    pub installments_paid: Option<u64> = Option.None,
+    pub installments_total: Option<u64> = Option.None,
+    pub bnpl_provider: Option<str> = Option.None,
+}
+
+/// One derived pattern record (`schema` is always `"radiant.pattern/1"`).
+@derive(Eq, Show, std.Json)
+pub struct PatternRecord {
+    pub schema: str = "radiant.pattern/1",
+    pub id: str,
+    pub kind: str,
+    pub detector: str,
+    pub status: str,
+    pub members: Vec<str>,
+    pub occurrences: u64,
+    pub scope: PatternScope,
+    pub period: Option<PatternPeriod> = Option.None,
+    pub amount: Option<PatternAmount> = Option.None,
+    pub confidence: f64,
+    pub score: f64,
+    pub evidence: PatternEvidence,
+    pub next_expected: Option<str> = Option.None,
+    pub first_date: str,
+    pub last_date: str,
+    pub as_of: str,
+}
+
+/// Per-commodity monthly-equivalent totals for active recurring/installment patterns.
+@derive(Eq, Show, std.Json)
+pub struct RecurringCommodityTotal {
+    pub commodity: str,
+    pub outflow_monthly: decimal.Decimal,
+    pub inflow_monthly: decimal.Decimal,
+}
+
+/// Output of `scan_patterns`.
+@derive(Eq, Show, std.Json)
+pub struct PatternScanResult {
+    pub as_of: str,
+    pub patterns: Vec<PatternRecord>,
+    pub totals: Vec<RecurringCommodityTotal>,
+}
+
+// ---------------------------------------------------------------------------
+// Text, descriptor token, installment & BNPL parsing
+// ---------------------------------------------------------------------------
+
+priv fn pat_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn pat_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn pat_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn pat_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn pat_ascii_lower(s: str) -> str {
+    let out: str = "".clone()
+    for i in 0u64..s.len() {
+        out.push_byte(pat_ascii_lower_byte(std.text.byte(s, i)))
+    }
+    out
+}
+
+priv fn pat_trim(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && pat_ascii_ws(std.text.byte(s, start)) {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && pat_ascii_ws(std.text.byte(s, end - 1u64)) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn pat_opt_trimmed(v: Option<str>) -> Option<str> {
+    match v {
+        Option.Some(s) => {
+            let t: str = pat_trim(s)
+            if t.len() == 0u64 { Option<str>.None } else { Option.Some(t) }
+        }
+        Option.None => Option<str>.None,
+    }
+}
+
+priv fn pat_all_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0u64..s.len() {
+        if !pat_ascii_digit(std.text.byte(s, i)) { return false }
+    }
+    true
+}
+
+priv fn pat_parse_u64_small(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 6u64 { return Option<u64>.None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b: u8 = std.text.byte(s, i)
+        if !pat_ascii_digit(b) { return Option<u64>.None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    Option.Some(acc)
+}
+
+priv fn pat_is_slash_number(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 { return false }
+    let part_len: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = std.text.byte(s, i)
+        if b == '/' {
+            if part_len == 0u64 { return false }
+            part_len = 0u64
+        } else if pat_ascii_digit(b) {
+            part_len += 1u64
+        } else {
+            return false
+        }
+    }
+    part_len > 0u64
+}
+
+priv fn pat_split_once_slash(s: str) -> Option<(str, str)> {
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        if std.text.byte(s, i) == '/' {
+            return Option.Some((s[0u64..i].clone(), s[(i + 1u64)..n].clone()))
+        }
+    }
+    Option<(str, str)>.None
+}
+
+@derive(Eq, Show)
+priv struct PatToken {
+    text: str,
+    start: u64,
+    end: u64,
+}
+
+/// Lowercase alphanumeric tokens, keeping `N/T` slash numbers and `M/D/YYYY` dates intact.
+priv fn pat_descriptor_token_ranges(text: str) -> Vec<PatToken> {
+    let n: u64 = text.len()
+    let tokens: Vec<PatToken> = []
+    let current: str = "".clone()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = std.text.byte(text, i)
+        if pat_ascii_alnum(b) || b >= 128u8 {
+            if current.len() == 0u64 {
+                start = i
+            }
+            current.push_byte(pat_ascii_lower_byte(b))
+            i += 1u64
+        } else if b == '/'
+            && pat_is_slash_number(current.clone())
+            && i + 1u64 < n
+            && pat_ascii_digit(std.text.byte(text, i + 1u64))
+        {
+            current.push_byte('/')
+            i += 1u64
+            while i < n && pat_ascii_digit(std.text.byte(text, i)) {
+                current.push_byte(std.text.byte(text, i))
+                i += 1u64
+            }
+        } else {
+            if current.len() > 0u64 {
+                tokens.push(PatToken { text: current, start: start, end: i })
+                current = "".clone()
+            }
+            i += 1u64
+        }
+    }
+    if current.len() > 0u64 {
+        tokens.push(PatToken { text: current, start: start, end: n })
+    }
+    tokens
+}
+
+priv fn pat_slash_date_like(tokens: Vec<str>, index: u64) -> bool {
+    let tok: str = tokens[index].clone()
+    let (left, right) = match pat_split_once_slash(tok) {
+        Option.Some(pair) => pair,
+        Option.None => return false,
+    }
+    let two_digit_date: bool = if left.len() == 2u64 && right.len() == 2u64 {
+        match pat_parse_u64_small(left) {
+            Option.Some(m) => match pat_parse_u64_small(right.clone()) {
+                Option.Some(d) => m >= 1u64 && m <= 12u64 && d >= 1u64 && d <= 31u64,
+                Option.None => false,
+            },
+            Option.None => false,
+        }
+    } else {
+        false
+    }
+    let next_is_year: bool = if index + 1u64 < tokens.len() {
+        let nxt: str = tokens[index + 1u64].clone()
+        nxt.len() == 4u64 && pat_all_digits(nxt)
+    } else {
+        false
+    }
+    let full_date: bool = right.contains("/") || next_is_year
+    let labeled: bool = if index > 0u64 {
+        let prev: str = tokens[index - 1u64].clone()
+        prev == "on" || prev == "date" || prev == "posted"
+            || prev == "authorized" || prev == "as" || prev == "of"
+    } else {
+        false
+    }
+    two_digit_date || full_date || labeled
+}
+
+priv fn pat_parse_slash_marker(token: str) -> Option<(u64, u64)> {
+    let (left, right) = match pat_split_once_slash(token) {
+        Option.Some(pair) => pair,
+        Option.None => return Option<(u64, u64)>.None,
+    }
+    match pat_parse_u64_small(left) {
+        Option.Some(n) => match pat_parse_u64_small(right) {
+            Option.Some(t) => Option.Some((n, t)),
+            Option.None => Option<(u64, u64)>.None,
+        },
+        Option.None => Option<(u64, u64)>.None,
+    }
+}
+
+/// Parse an installment `N/T` marker (`1/6`, `2/12`, `PMT 3 OF 12`, `3 DE 12`).
+/// Date-like `06/12` tokens are ignored; `total` must be in `2..=36` and `1 <= n <= total`.
+pub fn installment_descriptor(raw: str) -> Option<(u64, u64)> {
+    let ranges: Vec<PatToken> = pat_descriptor_token_ranges(raw)
+    let tokens: Vec<str> = []
+    for i in 0u64..ranges.len() {
+        tokens.push(ranges[i].text.clone())
+    }
+    let nt: u64 = tokens.len()
+    for i in 0u64..nt {
+        match pat_parse_slash_marker(tokens[i].clone()) {
+            Option.Some((n, total)) => {
+                if total >= 2u64 && total <= 36u64 && n >= 1u64 && n <= total {
+                    if !pat_slash_date_like(tokens.clone(), i) {
+                        return Option.Some((n, total))
+                    }
+                }
+            }
+            Option.None => (),
+        }
+    }
+    for i in 0u64..nt {
+        if i + 2u64 >= nt { break }
+        let mid: str = tokens[i + 1u64].clone()
+        if mid != "of" && mid != "de" { continue }
+        match pat_parse_u64_small(tokens[i].clone()) {
+            Option.Some(n) => match pat_parse_u64_small(tokens[i + 2u64].clone()) {
+                Option.Some(total) => {
+                    if total >= 2u64 && total <= 36u64 && n >= 1u64 && n <= total {
+                        return Option.Some((n, total))
+                    }
+                }
+                Option.None => (),
+            },
+            Option.None => (),
+        }
+    }
+    Option<(u64, u64)>.None
+}
+
+/// Return a BNPL provider name from the shared lexicon if present in `raw`.
+pub fn bnpl_provider(raw: str) -> Option<str> {
+    let ranges: Vec<PatToken> = pat_descriptor_token_ranges(raw)
+    let n: u64 = ranges.len()
+    for i in 0u64..n {
+        let t: str = ranges[i].text.clone()
+        if t == "affirm" || t == "klarna" || t == "afterpay"
+            || t == "clearpay" || t == "sezzle" || t == "zip"
+        {
+            return Option.Some(t)
+        }
+        if t == "paypal" && i + 3u64 < n
+            && ranges[i + 1u64].text == "pay"
+            && ranges[i + 2u64].text == "in"
+            && ranges[i + 3u64].text == "4"
+        {
+            return Option.Some("paypal pay in 4".clone())
+        }
+    }
+    Option<str>.None
+}
+
+/// Remove an `N/T` marker phrase from a payee so all payments of one plan group together.
+pub fn payee_without_marker(text: str) -> str {
+    let n: u64 = text.len()
+    let raw_starts: Vec<u64> = []
+    let raw_ends: Vec<u64> = []
+    let in_tok: bool = false
+    let cur_start: u64 = 0u64
+    for i in 0u64..n {
+        if pat_ascii_ws(std.text.byte(text, i)) {
+            if in_tok {
+                raw_starts.push(cur_start)
+                raw_ends.push(i)
+                in_tok = false
+            }
+        } else if !in_tok {
+            cur_start = i
+            in_tok = true
+        }
+    }
+    if in_tok {
+        raw_starts.push(cur_start)
+        raw_ends.push(n)
+    }
+
+    let desc: Vec<PatToken> = pat_descriptor_token_ranges(text.clone())
+    let tokens: Vec<str> = []
+    let remove: Vec<bool> = []
+    for i in 0u64..desc.len() {
+        tokens.push(desc[i].text.clone())
+        remove.push(false)
+    }
+    let nt: u64 = tokens.len()
+    for i in 0u64..nt {
+        match pat_parse_slash_marker(tokens[i].clone()) {
+            Option.Some((num, total)) => {
+                if total >= 2u64 && total <= 36u64 && num >= 1u64 && num <= total
+                    && !pat_slash_date_like(tokens.clone(), i)
+                {
+                    remove[i] = true
+                }
+            }
+            Option.None => (),
+        }
+    }
+    if nt >= 3u64 {
+        for i in 0u64..(nt - 2u64) {
+            let mid: str = tokens[i + 1u64].clone()
+            if mid != "of" && mid != "de" { continue }
+            match pat_parse_u64_small(tokens[i].clone()) {
+                Option.Some(num) => match pat_parse_u64_small(tokens[i + 2u64].clone()) {
+                    Option.Some(total) => {
+                        if total >= 2u64 && total <= 36u64 && num >= 1u64 && num <= total {
+                            remove[i] = true
+                            remove[i + 1u64] = true
+                            remove[i + 2u64] = true
+                        }
+                    }
+                    Option.None => (),
+                },
+                Option.None => (),
+            }
+        }
+    }
+
+    let nr: u64 = raw_starts.len()
+    let out: str = "".clone()
+    let kept: u64 = 0u64
+    for ri in 0u64..nr {
+        let rs: u64 = raw_starts[ri]
+        let re: u64 = raw_ends[ri]
+        let drop_it: bool = false
+        for ti in 0u64..nt {
+            if remove[ti] && rs < desc[ti].end && desc[ti].start < re {
+                drop_it = true
+                break
+            }
+        }
+        if !drop_it {
+            if kept > 0u64 { out.push_byte(' ') }
+            out.push(text[rs..re].clone())
+            kept += 1u64
+        }
+    }
+    if kept == 0u64 { pat_trim(text) } else { out }
+}
+
+/// True when every ASCII-alphanumeric token in `payee` is generic bank/card wording.
+pub fn is_generic_payee(payee: str) -> bool {
+    let n: u64 = payee.len()
+    let cur: str = "".clone()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let alnum: bool = i < n && pat_ascii_alnum(std.text.byte(payee, i))
+        if alnum {
+            cur.push_byte(pat_ascii_lower_byte(std.text.byte(payee, i)))
+        } else if cur.len() > 0u64 {
+            let ok: bool = cur == "purchase" || cur == "pos" || cur == "debit" || cur == "credit"
+                || cur == "checkcard" || cur == "check" || cur == "card" || cur == "atm"
+                || cur == "payment" || cur == "withdrawal" || cur == "chase" || cur == "bank"
+                || cur == "america" || cur == "of" || cur == "the" || cur == "and"
+            if !ok { return false }
+            count += 1u64
+            cur = "".clone()
+        }
+        i += 1u64
+    }
+    count > 0u64
+}
+
+priv fn pat_txn_marker(txn: PatternTxn) -> Option<(u64, u64)> {
+    match txn.payee {
+        Option.Some(p) => match installment_descriptor(p) {
+            Option.Some(m) => return Option.Some(m),
+            Option.None => (),
+        },
+        Option.None => (),
+    }
+    match txn.raw_payee {
+        Option.Some(r) => installment_descriptor(r),
+        Option.None => Option<(u64, u64)>.None,
+    }
+}
+
+priv fn pat_txn_bnpl(txn: PatternTxn) -> Option<str> {
+    match txn.payee {
+        Option.Some(p) => match bnpl_provider(p) {
+            Option.Some(b) => return Option.Some(b),
+            Option.None => (),
+        },
+        Option.None => (),
+    }
+    match txn.raw_payee {
+        Option.Some(r) => bnpl_provider(r),
+        Option.None => Option<str>.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic IDs & record builders
+// ---------------------------------------------------------------------------
+
+/// Compute `pat_<24 lowercase hex>` (SHA-256) over the canonical pattern identity.
+/// Appends `|<cluster_rank>` only when `group_series_count > 1`.
+pub fn derive_pattern_id(
+    kind: str,
+    account_id: str,
+    commodity: str,
+    group_key: str,
+    direction: str,
+    cluster_rank: Option<u64>,
+) -> str {
+    let base: str = "${kind}|${account_id}|${commodity}|${group_key}|${direction}"
+    let payload: str = match cluster_rank {
+        Option.Some(r) => "${base}|${r}",
+        Option.None => base,
+    }
+    let digest: [u8; 32] = std.crypto.sha256(payload)
+    let hex: str = std.enc.hex_32(digest)
+    let short: str = hex[0u64..24u64].clone()
+    "pat_${short}"
+}
+
+priv fn pat_amount_model(a: SeriesAmount) -> PatternAmount {
+    match a {
+        SeriesAmount.Fixed { amount } => PatternAmount.Fixed { amount: amount.normalize() },
+        SeriesAmount.Variable { min, max, median } => PatternAmount.Variable {
+            min: min.normalize(),
+            max: max.normalize(),
+            median: median.normalize(),
+        },
+    }
+}
+
+priv fn pat_money_label(amount: PatternAmount, commodity: str) -> str {
+    match amount {
+        PatternAmount.Fixed { amount: a } => {
+            let s: str = format_decimal_db(a)
+            "${s} ${commodity}"
+        }
+        PatternAmount.Variable { min, max, median: _med } => {
+            let lo: str = format_decimal_db(min)
+            let hi: str = format_decimal_db(max)
+            "${lo}-${hi} ${commodity}"
+        }
+        PatternAmount.Stepped { from, to } => {
+            let lo: str = format_decimal_db(from)
+            let hi: str = format_decimal_db(to)
+            "${lo}-${hi} ${commodity}"
+        }
+    }
+}
+
+priv fn pat_confidence(occurrences: u64, status: SeriesStatus) -> f64 {
+    let raw: f64 = 0.55 + 0.08 * occurrences.to_f64()
+    let base: f64 = if raw > 0.95 { 0.95 } else { raw }
+    if status == SeriesStatus.Ended { base * 0.8 } else { base }
+}
+
+priv fn pat_series_record(
+    series: RecurringSeries,
+    as_of: str,
+    marker: Option<(u64, u64)>,
+    provider: Option<str>,
+) -> PatternRecord {
+    let installment: bool = (marker is Option.Some) || (provider is Option.Some)
+    let kind: str = if installment {
+        PatternKind.Installment.as_str()
+    } else {
+        PatternKind.RecurringSeries.as_str()
+    }
+    let dir_str: str = series.direction.as_str()
+    let cad_str: str = series.cadence.as_str()
+    let status_str: str = series.status.as_str()
+    let rank_opt: Option<u64> = if series.group_series_count > 1u64 {
+        Option.Some(series.cluster_rank)
+    } else {
+        Option<u64>.None
+    }
+    let id: str = derive_pattern_id(
+        kind.clone(),
+        series.account_id.clone(),
+        series.commodity.clone(),
+        series.group_key.clone(),
+        dir_str.clone(),
+        rank_opt,
+    )
+    let amount: PatternAmount = pat_amount_model(series.amount.clone())
+    let label: str = pat_money_label(amount.clone(), series.commodity.clone())
+    let payee_label: str = match series.payee.clone() {
+        Option.Some(p) => p,
+        Option.None => series.group_key.clone(),
+    }
+    let members: Vec<str> = rec_sort_dedup_strs(series.members.clone())
+    let scope: PatternScope = PatternScope {
+        payee: series.payee.clone(),
+        account_id: Option.Some(series.account_id.clone()),
+        category_id: series.category_id.clone(),
+        commodity: Option.Some(series.commodity.clone()),
+        direction: Option.Some(dir_str),
+    }
+    let phase: Option<str> = match marker {
+        Option.Some((n, t)) => Option.Some("${n}/${t}"),
+        Option.None => Option<str>.None,
+    }
+    let period: PatternPeriod = PatternPeriod {
+        cadence: Option.Some(cad_str.clone()),
+        phase: phase,
+        length_days: Option.Some(series.cadence.length_days()),
+    }
+    let next_exp: Option<str> = if installment {
+        match marker {
+            Option.Some((n, t)) => if n < t { Option.Some(series.next_expected.clone()) } else { Option<str>.None },
+            Option.None => Option.Some(series.next_expected.clone()),
+        }
+    } else {
+        Option.Some(series.next_expected.clone())
+    }
+    let occ_n: u64 = series.occurrences
+    let fd: str = series.first_date.clone()
+    let ld: str = series.last_date.clone()
+    let evidence: PatternEvidence = if installment {
+        let marker_text: str = match marker {
+            Option.Some((n, t)) => "installment ${n}/${t}",
+            Option.None => "installment".clone(),
+        }
+        let prov_text: str = match provider.clone() {
+            Option.Some(p) => " via ${p}",
+            Option.None => "".clone(),
+        }
+        let next_text: str = match next_exp.clone() {
+            Option.Some(d) => "; next due ${d}",
+            Option.None => "; final payment reached".clone(),
+        }
+        let paid_opt: Option<u64> = match marker {
+            Option.Some((n, _t)) => Option.Some(n),
+            Option.None => Option<u64>.None,
+        }
+        let total_opt: Option<u64> = match marker {
+            Option.Some((_n, t)) => Option.Some(t),
+            Option.None => Option<u64>.None,
+        }
+        PatternEvidence {
+            template: "${payee_label} charges ${label} ${cad_str} ${marker_text}${prov_text} ${occ_n} times from ${fd} to ${ld}${next_text}.",
+            observed: Option.Some("${payee_label} ${label} ${cad_str} ${marker_text}${prov_text}, ${occ_n} times"),
+            usual: Option.Some("one-off ${payee_label} purchases"),
+            member_ids: members.clone(),
+            installments_paid: paid_opt,
+            installments_total: total_opt,
+            bnpl_provider: provider.clone(),
+        }
+    } else {
+        let ne: str = series.next_expected.clone()
+        PatternEvidence {
+            template: "${payee_label} charges ${label} ${cad_str} ${occ_n} times from ${fd} to ${ld}; next expected ${ne}.",
+            observed: Option.Some("${payee_label} ${label} ${cad_str}, ${occ_n} times"),
+            usual: Option.Some("one-off ${payee_label} charges"),
+            member_ids: members.clone(),
+            installments_paid: Option<u64>.None,
+            installments_total: Option<u64>.None,
+            bnpl_provider: Option<str>.None,
+        }
+    }
+    let conf: f64 = pat_confidence(occ_n, series.status)
+    let score: f64 = conf * occ_n.to_f64()
+    PatternRecord {
+        schema: PATTERN_SCHEMA.clone(),
+        id: id,
+        kind: kind,
+        detector: "recurring".clone(),
+        status: status_str,
+        members: members,
+        occurrences: occ_n,
+        scope: scope,
+        period: Option.Some(period),
+        amount: Option.Some(amount),
+        confidence: conf,
+        score: score,
+        evidence: evidence,
+        next_expected: next_exp,
+        first_date: fd,
+        last_date: ld,
+        as_of: as_of.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RecurringDetector & extensible detector runner
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct PatTxnMeta {
+    id: str,
+    marker: Option<(u64, u64)>,
+    provider: Option<str>,
+}
+
+priv fn pat_resolve_key_and_payee(
+    txn: PatternTxn,
+    has_marker: bool,
+    has_bnpl: bool,
+) -> Option<(str, Option<str>)> {
+    let display_src: Option<str> = match pat_opt_trimmed(txn.payee.clone()) {
+        Option.Some(p) => Option.Some(p),
+        Option.None => pat_opt_trimmed(txn.raw_payee.clone()),
+    }
+    let stripped_opt: Option<str> = match display_src.clone() {
+        Option.Some(src) => {
+            let s: str = if has_marker || has_bnpl { payee_without_marker(src) } else { src }
+            let t: str = pat_trim(s)
+            if t.len() == 0u64 { Option<str>.None } else { Option.Some(t) }
+        }
+        Option.None => Option<str>.None,
+    }
+    let marker_stripped: bool = has_marker || match display_src {
+        Option.Some(src) => match stripped_opt.clone() {
+            Option.Some(st) => st != src,
+            Option.None => true,
+        },
+        Option.None => false,
+    }
+    match pat_opt_trimmed(txn.merchant_id) {
+        Option.Some(mid) => return Option.Some(("m:${mid}", stripped_opt)),
+        Option.None => (),
+    }
+    if !marker_stripped {
+        match pat_opt_trimmed(txn.group_key) {
+            Option.Some(gk) => return Option.Some(("k:${gk}", stripped_opt)),
+            Option.None => (),
+        }
+    }
+    match stripped_opt.clone() {
+        Option.Some(st) => {
+            let low: str = pat_ascii_lower(st)
+            if low.len() == 0u64 {
+                Option<(str, Option<str>)>.None
+            } else {
+                Option.Some(("p:${low}", stripped_opt))
+            }
+        }
+        Option.None => Option<(str, Option<str>)>.None,
+    }
+}
+
+priv fn pat_find_meta(metas: Vec<PatTxnMeta>, id: str) -> Option<PatTxnMeta> {
+    for i in 0u64..metas.len() {
+        if metas[i].id == id {
+            return Option.Some(metas[i].clone())
+        }
+    }
+    Option<PatTxnMeta>.None
+}
+
+/// The `"recurring"` detector: emits `recurring_series` and `installment` records.
+pub fn detect_recurring_patterns(txns: Vec<PatternTxn>, as_of: str) -> Vec<PatternRecord> {
+    if rec_parse_ymd(as_of.clone()) is Option.None {
+        return []
+    }
+    let occurrences: Vec<RecurringOccurrence> = []
+    let metas: Vec<PatTxnMeta> = []
+    for i in 0u64..txns.len() {
+        let txn: PatternTxn = txns[i].clone()
+        if txn.pending || txn.transfer || txn.amount.is_zero() || txn.date > as_of {
+            continue
+        }
+        if rec_parse_ymd(txn.date.clone()) is Option.None {
+            continue
+        }
+        let marker: Option<(u64, u64)> = pat_txn_marker(txn.clone())
+        let provider: Option<str> = pat_txn_bnpl(txn.clone())
+        let (gkey, disp) = match pat_resolve_key_and_payee(txn.clone(), marker is Option.Some, provider is Option.Some) {
+            Option.Some(pair) => pair,
+            Option.None => continue,
+        }
+        let direction: PatternDirection = if txn.amount.is_negative() {
+            PatternDirection.Outflow
+        } else {
+            PatternDirection.Inflow
+        }
+        if (marker is Option.Some) || (provider is Option.Some) {
+            metas.push(PatTxnMeta { id: txn.id.clone(), marker: marker, provider: provider })
+        }
+        occurrences.push(RecurringOccurrence {
+            txn_id: txn.id,
+            date: txn.date,
+            group_key: gkey,
+            payee: disp,
+            account_id: txn.account_id,
+            commodity: txn.commodity,
+            direction: direction,
+            amount: txn.amount.abs().normalize(),
+            category_id: txn.category_id,
+        })
+    }
+
+    let series_list: Vec<RecurringSeries> = detect_recurring_occurrences(occurrences, as_of.clone())
+    let out: Vec<PatternRecord> = []
+    for si in 0u64..series_list.len() {
+        let s: RecurringSeries = series_list[si].clone()
+        let best_marker: Option<(u64, u64)> = Option<(u64, u64)>.None
+        let first_provider: Option<str> = Option<str>.None
+        for mi in 0u64..s.members.len() {
+            match pat_find_meta(metas.clone(), s.members[mi].clone()) {
+                Option.Some(meta) => {
+                    match meta.marker {
+                        Option.Some((n, t)) => {
+                            let better: bool = match best_marker {
+                                Option.None => true,
+                                Option.Some((bn, bt)) => if n != bn { n > bn } else { t > bt },
+                            }
+                            if better { best_marker = Option.Some((n, t)) }
+                        }
+                        Option.None => (),
+                    }
+                    if first_provider is Option.None {
+                        first_provider = meta.provider
+                    }
+                }
+                Option.None => (),
+            }
+        }
+        out.push(pat_series_record(s, as_of.clone(), best_marker, first_provider))
+    }
+    out
+}
+
+/// Names of all registered pattern detectors, in registration order.
+pub fn registered_pattern_detectors() -> Vec<str> {
+    ["recurring".clone()]
+}
+
+priv fn pat_run_detector(name: str, txns: Vec<PatternTxn>, as_of: str) -> Vec<PatternRecord> {
+    if name == "recurring" {
+        detect_recurring_patterns(txns, as_of)
+    } else {
+        // Future detectors (cadence, changepoint, scan, episode) plug in here.
+        []
+    }
+}
+
+priv fn pat_contains_str(xs: Vec<str>, target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn pat_normalize_record(r: PatternRecord, as_of: str) -> PatternRecord {
+    let out: PatternRecord = r.clone()
+    out.schema = PATTERN_SCHEMA.clone()
+    let members: Vec<str> = rec_sort_dedup_strs(out.members.clone())
+    out.members = members.clone()
+    out.evidence.member_ids = members
+    if out.confidence != out.confidence || out.confidence < 0.0 {
+        out.confidence = 0.0
+    } else if out.confidence > 1.0 {
+        out.confidence = 1.0
+    }
+    if out.score != out.score {
+        out.score = 0.0
+    }
+    out.as_of = as_of.clone()
+    out
+}
+
+priv fn pat_record_before(a: PatternRecord, b: PatternRecord) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.confidence != b.confidence { return a.confidence > b.confidence }
+    if a.detector != b.detector { return a.detector < b.detector }
+    if a.id != b.id { return a.id < b.id }
+    if a.kind != b.kind { return a.kind < b.kind }
+    if a.first_date != b.first_date { return a.first_date < b.first_date }
+    if a.last_date != b.last_date { return a.last_date < b.last_date }
+    a.evidence.template < b.evidence.template
+}
+
+priv fn pat_sort_records(xs: Vec<PatternRecord>) -> Vec<PatternRecord> {
+    let out: Vec<PatternRecord> = xs.clone()
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: PatternRecord = out[i].clone()
+        let j: u64 = i
+        while j > 0u64 && pat_record_before(key.clone(), out[j - 1u64].clone()) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+priv fn pat_same_kind_members(a: PatternRecord, b: PatternRecord) -> bool {
+    if a.kind != b.kind || a.members.len() != b.members.len() {
+        return false
+    }
+    for i in 0u64..a.members.len() {
+        if a.members[i] != b.members[i] { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Per-commodity recurring totals & scan_patterns entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn pat_monthly_equivalent(amount: decimal.Decimal, cadence: Cadence, scale: u8) -> decimal.Decimal {
+    let (num, den) = match cadence {
+        Cadence.Weekly => (52u64, 12u64),
+        Cadence.Biweekly => (26u64, 12u64),
+        Cadence.Semimonthly => (2u64, 1u64),
+        Cadence.Monthly => (1u64, 1u64),
+        Cadence.Quarterly => (1u64, 3u64),
+        Cadence.Yearly => (1u64, 12u64),
+    }
+    let nd: decimal.Decimal = decimal.Decimal.from_u64(num)
+    let dd: decimal.Decimal = decimal.Decimal.from_u64(den)
+    try {
+        let prod: decimal.Decimal = amount.abs().checked_mul(nd)?
+        prod.div_rounded(dd, scale, decimal.Rounding.HalfEven)?.normalize()
+    } catch {
+        _e => decimal.Decimal.ZERO
+    }
+}
+
+/// Sum active `recurring_series` and `installment` records' monthly-equivalent
+/// representative amounts per commodity, rounded with `HalfEven` to `iso4217_scale`
+/// (via `commodity_scale`), sorted by `commodity ASC`.
+pub fn recurring_totals(records: Vec<PatternRecord>) -> Vec<RecurringCommodityTotal> {
+    let totals: Vec<RecurringCommodityTotal> = []
+    for i in 0u64..records.len() {
+        let r: PatternRecord = records[i].clone()
+        if r.status != "active" { continue }
+        if r.kind != "recurring_series" && r.kind != "installment" { continue }
+        let comm: str = match r.scope.commodity {
+            Option.Some(c) => c,
+            Option.None => continue,
+        }
+        let dir: str = match r.scope.direction {
+            Option.Some(d) => d,
+            Option.None => continue,
+        }
+        if dir != "outflow" && dir != "inflow" { continue }
+        let cadence: Cadence = match r.period {
+            Option.Some(p) => match p.cadence {
+                Option.Some(cs) => match Cadence.parse(cs) {
+                    Option.Some(c) => c,
+                    Option.None => continue,
+                },
+                Option.None => continue,
+            },
+            Option.None => continue,
+        }
+        let rep: decimal.Decimal = match r.amount {
+            Option.Some(a) => a.representative(),
+            Option.None => continue,
+        }
+        let scale: u8 = commodity_scale(comm.clone())
+        let monthly: decimal.Decimal = pat_monthly_equivalent(rep, cadence, scale)
+
+        let found: Option<u64> = Option<u64>.None
+        for ti in 0u64..totals.len() {
+            if totals[ti].commodity == comm {
+                found = Option.Some(ti)
+                break
+            }
+        }
+        let idx: u64 = match found {
+            Option.Some(ti) => ti,
+            Option.None => {
+                totals.push(RecurringCommodityTotal {
+                    commodity: comm,
+                    outflow_monthly: decimal.Decimal.ZERO,
+                    inflow_monthly: decimal.Decimal.ZERO,
+                })
+                totals.len() - 1u64
+            }
+        }
+        let row: RecurringCommodityTotal = totals[idx].clone()
+        if dir == "outflow" {
+            row.outflow_monthly = try {
+                row.outflow_monthly.checked_add(monthly)?.round_dp_with(scale, decimal.Rounding.HalfEven)?.normalize()
+            } catch {
+                _e => row.outflow_monthly
+            }
+        } else {
+            row.inflow_monthly = try {
+                row.inflow_monthly.checked_add(monthly)?.round_dp_with(scale, decimal.Rounding.HalfEven)?.normalize()
+            } catch {
+                _e => row.inflow_monthly
+            }
+        }
+        totals[idx] = row
+    }
+
+    let n: u64 = totals.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: RecurringCommodityTotal = totals[i].clone()
+        let j: u64 = i
+        while j > 0u64 && totals[j - 1u64].commodity > key.commodity {
+            totals[j] = totals[j - 1u64].clone()
+            j -= 1u64
+        }
+        totals[j] = key
+        i += 1u64
+    }
+    totals
+}
+
+/// Run selected pattern detectors (all when `detectors` is `None`), normalize,
+/// sort by `score DESC, confidence DESC, detector ASC, id ASC`, deduplicate by
+/// `(kind, members)` keeping the highest score, apply `kind_filter` and `include_ended`,
+/// and compute per-commodity `totals` over active recurring/installment records.
+/// Unknown detector names simply emit no records.
+pub fn scan_patterns(
+    txns: Vec<PatternTxn>,
+    as_of: str,
+    detectors: Option<Vec<str>>,
+    kind_filter: Option<str>,
+    include_ended: bool,
+) -> PatternScanResult {
+    let reg: Vec<str> = registered_pattern_detectors()
+    let raw: Vec<PatternRecord> = []
+    for i in 0u64..reg.len() {
+        let name: str = reg[i].clone()
+        let selected: bool = match detectors.clone() {
+            Option.None => true,
+            Option.Some(names) => pat_contains_str(names, name.clone()),
+        }
+        if !selected { continue }
+        let hits: Vec<PatternRecord> = pat_run_detector(name, txns.clone(), as_of.clone())
+        for hi in 0u64..hits.len() {
+            raw.push(pat_normalize_record(hits[hi].clone(), as_of.clone()))
+        }
+    }
+
+    let sorted: Vec<PatternRecord> = pat_sort_records(raw)
+    let deduped: Vec<PatternRecord> = []
+    for i in 0u64..sorted.len() {
+        let cand: PatternRecord = sorted[i].clone()
+        let dup: bool = false
+        for di in 0u64..deduped.len() {
+            if pat_same_kind_members(deduped[di].clone(), cand.clone()) {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            deduped.push(cand)
+        }
+    }
+
+    let filtered: Vec<PatternRecord> = []
+    for i in 0u64..deduped.len() {
+        let r: PatternRecord = deduped[i].clone()
+        if !include_ended && r.status == "ended" {
+            continue
+        }
+        let kind_ok: bool = match kind_filter.clone() {
+            Option.Some(k) => r.kind == k,
+            Option.None => true,
+        }
+        if kind_ok {
+            filtered.push(r)
+        }
+    }
+    let totals: Vec<RecurringCommodityTotal> = recurring_totals(filtered.clone())
+    PatternScanResult {
+        as_of: as_of.clone(),
+        patterns: filtered,
+        totals: totals,
+    }
+}

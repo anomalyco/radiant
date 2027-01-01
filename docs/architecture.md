@@ -14,10 +14,11 @@ Deferred work (downstream incremental feeds, additional providers, native TCP `s
 driver, multi-user workspace invites, Plaid Investments, and tax-lot/crypto projections)
 lives in [docs/deferred.md](deferred.md).
 
-## Database: 23 provider-neutral tables
+## Database: 24 provider-neutral tables
 
 All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
-and creates exactly these 23 tables (249 fields, +1 MySQL virtual column: `posting.primary_flag`) and 41 indexes.
+and creates exactly these 24 tables (259 fields, +1 MySQL virtual column: `posting.primary_flag`) and 42 indexes
+(7 ledger — 6 ledger/FX + `rule` beside the ledger — 7 sync, 5 tenant, 5 OAuth).
 Monetary amounts are stored in major units as MySQL `DECIMAL(28, 10)` (Blood `pkg/decimal`,
 serialized as strict JSON decimal strings on REST/MCP, e.g. `"-50.00"`); FX rates
 are `DECIMAL(28, 12)`; currency/commodity codes are `VARCHAR(64)`.
@@ -90,14 +91,15 @@ Only entities customized by the user carry the `source_` prefix: `source_account
   on active accounts that matched a locally-deleted transaction, not counted in `added`/`modified`),
   cursor range, error, and timestamps.
 
-### Double-entry ledger (6)
+### Double-entry ledger (7)
 
-Both transactions and accounts follow a unified `change` log + `reduce(source?, changes)`:
+Six ledger/FX tables plus `rule` stored beside the ledger. Both transactions and accounts follow
+a unified `change` log + `reduce(source?, changes)`:
 - **Synced entities** have `source = Some(row)` and `0..N` edit ops in `change` (never
   `Create`); untouched synced rows have **0** rows in `change`.
-- **User-created entities** (manual transactions, manual `asset`/`liability` accounts,
-  categories, and future non-synced types like `rules`) have `source = None` and
-  `changes[0] = Create*`. The 5 system accounts are seeded directly.
+- **User-created entities** (manual transactions, manual `asset`/`liability` accounts, and
+  categories) have `source = None` and `changes[0] = Create*`. The 5 system accounts are seeded
+  directly. (`rule` lives beside the ledger in its own table, outside `change`.)
 
 **Bank syncs are NOT undoable** and never write to `batch` or `change` (sync history lives in
 `sync_run`; post-sync transfer matching and auto-categorization each write a separate undoable `pipeline` batch). User,
@@ -167,6 +169,11 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   no `source`): `from_commodity`, `to_commodity`, `date`, `rate` (`DECIMAL(28, 12)`), and
   `updated_at`, with primary key `(from_commodity, to_commodity, date)` and index
   `idx_fx_lookup (to_commodity, from_commodity, date)`.
+- `rule` — workspace-scoped structural post-import rules stored beside the ledger (10 columns;
+  not in `change`, untouched by `rebuild_workspace_ledger`, cleared on `dev/reset`):
+  `workspace_id`, `id`, `name`, `matcher_json`, `action_json`, `priority`, `enabled`,
+  `origin_json`, `created_at`, and `updated_at`, with primary key `(workspace_id, id)` and index
+  `idx_rule_ws_priority (workspace_id, enabled, priority DESC, id)`.
 
 `rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` (plus the 5
 system accounts) in 2 passes: all `source_*` winners first, then `change` entity IDs not in
@@ -201,10 +208,10 @@ Manual re-import (Option 1 — `reduce_transaction_with_sys` / `decide_reimport_
   reusing the original `p1`/`p2` posting IDs so user edits (`payee`, `notes`, `date`, category,
   splits, transfers) stay intact and the re-import batch itself is undoable.
 
-Post-import pipeline order: `import / sync → match_transfers → auto_categorize` (runs in
-`run_sync_with_emb` and `ledger_import_manual_transactions`). Transfer matching is also available
-on demand via `POST /api/v1/workspaces/{ws}/transfers/match` (optional `{ dry_run?: bool }`) and
-MCP `transfers_match`.
+Post-import pipeline order: `import / sync → match_transfers → rules → auto_categorize (Tiers 1–3)`
+(runs in `run_sync_with_emb` and `ledger_import_manual_transactions`). Transfer matching is also
+available on demand via `POST /api/v1/workspaces/{ws}/transfers/match` (optional `{ dry_run?: bool }`)
+and MCP `transfers_match`.
 
 Transfer matching (`src/transfer_match.blood`, pure, rules-only, zero-AI, ported from Cost's
 `cost-match`):
@@ -229,6 +236,29 @@ Transfer matching (`src/transfer_match.blood`, pure, rules-only, zero-AI, ported
 - **One-sided transfer hold (`tm_looks_like_transfer_hold`):** skips auto-categorizing rows naming
   another tracked account's `mask`/issuer + transfer wording (in all 3 modes) while waiting for
   the other leg.
+
+Rules (`src/rules.blood` + `src/rules_patterns_store.blood`, ported from Cost's `docs/rules.md`,
+stored beside the ledger in `rule`, untouched by `rebuild_workspace_ledger`, cleared on
+`dev/reset`):
+- **Evaluation:** enabled rules only, ordered by `priority DESC, id ASC`, first match wins,
+  applied to undecided rows only (between `match_transfers` and `auto_categorize`).
+- **Matchers** (at least one required): `payee`, `account_id`, `direction`, `commodity`, `amount`
+  (`Exact` or inclusive `Range` on `|amount|`), and `text_contains`.
+- **Exact 3 structural actions** (no `set_category`, `rename`, or `split`):
+  - `wait_for_link` and `ask` — leave the transaction `Uncategorized` even in `hands_off` mode
+    (counted in `skipped_rule_count`).
+  - `transfer { account_id }` — holds the counter-posting on `Transfers in transit` with
+    `TransactionOp.Log` in the undoable `pipeline` batch (counted in `held_transfer_count`).
+
+Patterns (`src/recurring.blood` + `src/patterns.blood` + `src/rules_patterns_store.blood`, ported
+from Cost's `recurring.rs` + `patterns.rs`, pure read-only on-the-fly derivation, nothing stored,
+schema `radiant.pattern/1`):
+- **`RecurringDetector` (`"recurring"`):** emits `recurring_series` and `installment` (`N/T` and
+  BNPL markers) across 6 cadences (`weekly`, `biweekly`, `semimonthly`, `monthly`, `quarterly`,
+  `yearly`), with `fixed`/`variable` exact `Decimal` amounts and `active`/`ended` status.
+- **Grouping & IDs:** multi-currency grouped per `(group_key, account_id, commodity, direction)`,
+  deterministic `pat_<24 hex>` IDs, and per-commodity `recurring_totals`.
+- **Reserved kinds:** all 18 `PatternKind` names are reserved in the enum for future detectors.
 
 Auto-categorization (`src/categorize.blood`, deterministic, local-only):
 - **Triggers:** runs automatically after bank sync (`run_sync`, scoped to that sync's touched
@@ -367,10 +397,20 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `minishlab/potion-base-8M`.
 - `src/transfer_match.blood` — pure, rules-only, zero-AI transfer matcher + one-sided transfer
   hold check (`tm_looks_like_transfer_hold`), ported from Cost's `cost-match`.
+- `src/rules.blood` — pure structural rules engine (validation, matchers, `priority DESC, id ASC`
+  precedence, and the 3 structural actions: `wait_for_link`, `ask`, `transfer`), ported from
+  Cost's `docs/rules.md`.
+- `src/recurring.blood` — pure recurring-series and installment (`N/T` & BNPL) detector across 6
+  cadences with exact `Decimal` amounts, ported from Cost's `recurring.rs`.
+- `src/patterns.blood` — pure read-only pattern envelope (`radiant.pattern/1`), `RecurringDetector`
+  (`"recurring"`), deterministic `pat_<24 hex>` IDs, per-commodity `recurring_totals`, and all 18
+  reserved `PatternKind` variants, ported from Cost's `patterns.rs`.
+- `src/rules_patterns_store.blood` — `sql.Db` persistence for `rule` (CRUD, evaluation loading,
+  `dev/reset` cleanup) and read-only ledger loading for on-the-fly pattern queries.
 - `src/categorize.blood` — pure, deterministic 3-tier auto-categorizer (history + hybrid
   `potion-base-8M` `int8` embedding and IDF-weighted word & synonym Tier 3, with `hands_off`,
   `balanced`, and `hands_on` modes).
-- `src/schema_v2.blood` — 23-table idempotent SQLite DDL (`init_schema_v2`) and MySQL/Vitess
+- `src/schema_v2.blood` — 24-table idempotent SQLite DDL (`init_schema_v2`) and MySQL/Vitess
   DDL (`SCHEMA_V2_MYSQL_SQL`).
 - `src/planetscale_mysql.blood` — `PlanetScaleMySql` `sql.Db` adapter for PlanetScale
   MySQL/Vitess over HTTPS JSON, configured via `DATABASE_URL`.
@@ -396,9 +436,9 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/web_shell.blood` — static assets from `web/dist`, HTML shell boot injection
   (`radiant-boot`), `/__RADIANT_BASE__` rewriting, Markdown negotiation/agent quickstart
   (`/index.md`), and security headers.
-- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 27 clean, unprefixed tools
+- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 33 clean, unprefixed tools
   (no `ledger_` prefix, no source mirror reads): sync (5), accounts (5), categories (4),
-  transactions (8), and transfers/undo/reports (5).
+  transactions (8), transfers/undo/reports (5), rules (4), and patterns (2).
 - `src/main.blood` — native entrypoint wiring `PlanetScaleMySql` (when `DATABASE_URL` is set)
   or local `SqlitePool`, `ClientFetch`, `PlaidClientLive`, `FxClientLive`, OIDC client, `PlaidWebhookCacheLive`,
   `Embedder` (`EmbedderLive` / `EmbedderNone`), schema init, one-time startup loading of
@@ -408,7 +448,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 
 ## HTTP surface
 
-74 REST routes (`0..73`):
+80 REST routes (`0..79`):
 
 - `GET /health` — `{"ok":true,"service":"radiant-blood"}`.
 - `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
@@ -434,6 +474,10 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `POST /api/v1/workspaces/{ws}/transactions/{id}/restore`,
   `/transactions/{id}/splits`, `/transactions/{id}/journal`, `/transfers/link`,
   `POST /api/v1/workspaces/{ws}/transfers/match` (optional `{ dry_run?: bool }`),
+  `GET/POST /api/v1/workspaces/{ws}/rules`,
+  `PATCH/DELETE /api/v1/workspaces/{ws}/rules/{id}`,
+  `GET /api/v1/workspaces/{ws}/patterns?as_of=&detector=&kind=&include_ended=`,
+  `GET /api/v1/workspaces/{ws}/patterns/{id}?as_of=`,
   `GET /api/v1/workspaces/{ws}/activity` (merges `batch` and `sync_run` tables, which remain
   separate in the DB; supports `?kind=all|edit|sync`, `?connection_id=`,
   `?include_empty=true|false`, `?limit=`; returns `undoable`, `undo_blocked_reason`, and
@@ -514,7 +558,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   - Static assets (`scheme.js`, `favicon.svg`, `/assets/*`), one-click Plaid connect at
     `/connect/{token}`, and agent quickstart Markdown at `/index.md` (also returned when
     `Accept` prefers `text/markdown`).
-- `POST /mcp` — exposes 27 clean, unprefixed tools:
+- `POST /mcp` — exposes 33 clean, unprefixed tools:
   - Sync (5): `workspaces_list`, `connections_list`, `connection_create_handoff`,
     `connection_sync`, `activity_list`.
   - Accounts (5): `accounts_list` (with `include_deleted`), `account_create`, `account_update`,
@@ -527,6 +571,8 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
     `transactions_import`, `transactions_categorize`.
   - Transfers, Undo & Reports (5): `transfer_link`, `transfers_match`, `batch_undo`,
     `balances_summary`, `spending`.
+  - Rules (4): `rules_list`, `rule_create`, `rule_update`, `rule_delete`.
+  - Patterns (2): `patterns_list`, `pattern_get`.
 
 ## Web SPA (monorepo `web/`)
 

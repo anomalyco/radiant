@@ -1,0 +1,427 @@
+/// Integration tests for rules CRUD, rules in auto-categorize, and read-only pattern scans.
+namespace radiant.blood
+
+priv fn rpt_init() needs { sql.Db } {
+    try { init_schema_v2()? } catch { _e => assert false }
+}
+
+priv fn rpt_dec(s: str) -> decimal.Decimal {
+    try { parse_decimal_str(s)? } catch { _e => decimal.Decimal.ZERO }
+}
+
+priv fn rpt_iso(s: str) -> IsoDate {
+    IsoDate { raw: s.clone() }
+}
+
+priv fn rpt_ws(s: str) -> Id<WorkspaceTag> {
+    Id.new<WorkspaceTag>(s)
+}
+
+priv fn rpt_is_bad_request(res: Result<Rule, AppError>) -> bool {
+    match res {
+        Result.Err { error: AppError.BadRequest { .. } } => true,
+        _ => false,
+    }
+}
+
+priv fn rpt_is_not_found_rule(res: Result<Rule, AppError>) -> bool {
+    match res {
+        Result.Err { error: AppError.NotFound { .. } } => true,
+        _ => false,
+    }
+}
+
+priv fn rpt_create_acct(ws: Id<WorkspaceTag>, name: str, kind: AccountKind) -> LedgerAccountRow needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    ledger_create_account(
+        ws, name, kind,
+        Option<Id<LedgerAccountTag>>.None,
+        Option<str>.None,
+        Option<decimal.Decimal>.None,
+        Option<IsoDate>.None,
+        Option<str>.None,
+    )?
+}
+
+priv fn rpt_create_tx(
+    ws: Id<WorkspaceTag>,
+    acct: Id<LedgerAccountTag>,
+    ext_id: str,
+    date: str,
+    amount: str,
+    payee: str,
+    cat: Option<Id<LedgerAccountTag>>,
+) -> Id<TransactionTag> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let w: LedgerWriteResult = ledger_create_manual_transaction(
+        ws, acct, ext_id, rpt_iso(date), rpt_dec(amount),
+        Option.Some(payee.clone()), cat, Option<str>.None, Option<str>.None,
+    )?
+    w.transaction.id
+}
+
+test "rules CRUD, ordering, validation, and account checks" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                rpt_init()
+                let ws: Id<WorkspaceTag> = rpt_ws("ws_rules_crud")
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let chk: LedgerAccountRow = rpt_create_acct(ws.clone(), "Checking", AccountKind.Asset)?
+                let sav: LedgerAccountRow = rpt_create_acct(ws.clone(), "Savings", AccountKind.Asset)?
+                let closed_acc: LedgerAccountRow = rpt_create_acct(ws.clone(), "Old Card", AccountKind.Liability)?
+                let _ = ledger_update_account(
+                    ws.clone(), closed_acc.id.clone(),
+                    Option<str>.None, false, Option<Id<LedgerAccountTag>>.None,
+                    false, Option<str>.None, Option.Some(true),
+                )?
+                let cat: LedgerAccountRow = rpt_create_acct(ws.clone(), "Groceries", AccountKind.Expense)?
+
+                // Create rules with different & equal priorities.
+                let r_low: Rule = ledger_create_rule(
+                    ws.clone(), "  Low Ask  ",
+                    RuleMatch { payee: Option.Some("Venmo") },
+                    RuleAction.Ask, 1i64, true,
+                )?
+                assert r_low.name == "Low Ask"
+                assert r_low.origin == RuleOrigin.Person
+                assert r_low.enabled
+                let r_high: Rule = ledger_create_rule(
+                    ws.clone(), "High Transfer",
+                    RuleMatch { account_id: Option.Some(chk.id.raw.clone()), text_contains: Option.Some("savings") },
+                    RuleAction.Transfer { account_id: sav.id.raw.clone() }, 10i64, true,
+                )?
+                let r_tie: Rule = ledger_create_rule(
+                    ws.clone(), "Tie Wait",
+                    RuleMatch { commodity: Option.Some("USD") },
+                    RuleAction.WaitForLink, 10i64, true,
+                )?
+
+                // Ordered by priority DESC, id ASC.
+                let listed: Vec<Rule> = ledger_list_rules(ws.clone())?
+                assert listed.len() == 3u64
+                assert listed[0u64].priority == 10i64
+                assert listed[1u64].priority == 10i64
+                assert listed[2u64].id == r_low.id
+                let first_id: str = if r_high.id < r_tie.id { r_high.id.clone() } else { r_tie.id.clone() }
+                let second_id: str = if r_high.id < r_tie.id { r_tie.id.clone() } else { r_high.id.clone() }
+                assert listed[0u64].id == first_id
+                assert listed[1u64].id == second_id
+
+                // Update & disable (plus no-op update does not 404).
+                let upd: Rule = ledger_update_rule(
+                    ws.clone(), r_low.id.clone(),
+                    Option.Some("  Updated Ask "),
+                    Option<RuleMatch>.None,
+                    Option<RuleAction>.None,
+                    Option.Some(20i64),
+                    Option.Some(false),
+                )?
+                assert upd.name == "Updated Ask"
+                assert upd.priority == 20i64
+                assert !upd.enabled
+                let noop: Rule = ledger_update_rule(
+                    ws.clone(), r_low.id.clone(),
+                    Option<str>.None, Option<RuleMatch>.None, Option<RuleAction>.None,
+                    Option<i64>.None, Option<bool>.None,
+                )?
+                assert noop.id == r_low.id
+                let enabled_only: Vec<Rule> = ledger_load_enabled_rules(ws.raw.clone())?
+                assert enabled_only.len() == 2u64
+
+                // Delete & 404 on missing.
+                ledger_delete_rule(ws.clone(), r_low.id.clone())?
+                assert ledger_list_rules(ws.clone())?.len() == 2u64
+                let del_missing: bool = try {
+                    ledger_delete_rule(ws.clone(), "rule_missing")?
+                    false
+                } catch {
+                    AppError.NotFound { .. } => true,
+                    _ => false,
+                }
+                assert del_missing
+                let upd_missing: Result<Rule, AppError> = try {
+                    Result<Rule, AppError>.Ok {
+                        value: ledger_update_rule(
+                            ws.clone(), "rule_missing",
+                            Option.Some("X"), Option<RuleMatch>.None, Option<RuleAction>.None,
+                            Option<i64>.None, Option<bool>.None,
+                        )?
+                    }
+                } catch {
+                    e => Result<Rule, AppError>.Err { error: e }
+                }
+                assert rpt_is_not_found_rule(upd_missing)
+
+                // 400 validations: empty name, empty matcher, min > max, bad Transfer targets.
+                let bad_name: Result<Rule, AppError> = try {
+                    Result<Rule, AppError>.Ok { value: ledger_create_rule(ws.clone(), "   ", RuleMatch { payee: Option.Some("A") }, RuleAction.Ask, 0i64, true)? }
+                } catch { e => Result<Rule, AppError>.Err { error: e } }
+                assert rpt_is_bad_request(bad_name)
+
+                let bad_matcher: Result<Rule, AppError> = try {
+                    Result<Rule, AppError>.Ok { value: ledger_create_rule(ws.clone(), "Empty", RuleMatch {}, RuleAction.Ask, 0i64, true)? }
+                } catch { e => Result<Rule, AppError>.Err { error: e } }
+                assert rpt_is_bad_request(bad_matcher)
+
+                let bad_range: Result<Rule, AppError> = try {
+                    Result<Rule, AppError>.Ok {
+                        value: ledger_create_rule(
+                            ws.clone(), "Range",
+                            RuleMatch { amount: Option.Some(RuleAmount.Range { min: Option.Some(rpt_dec("100")), max: Option.Some(rpt_dec("50")) }) },
+                            RuleAction.Ask, 0i64, true,
+                        )?
+                    }
+                } catch { e => Result<Rule, AppError>.Err { error: e } }
+                assert rpt_is_bad_request(bad_range)
+
+                let bad_cat: Result<Rule, AppError> = try {
+                    Result<Rule, AppError>.Ok {
+                        value: ledger_create_rule(ws.clone(), "ToCat", RuleMatch { payee: Option.Some("X") }, RuleAction.Transfer { account_id: cat.id.raw.clone() }, 0i64, true)?
+                    }
+                } catch { e => Result<Rule, AppError>.Err { error: e } }
+                assert rpt_is_bad_request(bad_cat)
+
+                let bad_closed: Result<Rule, AppError> = try {
+                    Result<Rule, AppError>.Ok {
+                        value: ledger_create_rule(ws.clone(), "ToClosed", RuleMatch { payee: Option.Some("X") }, RuleAction.Transfer { account_id: closed_acc.id.raw.clone() }, 0i64, true)?
+                    }
+                } catch { e => Result<Rule, AppError>.Err { error: e } }
+                assert rpt_is_bad_request(bad_closed)
+
+                let bad_sys: Result<Rule, AppError> = try {
+                    Result<Rule, AppError>.Ok {
+                        value: ledger_create_rule(ws.clone(), "ToSys", RuleMatch { payee: Option.Some("X") }, RuleAction.Transfer { account_id: sys.in_transit.raw.clone() }, 0i64, true)?
+                    }
+                } catch { e => Result<Rule, AppError>.Err { error: e } }
+                assert rpt_is_bad_request(bad_sys)
+
+                let bad_match_acc: Result<Rule, AppError> = try {
+                    Result<Rule, AppError>.Ok {
+                        value: ledger_create_rule(ws.clone(), "MatchCat", RuleMatch { account_id: Option.Some(cat.id.raw.clone()) }, RuleAction.Ask, 0i64, true)?
+                    }
+                } catch { e => Result<Rule, AppError>.Err { error: e } }
+                assert rpt_is_bad_request(bad_match_acc)
+            }
+        }
+    }
+}
+
+test "rules in ledger_auto_categorize: Ask, WaitForLink, Transfer hold, priority, disabled, rebuild, reset" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                rpt_init()
+                let owner: V2User = v2_upsert_user("iss", "rpt_cat", "rpt_cat@example.com", Option<str>.None)?
+                let ws_row: V2Workspace = v2_create_workspace(owner.id, "Rules Cat", "rules-cat", Currency.parse("USD")?)?
+                let ws: Id<WorkspaceTag> = ws_row.id.clone()
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let chk: LedgerAccountRow = rpt_create_acct(ws.clone(), "Checking", AccountKind.Asset)?
+                let sav: LedgerAccountRow = rpt_create_acct(ws.clone(), "Savings", AccountKind.Asset)?
+                let food: LedgerAccountRow = rpt_create_acct(ws.clone(), "Food", AccountKind.Expense)?
+                let inc: LedgerAccountRow = rpt_create_acct(ws.clone(), "Income", AccountKind.Income)?
+                let _ = v2_update_workspace_categorization(
+                    ws.clone(),
+                    Option.Some(CategorizeMode.HandsOff),
+                    true, Option.Some(food.id.raw.clone()),
+                    true, Option.Some(inc.id.raw.clone()),
+                )?
+
+                // Seed Tier 1 history for "Venmo", "Zelle", and "Coffee".
+                let _ = rpt_create_tx(ws.clone(), chk.id.clone(), "h1", "2026-01-01", "-20.00", "Venmo", Option.Some(food.id.clone()))?
+                let _ = rpt_create_tx(ws.clone(), chk.id.clone(), "h2", "2026-01-02", "-25.00", "Zelle", Option.Some(food.id.clone()))?
+                let _ = rpt_create_tx(ws.clone(), chk.id.clone(), "h3", "2026-01-03", "-5.00", "Coffee", Option.Some(food.id.clone()))?
+
+                // Rules: Ask on Venmo (beats lower-priority Transfer), WaitForLink on Zelle,
+                // disabled Ask on Coffee, Transfer -> Savings on "Move Savings".
+                let _ = ledger_create_rule(ws.clone(), "Venmo Low Transfer", RuleMatch { payee: Option.Some("Venmo") }, RuleAction.Transfer { account_id: sav.id.raw.clone() }, 1i64, true)?
+                let _ = ledger_create_rule(ws.clone(), "Venmo Ask", RuleMatch { payee: Option.Some("Venmo") }, RuleAction.Ask, 10i64, true)?
+                let _ = ledger_create_rule(ws.clone(), "Zelle Wait", RuleMatch { payee: Option.Some("Zelle") }, RuleAction.WaitForLink, 5i64, true)?
+                let _ = ledger_create_rule(ws.clone(), "Coffee Disabled", RuleMatch { payee: Option.Some("Coffee") }, RuleAction.Ask, 100i64, false)?
+                let _ = ledger_create_rule(ws.clone(), "Savings Hold", RuleMatch { payee: Option.Some("Move Savings") }, RuleAction.Transfer { account_id: sav.id.raw.clone() }, 5i64, true)?
+
+                let tx_venmo: Id<TransactionTag> = rpt_create_tx(ws.clone(), chk.id.clone(), "u1", "2026-02-01", "-20.00", "Venmo", Option<Id<LedgerAccountTag>>.None)?
+                let tx_zelle: Id<TransactionTag> = rpt_create_tx(ws.clone(), chk.id.clone(), "u2", "2026-02-02", "-25.00", "Zelle", Option<Id<LedgerAccountTag>>.None)?
+                let tx_coffee: Id<TransactionTag> = rpt_create_tx(ws.clone(), chk.id.clone(), "u3", "2026-02-03", "-5.00", "Coffee", Option<Id<LedgerAccountTag>>.None)?
+                let tx_hold: Id<TransactionTag> = rpt_create_tx(ws.clone(), chk.id.clone(), "u4", "2026-02-04", "-500.00", "Move Savings", Option<Id<LedgerAccountTag>>.None)?
+
+                // Run in HandsOff mode: Ask & WaitForLink still skip (override Tier 1),
+                // disabled rule ignored (Coffee categorized), Transfer held in transit.
+                let res: CategorizeResult = ledger_auto_categorize(
+                    ws.clone(), Option<Vec<str>>.None, false, Option.Some(CategorizeMode.HandsOff), false,
+                )?
+                assert res.skipped_rule_count == 2u64
+                assert res.held_transfer_count == 1u64
+                assert res.categorized_count == 1u64
+                let bid: Id<BatchTag> = match res.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected batch_id" },
+                }
+
+                let v_venmo: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_venmo, false)?
+                let v_zelle: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_zelle, false)?
+                let v_coffee: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_coffee, false)?
+                assert v_venmo.category_id == Option.Some(sys.uncategorized.clone()) || v_venmo.category_id is Option.None
+                assert v_zelle.category_id == Option.Some(sys.uncategorized.clone()) || v_zelle.category_id is Option.None
+                assert v_coffee.category_id == Option.Some(food.id.clone())
+
+                // Held transfer has p2 in Transfers in transit, unlinked, and a Log change naming the rule.
+                let v_hold: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_hold.clone(), true)?
+                assert v_hold.transfer is Option.None
+                let postings: Vec<Posting> = v_hold.postings ?? []
+                let saw_transit: bool = false
+                for i in 0u64..postings.len() {
+                    if !postings[i].primary {
+                        assert postings[i].account_id == sys.in_transit
+                        assert postings[i].transfer_id is Option.None
+                        saw_transit = true
+                    }
+                }
+                assert saw_transit
+                let log_cnt: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ? AND entity_id = ? AND batch_id = ? AND op_json LIKE '%Savings Hold%'",
+                    [sql.text(ws.raw.clone()), sql.text(tx_hold.raw.clone()), sql.text(bid.raw.clone())],
+                )?
+                assert log_cnt == 1i64
+                let b_src: str = sql.scalar<str>(
+                    "SELECT source FROM batch WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws.raw.clone()), sql.text(bid.raw.clone())],
+                )?
+                assert b_src == "pipeline"
+
+                // When matching +$500 arrives in Savings, ledger_match_transfers links it!
+                let tx_in: Id<TransactionTag> = rpt_create_tx(ws.clone(), sav.id.clone(), "u5", "2026-02-05", "500.00", "Transfer from Checking", Option<Id<LedgerAccountTag>>.None)?
+                let tm: MatchTransfersResult = ledger_match_transfers(ws.clone(), false)?
+                assert tm.linked_count == 1u64
+                let v_hold_linked: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_hold, false)?
+                let v_in_linked: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_in, false)?
+                assert v_hold_linked.transfer is Option.Some
+                assert v_in_linked.transfer is Option.Some
+
+                // Undoable pipeline batch check (separate hold-only tx).
+                let tx_hold2: Id<TransactionTag> = rpt_create_tx(ws.clone(), chk.id.clone(), "u6", "2026-02-10", "-120.00", "Move Savings", Option<Id<LedgerAccountTag>>.None)?
+                let res2: CategorizeResult = ledger_auto_categorize(
+                    ws.clone(), Option.Some([tx_hold2.raw.clone()]), false, Option<CategorizeMode>.None, false,
+                )?
+                assert res2.held_transfer_count == 1u64
+                assert res2.categorized_count == 0u64
+                let bid2: Id<BatchTag> = match res2.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected batch_id 2" },
+                }
+                let _ = ledger_undo_batch(ws.clone(), bid2)?
+                let v_hold2: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_hold2, true)?
+                let p2s: Vec<Posting> = v_hold2.postings ?? []
+                for i in 0u64..p2s.len() {
+                    if !p2s[i].primary {
+                        assert p2s[i].account_id == sys.uncategorized
+                    }
+                }
+
+                // rebuild_workspace_ledger preserves rule rows; ledger_reset_workspace clears them.
+                let _ = rebuild_workspace_ledger(ws.clone())?
+                assert ledger_list_rules(ws.clone())?.len() == 5u64
+                ledger_reset_workspace(ws.clone())?
+                assert ledger_list_rules(ws.clone())?.len() == 0u64
+            }
+        }
+    }
+}
+
+test "ledger_scan_patterns and ledger_get_pattern detect monthly Netflix and ignore pending/transfers" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                rpt_init()
+                let ws: Id<WorkspaceTag> = rpt_ws("ws_patterns")
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let chk: LedgerAccountRow = rpt_create_acct(ws.clone(), "Checking", AccountKind.Asset)?
+                let sav: LedgerAccountRow = rpt_create_acct(ws.clone(), "Savings", AccountKind.Asset)?
+
+                // 4 monthly Netflix -$15.99.
+                let _ = rpt_create_tx(ws.clone(), chk.id.clone(), "nf1", "2026-01-15", "-15.99", "Netflix", Option<Id<LedgerAccountTag>>.None)?
+                let _ = rpt_create_tx(ws.clone(), chk.id.clone(), "nf2", "2026-02-15", "-15.99", "Netflix", Option<Id<LedgerAccountTag>>.None)?
+                let _ = rpt_create_tx(ws.clone(), chk.id.clone(), "nf3", "2026-03-15", "-15.99", "Netflix", Option<Id<LedgerAccountTag>>.None)?
+                let _ = rpt_create_tx(ws.clone(), chk.id.clone(), "nf4", "2026-04-15", "-15.99", "Netflix", Option<Id<LedgerAccountTag>>.None)?
+
+                // 1 pending Netflix (ignored).
+                let _ = sql.exec(
+                    "INSERT INTO \"transaction\" (workspace_id, id, account_id, external_id, date, payee, pending) VALUES (?, 'tx_nf_pend', ?, 'nf_pend', '2026-04-20', 'Netflix', 1)",
+                    [sql.text(ws.raw.clone()), sql.text(chk.id.raw.clone())],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO posting (workspace_id, id, transaction_id, account_id, commodity, amount, date, pending, \"primary\") VALUES (?, 'p_nfp_1', 'tx_nf_pend', ?, 'USD', '-15.99', '2026-04-20', 1, 1)",
+                    [sql.text(ws.raw.clone()), sql.text(chk.id.raw.clone())],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO posting (workspace_id, id, transaction_id, account_id, commodity, amount, date, pending, \"primary\") VALUES (?, 'p_nfp_2', 'tx_nf_pend', ?, 'USD', '15.99', '2026-04-20', 1, 0)",
+                    [sql.text(ws.raw.clone()), sql.text(sys.uncategorized.raw.clone())],
+                )?
+
+                // 1 linked transfer (ignored).
+                let tr_out: Id<TransactionTag> = rpt_create_tx(ws.clone(), chk.id.clone(), "tr1", "2026-04-18", "-15.99", "Netflix", Option<Id<LedgerAccountTag>>.None)?
+                let tr_in: Id<TransactionTag> = rpt_create_tx(ws.clone(), sav.id.clone(), "tr2", "2026-04-18", "15.99", "Netflix", Option<Id<LedgerAccountTag>>.None)?
+                let _ = ledger_link_transfer(ws.clone(), tr_out, tr_in)?
+
+                let as_of: Option<IsoDate> = Option.Some(rpt_iso("2026-04-25"))
+                let scan: PatternScanResult = ledger_scan_patterns(
+                    ws.clone(), as_of.clone(), Option<Vec<str>>.None, Option<str>.None, false,
+                )?
+                assert scan.patterns.len() == 1u64
+                let p: PatternRecord = scan.patterns[0u64].clone()
+                assert p.kind == "recurring_series"
+                assert p.status == "active"
+                assert p.occurrences == 4u64
+                match p.period.clone() {
+                    Option.Some(per) => assert per.cadence == Option.Some("monthly".clone()),
+                    Option.None => assert false,
+                }
+                match p.amount.clone() {
+                    Option.Some(PatternAmount.Fixed { amount }) => assert amount == rpt_dec("15.99"),
+                    _ => assert false,
+                }
+                assert scan.totals.len() == 1u64
+                assert scan.totals[0u64].commodity == "USD"
+                assert scan.totals[0u64].outflow_monthly == rpt_dec("15.99")
+
+                // Get by id.
+                let fetched: PatternRecord = ledger_get_pattern(ws.clone(), p.id.clone(), as_of.clone())?
+                assert fetched.id == p.id
+
+                // 404 on unknown valid pat_ id.
+                let nf: bool = try {
+                    let _ = ledger_get_pattern(ws.clone(), "pat_000000000000000000000000", as_of.clone())?
+                    false
+                } catch {
+                    AppError.NotFound { .. } => true,
+                    _ => false,
+                }
+                assert nf
+
+                // 400 on malformed id.
+                let bad_id: bool = try {
+                    let _ = ledger_get_pattern(ws.clone(), "not_a_pat", as_of.clone())?
+                    false
+                } catch {
+                    AppError.BadRequest { .. } => true,
+                    _ => false,
+                }
+                assert bad_id
+
+                // 400 on unknown kind.
+                let bad_kind: bool = try {
+                    let _ = ledger_scan_patterns(ws.clone(), as_of.clone(), Option<Vec<str>>.None, Option.Some("bogus_kind".clone()), false)?
+                    false
+                } catch {
+                    AppError.BadRequest { .. } => true,
+                    _ => false,
+                }
+                assert bad_kind
+
+                // [] on unknown detector.
+                let empty_det: PatternScanResult = ledger_scan_patterns(
+                    ws, as_of, Option.Some(["no_such_detector".clone()]), Option<str>.None, false,
+                )?
+                assert empty_det.patterns.len() == 0u64
+            }
+        }
+    }
+}

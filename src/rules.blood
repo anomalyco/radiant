@@ -1,0 +1,508 @@
+/// Pure structural rules engine: data types, validation, matching, and precedence.
+/// Rules only perform structural actions (wait for link, ask, hold transfer in transit);
+/// payee naming, categorization, and splits are never rules.
+/// Zero I/O, zero SQL, zero clocks, zero randomness.
+namespace radiant.blood
+
+// ---------------------------------------------------------------------------
+// Direction
+// ---------------------------------------------------------------------------
+
+/// Which way a rule's transaction goes, from its amount's ledger sign.
+@derive(Eq, Show, Copy)
+pub enum RuleDirection {
+    Outflow
+    Inflow
+}
+
+pub fn RuleDirection.as_str(dir: RuleDirection) -> str {
+    match dir {
+        RuleDirection.Outflow => "outflow",
+        RuleDirection.Inflow => "inflow",
+    }
+}
+
+pub fn RuleDirection.parse(s: str) -> Result<RuleDirection, str> {
+    if s == "outflow" {
+        Result<RuleDirection, str>.Ok { value: RuleDirection.Outflow }
+    } else if s == "inflow" {
+        Result<RuleDirection, str>.Ok { value: RuleDirection.Inflow }
+    } else {
+        Result<RuleDirection, str>.Err { error: "invalid rule direction: ${s}" }
+    }
+}
+
+/// Outflow when `amount < 0`; zero and positive amounts are Inflow.
+pub fn RuleDirection.of_amount(amount: decimal.Decimal) -> RuleDirection {
+    if amount.lt(decimal.Decimal.ZERO) {
+        RuleDirection.Outflow
+    } else {
+        RuleDirection.Inflow
+    }
+}
+
+impl std.Json for RuleDirection {
+    fn to_json(x: RuleDirection, mut out: [u8], mut at: u64) {
+        let s: str = RuleDirection.as_str(x)
+        std.json.put_str(mut out, mut at, s)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> RuleDirection fails { std.json.Bad } {
+        let start: u64 = at
+        let raw: str = std.Json.from_json(bytes, mut at)?
+        match RuleDirection.parse(raw) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => fail std.json.Bad {
+                at: start,
+                field: Option<str>.None,
+                expected: "rule direction",
+                found: std.json.Token.Str,
+            },
+        }
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RuleDirection fails { std.json.Bad } {
+        let start: u64 = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        match RuleDirection.parse(raw) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => fail std.json.Bad {
+                at: start,
+                field: Option<str>.None,
+                expected: "rule direction",
+                found: std.json.Token.Str,
+            },
+        }
+    }
+
+    fn absent() -> RuleDirection fails { std.json.Bad } {
+        fail std.json.Bad {
+            at: 0u64,
+            field: Option<str>.None,
+            expected: "rule direction",
+            found: std.json.Token.Missing,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Amount matcher
+// ---------------------------------------------------------------------------
+
+/// The amount a rule matches on `|amount|`: one exact value, or an inclusive range
+/// where an unset bound is open.
+@derive(Eq, Show, std.Json)
+pub enum RuleAmount {
+    Exact { amount: decimal.Decimal }
+    Range {
+        min: Option<decimal.Decimal> = Option.None,
+        max: Option<decimal.Decimal> = Option.None,
+    }
+}
+
+pub fn rule_amount_matches(ra: RuleAmount, amount: decimal.Decimal) -> bool {
+    let mag: decimal.Decimal = amount.abs()
+    match ra {
+        RuleAmount.Exact { amount: exact } => {
+            let target: decimal.Decimal = exact.abs()
+            mag.le(target) && mag.ge(target)
+        }
+        RuleAmount.Range { min, max } => {
+            let min_ok: bool = match min {
+                Option.Some(lo) => lo.le(mag),
+                Option.None => true,
+            }
+            let max_ok: bool = match max {
+                Option.Some(hi) => hi.ge(mag),
+                Option.None => true,
+            }
+            min_ok && max_ok
+        }
+    }
+}
+
+priv fn rule_check_decimal(d: decimal.Decimal, err_msg: str) -> Result<decimal.Decimal, str> {
+    try {
+        let n: decimal.Decimal = validate_amount_decimal(d)?
+        Result<decimal.Decimal, str>.Ok { value: n }
+    } catch {
+        _e => Result<decimal.Decimal, str>.Err { error: err_msg.clone() },
+    }
+}
+
+/// Validates a `RuleAmount`. Every present decimal must satisfy `validate_amount_decimal`
+/// and be non-negative (`>= 0`). Ranges require at least one bound and `min <= max`.
+pub fn rule_amount_validate(ra: RuleAmount) -> Result<(), str> {
+    match ra {
+        RuleAmount.Exact { amount } => {
+            let n: decimal.Decimal = match rule_check_decimal(amount, "invalid exact amount") {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<(), str>.Err { error: error },
+            }
+            if n.lt(decimal.Decimal.ZERO) {
+                return Result<(), str>.Err { error: "exact amount cannot be negative" }
+            }
+            Result<(), str>.Ok { value: () }
+        }
+        RuleAmount.Range { min, max } => {
+            if min is Option.None && max is Option.None {
+                return Result<(), str>.Err { error: "amount range requires min or max" }
+            }
+            let lo_opt: Option<decimal.Decimal> = match min {
+                Option.Some(lo) => {
+                    let n: decimal.Decimal = match rule_check_decimal(lo, "invalid amount range min") {
+                        Result.Ok { value } => value,
+                        Result.Err { error } => return Result<(), str>.Err { error: error },
+                    }
+                    if n.lt(decimal.Decimal.ZERO) {
+                        return Result<(), str>.Err { error: "amount range min cannot be negative" }
+                    }
+                    Option.Some(n)
+                }
+                Option.None => Option<decimal.Decimal>.None,
+            }
+            let hi_opt: Option<decimal.Decimal> = match max {
+                Option.Some(hi) => {
+                    let n: decimal.Decimal = match rule_check_decimal(hi, "invalid amount range max") {
+                        Result.Ok { value } => value,
+                        Result.Err { error } => return Result<(), str>.Err { error: error },
+                    }
+                    if n.lt(decimal.Decimal.ZERO) {
+                        return Result<(), str>.Err { error: "amount range max cannot be negative" }
+                    }
+                    Option.Some(n)
+                }
+                Option.None => Option<decimal.Decimal>.None,
+            }
+            match lo_opt {
+                Option.Some(lo) => match hi_opt {
+                    Option.Some(hi) => {
+                        if lo.gt(hi) {
+                            return Result<(), str>.Err { error: "amount range min cannot exceed max" }
+                        }
+                    }
+                    Option.None => (),
+                },
+                Option.None => (),
+            }
+            Result<(), str>.Ok { value: () }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Matcher, action, origin, rule, and input
+// ---------------------------------------------------------------------------
+
+/// All set conditions must hold (AND); an unset condition matches anything.
+@derive(Eq, Show, std.Json)
+pub struct RuleMatch {
+    @std.Json(omit_empty: true) pub payee: Option<str> = Option.None,
+    @std.Json(omit_empty: true) pub account_id: Option<str> = Option.None,
+    @std.Json(omit_empty: true) pub direction: Option<RuleDirection> = Option.None,
+    @std.Json(omit_empty: true) pub commodity: Option<str> = Option.None,
+    @std.Json(omit_empty: true) pub amount: Option<RuleAmount> = Option.None,
+    @std.Json(omit_empty: true) pub text_contains: Option<str> = Option.None,
+}
+
+pub fn rule_match_has_condition(m: RuleMatch) -> bool {
+    !(m.payee is Option.None)
+        || !(m.account_id is Option.None)
+        || !(m.direction is Option.None)
+        || !(m.commodity is Option.None)
+        || !(m.amount is Option.None)
+        || !(m.text_contains is Option.None)
+}
+
+/// What a rule does: exactly one of the three structural actions.
+@derive(Eq, Show, std.Json)
+pub enum RuleAction {
+    WaitForLink
+    Ask
+    Transfer { account_id: str }
+}
+
+pub fn RuleAction.as_str(action: RuleAction) -> str {
+    match action {
+        RuleAction.WaitForLink => "wait_for_link",
+        RuleAction.Ask => "ask",
+        RuleAction.Transfer { .. } => "transfer",
+    }
+}
+
+/// Who owns or created the rule.
+@derive(Eq, Show, std.Json)
+pub enum RuleOrigin {
+    Person
+    Loan { account_id: str }
+}
+
+pub fn RuleOrigin.as_str(origin: RuleOrigin) -> str {
+    match origin {
+        RuleOrigin.Person => "person",
+        RuleOrigin.Loan { .. } => "loan",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Rule {
+    pub id: str,
+    pub name: str,
+    pub matcher: RuleMatch,
+    pub action: RuleAction,
+    pub priority: i64 = 0i64,
+    pub enabled: bool = true,
+    pub origin: RuleOrigin = RuleOrigin.Person,
+    pub created_at: str = "",
+    pub updated_at: str = "",
+}
+
+/// What a transaction looks like to a rule.
+@derive(Eq, Show)
+pub struct RuleInput {
+    pub payee: Option<str>,
+    pub account_id: str,
+    pub commodity: str,
+    pub amount: decimal.Decimal,
+    pub bank_text: str,
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------
+
+priv fn rule_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn rule_eq_ascii_ci(a: str, b: str) -> bool {
+    let na: u64 = a.len()
+    if na != b.len() {
+        return false
+    }
+    for i in 0u64..na {
+        if rule_ascii_lower_byte(std.text.byte(a, i)) != rule_ascii_lower_byte(std.text.byte(b, i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rule_contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let nh: u64 = haystack.len()
+    let nn: u64 = needle.len()
+    if nn == 0u64 {
+        return true
+    }
+    if nn > nh {
+        return false
+    }
+    let last: u64 = nh - nn
+    for start in 0u64..(last + 1u64) {
+        let matched: bool = true
+        for j in 0u64..nn {
+            let hb: u8 = rule_ascii_lower_byte(std.text.byte(haystack, start + j))
+            let nb: u8 = rule_ascii_lower_byte(std.text.byte(needle, j))
+            if hb != nb {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rule_utf8_char_count(s: str) -> u64 {
+    let n: u64 = s.len()
+    let count: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = std.text.byte(s, i)
+        if b < 128u8 || b >= 192u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn rule_str_lt(a: str, b: str) -> bool {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let limit: u64 = if na < nb { na } else { nb }
+    for i in 0u64..limit {
+        let ba: u8 = std.text.byte(a, i)
+        let bb: u8 = std.text.byte(b, i)
+        if ba < bb {
+            return true
+        }
+        if ba > bb {
+            return false
+        }
+    }
+    na < nb
+}
+
+// ---------------------------------------------------------------------------
+// Validation, matching, precedence, and log formatting
+// ---------------------------------------------------------------------------
+
+pub const MAX_RULE_NAME_CHARS: u64 = 200u64
+
+pub fn validate_rule(name: str, matcher: RuleMatch, action: RuleAction) -> Result<(), str> {
+    let trimmed_name: str = std.text.trim(name).clone()
+    if trimmed_name.len() == 0u64 {
+        return Result<(), str>.Err { error: "rule name must not be empty" }
+    }
+    if rule_utf8_char_count(trimmed_name) > MAX_RULE_NAME_CHARS {
+        return Result<(), str>.Err { error: "rule name must be at most 200 characters" }
+    }
+    match matcher.amount {
+        Option.Some(ra) => match rule_amount_validate(ra) {
+            Result.Ok { .. } => (),
+            Result.Err { error } => return Result<(), str>.Err { error: error },
+        },
+        Option.None => (),
+    }
+    match matcher.commodity {
+        Option.Some(c) => {
+            let ok: bool = try {
+                let _ = Currency.parse_commodity(c)?
+                true
+            } catch {
+                _e => false,
+            }
+            if !ok {
+                return Result<(), str>.Err { error: "invalid commodity" }
+            }
+        }
+        Option.None => (),
+    }
+    match matcher.payee {
+        Option.Some(p) => {
+            if std.text.trim(p).len() == 0u64 {
+                return Result<(), str>.Err { error: "payee condition must not be empty" }
+            }
+        }
+        Option.None => (),
+    }
+    match matcher.text_contains {
+        Option.Some(t) => {
+            if std.text.trim(t).len() == 0u64 {
+                return Result<(), str>.Err { error: "text_contains condition must not be empty" }
+            }
+        }
+        Option.None => (),
+    }
+    match action {
+        RuleAction.Transfer { account_id } => {
+            if std.text.trim(account_id).len() == 0u64 {
+                return Result<(), str>.Err { error: "transfer action requires account_id" }
+            }
+        }
+        RuleAction.WaitForLink => (),
+        RuleAction.Ask => (),
+    }
+    if !rule_match_has_condition(matcher) {
+        return Result<(), str>.Err { error: "rule matcher requires at least one condition" }
+    }
+    Result<(), str>.Ok { value: () }
+}
+
+pub fn rule_matches(matcher: RuleMatch, input: RuleInput) -> bool {
+    match matcher.payee {
+        Option.Some(want) => match input.payee {
+            Option.Some(actual) => {
+                if !rule_eq_ascii_ci(std.text.trim(actual), std.text.trim(want)) {
+                    return false
+                }
+            }
+            Option.None => return false,
+        },
+        Option.None => (),
+    }
+    match matcher.account_id {
+        Option.Some(want) => {
+            if input.account_id != want {
+                return false
+            }
+        }
+        Option.None => (),
+    }
+    match matcher.direction {
+        Option.Some(want) => {
+            if RuleDirection.of_amount(input.amount) != want {
+                return false
+            }
+        }
+        Option.None => (),
+    }
+    match matcher.commodity {
+        Option.Some(want) => {
+            if input.commodity != want {
+                return false
+            }
+        }
+        Option.None => (),
+    }
+    match matcher.amount {
+        Option.Some(want) => {
+            if !rule_amount_matches(want, input.amount) {
+                return false
+            }
+        }
+        Option.None => (),
+    }
+    match matcher.text_contains {
+        Option.Some(want) => {
+            if !rule_contains_ascii_ci(input.bank_text, want) {
+                return false
+            }
+        }
+        Option.None => (),
+    }
+    true
+}
+
+/// Picks the winning rule for `input`: enabled and matching only, highest `priority`
+/// first, ties broken by lowest `id` lexicographically. Independent of input order.
+pub fn pick_rule(rules: Vec<Rule>, input: RuleInput) -> Option<Rule> {
+    let best: Option<Rule> = Option<Rule>.None
+    for i in 0u64..rules.len() {
+        let candidate: Rule = rules[i].clone()
+        if !candidate.enabled {
+            continue
+        }
+        if !rule_matches(candidate.matcher.clone(), input.clone()) {
+            continue
+        }
+        let take: bool = match best {
+            Option.None => true,
+            Option.Some(cur) => {
+                candidate.priority > cur.priority
+                    || (candidate.priority == cur.priority && rule_str_lt(candidate.id, cur.id))
+            }
+        }
+        if take {
+            best = Option.Some(candidate)
+        }
+    }
+    best
+}
+
+pub fn rule_log_message(rule: Rule, target_account_name: Option<str>) -> str {
+    match rule.action {
+        RuleAction.WaitForLink => "Rule '${rule.name}': wait for link",
+        RuleAction.Ask => "Rule '${rule.name}': ask",
+        RuleAction.Transfer { account_id } => {
+            let target: str = match target_account_name {
+                Option.Some(name) => {
+                    if std.text.trim(name).len() > 0u64 { name.clone() } else { account_id.clone() }
+                }
+                Option.None => account_id.clone(),
+            }
+            "Rule '${rule.name}': held in transit for ${target}"
+        }
+    }
+}

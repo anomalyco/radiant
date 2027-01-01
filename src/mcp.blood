@@ -1,4 +1,4 @@
-/// MCP JSON-RPC 2.0 surface exposing 27 tools: provider-neutral bank-sync and double-entry ledger tools.
+/// MCP JSON-RPC 2.0 surface exposing 33 tools: provider-neutral bank-sync and double-entry ledger tools.
 namespace radiant.blood
 
 @derive(std.Json)
@@ -103,7 +103,13 @@ priv fn mcp_tools_json() -> str {
 {"name":"transfers_match","description":"Auto-link matching same-currency transfers across tracked accounts (rules-only, no AI; one undoable pipeline batch; cross-currency pairs are only returned as suggestions, never auto-linked)","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"dry_run":{"type":"boolean"}}}},
 {"name":"batch_undo","description":"Undo a ledger change batch","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"batch_id":{"type":"string"}},"required":["batch_id"]}},
 {"name":"balances_summary","description":"Summarize ledger assets, liabilities, net worth, and in-transit balances","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"as_of":{"type":"string"}}}},
-{"name":"spending","description":"Summarize ledger spending by category","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"date_from":{"type":"string"},"date_to":{"type":"string"}}}}
+{"name":"spending","description":"Summarize ledger spending by category","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"date_from":{"type":"string"},"date_to":{"type":"string"}}}},
+{"name":"rules_list","description":"List structural rules for a workspace ordered by priority descending, id ascending","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"}}}},
+{"name":"rule_create","description":"Create a structural rule (wait_for_link, ask, or transfer hold in transit)","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"name":{"type":"string"},"matcher":{"type":"object"},"action":{"type":["string","object"]},"priority":{"type":"integer"},"enabled":{"type":"boolean"}},"required":["name","matcher","action"]}},
+{"name":"rule_update","description":"Update a structural rule","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"rule_id":{"type":"string"},"name":{"type":"string"},"matcher":{"type":"object"},"action":{"type":["string","object"]},"priority":{"type":"integer"},"enabled":{"type":"boolean"}},"required":["rule_id"]}},
+{"name":"rule_delete","description":"Delete a structural rule","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"rule_id":{"type":"string"}},"required":["rule_id"]}},
+{"name":"patterns_list","description":"Scan ledger transactions for derived patterns (recurring series and installments) and per-commodity monthly totals","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"as_of":{"type":"string"},"detector":{"type":"string"},"kind":{"type":"string"},"include_ended":{"type":"boolean"}}}},
+{"name":"pattern_get","description":"Get a single derived pattern record by its pat_ id","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"pattern_id":{"type":"string"},"as_of":{"type":"string"}},"required":["pattern_id"]}}
 ]}"#.clone()
 }
 
@@ -135,6 +141,12 @@ priv fn mcp_known_tool(name: str) -> bool {
         || name == "batch_undo"
         || name == "balances_summary"
         || name == "spending"
+        || name == "rules_list"
+        || name == "rule_create"
+        || name == "rule_update"
+        || name == "rule_delete"
+        || name == "patterns_list"
+        || name == "pattern_get"
 }
 
 priv fn arg_str(args: std.json.Cursor, key: str) -> Option<str> fails { AppError } {
@@ -862,6 +874,90 @@ priv fn mcp_ledger_tool_call(
     Option.None
 }
 
+priv fn mcp_decode_opt<T: std.Json>(args: std.json.Cursor, key: str) -> Option<T> fails { AppError } {
+    let found: Option<std.json.Cursor> = try {
+        args.opt_field(key)?
+    } catch {
+        _e => fail .BadRequest { message: "Invalid tool arguments for ${key}" }
+    }
+    match found {
+        Option.Some(c) => {
+            let val: T = try {
+                c.decode<T>()?
+            } catch {
+                _e => fail .BadRequest { message: "Invalid tool arguments for ${key}" }
+            }
+            Option.Some(val)
+        }
+        Option.None => Option<T>.None,
+    }
+}
+
+priv fn mcp_dispatch_rules_patterns(
+    auth: AuthContext,
+    tool_name: str,
+    args: std.json.Cursor,
+) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    if tool_name == "rules_list" {
+        let ws: str = resolve_mcp_ws(auth, args, .Viewer)?
+        let rules: Vec<Rule> = ledger_list_rules(Id.new<WorkspaceTag>(ws))?
+        return Option.Some(std.json.encode<Vec<Rule>>(rules))
+    }
+    if tool_name == "rule_create" {
+        let ws: str = resolve_mcp_ws(auth, args, .Member)?
+        let name: str = arg_required_str(args, "name")?
+        let matcher: RuleMatch = match mcp_decode_opt<RuleMatch>(args, "matcher")? {
+            Option.Some(m) => m,
+            Option.None => fail .BadRequest { message: "Missing required tool argument: matcher" },
+        }
+        let action: RuleAction = match mcp_decode_opt<RuleAction>(args, "action")? {
+            Option.Some(a) => a,
+            Option.None => fail .BadRequest { message: "Missing required tool argument: action" },
+        }
+        let priority: i64 = arg_i64(args, "priority")? ?? 0i64
+        let enabled: bool = arg_bool_or(args, "enabled", true)?
+        let created: Rule = ledger_create_rule(Id.new<WorkspaceTag>(ws), name, matcher, action, priority, enabled)?
+        return Option.Some(std.json.encode<Rule>(created))
+    }
+    if tool_name == "rule_update" {
+        let ws: str = resolve_mcp_ws(auth, args, .Member)?
+        let rule_id: str = arg_required_str(args, "rule_id")?
+        let name: Option<str> = arg_str(args, "name")?
+        let matcher: Option<RuleMatch> = mcp_decode_opt<RuleMatch>(args, "matcher")?
+        let action: Option<RuleAction> = mcp_decode_opt<RuleAction>(args, "action")?
+        let priority: Option<i64> = arg_i64(args, "priority")?
+        let enabled: Option<bool> = arg_bool(args, "enabled")?
+        let updated: Rule = ledger_update_rule(Id.new<WorkspaceTag>(ws), rule_id, name, matcher, action, priority, enabled)?
+        return Option.Some(std.json.encode<Rule>(updated))
+    }
+    if tool_name == "rule_delete" {
+        let ws: str = resolve_mcp_ws(auth, args, .Member)?
+        let rule_id: str = arg_required_str(args, "rule_id")?
+        ledger_delete_rule(Id.new<WorkspaceTag>(ws), rule_id)?
+        return Option.Some(r#"{"deleted":true}"#.clone())
+    }
+    if tool_name == "patterns_list" {
+        let ws: str = resolve_mcp_ws(auth, args, .Viewer)?
+        let as_of: Option<IsoDate> = arg_date(args, "as_of")?
+        let detectors: Option<Vec<str>> = rp_parse_detectors_param(arg_str(args, "detector")?)
+        let kind: Option<str> = match arg_str(args, "kind")? {
+            Option.Some(v) => if v.len() > 0u64 { Option.Some(v) } else { Option<str>.None },
+            Option.None => Option<str>.None,
+        }
+        let include_ended: bool = arg_bool_or(args, "include_ended", false)?
+        let result: PatternScanResult = ledger_scan_patterns(Id.new<WorkspaceTag>(ws), as_of, detectors, kind, include_ended)?
+        return Option.Some(std.json.encode<PatternScanResult>(result))
+    }
+    if tool_name == "pattern_get" {
+        let ws: str = resolve_mcp_ws(auth, args, .Viewer)?
+        let pattern_id: str = arg_required_str(args, "pattern_id")?
+        let as_of: Option<IsoDate> = arg_date(args, "as_of")?
+        let record: PatternRecord = ledger_get_pattern(Id.new<WorkspaceTag>(ws), pattern_id, as_of)?
+        return Option.Some(std.json.encode<PatternRecord>(record))
+    }
+    Option<str>.None
+}
+
 priv fn mcp_tool_call(
     config: ServerConfig,
     auth: AuthContext,
@@ -953,7 +1049,11 @@ priv fn mcp_tool_call(
         let listed: ActivityList = list_workspace_activity(ws, kind_filter, conn_filter, include_empty, limit)?
         return std.json.encode<ActivityList>(listed)
     }
-    match mcp_ledger_tool_call(auth, tool_name.clone(), args)? {
+    match mcp_ledger_tool_call(auth.clone(), tool_name.clone(), args)? {
+        Option.Some(value) => return value,
+        Option.None => (),
+    }
+    match mcp_dispatch_rules_patterns(auth, tool_name.clone(), args)? {
         Option.Some(value) => return value,
         Option.None => (),
     }

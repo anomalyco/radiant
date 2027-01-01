@@ -101,6 +101,8 @@ pub struct CategorizeResult {
     pub skipped_ambiguous_count: u64,
     pub skipped_split_count: u64,
     pub skipped_low_confidence_count: u64 = 0u64,
+    pub skipped_rule_count: u64 = 0u64,
+    pub held_transfer_count: u64 = 0u64,
     pub unmatched_count: u64,
 }
 
@@ -659,7 +661,7 @@ priv fn lg_display_opt_dec(d: Option<decimal.Decimal>, commodity: str) -> Option
     }
 }
 
-priv fn lg_parse_dec(raw: str) -> decimal.Decimal fails { AppError } {
+pub fn lg_parse_dec(raw: str) -> decimal.Decimal fails { AppError } {
     try {
         parse_decimal_str(raw)?
     } catch {
@@ -724,7 +726,7 @@ priv fn lg_parse_commodity_arg(raw: str) -> str fails { AppError } {
     }
 }
 
-priv fn lg_map_sql(err: sql.Error) -> AppError {
+pub fn lg_map_sql(err: sql.Error) -> AppError {
     match err {
         .Connection => .Database { message: "database connection failed" },
         .Busy => .Conflict { message: "database busy, please retry" },
@@ -758,7 +760,7 @@ priv fn lg_map_ledger(err: LedgerError) -> AppError {
     }
 }
 
-priv fn lg_query_as<T: sql.Row>(statement: str, params: [sql.Val]) -> Vec<T> needs { sql.Db } fails { AppError } {
+pub fn lg_query_as<T: sql.Row>(statement: str, params: [sql.Val]) -> Vec<T> needs { sql.Db } fails { AppError } {
     let rows: Vec<T> = try {
         sql.query_as<T>(statement, params)?
     } catch {
@@ -767,7 +769,7 @@ priv fn lg_query_as<T: sql.Row>(statement: str, params: [sql.Val]) -> Vec<T> nee
     rows
 }
 
-priv fn lg_opt<T: sql.Row>(statement: str, params: [sql.Val]) -> Option<T> needs { sql.Db } fails { AppError } {
+pub fn lg_opt<T: sql.Row>(statement: str, params: [sql.Val]) -> Option<T> needs { sql.Db } fails { AppError } {
     let row: Option<T> = try {
         sql.query_opt<T>(statement, params)?
     } catch {
@@ -811,16 +813,16 @@ priv fn lg_scalar_opt_str(statement: str, params: [sql.Val]) -> Option<str> need
     }
 }
 
-priv fn lg_now() -> str needs { std.sys.Clock } {
+pub fn lg_now() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.sys.Clock.wall())
 }
 
-priv fn lg_today() -> str needs { std.sys.Clock } {
+pub fn lg_today() -> str needs { std.sys.Clock } {
     let ts: str = lg_now()
     ts[0u64..10u64].clone()
 }
 
-priv fn lg_new_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } fails { AppError } {
+pub fn lg_new_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } fails { AppError } {
     let id: str = try {
         new_id(prefix)?
     } catch {
@@ -4586,6 +4588,7 @@ priv struct LgCatPostingRow {
     transaction_id: str,
     id: str,
     account_id: str,
+    commodity: str,
     amount: str,
     transfer_id: Option<str>,
     primary: bool,
@@ -4598,6 +4601,8 @@ priv struct LgCatInput {
     target_uncat_postings: Vec<(str, str)>,
     target_has_source: Vec<(str, bool)>,
     all_changes: Vec<LedgerChange>,
+    rule_holds: Vec<(str, str)>,
+    skipped_rule_count: u64,
 }
 
 @derive(sql.Row)
@@ -4861,9 +4866,10 @@ priv fn lg_build_categorize_input(
         [sql.text(ws_raw.clone())],
     )?
     let posting_rows: Vec<LgCatPostingRow> = lg_query_as<LgCatPostingRow>(
-        "SELECT transaction_id, id, account_id, amount, transfer_id, \"primary\" FROM posting WHERE workspace_id = ?",
+        "SELECT transaction_id, id, account_id, commodity, amount, transfer_id, \"primary\" FROM posting WHERE workspace_id = ?",
         [sql.text(ws_raw.clone())],
     )?
+    let enabled_rules: Vec<Rule> = ledger_load_enabled_rules(ws_raw.clone())?
     let tm_accs: Vec<TmAccount> = lg_load_tm_accounts(ws_raw.clone())?
     let all_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_raw)?
 
@@ -4871,6 +4877,8 @@ priv fn lg_build_categorize_input(
     let history: Vec<CatHistoryRow> = []
     let target_uncat_postings: Vec<(str, str)> = []
     let target_has_source: Vec<(str, bool)> = []
+    let rule_holds: Vec<(str, str)> = []
+    let skipped_rule_count: u64 = 0u64
 
     for i in 0u64..tx_rows.len() {
         let t: LgCatTxRow = tx_rows[i].clone()
@@ -4917,6 +4925,55 @@ priv fn lg_build_categorize_input(
             }
             if in_scope && !flags.0 {
                 let hold_text: str = lg_cat_hold_raw_text(t.clone())
+                if enabled_rules.len() > 0u64 {
+                    let rule_in: RuleInput = RuleInput {
+                        payee: t.payee.clone(),
+                        account_id: prim.account_id.clone(),
+                        commodity: prim.commodity.clone(),
+                        amount: amt,
+                        bank_text: hold_text.clone(),
+                    }
+                    match pick_rule(enabled_rules.clone(), rule_in) {
+                        Option.Some(rule) => {
+                            match rule.action.clone() {
+                                RuleAction.WaitForLink => {
+                                    skipped_rule_count += 1u64
+                                }
+                                RuleAction.Ask => {
+                                    skipped_rule_count += 1u64
+                                }
+                                RuleAction.Transfer { account_id: target_aid } => {
+                                    let target_name: Option<str> = Option<str>.None
+                                    if target_aid != prim.account_id {
+                                        for k in 0u64..acc_rows.len() {
+                                            let a: LgCatAccountRow = acc_rows[k].clone()
+                                            if a.id == target_aid
+                                                && a.closed == 0i64
+                                                && (a.system_kind is Option.None)
+                                                && (a.kind == "asset" || a.kind == "liability")
+                                            {
+                                                target_name = Option.Some(a.name.clone())
+                                                break
+                                            }
+                                        }
+                                    }
+                                    match target_name {
+                                        Option.Some(tname) => {
+                                            rule_holds.push((t.id.clone(), rule_log_message(rule, Option.Some(tname))))
+                                            target_uncat_postings.push((t.id.clone(), non_primary[0u64].id.clone()))
+                                            target_has_source.push((t.id.clone(), t.source_transaction_id is Option.Some))
+                                        }
+                                        Option.None => {
+                                            skipped_rule_count += 1u64
+                                        }
+                                    }
+                                }
+                            }
+                            continue
+                        }
+                        Option.None => (),
+                    }
+                }
                 let transfer_hold: bool = tm_looks_like_transfer_hold(hold_text, prim.account_id.clone(), tm_accs.clone())
                 targets.push(CatTarget {
                     tx_id: t.id.clone(),
@@ -4969,20 +5026,31 @@ priv fn lg_build_categorize_input(
         target_uncat_postings: target_uncat_postings,
         target_has_source: target_has_source,
         all_changes: all_changes,
+        rule_holds: rule_holds,
+        skipped_rule_count: skipped_rule_count,
     }
 }
 
 priv fn lg_apply_categorize_plan(
     ws_raw: str,
     uncat_id: Id<LedgerAccountTag>,
+    transit_id: str,
     batch_id: Id<BatchTag>,
     now: str,
     input: LgCatInput,
     plan: CatPlan,
 ) -> () needs { sql.Db } fails { AppError } {
-    let any_source: bool = false
+    let actions: Vec<(str, str, str)> = []
+    for i in 0u64..input.rule_holds.len() {
+        actions.push((input.rule_holds[i].0.clone(), transit_id.clone(), input.rule_holds[i].1.clone()))
+    }
     for i in 0u64..plan.decisions.len() {
-        let tid: str = plan.decisions[i].tx_id.clone()
+        let d: CatDecision = plan.decisions[i].clone()
+        actions.push((d.tx_id, d.category_id, d.log_message))
+    }
+    let any_source: bool = false
+    for i in 0u64..actions.len() {
+        let tid: str = actions[i].0.clone()
         for j in 0u64..input.target_has_source.len() {
             if input.target_has_source[j].0 == tid && input.target_has_source[j].1 {
                 any_source = true
@@ -4999,11 +5067,13 @@ priv fn lg_apply_categorize_plan(
     }
     let to_insert_changes: Vec<(Id<TransactionTag>, TransactionOp)> = []
     let to_project: Vec<ReducedTransaction> = []
-    for i in 0u64..plan.decisions.len() {
-        let d: CatDecision = plan.decisions[i].clone()
+    for i in 0u64..actions.len() {
+        let act_tx_id: str = actions[i].0.clone()
+        let act_dest_id: str = actions[i].1.clone()
+        let act_log: str = actions[i].2.clone()
         let p2_opt: Option<str> = Option<str>.None
         for j in 0u64..input.target_uncat_postings.len() {
-            if input.target_uncat_postings[j].0 == d.tx_id {
+            if input.target_uncat_postings[j].0 == act_tx_id {
                 p2_opt = Option.Some(input.target_uncat_postings[j].1.clone())
                 break
             }
@@ -5014,7 +5084,7 @@ priv fn lg_apply_categorize_plan(
         }
         let has_src: bool = false
         for j in 0u64..input.target_has_source.len() {
-            if input.target_has_source[j].0 == d.tx_id {
+            if input.target_has_source[j].0 == act_tx_id {
                 has_src = input.target_has_source[j].1
                 break
             }
@@ -5022,7 +5092,7 @@ priv fn lg_apply_categorize_plan(
         let src_base: Option<SourceTxBase> = if has_src {
             let found: Option<SourceTxBase> = Option<SourceTxBase>.None
             for j in 0u64..winners.len() {
-                if winners[j].0 == d.tx_id {
+                if winners[j].0 == act_tx_id {
                     found = Option.Some(lg_source_tx_base(ws_raw.clone(), winners[j].1.clone(), winners[j].2.clone(), uncat_id.clone())?)
                     break
                 }
@@ -5034,24 +5104,41 @@ priv fn lg_apply_categorize_plan(
         let ops: Vec<TransactionOp> = [
             TransactionOp.UpdatePosting {
                 posting_id: Id.new<PostingTag>(p2_id),
-                account_id: Option.Some(Id.new<LedgerAccountTag>(d.category_id.clone())),
+                account_id: Option.Some(Id.new<LedgerAccountTag>(act_dest_id)),
             },
-            TransactionOp.Log { message: d.log_message.clone() },
+            TransactionOp.Log { message: act_log },
         ]
-        let tx_id: Id<TransactionTag> = Id.new<TransactionTag>(d.tx_id.clone())
-        let existing: Vec<LedgerChange> = lg_filter_tx_changes(input.all_changes.view_of(), d.tx_id)
+        let tx_id: Id<TransactionTag> = Id.new<TransactionTag>(act_tx_id.clone())
+        let existing: Vec<LedgerChange> = lg_filter_tx_changes(input.all_changes.view_of(), act_tx_id)
         let prov: Vec<LedgerChange> = lg_append_tx_ops(existing, tx_id.clone(), batch_id.clone(), BatchSource.Pipeline, ops.clone())
         let reduced: ReducedTransaction = lg_reduce(ws_raw.clone(), tx_id.clone(), src_base, prov)?
         to_insert_changes.push((tx_id.clone(), ops[0u64].clone()))
         to_insert_changes.push((tx_id, ops[1u64].clone()))
         to_project.push(reduced)
     }
-    let n: u64 = plan.decisions.len()
+    let cat_n: u64 = plan.decisions.len()
+    let hold_n: u64 = input.rule_holds.len()
+    let n: u64 = cat_n + hold_n
     let total_ops: u64 = to_insert_changes.len()
-    let summary: str = if n == 1u64 {
-        "Categorized 1 transaction".clone()
+    let summary: str = if cat_n > 0u64 && hold_n == 0u64 {
+        if cat_n == 1u64 {
+            "Categorized 1 transaction".clone()
+        } else {
+            "Categorized ${cat_n} transactions"
+        }
+    } else if cat_n == 0u64 && hold_n > 0u64 {
+        if hold_n == 1u64 {
+            "Held 1 transfer in transit".clone()
+        } else {
+            "Held ${hold_n} transfers in transit"
+        }
     } else {
-        "Categorized ${n} transactions"
+        let cat_part: str = if cat_n == 1u64 {
+            "Categorized 1 transaction".clone()
+        } else {
+            "Categorized ${cat_n} transactions"
+        }
+        "${cat_part}, held ${hold_n} in transit"
     }
     try {
         lg_sql_insert_tx_changes_batch(ws_raw.clone(), batch_id.clone(), BatchSource.Pipeline, to_insert_changes, now.clone())?
@@ -5098,6 +5185,8 @@ pub fn ledger_auto_categorize_with_emb(
         let input: LgCatInput = lg_build_categorize_input(
             ws_id.raw.clone(), sys.uncategorized.raw.clone(), sys.in_transit.raw.clone(), only_tx_ids,
         )?
+        let skip_rule_n: u64 = input.skipped_rule_count
+        let hold_n: u64 = input.rule_holds.len()
         let plan: CatPlan = lg_run_cat_plan(input.targets, input.history, input.options, policy)
         return CategorizeResult {
             batch_id: Option<Id<BatchTag>>.None,
@@ -5107,6 +5196,8 @@ pub fn ledger_auto_categorize_with_emb(
             skipped_ambiguous_count: plan.skipped_ambiguous_count,
             skipped_split_count: plan.skipped_split_count,
             skipped_low_confidence_count: plan.skipped_low_confidence_count,
+            skipped_rule_count: skip_rule_n,
+            held_transfer_count: hold_n,
             unmatched_count: plan.unmatched_count,
         }
     }
@@ -5134,10 +5225,12 @@ pub fn ledger_auto_categorize_with_emb(
                             let input: LgCatInput = lg_build_categorize_input(
                                 ws_in.clone(), uncat_in.raw.clone(), transit_in.clone(), only_in.clone(),
                             )?
+                            let skip_rule_n: u64 = input.skipped_rule_count
+                            let hold_n: u64 = input.rule_holds.len()
                             let plan: CatPlan = lg_run_cat_plan(input.targets.clone(), input.history.clone(), input.options.clone(), policy)
-                            let applied_batch: Option<Id<BatchTag>> = if plan.decisions.len() > 0u64 {
+                            let applied_batch: Option<Id<BatchTag>> = if plan.decisions.len() + hold_n > 0u64 {
                                 lg_apply_categorize_plan(
-                                    ws_in.clone(), uncat_in.clone(), batch_in.clone(), now_in.clone(),
+                                    ws_in.clone(), uncat_in.clone(), transit_in.clone(), batch_in.clone(), now_in.clone(),
                                     input, plan.clone(),
                                 )?
                                 Option.Some(batch_in.clone())
@@ -5152,6 +5245,8 @@ pub fn ledger_auto_categorize_with_emb(
                                 skipped_ambiguous_count: plan.skipped_ambiguous_count,
                                 skipped_split_count: plan.skipped_split_count,
                                 skipped_low_confidence_count: plan.skipped_low_confidence_count,
+                                skipped_rule_count: skip_rule_n,
+                                held_transfer_count: hold_n,
                                 unmatched_count: plan.unmatched_count,
                             }
                         }
@@ -10198,6 +10293,7 @@ pub fn ledger_reset_workspace(ws_id: Id<WorkspaceTag>) -> () needs { sql.Db } fa
                 let _ = sql.exec("DELETE FROM \"transaction\" WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
                 let _ = sql.exec("DELETE FROM \"change\" WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
                 let _ = sql.exec("DELETE FROM batch WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
+                let _ = sql.exec("DELETE FROM rule WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
                 let _ = sql.exec("DELETE FROM account WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
                 let _ = sql.exec("DELETE FROM source_transaction WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?
                 let _ = sql.exec("DELETE FROM balance_snapshot WHERE workspace_id = ?", [sql.text(ws_raw.clone())])?

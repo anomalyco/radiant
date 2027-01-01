@@ -1,0 +1,1198 @@
+/// Pure recurring-series detection over flat occurrences as of a date.
+/// Ported from Cost's `cost-core/src/recurring.rs` with multi-currency exact `Decimal` amounts.
+/// Zero I/O, zero storage, zero clock, zero randomness.
+namespace radiant.blood
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// How many recent transaction ids a series carries (newest first).
+priv const REC_RECENT_TXNS: u64 = 5u64
+priv const REC_MEDIAN_SCALE: u8 = 12u8
+priv const REC_BIG_DIST: i64 = 1_000_000_000i64
+
+/// Which way money moves in a series: outflow (negative primary amount) or inflow (positive).
+@derive(Copy, Eq, Show, std.Json)
+pub enum PatternDirection {
+    Outflow
+    Inflow
+}
+
+pub fn PatternDirection.as_str(d: PatternDirection) -> str {
+    match d {
+        PatternDirection.Outflow => "outflow".clone(),
+        PatternDirection.Inflow => "inflow".clone(),
+    }
+}
+
+pub fn PatternDirection.rank(d: PatternDirection) -> u8 {
+    match d {
+        PatternDirection.Outflow => 0u8,
+        PatternDirection.Inflow => 1u8,
+    }
+}
+
+/// How often a recurring series repeats.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Cadence {
+    Weekly
+    Biweekly
+    Semimonthly
+    Monthly
+    Quarterly
+    Yearly
+}
+
+pub fn Cadence.as_str(c: Cadence) -> str {
+    match c {
+        Cadence.Weekly => "weekly".clone(),
+        Cadence.Biweekly => "biweekly".clone(),
+        Cadence.Semimonthly => "semimonthly".clone(),
+        Cadence.Monthly => "monthly".clone(),
+        Cadence.Quarterly => "quarterly".clone(),
+        Cadence.Yearly => "yearly".clone(),
+    }
+}
+
+pub fn Cadence.parse(s: str) -> Option<Cadence> {
+    if s == "weekly" { Option.Some(Cadence.Weekly) }
+    else if s == "biweekly" { Option.Some(Cadence.Biweekly) }
+    else if s == "semimonthly" { Option.Some(Cadence.Semimonthly) }
+    else if s == "monthly" { Option.Some(Cadence.Monthly) }
+    else if s == "quarterly" { Option.Some(Cadence.Quarterly) }
+    else if s == "yearly" { Option.Some(Cadence.Yearly) }
+    else { Option<Cadence>.None }
+}
+
+pub fn Cadence.length_days(c: Cadence) -> i64 {
+    match c {
+        Cadence.Weekly => 7i64,
+        Cadence.Biweekly => 14i64,
+        Cadence.Semimonthly => 15i64,
+        Cadence.Monthly => 30i64,
+        Cadence.Quarterly => 91i64,
+        Cadence.Yearly => 365i64,
+    }
+}
+
+/// The amount pattern of a series (positive magnitudes in major units).
+@derive(Eq, Show, std.Json)
+pub enum SeriesAmount {
+    Fixed { amount: decimal.Decimal }
+    Variable { min: decimal.Decimal, max: decimal.Decimal, median: decimal.Decimal }
+}
+
+pub fn SeriesAmount.representative(a: SeriesAmount) -> decimal.Decimal {
+    match a {
+        SeriesAmount.Fixed { amount } => amount,
+        SeriesAmount.Variable { min: _min, max: _max, median } => median,
+    }
+}
+
+/// Whether a series is still active or ended as of the query date.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SeriesStatus {
+    Active
+    Ended
+}
+
+pub fn SeriesStatus.as_str(s: SeriesStatus) -> str {
+    match s {
+        SeriesStatus.Active => "active".clone(),
+        SeriesStatus.Ended => "ended".clone(),
+    }
+}
+
+/// One settled transaction occurrence fed into recurring detection.
+@derive(Eq, Show)
+pub struct RecurringOccurrence {
+    pub txn_id: str,
+    pub date: str,
+    pub group_key: str,
+    pub payee: Option<str> = Option.None,
+    pub account_id: str,
+    pub commodity: str,
+    pub direction: PatternDirection,
+    /// Positive magnitude (`|amount|`) in major units.
+    pub amount: decimal.Decimal,
+    pub category_id: Option<str> = Option.None,
+}
+
+/// One detected recurring series, as of a date.
+@derive(Eq, Show)
+pub struct RecurringSeries {
+    pub group_key: str,
+    pub payee: Option<str>,
+    pub account_id: str,
+    pub commodity: str,
+    pub direction: PatternDirection,
+    pub cadence: Cadence,
+    pub amount: SeriesAmount,
+    pub last_date: str,
+    pub next_expected: str,
+    pub occurrences: u64,
+    pub first_date: str,
+    pub category_id: Option<str>,
+    pub status: SeriesStatus,
+    /// Last few occurrence ids, newest first.
+    pub txns: Vec<str>,
+    /// All member transaction ids, sorted and deduplicated.
+    pub members: Vec<str>,
+    /// Number of series emitted from the same (group_key, account_id, commodity, direction).
+    pub group_series_count: u64 = 1u64,
+    /// 0-based deterministic rank within that group, sorted by (first_date, representative_amount).
+    pub cluster_rank: u64 = 0u64,
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers: calendar math
+// ---------------------------------------------------------------------------
+
+priv fn rec_digit_i64(s: str, at: u64) -> i64 {
+    (std.text.byte(s, at) - '0').to_i64()
+}
+
+priv fn rec_pad2(v: i64) -> str {
+    if v < 10i64 { "0${v}" } else { "${v}" }
+}
+
+priv fn rec_pad4(v: i64) -> str {
+    if v < 10i64 { "000${v}" }
+    else if v < 100i64 { "00${v}" }
+    else if v < 1000i64 { "0${v}" }
+    else { "${v}" }
+}
+
+priv fn rec_days_in_month(year: i64, month: i64) -> i64 {
+    if month == 1i64 || month == 3i64 || month == 5i64 || month == 7i64
+        || month == 8i64 || month == 10i64 || month == 12i64
+    {
+        31i64
+    } else if month == 4i64 || month == 6i64 || month == 9i64 || month == 11i64 {
+        30i64
+    } else if month == 2i64 {
+        if (year % 4i64 == 0i64 && year % 100i64 != 0i64) || year % 400i64 == 0i64 {
+            29i64
+        } else {
+            28i64
+        }
+    } else {
+        30i64
+    }
+}
+
+pub fn rec_parse_ymd(date: str) -> Option<(i64, i64, i64)> {
+    if date.len() != 10u64 {
+        return Option<(i64, i64, i64)>.None
+    }
+    if std.text.byte(date, 4u64) != '-' || std.text.byte(date, 7u64) != '-' {
+        return Option<(i64, i64, i64)>.None
+    }
+    for i in 0u64..10u64 {
+        if i == 4u64 || i == 7u64 { continue }
+        let c: u8 = std.text.byte(date, i)
+        if c < '0' || c > '9' {
+            return Option<(i64, i64, i64)>.None
+        }
+    }
+    let y: i64 = rec_digit_i64(date, 0u64) * 1000i64
+        + rec_digit_i64(date, 1u64) * 100i64
+        + rec_digit_i64(date, 2u64) * 10i64
+        + rec_digit_i64(date, 3u64)
+    let m: i64 = rec_digit_i64(date, 5u64) * 10i64 + rec_digit_i64(date, 6u64)
+    let d: i64 = rec_digit_i64(date, 8u64) * 10i64 + rec_digit_i64(date, 9u64)
+    if m < 1i64 || m > 12i64 || d < 1i64 || d > rec_days_in_month(y, m) {
+        return Option<(i64, i64, i64)>.None
+    }
+    Option.Some((y, m, d))
+}
+
+priv fn rec_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y1: i64 = if m <= 2i64 { y - 1i64 } else { y }
+    let era: i64 = if y1 >= 0i64 { y1 / 400i64 } else { (y1 - 399i64) / 400i64 }
+    let yoe: i64 = y1 - era * 400i64
+    let mp: i64 = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn rec_civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z1: i64 = z + 719468i64
+    let era: i64 = if z1 >= 0i64 { z1 / 146097i64 } else { (z1 - 146096i64) / 146097i64 }
+    let doe: i64 = z1 - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let yf: i64 = if m <= 2i64 { y + 1i64 } else { y }
+    (yf, m, d)
+}
+
+priv fn rec_make_date(year: i64, month: i64, day: i64) -> Option<str> {
+    if year < 1i64 || year > 9999i64 || month < 1i64 || month > 12i64 {
+        return Option<str>.None
+    }
+    let max_d: i64 = rec_days_in_month(year, month)
+    let d: i64 = if day < 1i64 { 1i64 } else if day > max_d { max_d } else { day }
+    let ys: str = rec_pad4(year)
+    let ms: str = rec_pad2(month)
+    let ds: str = rec_pad2(d)
+    Option.Some("${ys}-${ms}-${ds}")
+}
+
+priv fn rec_add_days(date: str, delta: i64) -> Option<str> {
+    match rec_parse_ymd(date) {
+        Option.Some((y, m, d)) => {
+            let z: i64 = rec_days_from_civil(y, m, d) + delta
+            let (ry, rm, rd) = rec_civil_from_days(z)
+            rec_make_date(ry, rm, rd)
+        }
+        Option.None => Option<str>.None,
+    }
+}
+
+priv fn rec_prev_month(year: i64, month: i64) -> (i64, i64) {
+    if month == 1i64 { (year - 1i64, 12i64) } else { (year, month - 1i64) }
+}
+
+priv fn rec_next_month(year: i64, month: i64) -> (i64, i64) {
+    if month == 12i64 { (year + 1i64, 1i64) } else { (year, month + 1i64) }
+}
+
+priv fn rec_add_months_clamped(date: str, months: i64) -> Option<str> {
+    match rec_parse_ymd(date) {
+        Option.Some((y, m, d)) => {
+            let total: i64 = y * 12i64 + (m - 1i64) + months
+            if total < 0i64 {
+                return Option<str>.None
+            }
+            let ny: i64 = total / 12i64
+            let nm: i64 = (total % 12i64) + 1i64
+            rec_make_date(ny, nm, d)
+        }
+        Option.None => Option<str>.None,
+    }
+}
+
+priv fn rec_abs_i64(v: i64) -> i64 {
+    if v < 0i64 { -v } else { v }
+}
+
+priv fn rec_days_between(a: str, b: str) -> Option<i64> {
+    iso_date_diff_days(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers: Decimal math & sorting
+// ---------------------------------------------------------------------------
+
+priv fn rec_dec_abs_diff(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal {
+    let hi: decimal.Decimal = if a.ge(b) { a } else { b }
+    let lo: decimal.Decimal = if a.ge(b) { b } else { a }
+    try {
+        hi.checked_sub(lo)?.normalize()
+    } catch {
+        _e => decimal.Decimal.ZERO
+    }
+}
+
+/// True when `diff <= max(10% of seed, 1)` using exact integer-scaled comparison.
+priv fn rec_within_seed_tolerance(diff: decimal.Decimal, seed: decimal.Decimal) -> bool {
+    if diff.le(decimal.Decimal.ONE) {
+        return true
+    }
+    let ten: decimal.Decimal = decimal.Decimal.from_u64(10u64)
+    try {
+        let scaled: decimal.Decimal = diff.checked_mul(ten)?
+        scaled.le(seed)
+    } catch {
+        _e => false
+    }
+}
+
+/// True when `max / min <= 1.5` (i.e. `max * 2 <= min * 3`).
+priv fn rec_spread_stable(min_v: decimal.Decimal, max_v: decimal.Decimal) -> bool {
+    if min_v.le(decimal.Decimal.ZERO) {
+        return max_v.normalize() == min_v.normalize()
+    }
+    let two: decimal.Decimal = decimal.Decimal.from_u64(2u64)
+    let three: decimal.Decimal = decimal.Decimal.from_u64(3u64)
+    try {
+        let lhs: decimal.Decimal = max_v.checked_mul(two)?
+        let rhs: decimal.Decimal = min_v.checked_mul(three)?
+        lhs.le(rhs)
+    } catch {
+        _e => false
+    }
+}
+
+priv fn rec_dec_midpoint(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal {
+    let two: decimal.Decimal = decimal.Decimal.from_u64(2u64)
+    try {
+        let diff: decimal.Decimal = b.checked_sub(a)?
+        let half: decimal.Decimal = diff.div_rounded(two, REC_MEDIAN_SCALE, decimal.Rounding.HalfEven)?
+        a.checked_add(half)?.normalize()
+    } catch {
+        _e => a.normalize()
+    }
+}
+
+priv fn rec_sort_decimals(xs: Vec<decimal.Decimal>) -> Vec<decimal.Decimal> {
+    let out: Vec<decimal.Decimal> = xs.clone()
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: decimal.Decimal = out[i]
+        let j: u64 = i
+        while j > 0u64 && out[j - 1u64].gt(key) {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+pub fn rec_sort_dedup_strs(xs: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = xs.clone()
+    let n: u64 = sorted.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: str = sorted[i].clone()
+        let j: u64 = i
+        while j > 0u64 && sorted[j - 1u64] > key {
+            sorted[j] = sorted[j - 1u64].clone()
+            j -= 1u64
+        }
+        sorted[j] = key
+        i += 1u64
+    }
+    let out: Vec<str> = []
+    for k in 0u64..n {
+        let v: str = sorted[k].clone()
+        if out.len() == 0u64 || out[out.len() - 1u64] != v {
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn rec_occ_before(a: RecurringOccurrence, b: RecurringOccurrence) -> bool {
+    if a.date != b.date {
+        a.date < b.date
+    } else {
+        a.txn_id < b.txn_id
+    }
+}
+
+priv fn rec_sort_occurrences(xs: Vec<RecurringOccurrence>) -> Vec<RecurringOccurrence> {
+    let out: Vec<RecurringOccurrence> = xs.clone()
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: RecurringOccurrence = out[i].clone()
+        let j: u64 = i
+        while j > 0u64 && rec_occ_before(key.clone(), out[j - 1u64].clone()) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+priv fn rec_group_key_cmp(a: RecurringOccurrence, b: RecurringOccurrence) -> i64 {
+    if a.group_key < b.group_key { return -1i64 }
+    if a.group_key > b.group_key { return 1i64 }
+    if a.account_id < b.account_id { return -1i64 }
+    if a.account_id > b.account_id { return 1i64 }
+    if a.commodity < b.commodity { return -1i64 }
+    if a.commodity > b.commodity { return 1i64 }
+    let ra: u8 = a.direction.rank()
+    let rb: u8 = b.direction.rank()
+    if ra < rb { -1i64 } else if ra > rb { 1i64 } else { 0i64 }
+}
+
+priv fn rec_sort_by_group(xs: Vec<RecurringOccurrence>) -> Vec<RecurringOccurrence> {
+    let out: Vec<RecurringOccurrence> = xs.clone()
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: RecurringOccurrence = out[i].clone()
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: RecurringOccurrence = out[j - 1u64].clone()
+            let c: i64 = rec_group_key_cmp(key.clone(), prev.clone())
+            let before: bool = if c != 0i64 { c < 0i64 } else { rec_occ_before(key.clone(), prev) }
+            if !before { break }
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+priv fn rec_series_rank_before(a: RecurringSeries, b: RecurringSeries) -> bool {
+    if a.first_date != b.first_date {
+        return a.first_date < b.first_date
+    }
+    let ra: decimal.Decimal = a.amount.clone().representative()
+    let rb: decimal.Decimal = b.amount.clone().representative()
+    if ra.lt(rb) { return true }
+    if ra.gt(rb) { return false }
+    if a.last_date != b.last_date {
+        return a.last_date < b.last_date
+    }
+    let na: u64 = a.members.len()
+    let nb: u64 = b.members.len()
+    let m: u64 = if na < nb { na } else { nb }
+    for i in 0u64..m {
+        if a.members[i] != b.members[i] {
+            return a.members[i] < b.members[i]
+        }
+    }
+    na < nb
+}
+
+priv fn rec_rank_group_series(xs: Vec<RecurringSeries>) -> Vec<RecurringSeries> {
+    let out: Vec<RecurringSeries> = xs.clone()
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: RecurringSeries = out[i].clone()
+        let j: u64 = i
+        while j > 0u64 && rec_series_rank_before(key.clone(), out[j - 1u64].clone()) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    for k in 0u64..n {
+        let s: RecurringSeries = out[k].clone()
+        s.group_series_count = n
+        s.cluster_rank = k
+        out[k] = s
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Cadence detection
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum RecAnchors {
+    Monthly { day: i64 }
+    Semimonthly { first: i64, second: i64 }
+}
+
+priv fn rec_cadence_rank(c: Cadence) -> u8 {
+    match c {
+        Cadence.Weekly => 0u8,
+        Cadence.Biweekly => 1u8,
+        Cadence.Semimonthly => 2u8,
+        Cadence.Monthly => 3u8,
+        Cadence.Quarterly => 4u8,
+        Cadence.Yearly => 5u8,
+    }
+}
+
+priv fn rec_min_occurrences(c: Cadence, d: PatternDirection) -> u64 {
+    match c {
+        Cadence.Yearly => 2u64,
+        Cadence.Weekly => if d == PatternDirection.Outflow { 4u64 } else { 3u64 },
+        Cadence.Biweekly => if d == PatternDirection.Outflow { 4u64 } else { 3u64 },
+        Cadence.Semimonthly => 3u64,
+        Cadence.Monthly => 3u64,
+        Cadence.Quarterly => 3u64,
+    }
+}
+
+priv fn rec_max_off_gap(c: Cadence) -> i64 {
+    match c {
+        Cadence.Weekly => 18i64,
+        Cadence.Biweekly => 34i64,
+        Cadence.Semimonthly => 40i64,
+        Cadence.Monthly => 66i64,
+        Cadence.Quarterly => 190i64,
+        Cadence.Yearly => 750i64,
+    }
+}
+
+priv fn rec_monthly_anchor_distance(date: str, anchor: i64) -> Option<i64> {
+    let (year, month, day) = match rec_parse_ymd(date) {
+        Option.Some(v) => v,
+        Option.None => return Option<i64>.None,
+    }
+    let dz: i64 = rec_days_from_civil(year, month, day)
+    let (py, pm) = rec_prev_month(year, month)
+    let (ny, nm) = rec_next_month(year, month)
+    let months: Vec<(i64, i64)> = [(py, pm), (year, month), (ny, nm)]
+    let best: Option<i64> = Option<i64>.None
+    for i in 0u64..3u64 {
+        let (cy, cm) = months[i]
+        if cy < 0i64 || cy > 9999i64 { continue }
+        let max_d: i64 = rec_days_in_month(cy, cm)
+        let cd: i64 = if anchor < 1i64 { 1i64 } else if anchor > max_d { max_d } else { anchor }
+        let dist: i64 = rec_abs_i64(dz - rec_days_from_civil(cy, cm, cd))
+        match best {
+            Option.None => { best = Option.Some(dist) }
+            Option.Some(cur) => {
+                if dist < cur { best = Option.Some(dist) }
+            }
+        }
+    }
+    best
+}
+
+priv fn rec_monthly_fits(dates: Vec<str>, gaps: Vec<i64>) -> Option<(i64, Vec<bool>)> {
+    let best_total: i64 = 0i64
+    let best_anchor: Option<i64> = Option<i64>.None
+    let n: u64 = dates.len()
+    for a_u in 1u64..32u64 {
+        let anchor: i64 = a_u.to_i64()
+        let total: i64 = 0i64
+        let all_ok: bool = true
+        for i in 0u64..n {
+            match rec_monthly_anchor_distance(dates[i].clone(), anchor) {
+                Option.Some(dist) => {
+                    if dist <= 5i64 {
+                        total += dist
+                    } else {
+                        all_ok = false
+                        break
+                    }
+                }
+                Option.None => {
+                    all_ok = false
+                    break
+                }
+            }
+        }
+        if all_ok {
+            let take: bool = match best_anchor {
+                Option.None => true,
+                Option.Some(_prev) => total < best_total,
+            }
+            if take {
+                best_total = total
+                best_anchor = Option.Some(anchor)
+            }
+        }
+    }
+    let anchor: i64 = match best_anchor {
+        Option.Some(a) => a,
+        Option.None => return Option<(i64, Vec<bool>)>.None,
+    }
+    let max_off: i64 = rec_max_off_gap(Cadence.Monthly)
+    let fits: Vec<bool> = []
+    for i in 0u64..gaps.len() {
+        let g: i64 = gaps[i]
+        if g >= 18i64 && g <= 42i64 {
+            fits.push(true)
+        } else if g >= 43i64 && g <= max_off {
+            fits.push(false)
+        } else {
+            return Option<(i64, Vec<bool>)>.None
+        }
+    }
+    Option.Some((anchor, fits))
+}
+
+priv fn rec_semimonthly_fits(dates: Vec<str>, gaps: Vec<i64>) -> (Vec<bool>, i64, i64) {
+    let tolerance: i64 = 2i64
+    let nd: u64 = dates.len()
+    let ng: u64 = gaps.len()
+    // Flat distance table: row i, anchor a in 0..=31 => index i * 32 + a.
+    let dists: Vec<i64> = []
+    for i in 0u64..nd {
+        let ds: str = dates[i].clone()
+        dists.push(REC_BIG_DIST)
+        for a_u in 1u64..32u64 {
+            let d: i64 = match rec_monthly_anchor_distance(ds.clone(), a_u.to_i64()) {
+                Option.Some(v) => v,
+                Option.None => REC_BIG_DIST,
+            }
+            dists.push(d)
+        }
+    }
+
+    let has_best: bool = false
+    let best_fit: u64 = 0u64
+    let best_exact: u64 = 0u64
+    let best_neg_dist: i64 = 0i64
+    let best_a: i64 = 1i64
+    let best_b: i64 = 15i64
+    let best_fits: Vec<bool> = []
+
+    for a in 1u64..32u64 {
+        for b in (a + 1u64)..32u64 {
+            let exact: u64 = 0u64
+            let distance: i64 = 0i64
+            let exact_a: bool = false
+            let exact_b: bool = false
+            for i in 0u64..nd {
+                let base: u64 = i * 32u64
+                let da: i64 = dists[base + a]
+                let db: i64 = dists[base + b]
+                if da == 0i64 { exact_a = true }
+                if db == 0i64 { exact_b = true }
+                let nearest: i64 = if da < db { da } else { db }
+                if nearest == 0i64 { exact += 1u64 }
+                distance += if nearest <= tolerance { nearest } else { 100i64 }
+            }
+            if !exact_a || !exact_b {
+                continue
+            }
+            let fits: Vec<bool> = []
+            let fitting: u64 = 0u64
+            for i in 0u64..ng {
+                let b0: u64 = i * 32u64
+                let b1: u64 = (i + 1u64) * 32u64
+                let n0: i64 = if dists[b0 + a] < dists[b0 + b] { dists[b0 + a] } else { dists[b0 + b] }
+                let n1: i64 = if dists[b1 + a] < dists[b1 + b] { dists[b1 + a] } else { dists[b1 + b] }
+                let g: i64 = gaps[i]
+                let ok: bool = n0 <= tolerance && n1 <= tolerance && g >= 10i64 && g <= 20i64
+                if ok { fitting += 1u64 }
+                fits.push(ok)
+            }
+            let neg_dist: i64 = -distance
+            let better: bool = if !has_best {
+                true
+            } else if fitting != best_fit {
+                fitting > best_fit
+            } else if exact != best_exact {
+                exact > best_exact
+            } else {
+                neg_dist > best_neg_dist
+            }
+            if better {
+                has_best = true
+                best_fit = fitting
+                best_exact = exact
+                best_neg_dist = neg_dist
+                best_a = a.to_i64()
+                best_b = b.to_i64()
+                best_fits = fits
+            }
+        }
+    }
+    if !has_best {
+        let empty: Vec<bool> = []
+        for _i in 0u64..ng { empty.push(false) }
+        return (empty, 1i64, 15i64)
+    }
+    (best_fits, best_a, best_b)
+}
+
+priv fn rec_range_fits(gaps: Vec<i64>, lo: i64, hi: i64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0u64..gaps.len() {
+        let g: i64 = gaps[i]
+        out.push(g >= lo && g <= hi)
+    }
+    out
+}
+
+priv fn rec_candidate_better(
+    cand: Cadence,
+    cand_fit: u64,
+    best: Cadence,
+    best_fit: u64,
+) -> bool {
+    if cand_fit != best_fit {
+        return cand_fit > best_fit
+    }
+    if (cand == Cadence.Semimonthly && best == Cadence.Biweekly)
+        || (cand == Cadence.Biweekly && best == Cadence.Semimonthly)
+    {
+        return cand == Cadence.Semimonthly
+    }
+    rec_cadence_rank(cand) < rec_cadence_rank(best)
+}
+
+priv fn rec_detect_cadence(dates: Vec<str>, direction: PatternDirection) -> Option<(Cadence, Option<RecAnchors>)> {
+    let nd: u64 = dates.len()
+    if nd < 2u64 {
+        return Option<(Cadence, Option<RecAnchors>)>.None
+    }
+    let gaps: Vec<i64> = []
+    for i in 0u64..(nd - 1u64) {
+        match rec_days_between(dates[i + 1u64].clone(), dates[i].clone()) {
+            Option.Some(g) => gaps.push(g),
+            Option.None => return Option<(Cadence, Option<RecAnchors>)>.None,
+        }
+    }
+
+    let cands: Vec<(Cadence, Vec<bool>, Option<RecAnchors>)> = []
+    cands.push((Cadence.Weekly, rec_range_fits(gaps.clone(), 5i64, 9i64), Option<RecAnchors>.None))
+    cands.push((Cadence.Biweekly, rec_range_fits(gaps.clone(), 11i64, 17i64), Option<RecAnchors>.None))
+    let (semi_fits, sa, sb) = rec_semimonthly_fits(dates.clone(), gaps.clone())
+    cands.push((Cadence.Semimonthly, semi_fits, Option.Some(RecAnchors.Semimonthly { first: sa, second: sb })))
+    cands.push((Cadence.Quarterly, rec_range_fits(gaps.clone(), 85i64, 95i64), Option<RecAnchors>.None))
+    cands.push((Cadence.Yearly, rec_range_fits(gaps.clone(), 355i64, 375i64), Option<RecAnchors>.None))
+    match rec_monthly_fits(dates, gaps.clone()) {
+        Option.Some((anchor, mfits)) => {
+            cands.push((Cadence.Monthly, mfits, Option.Some(RecAnchors.Monthly { day: anchor })))
+        }
+        Option.None => (),
+    }
+
+    let has_best: bool = false
+    let best_cadence: Cadence = Cadence.Monthly
+    let best_fit: u64 = 0u64
+    let best_anchors: Option<RecAnchors> = Option<RecAnchors>.None
+    let ng: u64 = gaps.len()
+
+    for ci in 0u64..cands.len() {
+        let (cadence, fits, anchors) = cands[ci].clone()
+        if nd < rec_min_occurrences(cadence, direction) {
+            continue
+        }
+        let fitting: u64 = 0u64
+        let off_count: u64 = 0u64
+        let off_too_big: bool = false
+        let max_off: i64 = rec_max_off_gap(cadence)
+        for i in 0u64..ng {
+            if fits[i] {
+                fitting += 1u64
+            } else {
+                off_count += 1u64
+                if gaps[i] > max_off {
+                    off_too_big = true
+                }
+            }
+        }
+        if fitting == 0u64 || off_too_big {
+            continue
+        }
+        let allowed_off: u64 = if cadence == Cadence.Monthly {
+            let q: u64 = ng / 4u64
+            if q > 1u64 { q } else { 1u64 }
+        } else {
+            1u64
+        }
+        if off_count > allowed_off {
+            continue
+        }
+        if cadence == Cadence.Semimonthly && fitting <= off_count {
+            continue
+        }
+        if !has_best || rec_candidate_better(cadence, fitting, best_cadence, best_fit) {
+            has_best = true
+            best_cadence = cadence
+            best_fit = fitting
+            best_anchors = anchors
+        }
+    }
+    if has_best {
+        Option.Some((best_cadence, best_anchors))
+    } else {
+        Option<(Cadence, Option<RecAnchors>)>.None
+    }
+}
+
+priv fn rec_next_expected(last: str, cadence: Cadence, anchors: Option<RecAnchors>) -> Option<str> {
+    match cadence {
+        Cadence.Weekly => rec_add_days(last, 7i64),
+        Cadence.Biweekly => rec_add_days(last, 14i64),
+        Cadence.Quarterly => rec_add_months_clamped(last, 3i64),
+        Cadence.Yearly => rec_add_months_clamped(last, 12i64),
+        Cadence.Monthly => {
+            let (year, month, day) = match rec_parse_ymd(last) {
+                Option.Some(v) => v,
+                Option.None => return Option<str>.None,
+            }
+            let anchor: i64 = match anchors {
+                Option.Some(RecAnchors.Monthly { day: a }) => a,
+                _ => day,
+            }
+            let (ny, nm) = rec_next_month(year, month)
+            rec_make_date(ny, nm, anchor)
+        }
+        Cadence.Semimonthly => {
+            let (year, month, _day) = match rec_parse_ymd(last.clone()) {
+                Option.Some(v) => v,
+                Option.None => return Option<str>.None,
+            }
+            let (a, b) = match anchors {
+                Option.Some(RecAnchors.Semimonthly { first, second }) => (first, second),
+                _ => (1i64, 15i64),
+            }
+            let (ny, nm) = rec_next_month(year, month)
+            let (ay, am) = rec_next_month(ny, nm)
+            let months: Vec<(i64, i64)> = [(year, month), (ny, nm), (ay, am)]
+            let days: Vec<i64> = [a, b]
+            let best: Option<str> = Option<str>.None
+            for mi in 0u64..3u64 {
+                let (cy, cm) = months[mi]
+                for di in 0u64..2u64 {
+                    match rec_make_date(cy, cm, days[di]) {
+                        Option.Some(cand) => {
+                            if cand > last {
+                                let take: bool = match best.clone() {
+                                    Option.None => true,
+                                    Option.Some(cur) => cand < cur,
+                                }
+                                if take { best = Option.Some(cand) }
+                            }
+                        }
+                        Option.None => (),
+                    }
+                }
+            }
+            best
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Series construction & amount clustering
+// ---------------------------------------------------------------------------
+
+priv fn rec_build_series(occurrences: Vec<RecurringOccurrence>, as_of: str) -> Option<RecurringSeries> {
+    let n: u64 = occurrences.len()
+    if n < 2u64 {
+        return Option<RecurringSeries>.None
+    }
+    let dates: Vec<str> = []
+    let amounts: Vec<decimal.Decimal> = []
+    for i in 0u64..n {
+        dates.push(occurrences[i].date.clone())
+        amounts.push(occurrences[i].amount.normalize())
+    }
+    let direction: PatternDirection = occurrences[0u64].direction
+    let (cadence, anchors) = match rec_detect_cadence(dates.clone(), direction) {
+        Option.Some(v) => v,
+        Option.None => return Option<RecurringSeries>.None,
+    }
+    if n < rec_min_occurrences(cadence, direction) {
+        return Option<RecurringSeries>.None
+    }
+    let last_date: str = dates[n - 1u64].clone()
+    let next_exp: str = match rec_next_expected(last_date.clone(), cadence, anchors) {
+        Option.Some(v) => v,
+        Option.None => return Option<RecurringSeries>.None,
+    }
+
+    let start3: u64 = if n > 3u64 { n - 3u64 } else { 0u64 }
+    let all_eq: bool = true
+    let ref_amt: decimal.Decimal = amounts[start3]
+    for i in (start3 + 1u64)..n {
+        if amounts[i] != ref_amt {
+            all_eq = false
+            break
+        }
+    }
+    let sorted_amts: Vec<decimal.Decimal> = rec_sort_decimals(amounts)
+    let min_amt: decimal.Decimal = sorted_amts[0u64]
+    let max_amt: decimal.Decimal = sorted_amts[n - 1u64]
+    let amount: SeriesAmount = if all_eq {
+        SeriesAmount.Fixed { amount: ref_amt }
+    } else {
+        let median: decimal.Decimal = if n % 2u64 == 1u64 {
+            sorted_amts[n / 2u64]
+        } else {
+            rec_dec_midpoint(sorted_amts[n / 2u64 - 1u64], sorted_amts[n / 2u64])
+        }
+        SeriesAmount.Variable { min: min_amt, max: max_amt, median: median }
+    }
+
+    let latest: RecurringOccurrence = occurrences[n - 1u64].clone()
+    if !all_eq && latest.direction != PatternDirection.Inflow && !rec_spread_stable(min_amt, max_amt) {
+        return Option<RecurringSeries>.None
+    }
+
+    let past_days: i64 = match rec_days_between(as_of, next_exp.clone()) {
+        Option.Some(d) => d,
+        Option.None => return Option<RecurringSeries>.None,
+    }
+    let status: SeriesStatus = if past_days * 2i64 > cadence.length_days() + 14i64 {
+        SeriesStatus.Ended
+    } else {
+        SeriesStatus.Active
+    }
+
+    let recent: Vec<str> = []
+    let idx: u64 = n
+    while idx > 0u64 && recent.len() < REC_RECENT_TXNS {
+        idx -= 1u64
+        recent.push(occurrences[idx].txn_id.clone())
+    }
+    let raw_ids: Vec<str> = []
+    for i in 0u64..n {
+        raw_ids.push(occurrences[i].txn_id.clone())
+    }
+    let members: Vec<str> = rec_sort_dedup_strs(raw_ids)
+
+    Option.Some(RecurringSeries {
+        group_key: latest.group_key,
+        payee: latest.payee,
+        account_id: latest.account_id,
+        commodity: latest.commodity,
+        direction: latest.direction,
+        cadence: cadence,
+        amount: amount,
+        last_date: last_date,
+        next_expected: next_exp,
+        occurrences: n,
+        first_date: dates[0u64].clone(),
+        category_id: latest.category_id,
+        status: status,
+        txns: recent,
+        members: members,
+        group_series_count: 1u64,
+        cluster_rank: 0u64,
+    })
+}
+
+@derive(Eq, Show)
+priv struct RecClusterMeta {
+    min_date: str,
+    max_date: str,
+    min_amount: decimal.Decimal,
+    max_amount: decimal.Decimal,
+    min_txn: str,
+    rows: Vec<RecurringOccurrence>,
+}
+
+priv fn rec_cluster_meta(rows: Vec<RecurringOccurrence>) -> RecClusterMeta {
+    let min_date: str = rows[0u64].date.clone()
+    let max_date: str = rows[0u64].date.clone()
+    let min_amt: decimal.Decimal = rows[0u64].amount.normalize()
+    let max_amt: decimal.Decimal = min_amt
+    let min_txn: str = rows[0u64].txn_id.clone()
+    for i in 1u64..rows.len() {
+        let r: RecurringOccurrence = rows[i].clone()
+        if r.date < min_date { min_date = r.date.clone() }
+        if r.date > max_date { max_date = r.date.clone() }
+        let a: decimal.Decimal = r.amount.normalize()
+        if a.lt(min_amt) { min_amt = a }
+        if a.gt(max_amt) { max_amt = a }
+        if r.txn_id < min_txn { min_txn = r.txn_id.clone() }
+    }
+    RecClusterMeta {
+        min_date: min_date,
+        max_date: max_date,
+        min_amount: min_amt,
+        max_amount: max_amt,
+        min_txn: min_txn,
+        rows: rows.clone(),
+    }
+}
+
+priv fn rec_cluster_before(a: RecClusterMeta, b: RecClusterMeta) -> bool {
+    if a.min_date != b.min_date { return a.min_date < b.min_date }
+    if a.min_amount.lt(b.min_amount) { return true }
+    if a.min_amount.gt(b.min_amount) { return false }
+    a.min_txn < b.min_txn
+}
+
+priv fn rec_merge_sequential_clusters(clusters: Vec<Vec<RecurringOccurrence>>) -> Vec<Vec<RecurringOccurrence>> {
+    let items: Vec<RecClusterMeta> = []
+    for i in 0u64..clusters.len() {
+        if clusters[i].len() > 0u64 {
+            items.push(rec_cluster_meta(clusters[i].clone()))
+        }
+    }
+    let ni: u64 = items.len()
+    let i: u64 = 1u64
+    while i < ni {
+        let key: RecClusterMeta = items[i].clone()
+        let j: u64 = i
+        while j > 0u64 && rec_cluster_before(key.clone(), items[j - 1u64].clone()) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+
+    let merged: Vec<RecClusterMeta> = []
+    for k in 0u64..ni {
+        let cur: RecClusterMeta = items[k].clone()
+        let did_merge: bool = false
+        if merged.len() > 0u64 {
+            let last_idx: u64 = merged.len() - 1u64
+            let last: RecClusterMeta = merged[last_idx].clone()
+            if last.max_date < cur.min_date {
+                let cmin: decimal.Decimal = if last.min_amount.lt(cur.min_amount) { last.min_amount } else { cur.min_amount }
+                let cmax: decimal.Decimal = if last.max_amount.gt(cur.max_amount) { last.max_amount } else { cur.max_amount }
+                if rec_spread_stable(cmin, cmax) {
+                    for ri in 0u64..cur.rows.len() {
+                        last.rows.push(cur.rows[ri].clone())
+                    }
+                    if cur.max_date > last.max_date { last.max_date = cur.max_date.clone() }
+                    last.min_amount = cmin
+                    last.max_amount = cmax
+                    merged[last_idx] = last
+                    did_merge = true
+                }
+            }
+        }
+        if !did_merge {
+            merged.push(cur)
+        }
+    }
+
+    let out: Vec<Vec<RecurringOccurrence>> = []
+    for k in 0u64..merged.len() {
+        out.push(merged[k].rows.clone())
+    }
+    out
+}
+
+priv fn rec_find_seeds(occurrences: Vec<RecurringOccurrence>) -> Vec<decimal.Decimal> {
+    let amts: Vec<decimal.Decimal> = []
+    for i in 0u64..occurrences.len() {
+        amts.push(occurrences[i].amount.normalize())
+    }
+    let sorted: Vec<decimal.Decimal> = rec_sort_decimals(amts)
+    let seeds: Vec<decimal.Decimal> = []
+    let n: u64 = sorted.len()
+    let i: u64 = 0u64
+    while i < n {
+        let v: decimal.Decimal = sorted[i]
+        let j: u64 = i + 1u64
+        while j < n && sorted[j] == v {
+            j += 1u64
+        }
+        if j - i >= 3u64 {
+            seeds.push(v)
+        }
+        i = j
+    }
+    seeds
+}
+
+priv fn rec_detect_group(occurrences: Vec<RecurringOccurrence>, as_of: str) -> Vec<RecurringSeries> {
+    let seeds: Vec<decimal.Decimal> = rec_find_seeds(occurrences.clone())
+    if seeds.len() == 0u64 {
+        let sorted: Vec<RecurringOccurrence> = rec_sort_occurrences(occurrences)
+        return match rec_build_series(sorted, as_of) {
+            Option.Some(s) => [s],
+            Option.None => [],
+        }
+    }
+
+    let clusters: Vec<Vec<RecurringOccurrence>> = []
+    for _si in 0u64..seeds.len() {
+        let empty: Vec<RecurringOccurrence> = []
+        clusters.push(empty)
+    }
+    let leftover: Vec<RecurringOccurrence> = []
+
+    for i in 0u64..occurrences.len() {
+        let occ: RecurringOccurrence = occurrences[i].clone()
+        let amt: decimal.Decimal = occ.amount.normalize()
+        let exact_idx: Option<u64> = Option<u64>.None
+        for si in 0u64..seeds.len() {
+            if seeds[si] == amt {
+                exact_idx = Option.Some(si)
+                break
+            }
+        }
+        match exact_idx {
+            Option.Some(si) => {
+                let c: Vec<RecurringOccurrence> = clusters[si].clone()
+                c.push(occ)
+                clusters[si] = c
+            }
+            Option.None => {
+                let best_idx: Option<u64> = Option<u64>.None
+                let best_diff: decimal.Decimal = decimal.Decimal.ZERO
+                for si in 0u64..seeds.len() {
+                    let diff: decimal.Decimal = rec_dec_abs_diff(amt, seeds[si])
+                    if rec_within_seed_tolerance(diff, seeds[si]) {
+                        let better: bool = match best_idx {
+                            Option.None => true,
+                            Option.Some(_prev) => diff.lt(best_diff),
+                        }
+                        if better {
+                            best_idx = Option.Some(si)
+                            best_diff = diff
+                        }
+                    }
+                }
+                match best_idx {
+                    Option.Some(si) => {
+                        let c: Vec<RecurringOccurrence> = clusters[si].clone()
+                        c.push(occ)
+                        clusters[si] = c
+                    }
+                    Option.None => leftover.push(occ),
+                }
+            }
+        }
+    }
+
+    let merged: Vec<Vec<RecurringOccurrence>> = rec_merge_sequential_clusters(clusters)
+    let out: Vec<RecurringSeries> = []
+    for ci in 0u64..merged.len() {
+        if merged[ci].len() == 0u64 { continue }
+        let sorted: Vec<RecurringOccurrence> = rec_sort_occurrences(merged[ci].clone())
+        match rec_build_series(sorted.clone(), as_of.clone()) {
+            Option.Some(s) => out.push(s),
+            Option.None => {
+                for ri in 0u64..sorted.len() {
+                    leftover.push(sorted[ri].clone())
+                }
+            }
+        }
+    }
+    if leftover.len() > 0u64 {
+        let sorted_left: Vec<RecurringOccurrence> = rec_sort_occurrences(leftover)
+        match rec_build_series(sorted_left, as_of) {
+            Option.Some(s) => out.push(s),
+            Option.None => (),
+        }
+    }
+    rec_rank_group_series(out)
+}
+
+/// Detect recurring series over a flat occurrence list as of `as_of`.
+/// Groups by `(group_key, account_id, commodity, direction)` and is independent of input order.
+pub fn detect_recurring_occurrences(occurrences: Vec<RecurringOccurrence>, as_of: str) -> Vec<RecurringSeries> {
+    if rec_parse_ymd(as_of.clone()) is Option.None {
+        return []
+    }
+    let clean: Vec<RecurringOccurrence> = []
+    for i in 0u64..occurrences.len() {
+        let occ: RecurringOccurrence = occurrences[i].clone()
+        if occ.group_key.len() == 0u64 || occ.amount.is_zero() || occ.date > as_of {
+            continue
+        }
+        if rec_parse_ymd(occ.date.clone()) is Option.None {
+            continue
+        }
+        occ.amount = occ.amount.abs().normalize()
+        clean.push(occ)
+    }
+    let sorted: Vec<RecurringOccurrence> = rec_sort_by_group(clean)
+    let out: Vec<RecurringSeries> = []
+    let n: u64 = sorted.len()
+    let i: u64 = 0u64
+    while i < n {
+        let group: Vec<RecurringOccurrence> = [sorted[i].clone()]
+        let j: u64 = i + 1u64
+        while j < n && rec_group_key_cmp(sorted[i].clone(), sorted[j].clone()) == 0i64 {
+            group.push(sorted[j].clone())
+            j += 1u64
+        }
+        let hits: Vec<RecurringSeries> = rec_detect_group(group, as_of.clone())
+        for hi in 0u64..hits.len() {
+            out.push(hits[hi].clone())
+        }
+        i = j
+    }
+    out
+}
