@@ -30,6 +30,7 @@ blood build --dev -o radiant-synth
 ```sh
 radiant-synth expand <datasetDir> [--start YYYY-MM-DD] [--end YYYY-MM-DD]
 radiant-synth render <datasetDir> [--out <dir>] [--seed N] [--sync-end YYYY-MM-DD] [--targets <targets.json>]
+radiant-synth render-plaid <hh_dir> [--out <dir>] [--with-fx]
 radiant-synth build <datasetDir> [--seed N] [--start D] [--end D] [--sync-end D] [--targets P]
 radiant-synth validate <datasetDir> [--targets <targets.json>]
 radiant-synth escrow-step --source <dir> --out <dir> [--seed N] [--from YYYY-MM-DD] [--delta 87.40] [--targets P]
@@ -42,6 +43,10 @@ radiant-synth fix-balances <datasetDir>
 radiant-synth fix-payees <datasetDir> [--fixes <payee-fixes.json>]
 ```
 
+`render-plaid` writes per-institution 2-step Plaid `/accounts/get` +
+`/transactions/sync` fixtures (`manifest.json` and `conn-<slug>.json`, defaulting
+to `<hh_dir>/feed/plaid`) with Plaid sign conventions, PFCv2 codes, a 7-day
+pending-to-posted cutoff, a dropped `$75.00` hold, and optional `--with-fx` (`EUR`).
 ## Skipped Cost-only items
 
 - `gen/src/site.ts` and `gen/src/view.ts`: Cost's static HTML `cost-data` site
