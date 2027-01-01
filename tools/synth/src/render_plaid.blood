@@ -1,0 +1,913 @@
+/// Deterministic Plaid `/accounts/get` + `/transactions/sync` fixture renderer.
+/// Renders a synthetic household (`truth/ledger.json` + `labels.jsonl` +
+/// `feed/accounts/` or `feed/syncs/`) into per-institution 2-step Plaid sync
+/// fixtures (`manifest.json` + `conn-<slug>.json`) matching `provider_plaid.blood`.
+namespace radiant.synth
+
+@derive(Eq, Show)
+pub struct PlaidPfc {
+    pub primary: str,
+    pub detailed: str,
+}
+
+@derive(Eq, Show)
+pub struct PlaidFixtureAccount {
+    pub account_id: str,
+    pub persistent_account_id: str,
+    pub name: str,
+    pub official_name: str,
+    pub mask: Option<str>,
+    pub account_type: str,
+    pub subtype: str,
+    pub current: decimal.Decimal,
+    pub available: Option<decimal.Decimal>,
+    pub limit: Option<decimal.Decimal>,
+    pub iso_currency_code: str,
+}
+
+@derive(Eq, Show)
+pub struct PlaidFixtureTx {
+    pub account_id: str,
+    pub transaction_id: str,
+    pub pending_transaction_id: Option<str>,
+    pub pending: bool,
+    pub date: str,
+    pub authorized_date: Option<str>,
+    pub amount: decimal.Decimal,
+    pub iso_currency_code: str,
+    pub name: str,
+    pub original_description: str,
+    pub merchant_name: Option<str>,
+    pub merchant_entity_id: Option<str>,
+    pub pfc: PlaidPfc,
+}
+
+@derive(Eq, Show)
+pub struct PlaidFixtureStep {
+    pub name: str,
+    pub cursor: str,
+    pub accounts: Vec<PlaidFixtureAccount>,
+    pub added: Vec<PlaidFixtureTx>,
+    pub removed: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct PlaidFixtureConn {
+    pub slug: str,
+    pub file: str,
+    pub institution_id: str,
+    pub institution_name: str,
+    pub item_id: str,
+    pub steps: Vec<PlaidFixtureStep>,
+}
+
+@derive(Eq, Show)
+pub struct PlaidConnSummary {
+    pub file: str,
+    pub slug: str,
+    pub institution_id: str,
+    pub institution_name: str,
+    pub item_id: str,
+    pub account_count: u64,
+    pub step1_posted: u64,
+    pub step1_pending: u64,
+    pub step2_added: u64,
+    pub step2_removed: u64,
+}
+
+pub struct PlaidRenderOutput {
+    pub household: str,
+    pub cutoff: str,
+    pub with_fx: bool,
+    pub manifest_json: str,
+    pub files: Map<str, str>,
+    pub connections: Vec<PlaidConnSummary>,
+    pub fixtures: Vec<PlaidFixtureConn>,
+}
+
+priv struct PlaidCand {
+    truth_acct: str,
+    account_id: str,
+    ext_id: str,
+    date: str,
+    authorized_date: Option<str>,
+    ledger_amount: decimal.Decimal,
+    currency: str,
+    desc: str,
+    merchant_name: Option<str>,
+    merchant_entity_id: Option<str>,
+    pfc: PlaidPfc,
+}
+
+/// Converts a ledger-signed transaction amount (inflow > 0, outflow < 0) to
+/// Plaid's sign convention (outflow > 0, inflow < 0).
+pub fn plaid_tx_amount(ledger_amount: decimal.Decimal) -> decimal.Decimal {
+    money_neg(ledger_amount)
+}
+
+/// Converts a ledger-signed account balance to Plaid's `balances.current`
+/// (positive for credit/loan liabilities, matching `provider_plaid.blood`).
+pub fn plaid_balance_current(account_type: str, ledger_balance: decimal.Decimal) -> decimal.Decimal {
+    if account_type == "credit" || account_type == "loan" {
+        money_neg(ledger_balance)
+    } else {
+        ledger_balance
+    }
+}
+
+/// Maps a synthetic account `kind` to Plaid `(type, subtype)`.
+pub fn plaid_account_type(kind: str) -> (str, str) {
+    if kind == "checking" || kind == "kid_checking" || kind == "cash" || kind == "p2p" {
+        ("depository".clone(), "checking".clone())
+    } else if kind == "savings" {
+        ("depository".clone(), "savings".clone())
+    } else if kind == "hsa" {
+        ("depository".clone(), "hsa".clone())
+    } else if kind == "credit_card" {
+        ("credit".clone(), "credit card".clone())
+    } else if kind == "mortgage" {
+        ("loan".clone(), "mortgage".clone())
+    } else if kind == "auto_loan" {
+        ("loan".clone(), "auto".clone())
+    } else if kind == "student_loan" {
+        ("loan".clone(), "student".clone())
+    } else if kind == "investment" || kind == "brokerage" {
+        ("investment".clone(), "brokerage".clone())
+    } else {
+        ("depository".clone(), "checking".clone())
+    }
+}
+
+/// Deterministic `ment_<16 hex>` SHA-256 of the lowercased, trimmed merchant name.
+pub fn plaid_merchant_entity_id(merchant_name: str) -> str {
+    let norm: str = str_lower(merchant_name.trim())
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(norm))
+    let hex: str = str_lower(std.enc.hex_32(digest))
+    "ment_${str_slice(hex, 0u64, 16u64)}"
+}
+
+priv fn pfc(primary: str, detailed: str) -> PlaidPfc {
+    PlaidPfc { primary: primary.clone(), detailed: detailed.clone() }
+}
+
+priv fn plaid_pfc_by_category(raw: str) -> Option<PlaidPfc> {
+    let k: str = str_lower(raw.trim())
+    if k == "groceries" { return .Some(pfc("FOOD_AND_DRINK", "FOOD_AND_DRINK_GROCERIES")) }
+    if k == "dining" || k == "restaurants" { return .Some(pfc("FOOD_AND_DRINK", "FOOD_AND_DRINK_RESTAURANT")) }
+    if k == "coffee" { return .Some(pfc("FOOD_AND_DRINK", "FOOD_AND_DRINK_COFFEE")) }
+    if k == "food-delivery" { return .Some(pfc("FOOD_AND_DRINK", "FOOD_AND_DRINK_FAST_FOOD")) }
+    if k == "food_drink" { return .Some(pfc("FOOD_AND_DRINK", "FOOD_AND_DRINK_OTHER_FOOD_AND_DRINK")) }
+    if k == "gas" || k == "trans_gas" { return .Some(pfc("TRANSPORTATION", "TRANSPORTATION_GAS")) }
+    if k == "rideshare-transit" { return .Some(pfc("TRANSPORTATION", "TRANSPORTATION_TAXIS_AND_RIDE_SHARES")) }
+    if k == "transportation" { return .Some(pfc("TRANSPORTATION", "TRANSPORTATION_OTHER_TRANSPORTATION")) }
+    if k == "auto" || k == "auto_maintenance" { return .Some(pfc("GENERAL_SERVICES", "GENERAL_SERVICES_AUTOMOTIVE")) }
+    if k == "auto-insurance" || k == "auto_insurance" || k == "insurance" || k == "home_insurance" || k == "health_insurance" {
+        return .Some(pfc("GENERAL_SERVICES", "GENERAL_SERVICES_INSURANCE"))
+    }
+    if k == "rent" || k == "rent_mortgage" { return .Some(pfc("RENT_AND_UTILITIES", "RENT_AND_UTILITIES_RENT")) }
+    if k == "mortgage-interest" || k == "escrow" { return .Some(pfc("LOAN_PAYMENTS", "LOAN_PAYMENTS_MORTGAGE_PAYMENT")) }
+    if k == "home" || k == "home_maintenance" { return .Some(pfc("HOME_IMPROVEMENT", "HOME_IMPROVEMENT_REPAIR_AND_MAINTENANCE")) }
+    if k == "utilities" || k == "bills_utilities" || k == "power" || k == "util_gas" {
+        return .Some(pfc("RENT_AND_UTILITIES", "RENT_AND_UTILITIES_GAS_AND_ELECTRICITY"))
+    }
+    if k == "water" { return .Some(pfc("RENT_AND_UTILITIES", "RENT_AND_UTILITIES_WATER")) }
+    if k == "trash" { return .Some(pfc("RENT_AND_UTILITIES", "RENT_AND_UTILITIES_SEWAGE_AND_WASTE_MANAGEMENT")) }
+    if k == "internet-phone" || k == "internet" { return .Some(pfc("RENT_AND_UTILITIES", "RENT_AND_UTILITIES_INTERNET_AND_CABLE")) }
+    if k == "phone" { return .Some(pfc("RENT_AND_UTILITIES", "RENT_AND_UTILITIES_TELEPHONE")) }
+    if k == "subscriptions" { return .Some(pfc("ENTERTAINMENT", "ENTERTAINMENT_TV_AND_MOVIES")) }
+    if k == "shopping" { return .Some(pfc("GENERAL_MERCHANDISE", "GENERAL_MERCHANDISE_ONLINE_MARKETPLACES")) }
+    if k == "clothing" { return .Some(pfc("GENERAL_MERCHANDISE", "GENERAL_MERCHANDISE_CLOTHING_AND_ACCESSORIES")) }
+    if k == "electronics" { return .Some(pfc("GENERAL_MERCHANDISE", "GENERAL_MERCHANDISE_ELECTRONICS")) }
+    if k == "household" { return .Some(pfc("GENERAL_MERCHANDISE", "GENERAL_MERCHANDISE_SUPERSTORES")) }
+    if k == "health" || k == "medical" { return .Some(pfc("MEDICAL", "MEDICAL_PRIMARY_CARE")) }
+    if k == "dental_vision" { return .Some(pfc("MEDICAL", "MEDICAL_DENTAL_CARE")) }
+    if k == "pharmacy" { return .Some(pfc("MEDICAL", "MEDICAL_PHARMACIES_AND_SUPPLEMENTS")) }
+    if k == "fitness" { return .Some(pfc("PERSONAL_CARE", "PERSONAL_CARE_GYMS_AND_FITNESS_CENTERS")) }
+    if k == "personal-care" || k == "personal" { return .Some(pfc("PERSONAL_CARE", "PERSONAL_CARE_HAIR_AND_BEAUTY")) }
+    if k == "kids" { return .Some(pfc("GENERAL_SERVICES", "GENERAL_SERVICES_CHILDCARE")) }
+    if k == "education" { return .Some(pfc("GENERAL_SERVICES", "GENERAL_SERVICES_EDUCATION")) }
+    if k == "pets" { return .Some(pfc("GENERAL_MERCHANDISE", "GENERAL_MERCHANDISE_PET_SUPPLIES")) }
+    if k == "travel" { return .Some(pfc("TRAVEL", "TRAVEL_OTHER_TRAVEL")) }
+    if k == "flights" { return .Some(pfc("TRAVEL", "TRAVEL_FLIGHTS")) }
+    if k == "lodging" { return .Some(pfc("TRAVEL", "TRAVEL_LODGING")) }
+    if k == "entertainment" { return .Some(pfc("ENTERTAINMENT", "ENTERTAINMENT_OTHER_ENTERTAINMENT")) }
+    if k == "events" { return .Some(pfc("ENTERTAINMENT", "ENTERTAINMENT_SPORTING_EVENTS_AMUSEMENT_PARKS_AND_MUSEUMS")) }
+    if k == "media" { return .Some(pfc("ENTERTAINMENT", "ENTERTAINMENT_MUSIC_AND_AUDIO")) }
+    if k == "gifts-donations" || k == "gifts_giving" || k == "donations" {
+        return .Some(pfc("GOVERNMENT_AND_NON_PROFIT", "GOVERNMENT_AND_NON_PROFIT_DONATIONS"))
+    }
+    if k == "gifts" { return .Some(pfc("GENERAL_MERCHANDISE", "GENERAL_MERCHANDISE_GIFTS_AND_NOVELTIES")) }
+    if k == "fees" || k == "financial_taxes" { return .Some(pfc("BANK_FEES", "BANK_FEES_OTHER_BANK_FEES")) }
+    if k == "interest-charges" { return .Some(pfc("BANK_FEES", "BANK_FEES_INTEREST_CHARGE")) }
+    if k == "taxes" { return .Some(pfc("GOVERNMENT_AND_NON_PROFIT", "GOVERNMENT_AND_NON_PROFIT_TAX_PAYMENT")) }
+    if k == "cash" { return .Some(pfc("TRANSFER_OUT", "TRANSFER_OUT_WITHDRAWAL")) }
+    if k == "salary" { return .Some(pfc("INCOME", "INCOME_SALARY")) }
+    if k == "interest-income" || k == "interest_dividends" { return .Some(pfc("INCOME", "INCOME_INTEREST_EARNED")) }
+    if k == "tax-refund" { return .Some(pfc("INCOME", "INCOME_TAX_REFUND")) }
+    if k == "refunds" || k == "rewards" || k == "reimbursements" || k == "gifts-received" || k == "other-income" || k == "other_income" {
+        return .Some(pfc("INCOME", "INCOME_OTHER"))
+    }
+    if k == "misc" { return .Some(pfc("OTHER", "OTHER_OTHER")) }
+    .None
+}
+
+/// Maps a truth transaction's `kind`, `category`, ledger-signed `amount`, and
+/// optional loan account kind to a real Plaid PFCv2 `(primary, detailed)` pair.
+pub fn plaid_pfc_for(
+    kind: str,
+    category: Option<str>,
+    ledger_amount: decimal.Decimal,
+    loan_acct_kind: Option<str>,
+) -> PlaidPfc {
+    let outflow: bool = ledger_amount.is_negative()
+    if kind == "transfer" {
+        return if outflow {
+            pfc("TRANSFER_OUT", "TRANSFER_OUT_ACCOUNT_TRANSFER")
+        } else {
+            pfc("TRANSFER_IN", "TRANSFER_IN_ACCOUNT_TRANSFER")
+        }
+    }
+    if kind == "card_payment" {
+        return pfc("LOAN_PAYMENTS", "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT")
+    }
+    if kind == "loan_payment" {
+        let lk: str = loan_acct_kind ?? "".clone()
+        if lk == "mortgage" { return pfc("LOAN_PAYMENTS", "LOAN_PAYMENTS_MORTGAGE_PAYMENT") }
+        if lk == "auto_loan" { return pfc("LOAN_PAYMENTS", "LOAN_PAYMENTS_CAR_PAYMENT") }
+        if lk == "student_loan" { return pfc("LOAN_PAYMENTS", "LOAN_PAYMENTS_STUDENT_LOAN_PAYMENT") }
+        return pfc("LOAN_PAYMENTS", "LOAN_PAYMENTS_OTHER_PAYMENT")
+    }
+    if kind == "atm" {
+        return if outflow {
+            pfc("TRANSFER_OUT", "TRANSFER_OUT_WITHDRAWAL")
+        } else {
+            pfc("TRANSFER_IN", "TRANSFER_IN_DEPOSIT")
+        }
+    }
+    if kind == "p2p" {
+        return if outflow {
+            pfc("TRANSFER_OUT", "TRANSFER_OUT_TRANSFER_OUT_FROM_APPS")
+        } else {
+            pfc("TRANSFER_IN", "TRANSFER_IN_TRANSFER_IN_FROM_APPS")
+        }
+    }
+    if kind == "interest" {
+        return if outflow {
+            pfc("BANK_FEES", "BANK_FEES_INTEREST_CHARGE")
+        } else {
+            pfc("INCOME", "INCOME_INTEREST_EARNED")
+        }
+    }
+    if kind == "fee" { return pfc("BANK_FEES", "BANK_FEES_OTHER_BANK_FEES") }
+    if kind == "rewards" { return pfc("INCOME", "INCOME_OTHER") }
+    if category is .Some(cat) {
+        if plaid_pfc_by_category(cat) is .Some(mapped) { return mapped }
+    }
+    if kind == "income" { return pfc("INCOME", "INCOME_OTHER") }
+    pfc("OTHER", "OTHER_OTHER")
+}
+
+priv fn non_empty_opt(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => {
+            let t: str = s.trim()
+            if t.len() > 0u64 { .Some(t) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+priv fn first_split_category(t: TrueTxn) -> Option<str> {
+    if t.category is .Some(c) && c.trim().len() > 0u64 { return .Some(c.clone()) }
+    if t.splits is .Some(sps) {
+        for i in 0u64..sps.len() {
+            if sps[i].category is .Some(sc) && sc.trim().len() > 0u64 { return .Some(sc.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn resolve_loan_kind(
+    t: TrueTxn,
+    acct_by_id: Map<str, Account>,
+    txn_by_id: Map<str, TrueTxn>,
+) -> Option<str> {
+    if acct_by_id.lookup(t.account.clone()) is .Some(a) && loan_kind(a.kind) {
+        return .Some(a.kind)
+    }
+    if t.transfer is .Some(tr) {
+        if txn_by_id.lookup(tr.counterpart) is .Some(ct) {
+            if acct_by_id.lookup(ct.account) is .Some(ca) && loan_kind(ca.kind) {
+                return .Some(ca.kind)
+            }
+        }
+    }
+    .None
+}
+
+priv fn build_candidates(
+    ledger: Ledger,
+    labels: Vec<Label>,
+    feed_txns: Vec<ImportedTxn>,
+    feed_by_truth: Map<str, FeedAccount>,
+    acct_by_id: Map<str, Account>,
+) -> Vec<PlaidCand> {
+    let txn_by_id: Map<str, TrueTxn> = Map.new<str, TrueTxn>()
+    for i in 0u64..ledger.txns.len() {
+        txn_by_id.insert(ledger.txns[i].id.clone(), ledger.txns[i].clone())
+    }
+    let posted_by_txn: Map<str, Label> = Map.new<str, Label>()
+    for i in 0u64..labels.len() {
+        let lb: Label = labels[i].clone()
+        if lb.status != "posted" { continue }
+        let tid_opt: Option<str> = lb.truth.txn.clone()
+        if tid_opt is .Some(tid) {
+            let tk: str = tid.clone()
+            if !posted_by_txn.contains(tk) {
+                posted_by_txn.insert(tk, lb.clone())
+            }
+        }
+    }
+    let feed_by_key: Map<str, ImportedTxn> = Map.new<str, ImportedTxn>()
+    for i in 0u64..feed_txns.len() {
+        let ft: ImportedTxn = feed_txns[i].clone()
+        if ft.pending { continue }
+        let k: str = "${ft.account}|${ft.external_id}"
+        if !feed_by_key.contains(k) { feed_by_key.insert(k, ft) }
+    }
+    let out: Vec<PlaidCand> = []
+    for i in 0u64..ledger.txns.len() {
+        let t: TrueTxn = ledger.txns[i].clone()
+        let .Some(fa) = feed_by_truth.lookup(t.account.clone()) else { continue }
+        let ext_id: str = t.id.clone()
+        let date: str = t.date.clone()
+        let auth_date: Option<str> = .Some(t.date.clone())
+        let desc: str = non_empty_opt(t.payee.clone()) ?? non_empty_opt(t.memo.clone()) ?? t.kind.clone()
+        let golden: Option<str> = .None
+        if posted_by_txn.lookup(t.id.clone()) is .Some(lb) {
+            ext_id = lb.external_id.clone()
+            date = lb.row.date.clone()
+            if lb.row.payee.trim().len() > 0u64 { desc = lb.row.payee.clone() }
+            golden = lb.golden_payee.clone()
+            let fk: str = "${lb.account}|${lb.external_id}"
+            if feed_by_key.lookup(fk) is .Some(ft) {
+                if non_empty_opt(ft.raw.authorized_date) is .Some(ad) {
+                    auth_date = .Some(ad)
+                }
+                if desc.trim().len() == 0u64 {
+                    if non_empty_opt(ft.payee) is .Some(fp) { desc = fp }
+                }
+            }
+        }
+        let transfer_like: bool = t.kind == "transfer" || t.kind == "card_payment" || t.kind == "loan_payment" || t.transfer.is_some()
+        let mname: Option<str> = if transfer_like {
+            .None
+        } else {
+            match non_empty_opt(t.payee.clone()) {
+                .Some(p) => .Some(p),
+                .None => non_empty_opt(golden),
+            }
+        }
+        let ment: Option<str> = match mname.clone() {
+            .Some(m) => .Some(plaid_merchant_entity_id(m)),
+            .None => .None,
+        }
+        let lk: Option<str> = if t.kind == "loan_payment" {
+            resolve_loan_kind(t.clone(), acct_by_id, txn_by_id)
+        } else {
+            .None
+        }
+        let cat_pfc: PlaidPfc = plaid_pfc_for(t.kind.clone(), first_split_category(t.clone()), t.amount, lk)
+        out.push(PlaidCand {
+            truth_acct: t.account,
+            account_id: fa.external_id,
+            ext_id,
+            date,
+            authorized_date: auth_date,
+            ledger_amount: t.amount,
+            currency: "USD".clone(),
+            desc,
+            merchant_name: mname,
+            merchant_entity_id: ment,
+            pfc: cat_pfc,
+        })
+    }
+    out
+}
+
+priv fn make_fixture_tx(
+    c: PlaidCand,
+    tx_id: str,
+    pending_tx_id: Option<str>,
+    pending: bool,
+    ledger_amount: decimal.Decimal,
+) -> PlaidFixtureTx {
+    PlaidFixtureTx {
+        account_id: c.account_id.clone(),
+        transaction_id: tx_id.clone(),
+        pending_transaction_id: pending_tx_id.clone(),
+        pending,
+        date: c.date.clone(),
+        authorized_date: c.authorized_date.clone(),
+        amount: plaid_tx_amount(ledger_amount),
+        iso_currency_code: c.currency.clone(),
+        name: c.desc.clone(),
+        original_description: c.desc.clone(),
+        merchant_name: c.merchant_name.clone(),
+        merchant_entity_id: c.merchant_entity_id.clone(),
+        pfc: c.pfc.clone(),
+    }
+}
+
+priv fn make_fixture_account(
+    hh_id: str,
+    a: Account,
+    fa: FeedAccount,
+    settled_ledger_bal: decimal.Decimal,
+    pending_ledger_delta: decimal.Decimal,
+    currency: str,
+) -> PlaidFixtureAccount {
+    let ts: (str, str) = plaid_account_type(a.kind)
+    let cur: decimal.Decimal = plaid_balance_current(ts.0.clone(), settled_ledger_bal)
+    let avail: Option<decimal.Decimal> = if ts.0 == "depository" {
+        .Some(money_add(settled_ledger_bal, pending_ledger_delta))
+    } else if ts.0 == "credit" {
+        match a.credit_limit {
+            .Some(lim) => .Some(money_add(money_add(lim, settled_ledger_bal), pending_ledger_delta)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let lim: Option<decimal.Decimal> = if ts.0 == "credit" { a.credit_limit } else { .None }
+    let mask: Option<str> = if a.last4.trim().len() > 0u64 { .Some(a.last4.trim()) } else { .None }
+    PlaidFixtureAccount {
+        account_id: fa.external_id.clone(),
+        persistent_account_id: "pers_${hh_id}_${fa.external_id}",
+        name: a.name.clone(),
+        official_name: "${a.institution} ${a.name}",
+        mask,
+        account_type: ts.0,
+        subtype: ts.1,
+        current: cur,
+        available: avail,
+        limit: lim,
+        iso_currency_code: currency.clone(),
+    }
+}
+
+priv fn pick_hold_account(accts: Vec<Account>) -> Account {
+    for i in 0u64..accts.len() {
+        if accts[i].kind == "credit_card" { return accts[i].clone() }
+    }
+    for i in 0u64..accts.len() {
+        if accts[i].kind == "checking" || accts[i].kind == "kid_checking" { return accts[i].clone() }
+    }
+    accts[0].clone()
+}
+
+priv fn build_conn_fixture(
+    hh_id: str,
+    slug: str,
+    inst_name: str,
+    accts: Vec<Account>,
+    cands_in: Vec<PlaidCand>,
+    feed_by_truth: Map<str, FeedAccount>,
+    ledger: Ledger,
+    cutoff: str,
+) -> (PlaidFixtureConn, PlaidConnSummary) {
+    let cands: Vec<PlaidCand> = cands_in.clone()
+    cands.sort_by { (a: PlaidCand, b: PlaidCand) -> Ordering =>
+        let dc: Ordering = cmp_str(a.date, b.date)
+        if dc is .Equal { cmp_str(a.ext_id, b.ext_id) } else { dc }
+    }
+    let s1_settled: Map<str, decimal.Decimal> = Map.new<str, decimal.Decimal>()
+    let s1_pending: Map<str, decimal.Decimal> = Map.new<str, decimal.Decimal>()
+    let s2_settled: Map<str, decimal.Decimal> = Map.new<str, decimal.Decimal>()
+    for i in 0u64..accts.len() {
+        let a: Account = accts[i].clone()
+        let open: decimal.Decimal = match ledger.balances.lookup(a.id.clone()) {
+            .Some(b) => b.opening,
+            .None => a.opening_balance,
+        }
+        s1_settled.insert(a.id.clone(), open)
+        s1_pending.insert(a.id.clone(), money_zero())
+        s2_settled.insert(a.id.clone(), open)
+    }
+    let s1_added: Vec<PlaidFixtureTx> = []
+    let s2_added: Vec<PlaidFixtureTx> = []
+    let s2_removed: Vec<str> = []
+    let n_s1_posted: u64 = 0u64
+    let n_s1_pending: u64 = 0u64
+    let tipped_one: bool = false
+    let tip_delta: decimal.Decimal = money_from_dollars(5i64)
+    let min_tip_amt: decimal.Decimal = money_from_dollars(-15i64)
+
+    for i in 0u64..cands.len() {
+        let c: PlaidCand = cands[i].clone()
+        let cur2: decimal.Decimal = s2_settled.lookup(c.truth_acct.clone()) ?? money_zero()
+        s2_settled.insert(c.truth_acct.clone(), money_add(cur2, c.ledger_amount))
+        if c.date < cutoff {
+            let cur1: decimal.Decimal = s1_settled.lookup(c.truth_acct.clone()) ?? money_zero()
+            s1_settled.insert(c.truth_acct.clone(), money_add(cur1, c.ledger_amount))
+            s1_added.push(make_fixture_tx(c.clone(), c.ext_id, .None, false, c.ledger_amount))
+            n_s1_posted = n_s1_posted + 1u64
+        } else {
+            let pend_id: str = "pend_${c.ext_id}"
+            let pend_amt: decimal.Decimal = if !tipped_one
+                && c.pfc.detailed == "FOOD_AND_DRINK_RESTAURANT"
+                && (c.ledger_amount.cmp(min_tip_amt) is .Less) {
+                tipped_one = true
+                money_add(c.ledger_amount, tip_delta)
+            } else {
+                c.ledger_amount
+            }
+            let curp: decimal.Decimal = s1_pending.lookup(c.truth_acct.clone()) ?? money_zero()
+            s1_pending.insert(c.truth_acct.clone(), money_add(curp, pend_amt))
+            s1_added.push(make_fixture_tx(c.clone(), pend_id.clone(), .None, true, pend_amt))
+            n_s1_pending = n_s1_pending + 1u64
+            s2_added.push(make_fixture_tx(c.clone(), c.ext_id, .Some(pend_id.clone()), false, c.ledger_amount))
+            s2_removed.push(pend_id)
+        }
+    }
+
+    // Synthetic expired pending hold ($75.00 gas hold) dropped in step 2.
+    let hold_acct: Account = pick_hold_account(accts.clone())
+    if feed_by_truth.lookup(hold_acct.id.clone()) is .Some(hfa) {
+        let hold_id: str = "pend_hold_drop_${slug}"
+        let hold_ledger: decimal.Decimal = money_from_dollars(-75i64)
+        let curp: decimal.Decimal = s1_pending.lookup(hold_acct.id.clone()) ?? money_zero()
+        s1_pending.insert(hold_acct.id.clone(), money_add(curp, hold_ledger))
+        s1_added.push(PlaidFixtureTx {
+            account_id: hfa.external_id,
+            transaction_id: hold_id.clone(),
+            pending_transaction_id: .None,
+            pending: true,
+            date: cutoff.clone(),
+            authorized_date: .Some(cutoff.clone()),
+            amount: plaid_tx_amount(hold_ledger),
+            iso_currency_code: "USD".clone(),
+            name: "SHELL OIL 57442109800 HOLD".clone(),
+            original_description: "SHELL OIL 57442109800 HOLD".clone(),
+            merchant_name: .Some("Shell".clone()),
+            merchant_entity_id: .Some(plaid_merchant_entity_id("Shell")),
+            pfc: pfc("TRANSPORTATION", "TRANSPORTATION_GAS"),
+        })
+        n_s1_pending = n_s1_pending + 1u64
+        s2_removed.push(hold_id)
+    }
+
+    let s1_accts: Vec<PlaidFixtureAccount> = []
+    let s2_accts: Vec<PlaidFixtureAccount> = []
+    for i in 0u64..accts.len() {
+        let a: Account = accts[i].clone()
+        let .Some(fa) = feed_by_truth.lookup(a.id.clone()) else { continue }
+        let b1: decimal.Decimal = s1_settled.lookup(a.id.clone()) ?? money_zero()
+        let p1: decimal.Decimal = s1_pending.lookup(a.id.clone()) ?? money_zero()
+        let b2: decimal.Decimal = s2_settled.lookup(a.id.clone()) ?? money_zero()
+        s1_accts.push(make_fixture_account(hh_id.clone(), a.clone(), fa.clone(), b1, p1, "USD".clone()))
+        s2_accts.push(make_fixture_account(hh_id.clone(), a, fa, b2, money_zero(), "USD".clone()))
+    }
+
+    let file: str = "conn-${slug}.json"
+    let inst_id: str = "ins_synth_${slug}"
+    let item_id: str = "item_synth_${hh_id}_${slug}"
+    let summary: PlaidConnSummary = PlaidConnSummary {
+        file: file.clone(),
+        slug: slug.clone(),
+        institution_id: inst_id.clone(),
+        institution_name: inst_name.clone(),
+        item_id: item_id.clone(),
+        account_count: s1_accts.len(),
+        step1_posted: n_s1_posted,
+        step1_pending: n_s1_pending,
+        step2_added: s2_added.len(),
+        step2_removed: s2_removed.len(),
+    }
+    let conn: PlaidFixtureConn = PlaidFixtureConn {
+        slug: slug.clone(),
+        file,
+        institution_id: inst_id,
+        institution_name: inst_name.clone(),
+        item_id,
+        steps: [
+            PlaidFixtureStep { name: "initial".clone(), cursor: "cur_1".clone(), accounts: s1_accts, added: s1_added, removed: [] },
+            PlaidFixtureStep { name: "incremental_1".clone(), cursor: "cur_2".clone(), accounts: s2_accts, added: s2_added, removed: s2_removed },
+        ],
+    }
+    (conn, summary)
+}
+
+priv fn fx_date_before(start: str, cutoff: str, days_back: i64) -> str {
+    let latest: str = add_days(cutoff, -1i64)
+    let raw: str = add_days(cutoff, 0i64 - days_back)
+    if start <= latest { clamp_date(raw, start, latest) } else { latest }
+}
+
+priv fn build_wise_eur_conn(hh_id: str, start: str, cutoff: str) -> (PlaidFixtureConn, PlaidConnSummary) {
+    let slug: str = "wise-eur".clone()
+    let file: str = "conn-wise-eur.json".clone()
+    let inst_id: str = "ins_synth_wise-eur".clone()
+    let inst_name: str = "Wise".clone()
+    let item_id: str = "item_synth_${hh_id}_wise-eur"
+    let acct_id: str = "wise-eur-chk-8801".clone()
+    let bal: decimal.Decimal = money_from_dollars(1500i64)
+    let acct: PlaidFixtureAccount = PlaidFixtureAccount {
+        account_id: acct_id.clone(),
+        persistent_account_id: "pers_${hh_id}_${acct_id}",
+        name: "Wise EUR Balance (...8801)".clone(),
+        official_name: "Wise Europe EUR Account".clone(),
+        mask: .Some("8801".clone()),
+        account_type: "depository".clone(),
+        subtype: "checking".clone(),
+        current: bal,
+        available: .Some(bal),
+        limit: .None,
+        iso_currency_code: "EUR".clone(),
+    }
+    let d1: str = fx_date_before(start.clone(), cutoff.clone(), 10i64)
+    let d2: str = fx_date_before(start.clone(), cutoff.clone(), 8i64)
+    let d3: str = fx_date_before(start.clone(), cutoff.clone(), 5i64)
+    let d4: str = fx_date_before(start, cutoff, 3i64)
+    let added: Vec<PlaidFixtureTx> = [
+        PlaidFixtureTx {
+            account_id: acct_id.clone(), transaction_id: "fx_wise_eur_spend_1".clone(),
+            pending_transaction_id: .None, pending: false, date: d1.clone(), authorized_date: .Some(d1),
+            amount: plaid_tx_amount(money_from_dollars(-45i64)), iso_currency_code: "EUR".clone(),
+            name: "CAFE DE FLORE PARIS FR".clone(), original_description: "CAFE DE FLORE PARIS FR".clone(),
+            merchant_name: .Some("Cafe de Flore".clone()),
+            merchant_entity_id: .Some(plaid_merchant_entity_id("Cafe de Flore")),
+            pfc: pfc("FOOD_AND_DRINK", "FOOD_AND_DRINK_RESTAURANT"),
+        },
+        PlaidFixtureTx {
+            account_id: acct_id.clone(), transaction_id: "fx_wise_eur_spend_2".clone(),
+            pending_transaction_id: .None, pending: false, date: d2.clone(), authorized_date: .Some(d2),
+            amount: plaid_tx_amount(money_from_dollars(-120i64)), iso_currency_code: "EUR".clone(),
+            name: "HOTEL LE MARAIS PARIS FR".clone(), original_description: "HOTEL LE MARAIS PARIS FR".clone(),
+            merchant_name: .Some("Hotel Le Marais".clone()),
+            merchant_entity_id: .Some(plaid_merchant_entity_id("Hotel Le Marais")),
+            pfc: pfc("TRAVEL", "TRAVEL_LODGING"),
+        },
+        PlaidFixtureTx {
+            account_id: acct_id.clone(), transaction_id: "fx_wise_eur_xfer_in".clone(),
+            pending_transaction_id: .None, pending: false, date: d3.clone(), authorized_date: .Some(d3),
+            amount: plaid_tx_amount(money_from_dollars(910i64)), iso_currency_code: "EUR".clone(),
+            name: "WISE TRANSFER FROM USD CHECKING".clone(), original_description: "WISE TRANSFER FROM USD CHECKING".clone(),
+            merchant_name: .None, merchant_entity_id: .None,
+            pfc: pfc("TRANSFER_IN", "TRANSFER_IN_ACCOUNT_TRANSFER"),
+        },
+        PlaidFixtureTx {
+            account_id: acct_id, transaction_id: "fx_wise_eur_spend_3".clone(),
+            pending_transaction_id: .None, pending: false, date: d4.clone(), authorized_date: .Some(d4),
+            amount: plaid_tx_amount(money_from_hundredths(-2850i64)), iso_currency_code: "EUR".clone(),
+            name: "MONOPRIX 0412 PARIS FR".clone(), original_description: "MONOPRIX 0412 PARIS FR".clone(),
+            merchant_name: .Some("Monoprix".clone()),
+            merchant_entity_id: .Some(plaid_merchant_entity_id("Monoprix")),
+            pfc: pfc("FOOD_AND_DRINK", "FOOD_AND_DRINK_GROCERIES"),
+        },
+    ]
+    let summary: PlaidConnSummary = PlaidConnSummary {
+        file: file.clone(), slug: slug.clone(), institution_id: inst_id.clone(),
+        institution_name: inst_name.clone(), item_id: item_id.clone(),
+        account_count: 1u64, step1_posted: added.len(), step1_pending: 0u64,
+        step2_added: 0u64, step2_removed: 0u64,
+    }
+    let conn: PlaidFixtureConn = PlaidFixtureConn {
+        slug, file, institution_id: inst_id, institution_name: inst_name, item_id,
+        steps: [
+            PlaidFixtureStep { name: "initial".clone(), cursor: "cur_1".clone(), accounts: [acct.clone()], added, removed: [] },
+            PlaidFixtureStep { name: "incremental_1".clone(), cursor: "cur_2".clone(), accounts: [acct], added: [], removed: [] },
+        ],
+    }
+    (conn, summary)
+}
+
+priv fn enc_opt_num(mut w: Jw, k: str, v: Option<decimal.Decimal>) {
+    match v {
+        .Some(d) => w.f_raw(k, money_str(d)),
+        .None => w.f_null(k),
+    }
+}
+
+priv fn enc_plaid_account(mut w: Jw, a: PlaidFixtureAccount) {
+    w.obj_start()
+    w.f_str("account_id", a.account_id)
+    w.f_str("persistent_account_id", a.persistent_account_id)
+    w.f_str("name", a.name)
+    w.f_str("official_name", a.official_name)
+    w.f_opt_str_null("mask", a.mask)
+    w.f_str("type", a.account_type)
+    w.f_str("subtype", a.subtype)
+    w.key("balances"); w.obj_start()
+    w.f_raw("current", money_str(a.current))
+    enc_opt_num(mut w, "available", a.available)
+    enc_opt_num(mut w, "limit", a.limit)
+    w.f_str("iso_currency_code", a.iso_currency_code)
+    w.obj_end()
+    w.obj_end()
+}
+
+priv fn enc_plaid_tx(mut w: Jw, t: PlaidFixtureTx) {
+    w.obj_start()
+    w.f_str("account_id", t.account_id)
+    w.f_str("transaction_id", t.transaction_id)
+    w.f_opt_str_null("pending_transaction_id", t.pending_transaction_id)
+    w.f_bool("pending", t.pending)
+    w.f_str("date", t.date)
+    w.f_opt_str_null("authorized_date", t.authorized_date)
+    w.f_raw("amount", money_str(t.amount))
+    w.f_str("iso_currency_code", t.iso_currency_code)
+    w.f_str("name", t.name)
+    w.f_str("original_description", t.original_description)
+    w.f_opt_str_null("merchant_name", t.merchant_name)
+    w.f_opt_str_null("merchant_entity_id", t.merchant_entity_id)
+    w.key("personal_finance_category"); w.obj_start()
+    w.f_str("primary", t.pfc.primary)
+    w.f_str("detailed", t.pfc.detailed)
+    w.f_str("confidence_level", "HIGH")
+    w.f_str("version", "v2")
+    w.obj_end()
+    w.obj_end()
+}
+
+/// Encodes one Plaid connection fixture as pretty JSON with exact numeric amounts.
+pub fn encode_plaid_conn(conn: PlaidFixtureConn, indent: u64) -> str {
+    let w: Jw = Jw.new()
+    w.obj_start()
+    w.f_str("institution_id", conn.institution_id)
+    w.f_str("institution_name", conn.institution_name)
+    w.f_str("item_id", conn.item_id)
+    w.key("steps"); w.arr_start()
+    for i in 0u64..conn.steps.len() {
+        let s: PlaidFixtureStep = conn.steps[i].clone()
+        w.elem(); w.obj_start()
+        w.f_str("name", s.name)
+        w.f_str("cursor", s.cursor)
+        w.key("accounts"); w.arr_start()
+        for j in 0u64..s.accounts.len() { w.elem(); enc_plaid_account(mut w, s.accounts[j].clone()) }
+        w.arr_end()
+        w.key("added"); w.arr_start()
+        for j in 0u64..s.added.len() { w.elem(); enc_plaid_tx(mut w, s.added[j].clone()) }
+        w.arr_end()
+        w.key("modified"); w.arr_start(); w.arr_end()
+        w.key("removed"); w.arr_start()
+        for j in 0u64..s.removed.len() {
+            w.elem(); w.obj_start(); w.f_str("transaction_id", s.removed[j]); w.obj_end()
+        }
+        w.arr_end()
+        w.obj_end()
+    }
+    w.arr_end()
+    w.obj_end()
+    w.finish_pretty(indent)
+}
+
+priv fn encode_plaid_manifest(
+    hh_id: str,
+    ledger: Ledger,
+    cutoff: str,
+    with_fx: bool,
+    conns: Vec<PlaidConnSummary>,
+) -> str {
+    let w: Jw = Jw.new()
+    w.obj_start()
+    w.f_str("household", hh_id)
+    w.f_str("start", ledger.start)
+    w.f_str("end", ledger.end)
+    w.f_str("cutoff", cutoff)
+    w.f_bool("with_fx", with_fx)
+    w.key("connections"); w.arr_start()
+    for i in 0u64..conns.len() {
+        let c: PlaidConnSummary = conns[i].clone()
+        w.elem(); w.obj_start()
+        w.f_str("file", c.file)
+        w.f_str("institution_id", c.institution_id)
+        w.f_str("institution_name", c.institution_name)
+        w.f_str("item_id", c.item_id)
+        w.f_u64("accounts", c.account_count)
+        w.f_u64("steps", 2u64)
+        w.f_u64("step1_posted", c.step1_posted)
+        w.f_u64("step1_pending", c.step1_pending)
+        w.f_u64("step2_added", c.step2_added)
+        w.f_u64("step2_removed", c.step2_removed)
+        w.obj_end()
+    }
+    w.arr_end()
+    w.obj_end()
+    w.finish_pretty(2u64)
+}
+
+priv fn first_usd_checking(ledger: Ledger) -> Option<Account> {
+    for i in 0u64..ledger.accounts.len() {
+        let a: Account = ledger.accounts[i].clone()
+        if a.tracked && a.kind == "checking" { return .Some(a) }
+    }
+    for i in 0u64..ledger.accounts.len() {
+        let a: Account = ledger.accounts[i].clone()
+        if a.tracked && a.kind == "kid_checking" { return .Some(a) }
+    }
+    .None
+}
+
+/// Pure entrypoint rendering a household into Plaid `manifest.json` + `conn-<slug>.json` fixtures.
+pub fn render_plaid(
+    hh_id_in: str,
+    ledger: Ledger,
+    labels: Vec<Label>,
+    feed_txns: Vec<ImportedTxn>,
+    with_fx: bool,
+) -> PlaidRenderOutput {
+    let hh_id: str = if hh_id_in.trim().len() > 0u64 && hh_id_in != "." {
+        hh_id_in.trim()
+    } else {
+        ledger.household_id.clone()
+    }
+    let cutoff: str = add_days(ledger.end.clone(), -6i64)
+    let acct_by_id: Map<str, Account> = Map.new<str, Account>()
+    for i in 0u64..ledger.accounts.len() {
+        acct_by_id.insert(ledger.accounts[i].id.clone(), ledger.accounts[i].clone())
+    }
+    let fas: Vec<FeedAccount> = feed_accounts_of(ledger)
+    let feed_by_truth: Map<str, FeedAccount> = Map.new<str, FeedAccount>()
+    for i in 0u64..fas.len() { feed_by_truth.insert(fas[i].truth.clone(), fas[i].clone()) }
+
+    let cands: Vec<PlaidCand> = build_candidates(ledger, labels, feed_txns, feed_by_truth, acct_by_id)
+    if with_fx {
+        if first_usd_checking(ledger) is .Some(chk) {
+            if feed_by_truth.lookup(chk.id.clone()) is .Some(cfa) {
+                let xd: str = fx_date_before(ledger.start.clone(), cutoff.clone(), 5i64)
+                cands.push(PlaidCand {
+                    truth_acct: chk.id,
+                    account_id: cfa.external_id,
+                    ext_id: "fx_wise_usd_xfer_out".clone(),
+                    date: xd.clone(),
+                    authorized_date: .Some(xd),
+                    ledger_amount: money_from_dollars(-1000i64),
+                    currency: "USD".clone(),
+                    desc: "WISE US INC TRANSFER TO EUR".clone(),
+                    merchant_name: .None,
+                    merchant_entity_id: .None,
+                    pfc: pfc("TRANSFER_OUT", "TRANSFER_OUT_ACCOUNT_TRANSFER"),
+                })
+            }
+        }
+    }
+
+    let inst_names: Map<str, str> = Map.new<str, str>()
+    let inst_accts: Map<str, Vec<Account>> = Map.new<str, Vec<Account>>()
+    let slug_by_acct: Map<str, str> = Map.new<str, str>()
+    for i in 0u64..ledger.accounts.len() {
+        let a: Account = ledger.accounts[i].clone()
+        if !a.tracked { continue }
+        let slug: str = slug_institution(a.institution)
+        if !inst_names.contains(slug) { inst_names.insert(slug.clone(), a.institution.clone()) }
+        let list: Vec<Account> = inst_accts.lookup(slug.clone()) ?? []
+        list.push(a.clone())
+        inst_accts.insert(slug.clone(), list)
+        slug_by_acct.insert(a.id, slug)
+    }
+    let inst_cands: Map<str, Vec<PlaidCand>> = Map.new<str, Vec<PlaidCand>>()
+    for i in 0u64..cands.len() {
+        let c: PlaidCand = cands[i].clone()
+        if slug_by_acct.lookup(c.truth_acct.clone()) is .Some(slug) {
+            let list: Vec<PlaidCand> = inst_cands.lookup(slug.clone()) ?? []
+            list.push(c)
+            inst_cands.insert(slug, list)
+        }
+    }
+
+    let slugs: Vec<str> = sorted_keys(inst_names)
+    let files: Map<str, str> = Map.new<str, str>()
+    let summaries: Vec<PlaidConnSummary> = []
+    let fixtures: Vec<PlaidFixtureConn> = []
+    for i in 0u64..slugs.len() {
+        let slug: str = slugs[i].clone()
+        let iname: str = inst_names.lookup(slug.clone()) ?? slug.clone()
+        let accts: Vec<Account> = inst_accts.lookup(slug.clone()) ?? []
+        let cc: Vec<PlaidCand> = inst_cands.lookup(slug.clone()) ?? []
+        let built: (PlaidFixtureConn, PlaidConnSummary) = build_conn_fixture(
+            hh_id.clone(), slug, iname, accts, cc, feed_by_truth, ledger, cutoff.clone(),
+        )
+        let body: str = "${encode_plaid_conn(built.0.clone(), 2u64)}\n"
+        files.insert(built.0.file.clone(), body)
+        fixtures.push(built.0)
+        summaries.push(built.1)
+    }
+    if with_fx {
+        let wb: (PlaidFixtureConn, PlaidConnSummary) = build_wise_eur_conn(hh_id.clone(), ledger.start.clone(), cutoff.clone())
+        let body: str = "${encode_plaid_conn(wb.0.clone(), 2u64)}\n"
+        files.insert(wb.0.file.clone(), body)
+        fixtures.push(wb.0)
+        summaries.push(wb.1)
+    }
+    let manifest_json: str = "${encode_plaid_manifest(hh_id.clone(), ledger, cutoff.clone(), with_fx, summaries.clone())}\n"
+    PlaidRenderOutput {
+        household: hh_id,
+        cutoff,
+        with_fx,
+        manifest_json,
+        files,
+        connections: summaries,
+        fixtures,
+    }
+}
