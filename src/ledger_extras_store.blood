@@ -1,0 +1,825 @@
+/// Extra ledger store operations (zero schema changes):
+/// - Auto opening balances for newly synced single-commodity source accounts
+/// - Manual payee cleanup (never run automatically on import)
+/// - Grouped spending rollup by parent category with explicit "Other" bucket
+namespace radiant.blood
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct CleanPayeeChange {
+    pub transaction_id: str,
+    pub before: str,
+    pub after: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CleanPayeesResult {
+    pub batch_id: Option<Id<BatchTag>>,
+    pub cleaned_count: u64,
+    pub unchanged_count: u64,
+    pub changes: Vec<CleanPayeeChange>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpendingChildRow {
+    pub account_id: Id<LedgerAccountTag>,
+    pub name: str,
+    pub kind: AccountKind,
+    pub amount: decimal.Decimal,
+    pub direct: bool = false,
+    pub unpriced_count: u64 = 0u64,
+    pub unpriced_commodities: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpendingGroupRow {
+    pub account_id: Id<LedgerAccountTag>,
+    pub name: str,
+    pub kind: AccountKind,
+    pub amount: decimal.Decimal,
+    pub direct_amount: decimal.Decimal,
+    pub unpriced_count: u64 = 0u64,
+    pub unpriced_commodities: Vec<str> = [],
+    pub children: Vec<SpendingChildRow>,
+}
+
+// ---------------------------------------------------------------------------
+// Private row structs
+// ---------------------------------------------------------------------------
+
+@derive(sql.Row)
+priv struct LeSourceAccountRow {
+    current_balance: Option<str>,
+    currency: str,
+    removed_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LeLedgerAccountRow {
+    id: str,
+    kind: str,
+    commodity: Option<str>,
+    deleted_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LeTextRow {
+    val: str,
+}
+
+@derive(sql.Row)
+priv struct LeOptTextRow {
+    val: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LeCountRow {
+    val: i64,
+}
+
+@derive(sql.Row)
+priv struct LeCleanTxRow {
+    id: str,
+    source_transaction_id: Option<str>,
+    payee: Option<str>,
+    merchant_name: Option<str>,
+    merchant_name_raw: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LeCatAccountRow {
+    id: str,
+    parent_id: Option<str>,
+    name: str,
+    kind: str,
+}
+
+priv struct LeCleanPlan {
+    changes: Vec<CleanPayeeChange>,
+    unchanged_count: u64,
+    items: Vec<(str, bool, Vec<TransactionOp>)>,
+    all_changes: Vec<LedgerChange>,
+}
+
+priv struct LeGroupAccum {
+    account_id: Id<LedgerAccountTag>,
+    name: str,
+    kind: AccountKind,
+    has_direct: bool,
+    direct_amount: decimal.Decimal,
+    direct_unpriced_count: u64,
+    direct_unpriced_comms: Vec<str>,
+    children: Vec<SpendingChildRow>,
+}
+
+// ---------------------------------------------------------------------------
+// 1. Auto opening balance on initial sync
+// ---------------------------------------------------------------------------
+
+priv fn le_settled_book_balance(
+    ws_raw: str,
+    account_id: str,
+    commodity: str,
+) -> decimal.Decimal needs { sql.Db } fails { AppError } {
+    if sql.Db.dialect() == sql.Dialect.Mysql {
+        let row: Option<LeTextRow> = lg_opt<LeTextRow>(
+            "SELECT COALESCE(SUM(amount), 0) AS val FROM posting WHERE workspace_id = ? AND account_id = ? AND commodity = ? AND pending = 0",
+            [sql.text(ws_raw), sql.text(account_id), sql.text(commodity)],
+        )?
+        match row {
+            Option.Some(r) => lg_parse_dec(r.val)?,
+            Option.None => decimal.Decimal.ZERO,
+        }
+    } else {
+        let rows: Vec<LeTextRow> = lg_query_as<LeTextRow>(
+            "SELECT amount AS val FROM posting WHERE workspace_id = ? AND account_id = ? AND commodity = ? AND pending = 0",
+            [sql.text(ws_raw), sql.text(account_id), sql.text(commodity)],
+        )?
+        let total: decimal.Decimal = decimal.Decimal.ZERO
+        for i in 0u64..rows.len() {
+            let amt: decimal.Decimal = lg_parse_dec(rows[i].val.clone())?
+            total = lg_dec_add(total, amt)?
+        }
+        total
+    }
+}
+
+priv fn le_has_opening_balance(
+    ws_raw: str,
+    account_id: str,
+    opening_account_id: str,
+) -> bool needs { sql.Db } fails { AppError } {
+    let row: Option<LeCountRow> = lg_opt<LeCountRow>(
+        "SELECT COUNT(*) AS val FROM posting p1 INNER JOIN posting p2 ON p2.workspace_id = p1.workspace_id AND p2.transaction_id = p1.transaction_id WHERE p1.workspace_id = ? AND p1.account_id = ? AND p1.\"primary\" = 1 AND p2.account_id = ?",
+        [sql.text(ws_raw), sql.text(account_id), sql.text(opening_account_id)],
+    )?
+    match row {
+        Option.Some(r) => r.val > 0i64,
+        Option.None => false,
+    }
+}
+
+priv fn le_ensure_opening_balances_in_tx(
+    ws_raw: str,
+    opening_id: Id<LedgerAccountTag>,
+    batch_id: Id<BatchTag>,
+    now: str,
+    today: str,
+    source_account_ids: Vec<str>,
+    pre_ids: Vec<(str, str, str)>,
+) -> u64 needs { sql.Db } fails { AppError } {
+    let seen: Vec<str> = []
+    let to_insert_changes: Vec<(Id<TransactionTag>, TransactionOp)> = []
+    let to_project: Vec<ReducedTransaction> = []
+    for i in 0u64..source_account_ids.len() {
+        let sa_id: str = source_account_ids[i].clone()
+        if lg_vec_contains(seen.clone(), sa_id.clone()) {
+            continue
+        }
+        seen.push(sa_id.clone())
+        let sa_opt: Option<LeSourceAccountRow> = lg_opt<LeSourceAccountRow>(
+            "SELECT current_balance, currency, removed_at FROM source_account WHERE workspace_id = ? AND id = ? LIMIT 1",
+            [sql.text(ws_raw.clone()), sql.text(sa_id.clone())],
+        )?
+        let sa: LeSourceAccountRow = match sa_opt {
+            Option.Some(r) => r,
+            Option.None => continue,
+        }
+        if sa.removed_at is Option.Some {
+            continue
+        }
+        let cb_raw: str = match sa.current_balance.clone() {
+            Option.Some(v) => v,
+            Option.None => continue,
+        }
+        let acc_opt: Option<LeLedgerAccountRow> = lg_opt<LeLedgerAccountRow>(
+            "SELECT id, kind, commodity, deleted_at FROM account WHERE workspace_id = ? AND source_account_id = ? LIMIT 1",
+            [sql.text(ws_raw.clone()), sql.text(sa_id)],
+        )?
+        let acc: LeLedgerAccountRow = match acc_opt {
+            Option.Some(r) => r,
+            Option.None => continue,
+        }
+        let _ = acc.kind
+        if acc.deleted_at is Option.Some {
+            continue
+        }
+        let acc_comm: str = match acc.commodity.clone() {
+            Option.Some(c) => c,
+            Option.None => continue,
+        }
+        if acc_comm != sa.currency {
+            continue
+        }
+        if le_has_opening_balance(ws_raw.clone(), acc.id.clone(), opening_id.raw.clone())? {
+            continue
+        }
+        let bank_balance: decimal.Decimal = lg_parse_dec(cb_raw)?
+        let settled_book: decimal.Decimal = le_settled_book_balance(ws_raw.clone(), acc.id.clone(), acc_comm.clone())?
+        let raw_delta: decimal.Decimal = lg_dec_sub(bank_balance, settled_book)?
+        let delta: decimal.Decimal = try {
+            validate_amount_decimal(raw_delta)?
+        } catch {
+            _e => fail .BadRequest { message: "opening balance amount exceeds supported precision" }
+        }
+        if delta.is_zero() {
+            continue
+        }
+        let min_row: Option<LeOptTextRow> = lg_opt<LeOptTextRow>(
+            "SELECT MIN(date) AS val FROM posting WHERE workspace_id = ? AND account_id = ? AND pending = 0",
+            [sql.text(ws_raw.clone()), sql.text(acc.id.clone())],
+        )?
+        let date_str: str = match min_row {
+            Option.Some(r) => match r.val {
+                Option.Some(d) => iso_date_sub_days(d, 1u64),
+                Option.None => today.clone(),
+            },
+            Option.None => today.clone(),
+        }
+        let (tx_raw, p1_raw, p2_raw) = pre_ids[i].clone()
+        let tx_id: Id<TransactionTag> = Id.new<TransactionTag>(tx_raw)
+        let acc_id: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>(acc.id)
+        let ops: Vec<TransactionOp> = [
+            TransactionOp.Create {
+                date: IsoDate { raw: date_str },
+                payee: Option.Some("Opening balance".clone()),
+                notes: Option<str>.None,
+                pending: false,
+                postings: [
+                    Posting {
+                        id: Id.new<PostingTag>(p1_raw),
+                        account_id: acc_id,
+                        commodity: acc_comm.clone(),
+                        amount: delta,
+                        transfer_id: Option<Id<TransferTag>>.None,
+                        primary: true,
+                    },
+                    Posting {
+                        id: Id.new<PostingTag>(p2_raw),
+                        account_id: opening_id.clone(),
+                        commodity: acc_comm,
+                        amount: delta.neg(),
+                        transfer_id: Option<Id<TransferTag>>.None,
+                        primary: false,
+                    },
+                ],
+                external_id: Option<str>.None,
+            },
+            TransactionOp.Log {
+                message: "Opening balance: matched initial bank balance".clone(),
+            },
+        ]
+        let prov: Vec<LedgerChange> = lg_append_tx_ops([], tx_id.clone(), batch_id.clone(), BatchSource.Pipeline, ops.clone())
+        let reduced: ReducedTransaction = lg_reduce(ws_raw.clone(), tx_id.clone(), Option<SourceTxBase>.None, prov)?
+        to_insert_changes.push((tx_id.clone(), ops[0u64].clone()))
+        to_insert_changes.push((tx_id, ops[1u64].clone()))
+        to_project.push(reduced)
+    }
+    let n: u64 = to_project.len()
+    if n > 0u64 {
+        let total_ops: u64 = to_insert_changes.len()
+        let summary: str = if n == 1u64 {
+            "Added 1 opening balance".clone()
+        } else {
+            "Added ${n} opening balances"
+        }
+        try {
+            lg_sql_insert_tx_changes_batch(ws_raw.clone(), batch_id.clone(), BatchSource.Pipeline, to_insert_changes, now.clone())?
+            lg_sql_project_reduced_batch(ws_raw.clone(), to_project)?
+            lg_sql_record_batch_with_summary(
+                ws_raw, batch_id, BatchSource.Pipeline, Option<Id<BatchTag>>.None,
+                0u64, n, total_ops, summary, now,
+            )?
+        } catch {
+            e => fail lg_map_sql(e)
+        }
+    }
+    n
+}
+
+/// Ensure an opening-balance transaction exists for each newly created
+/// single-commodity `source_account` so `book_balance` matches `current_balance`.
+pub fn ledger_ensure_opening_balances(
+    ws_id: Id<WorkspaceTag>,
+    source_account_ids: Vec<str>,
+) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    if source_account_ids.len() == 0u64 {
+        return 0u64
+    }
+    let sys: SystemAccounts = ensure_system_accounts(ws_id.clone())?
+    let batch_id: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("bat")?)
+    let now: str = lg_now()
+    let today: str = lg_today()
+    let pre_ids: Vec<(str, str, str)> = []
+    for _i in 0u64..source_account_ids.len() {
+        let tx_id: str = lg_new_id("tx")?
+        let p1_id: str = lg_new_id("p")?
+        let p2_id: str = lg_new_id("p")?
+        pre_ids.push((tx_id, p1_id, p2_id))
+    }
+    let ws_in: str = ws_id.raw.clone()
+    let opening_in: Id<LedgerAccountTag> = sys.opening_balances.clone()
+    let batch_in: Id<BatchTag> = batch_id.clone()
+    let now_in: str = now.clone()
+    let today_in: str = today.clone()
+    let sa_in: Vec<str> = source_account_ids.clone()
+    let ids_in: Vec<(str, str, str)> = pre_ids.clone()
+    let abort_err: std.sync.Shared<std.sync.Mutex<Option<AppError>>> =
+        std.sync.Shared.new_mutex<Option<AppError>>(Option<AppError>.None)
+    let tx_res: Result<u64, sql.Error> = try {
+        Result<u64, sql.Error>.Ok {
+            value: sql.tx_write(|mut tx: sql.Tx| -> u64 {
+                let _ = provide { sql.InTx(tx.id()) } {
+                    lg_sql_lock_workspace(ws_in.clone())?
+                }
+                let inner: Result<u64, AppError> = try {
+                    Result<u64, AppError>.Ok {
+                        value: provide { sql.InTx(tx.id()) } {
+                            le_ensure_opening_balances_in_tx(
+                                ws_in.clone(), opening_in.clone(), batch_in.clone(),
+                                now_in.clone(), today_in.clone(), sa_in.clone(), ids_in.clone(),
+                            )?
+                        }
+                    }
+                } catch {
+                    e => Result<u64, AppError>.Err { error: e }
+                }
+                match inner {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => {
+                        let _ = std.sync.Shared.with_mutex<Option<AppError>, ()>(
+                            abort_err,
+                            |mut slot: Option<AppError>| -> () { slot = Option.Some(error.clone()) },
+                        )
+                        fail sql.Error.Internal
+                    }
+                }
+            })?
+        }
+    } catch {
+        e => Result<u64, sql.Error>.Err { error: e }
+    }
+    let saved_err: Option<AppError> = std.sync.Shared.with_mutex<Option<AppError>, Option<AppError>>(
+        abort_err,
+        |mut slot: Option<AppError>| -> Option<AppError> { slot.clone() },
+    )
+    std.sync.Shared.release_mutex(move abort_err)
+    match tx_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => match saved_err {
+            Option.Some(app_err) => fail app_err,
+            Option.None => fail lg_map_sql(error),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Manual payee cleanup
+// ---------------------------------------------------------------------------
+
+priv fn le_plan_clean_payees(
+    ws_raw: str,
+    transaction_ids: Option<Vec<str>>,
+) -> LeCleanPlan needs { sql.Db } fails { AppError } {
+    let tx_rows: Vec<LeCleanTxRow> = lg_query_as<LeCleanTxRow>(
+        "SELECT t.id, t.source_transaction_id, t.payee, st.merchant_name, st.merchant_name_raw FROM \"transaction\" t LEFT JOIN source_transaction st ON st.workspace_id = t.workspace_id AND st.id = t.source_transaction_id WHERE t.workspace_id = ? AND t.deleted_at IS NULL ORDER BY t.date ASC, t.id ASC",
+        [sql.text(ws_raw.clone())],
+    )?
+    let all_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_raw)?
+    let user_payee_txs: Vec<str> = []
+    for i in 0u64..all_changes.len() {
+        let ch: LedgerChange = all_changes[i].clone()
+        if !ch.active || ch.batch_source != BatchSource.User {
+            continue
+        }
+        let sets_payee: bool = match ch.op {
+            TransactionOp.Update { payee: Patch.Set { .. }, .. } => true,
+            _ => false,
+        }
+        if sets_payee && !lg_vec_contains(user_payee_txs.clone(), ch.transaction_id.raw.clone()) {
+            user_payee_txs.push(ch.transaction_id.raw)
+        }
+    }
+    let history_names: Vec<str> = []
+    for i in 0u64..tx_rows.len() {
+        let t: LeCleanTxRow = tx_rows[i].clone()
+        if !lg_vec_contains(user_payee_txs.clone(), t.id) {
+            continue
+        }
+        match t.payee {
+            Option.Some(p) => {
+                if std.text.trim(p).len() > 0u64 && !lg_vec_contains(history_names.clone(), p.clone()) {
+                    history_names.push(p)
+                }
+            }
+            Option.None => (),
+        }
+    }
+    let changes: Vec<CleanPayeeChange> = []
+    let items: Vec<(str, bool, Vec<TransactionOp>)> = []
+    let unchanged_count: u64 = 0u64
+    for i in 0u64..tx_rows.len() {
+        let t: LeCleanTxRow = tx_rows[i].clone()
+        let in_scope: bool = match transaction_ids.clone() {
+            Option.None => true,
+            Option.Some(ids) => lg_vec_contains(ids, t.id.clone()),
+        }
+        if !in_scope {
+            continue
+        }
+        let before: str = t.payee.clone() ?? "".clone()
+        let raw: str = if before.len() > 0u64 {
+            before.clone()
+        } else {
+            match t.merchant_name.clone() {
+                Option.Some(m) => if m.len() > 0u64 { m } else { t.merchant_name_raw.clone() ?? "".clone() },
+                Option.None => t.merchant_name_raw.clone() ?? "".clone(),
+            }
+        }
+        if std.text.trim(raw).len() == 0u64 {
+            unchanged_count += 1u64
+            continue
+        }
+        let after: str = chosen_payee(raw, history_names.clone())
+        if after.len() == 0u64 || after == before {
+            unchanged_count += 1u64
+            continue
+        }
+        let ops: Vec<TransactionOp> = [
+            TransactionOp.Update {
+                payee: Patch.Set { value: after.clone() },
+            },
+            TransactionOp.Log {
+                message: "Payee cleaned: '${before}' -> '${after}'",
+            },
+        ]
+        changes.push(CleanPayeeChange {
+            transaction_id: t.id.clone(),
+            before: before,
+            after: after,
+        })
+        items.push((t.id, t.source_transaction_id is Option.Some, ops))
+    }
+    LeCleanPlan {
+        changes: changes,
+        unchanged_count: unchanged_count,
+        items: items,
+        all_changes: all_changes,
+    }
+}
+
+priv fn le_apply_clean_payees_in_tx(
+    ws_raw: str,
+    uncat_id: Id<LedgerAccountTag>,
+    batch_id: Id<BatchTag>,
+    now: str,
+    plan: LeCleanPlan,
+) -> () needs { sql.Db } fails { AppError } {
+    let any_source: bool = false
+    for i in 0u64..plan.items.len() {
+        if plan.items[i].1 {
+            any_source = true
+            break
+        }
+    }
+    let winners: Vec<(str, LgSourceTxRow, TxStatus)> = if any_source {
+        let src_rows: Vec<LgSourceTxRow> = lg_load_source_tx_rows(ws_raw.clone())?
+        lg_pick_winning_source_txs(src_rows)?
+    } else {
+        []
+    }
+    let to_insert_changes: Vec<(Id<TransactionTag>, TransactionOp)> = []
+    let to_project: Vec<ReducedTransaction> = []
+    for i in 0u64..plan.items.len() {
+        let (tid_raw, has_src, ops) = plan.items[i].clone()
+        let src_base: Option<SourceTxBase> = if has_src {
+            let found: Option<SourceTxBase> = Option<SourceTxBase>.None
+            for j in 0u64..winners.len() {
+                if winners[j].0 == tid_raw {
+                    found = Option.Some(lg_source_tx_base(ws_raw.clone(), winners[j].1.clone(), winners[j].2.clone(), uncat_id.clone())?)
+                    break
+                }
+            }
+            found
+        } else {
+            Option<SourceTxBase>.None
+        }
+        let tx_id: Id<TransactionTag> = Id.new<TransactionTag>(tid_raw.clone())
+        let existing: Vec<LedgerChange> = lg_filter_tx_changes(plan.all_changes.view_of(), tid_raw)
+        let prov: Vec<LedgerChange> = lg_append_tx_ops(existing, tx_id.clone(), batch_id.clone(), BatchSource.User, ops.clone())
+        let reduced: ReducedTransaction = lg_reduce(ws_raw.clone(), tx_id.clone(), src_base, prov)?
+        for k in 0u64..ops.len() {
+            to_insert_changes.push((tx_id.clone(), ops[k].clone()))
+        }
+        to_project.push(reduced)
+    }
+    let n: u64 = to_project.len()
+    let total_ops: u64 = to_insert_changes.len()
+    let summary: str = if n == 1u64 {
+        "Cleaned 1 payee".clone()
+    } else {
+        "Cleaned ${n} payees"
+    }
+    try {
+        lg_sql_insert_tx_changes_batch(ws_raw.clone(), batch_id.clone(), BatchSource.User, to_insert_changes, now.clone())?
+        lg_sql_project_reduced_batch(ws_raw.clone(), to_project)?
+        lg_sql_record_batch_with_summary(
+            ws_raw, batch_id, BatchSource.User, Option<Id<BatchTag>>.None,
+            0u64, n, total_ops, summary, now,
+        )?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+}
+
+/// Manually clean payee display names on active transactions using `chosen_payee`.
+/// Never called automatically on import; records one undoable `BatchSource.User` batch.
+pub fn ledger_clean_payees(
+    ws_id: Id<WorkspaceTag>,
+    transaction_ids: Option<Vec<str>>,
+    dry_run: bool,
+) -> CleanPayeesResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    match transaction_ids.clone() {
+        Option.Some(ids) => {
+            if ids.len() == 0u64 {
+                return CleanPayeesResult {
+                    batch_id: Option<Id<BatchTag>>.None,
+                    cleaned_count: 0u64,
+                    unchanged_count: 0u64,
+                    changes: [],
+                }
+            }
+        }
+        Option.None => (),
+    }
+    if dry_run {
+        let plan: LeCleanPlan = le_plan_clean_payees(ws_id.raw.clone(), transaction_ids)?
+        let cnt: u64 = plan.changes.len()
+        return CleanPayeesResult {
+            batch_id: Option<Id<BatchTag>>.None,
+            cleaned_count: cnt,
+            unchanged_count: plan.unchanged_count,
+            changes: plan.changes,
+        }
+    }
+    let sys: SystemAccounts = ensure_system_accounts(ws_id.clone())?
+    let batch_id: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("bat")?)
+    let now: str = lg_now()
+    let ws_in: str = ws_id.raw.clone()
+    let uncat_in: Id<LedgerAccountTag> = sys.uncategorized.clone()
+    let batch_in: Id<BatchTag> = batch_id.clone()
+    let now_in: str = now.clone()
+    let ids_in: Option<Vec<str>> = transaction_ids.clone()
+    let abort_err: std.sync.Shared<std.sync.Mutex<Option<AppError>>> =
+        std.sync.Shared.new_mutex<Option<AppError>>(Option<AppError>.None)
+    let tx_res: Result<CleanPayeesResult, sql.Error> = try {
+        Result<CleanPayeesResult, sql.Error>.Ok {
+            value: sql.tx_write(|mut tx: sql.Tx| -> CleanPayeesResult {
+                let _ = provide { sql.InTx(tx.id()) } {
+                    lg_sql_lock_workspace(ws_in.clone())?
+                }
+                let inner: Result<CleanPayeesResult, AppError> = try {
+                    Result<CleanPayeesResult, AppError>.Ok {
+                        value: provide { sql.InTx(tx.id()) } {
+                            let plan: LeCleanPlan = le_plan_clean_payees(ws_in.clone(), ids_in.clone())?
+                            let out_changes: Vec<CleanPayeeChange> = plan.changes.clone()
+                            let cnt: u64 = out_changes.len()
+                            let unchanged: u64 = plan.unchanged_count
+                            let applied_batch: Option<Id<BatchTag>> = if cnt > 0u64 {
+                                le_apply_clean_payees_in_tx(ws_in.clone(), uncat_in.clone(), batch_in.clone(), now_in.clone(), plan)?
+                                Option.Some(batch_in.clone())
+                            } else {
+                                Option<Id<BatchTag>>.None
+                            }
+                            CleanPayeesResult {
+                                batch_id: applied_batch,
+                                cleaned_count: cnt,
+                                unchanged_count: unchanged,
+                                changes: out_changes,
+                            }
+                        }
+                    }
+                } catch {
+                    e => Result<CleanPayeesResult, AppError>.Err { error: e }
+                }
+                match inner {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => {
+                        let _ = std.sync.Shared.with_mutex<Option<AppError>, ()>(
+                            abort_err,
+                            |mut slot: Option<AppError>| -> () { slot = Option.Some(error.clone()) },
+                        )
+                        fail sql.Error.Internal
+                    }
+                }
+            })?
+        }
+    } catch {
+        e => Result<CleanPayeesResult, sql.Error>.Err { error: e }
+    }
+    let saved_err: Option<AppError> = std.sync.Shared.with_mutex<Option<AppError>, Option<AppError>>(
+        abort_err,
+        |mut slot: Option<AppError>| -> Option<AppError> { slot.clone() },
+    )
+    std.sync.Shared.release_mutex(move abort_err)
+    match tx_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => match saved_err {
+            Option.Some(app_err) => fail app_err,
+            Option.None => fail lg_map_sql(error),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Spending grouped by parent category with explicit "Other" bucket
+// ---------------------------------------------------------------------------
+
+priv fn le_name_id_lt(name_a: str, id_a: str, name_b: str, id_b: str) -> bool {
+    if name_a != name_b {
+        name_a < name_b
+    } else {
+        id_a < id_b
+    }
+}
+
+priv fn le_sort_children(mut rows: Vec<SpendingChildRow>) {
+    let n: u64 = rows.len()
+    for i in 1u64..n {
+        let key: SpendingChildRow = rows[i].clone()
+        let j: u64 = i
+        while j > 0u64 && le_name_id_lt(key.name, key.account_id.raw, rows[j - 1u64].name, rows[j - 1u64].account_id.raw) {
+            rows[j] = rows[j - 1u64].clone()
+            j -= 1u64
+        }
+        rows[j] = key
+    }
+}
+
+priv fn le_sort_groups(mut rows: Vec<SpendingGroupRow>) {
+    let n: u64 = rows.len()
+    for i in 1u64..n {
+        let key: SpendingGroupRow = rows[i].clone()
+        let j: u64 = i
+        while j > 0u64 && le_name_id_lt(key.name, key.account_id.raw, rows[j - 1u64].name, rows[j - 1u64].account_id.raw) {
+            rows[j] = rows[j - 1u64].clone()
+            j -= 1u64
+        }
+        rows[j] = key
+    }
+}
+
+priv fn le_merge_comms(mut dst: Vec<str>, src: Vec<str>) {
+    for i in 0u64..src.len() {
+        let c: str = src[i].clone()
+        if !lg_vec_contains(dst.clone(), c.clone()) {
+            dst.push(c)
+        }
+    }
+}
+
+priv fn le_find_or_push_group(
+    mut groups: Vec<LeGroupAccum>,
+    account_id: Id<LedgerAccountTag>,
+    name: str,
+    kind: AccountKind,
+) -> u64 {
+    for i in 0u64..groups.len() {
+        if groups[i].account_id.raw == account_id.raw {
+            return i
+        }
+    }
+    let idx: u64 = groups.len()
+    groups.push(LeGroupAccum {
+        account_id: account_id.clone(),
+        name: name.clone(),
+        kind: kind.clone(),
+        has_direct: false,
+        direct_amount: decimal.Decimal.ZERO,
+        direct_unpriced_count: 0u64,
+        direct_unpriced_comms: [],
+        children: [],
+    })
+    idx
+}
+
+/// Summarize ledger spending rolled up to parent categories, appending an
+/// explicit `"Other"` (`direct: true`) child row whenever a parent group with
+/// children (or defined child categories) also has direct postings.
+pub fn ledger_spending_grouped(
+    ws_id: Id<WorkspaceTag>,
+    date_from: Option<IsoDate>,
+    date_to: Option<IsoDate>,
+) -> Vec<SpendingGroupRow> needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let ws_raw: str = ws_id.raw.clone()
+    let ws_currency: str = lg_workspace_currency(ws_raw.clone())?
+    let flat: Vec<CategorySpendingRow> = ledger_spending(ws_id, date_from, date_to)?
+    let accs: Vec<LeCatAccountRow> = lg_query_as<LeCatAccountRow>(
+        "SELECT id, parent_id, name, kind FROM account WHERE workspace_id = ? AND deleted_at IS NULL AND (kind = 'income' OR kind = 'expense')",
+        [sql.text(ws_raw)],
+    )?
+    let parents_with_children: Vec<str> = []
+    for i in 0u64..accs.len() {
+        match accs[i].parent_id.clone() {
+            Option.Some(pid) => {
+                if !lg_vec_contains(parents_with_children.clone(), pid.clone()) {
+                    parents_with_children.push(pid)
+                }
+            }
+            Option.None => (),
+        }
+    }
+    let groups: Vec<LeGroupAccum> = []
+    for i in 0u64..flat.len() {
+        let r: CategorySpendingRow = flat[i].clone()
+        let parent_row: Option<LeCatAccountRow> = match r.parent_id.clone() {
+            Option.Some(pid) => {
+                let found: Option<LeCatAccountRow> = Option<LeCatAccountRow>.None
+                for j in 0u64..accs.len() {
+                    if accs[j].id == pid.raw {
+                        found = Option.Some(accs[j].clone())
+                        break
+                    }
+                }
+                found
+            }
+            Option.None => Option<LeCatAccountRow>.None,
+        }
+        match parent_row {
+            Option.Some(pr) => {
+                let pkind: AccountKind = lg_parse_account_kind(pr.kind)?
+                let gi: u64 = le_find_or_push_group(mut groups, Id.new<LedgerAccountTag>(pr.id), pr.name, pkind)
+                let g: LeGroupAccum = groups[gi].clone()
+                let ch: Vec<SpendingChildRow> = g.children
+                ch.push(SpendingChildRow {
+                    account_id: r.account_id,
+                    name: r.name,
+                    kind: r.kind,
+                    amount: r.amount,
+                    direct: false,
+                    unpriced_count: r.unpriced_count,
+                    unpriced_commodities: r.unpriced_commodities,
+                })
+                groups[gi].children = ch
+            }
+            Option.None => {
+                let gi: u64 = le_find_or_push_group(mut groups, r.account_id.clone(), r.name.clone(), r.kind.clone())
+                let g: LeGroupAccum = groups[gi].clone()
+                groups[gi].has_direct = true
+                groups[gi].direct_amount = lg_dec_add(g.direct_amount, r.amount)?
+                groups[gi].direct_unpriced_count = g.direct_unpriced_count + r.unpriced_count
+                let merged: Vec<str> = g.direct_unpriced_comms
+                le_merge_comms(mut merged, r.unpriced_commodities)
+                groups[gi].direct_unpriced_comms = merged
+            }
+        }
+    }
+    let out: Vec<SpendingGroupRow> = []
+    for i in 0u64..groups.len() {
+        let g: LeGroupAccum = groups[i].clone()
+        if g.children.len() == 0u64 && !g.has_direct {
+            continue
+        }
+        let total: decimal.Decimal = g.direct_amount
+        let total_uc: u64 = g.direct_unpriced_count
+        let total_comms: Vec<str> = g.direct_unpriced_comms.clone()
+        for j in 0u64..g.children.len() {
+            let c: SpendingChildRow = g.children[j].clone()
+            total = lg_dec_add(total, c.amount)?
+            total_uc += c.unpriced_count
+            le_merge_comms(mut total_comms, c.unpriced_commodities)
+        }
+        let sorted_children: Vec<SpendingChildRow> = g.children
+        le_sort_children(mut sorted_children)
+        let has_defined_children: bool = lg_vec_contains(parents_with_children.clone(), g.account_id.raw.clone())
+        let direct_disp: decimal.Decimal = lg_display_dec(g.direct_amount, ws_currency.clone())
+        if (sorted_children.len() > 0u64 || has_defined_children)
+            && (!g.direct_amount.is_zero() || g.direct_unpriced_count > 0u64)
+        {
+            sorted_children.push(SpendingChildRow {
+                account_id: g.account_id.clone(),
+                name: "Other".clone(),
+                kind: g.kind.clone(),
+                amount: direct_disp,
+                direct: true,
+                unpriced_count: g.direct_unpriced_count,
+                unpriced_commodities: g.direct_unpriced_comms,
+            })
+        }
+        out.push(SpendingGroupRow {
+            account_id: g.account_id,
+            name: g.name,
+            kind: g.kind,
+            amount: lg_display_dec(total, ws_currency.clone()),
+            direct_amount: direct_disp,
+            unpriced_count: total_uc,
+            unpriced_commodities: total_comms,
+            children: sorted_children,
+        })
+    }
+    le_sort_groups(mut out)
+    out
+}

@@ -1,0 +1,432 @@
+/// Pure classify-time refund matcher and calendar-month rule.
+/// No SQL, no I/O, no clocks, no randomness, no effects, and no schema fields.
+///
+/// Same calendar month (YYYY-MM) carries the original outflow's expense
+/// category or proportional splits (summing exactly to the inflow amount).
+/// A different calendar month sets `same_month = false` and leaves
+/// `allocated_lines` empty so callers restrict to income categories.
+namespace radiant.blood
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+pub const REFUND_WINDOW_DAYS: i64 = 120i64
+pub const REFUND_SIMILAR_MIN: f64 = 0.7
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct RefundCategoryLine {
+    pub account_id: str,
+    pub amount: decimal.Decimal,
+}
+
+@derive(Eq, Show)
+pub struct RefundOutflow {
+    pub tx_id: str,
+    pub account_id: str,
+    pub date: str,
+    pub commodity: str,
+    pub amount: decimal.Decimal,
+    pub merchant_id: Option<str> = Option.None,
+    pub descriptor_key: str,
+    pub categories: Vec<RefundCategoryLine>,
+}
+
+@derive(Eq, Show)
+pub struct RefundInflow {
+    pub tx_id: str,
+    pub account_id: str,
+    pub date: str,
+    pub commodity: str,
+    pub amount: decimal.Decimal,
+    pub merchant_id: Option<str> = Option.None,
+    pub descriptor_key: str,
+}
+
+@derive(Eq, Show)
+pub struct RefundMatch {
+    pub original_tx_id: str,
+    pub original_date: str,
+    pub same_month: bool,
+    pub exact_amount: bool,
+    pub similarity: f64,
+    pub allocated_lines: Vec<RefundCategoryLine>,
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers: trigram cosine similarity
+// ---------------------------------------------------------------------------
+
+priv struct RefundGram {
+    c0: u64,
+    c1: u64,
+    c2: u64,
+    count: u64,
+}
+
+/// Square root for non-negative `f64` via range reduction by 4 and Newton-Raphson.
+priv fn refund_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let m: f64 = x
+    let scale: f64 = 1.0
+    while m > 4.0 {
+        m = m * 0.25
+        scale = scale * 2.0
+    }
+    while m < 0.25 {
+        m = m * 4.0
+        scale = scale * 0.5
+    }
+    let g: f64 = 0.5 * (m + 1.0)
+    for _i in 0u64..8u64 {
+        g = 0.5 * (g + m / g)
+    }
+    g * scale
+}
+
+/// Decode UTF-8 scalar values of `" " + s + " "` into `Vec<u64>`.
+priv fn refund_padded_chars(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(32u64)
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = std.text.byte(s, i)
+        if b0 < 128u8 {
+            out.push(b0.to_u64())
+            i = i + 1u64
+        } else if b0 >= 192u8 && b0 < 224u8 && i + 1u64 < n {
+            let b1: u8 = std.text.byte(s, i + 1u64)
+            let cp: u64 = (b0 - 192u8).to_u64() * 64u64 + (b1 - 128u8).to_u64()
+            out.push(cp)
+            i = i + 2u64
+        } else if b0 >= 224u8 && b0 < 240u8 && i + 2u64 < n {
+            let b1: u8 = std.text.byte(s, i + 1u64)
+            let b2: u8 = std.text.byte(s, i + 2u64)
+            let cp: u64 = ((b0 - 224u8).to_u64() * 64u64 + (b1 - 128u8).to_u64()) * 64u64
+                + (b2 - 128u8).to_u64()
+            out.push(cp)
+            i = i + 3u64
+        } else if b0 >= 240u8 && b0 < 248u8 && i + 3u64 < n {
+            let b1: u8 = std.text.byte(s, i + 1u64)
+            let b2: u8 = std.text.byte(s, i + 2u64)
+            let b3: u8 = std.text.byte(s, i + 3u64)
+            let cp: u64 = (((b0 - 240u8).to_u64() * 64u64 + (b1 - 128u8).to_u64()) * 64u64
+                + (b2 - 128u8).to_u64()) * 64u64
+                + (b3 - 128u8).to_u64()
+            out.push(cp)
+            i = i + 4u64
+        } else {
+            out.push(b0.to_u64())
+            i = i + 1u64
+        }
+    }
+    out.push(32u64)
+    out
+}
+
+priv fn refund_trigrams(s: str) -> Vec<RefundGram> {
+    let chars: Vec<u64> = refund_padded_chars(s)
+    let grams: Vec<RefundGram> = []
+    if chars.len() < 3u64 {
+        return grams
+    }
+    let limit: u64 = chars.len() - 2u64
+    for i in 0u64..limit {
+        let c0: u64 = chars[i]
+        let c1: u64 = chars[i + 1u64]
+        let c2: u64 = chars[i + 2u64]
+        let found: bool = false
+        for j in 0u64..grams.len() {
+            if grams[j].c0 == c0 && grams[j].c1 == c1 && grams[j].c2 == c2 {
+                grams[j].count = grams[j].count + 1u64
+                found = true
+                break
+            }
+        }
+        if !found {
+            grams.push(RefundGram { c0: c0, c1: c1, c2: c2, count: 1u64 })
+        }
+    }
+    grams
+}
+
+/// Cosine similarity of character 3-gram counts over `" " + a + " "` and `" " + b + " "`.
+/// Returns `1.0` for equal non-empty strings and `0.0` when either string is empty.
+pub fn refund_trigram_similarity(a: str, b: str) -> f64 {
+    if a.len() == 0u64 || b.len() == 0u64 {
+        return 0.0
+    }
+    if a == b {
+        return 1.0
+    }
+    let ga: Vec<RefundGram> = refund_trigrams(a)
+    let gb: Vec<RefundGram> = refund_trigrams(b)
+    if ga.len() == 0u64 || gb.len() == 0u64 {
+        return 0.0
+    }
+    let dot: f64 = 0.0
+    let norm_a_sq: f64 = 0.0
+    for i in 0u64..ga.len() {
+        let ca: f64 = ga[i].count.to_f64()
+        norm_a_sq = norm_a_sq + ca * ca
+        for j in 0u64..gb.len() {
+            if ga[i].c0 == gb[j].c0 && ga[i].c1 == gb[j].c1 && ga[i].c2 == gb[j].c2 {
+                dot = dot + ca * gb[j].count.to_f64()
+                break
+            }
+        }
+    }
+    let norm_b_sq: f64 = 0.0
+    for j in 0u64..gb.len() {
+        let cb: f64 = gb[j].count.to_f64()
+        norm_b_sq = norm_b_sq + cb * cb
+    }
+    let denom: f64 = refund_sqrt(norm_a_sq) * refund_sqrt(norm_b_sq)
+    if denom <= 0.0 {
+        return 0.0
+    }
+    let sim: f64 = dot / denom
+    if sim < 0.0 { 0.0 } else if sim > 1.0 { 1.0 } else { sim }
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers: matching, ranking, allocation
+// ---------------------------------------------------------------------------
+
+priv fn refund_dec_eq(a: decimal.Decimal, b: decimal.Decimal) -> bool {
+    a.le(b) && a.ge(b)
+}
+
+priv fn refund_same_month(a: str, b: str) -> bool {
+    if a.len() < 7u64 || b.len() < 7u64 {
+        return false
+    }
+    for i in 0u64..7u64 {
+        if std.text.byte(a, i) != std.text.byte(b, i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn refund_same_merchant_id(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        Option.Some(ma) => match b {
+            Option.Some(mb) => ma.len() > 0u64 && mb.len() > 0u64 && ma == mb,
+            Option.None => false,
+        },
+        Option.None => false,
+    }
+}
+
+priv fn refund_has_capacity(
+    outflow_tx_id: str,
+    outflow_amount: decimal.Decimal,
+    target_amount: decimal.Decimal,
+    reserved: Vec<(str, decimal.Decimal)>,
+) -> bool {
+    let used: decimal.Decimal = decimal.Decimal.ZERO
+    for i in 0u64..reserved.len() {
+        let (rid, ramt) = reserved[i].clone()
+        if rid == outflow_tx_id && ramt.gt(decimal.Decimal.ZERO) {
+            let next_opt: Option<decimal.Decimal> = try {
+                Option.Some(used.checked_add(ramt)?)
+            } catch {
+                _e => Option<decimal.Decimal>.None
+            }
+            match next_opt {
+                Option.Some(v) => { used = v }
+                Option.None => return false,
+            }
+        }
+    }
+    if used.ge(outflow_amount) {
+        return false
+    }
+    let rem_opt: Option<decimal.Decimal> = try {
+        Option.Some(outflow_amount.checked_sub(used)?)
+    } catch {
+        _e => Option<decimal.Decimal>.None
+    }
+    match rem_opt {
+        Option.Some(rem) => rem.ge(target_amount),
+        Option.None => false,
+    }
+}
+
+priv fn refund_candidate_better(
+    exact_a: bool,
+    sim_a: f64,
+    date_a: str,
+    id_a: str,
+    exact_b: bool,
+    sim_b: f64,
+    date_b: str,
+    id_b: str,
+) -> bool {
+    if exact_a != exact_b {
+        return exact_a
+    }
+    if sim_a > sim_b {
+        return true
+    }
+    if sim_a < sim_b {
+        return false
+    }
+    if date_a != date_b {
+        return date_a > date_b
+    }
+    id_a < id_b
+}
+
+priv fn refund_allocate_lines(
+    same_month: bool,
+    inflow_amount: decimal.Decimal,
+    commodity: str,
+    categories: Vec<RefundCategoryLine>,
+) -> Vec<RefundCategoryLine> {
+    if !same_month || categories.len() == 0u64 {
+        return []
+    }
+    if categories.len() == 1u64 {
+        return [RefundCategoryLine {
+            account_id: categories[0u64].account_id.clone(),
+            amount: inflow_amount,
+        }]
+    }
+    let weights: Vec<decimal.Decimal> = []
+    for i in 0u64..categories.len() {
+        weights.push(categories[i].amount)
+    }
+    let scale: u8 = match iso4217_scale(commodity) {
+        Option.Some(s) => s,
+        Option.None => commodity_scale(commodity),
+    }
+    let shares: Vec<decimal.Decimal> = try {
+        allocate_decimal_by_weights(inflow_amount, weights, scale)?
+    } catch {
+        _e => return []
+    }
+    let out: Vec<RefundCategoryLine> = []
+    for i in 0u64..shares.len() {
+        if !shares[i].is_zero() {
+            out.push(RefundCategoryLine {
+                account_id: categories[i].account_id.clone(),
+                amount: shares[i],
+            })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Find the best matching original outflow for a positive refund inflow.
+///
+/// `reserved` carries `(original_tx_id, already_refunded_magnitude)` pairs from
+/// earlier matches in the same run so multiple refunds cannot double-claim one
+/// purchase.
+///
+/// Ranking (best first, deterministic):
+/// 1. `exact_amount` (`target.amount == o.amount`)
+/// 2. highest `similarity`
+/// 3. most recent `o.date` (DESC)
+/// 4. lowest `o.tx_id` (ASC)
+pub fn find_refund_original(
+    target: RefundInflow,
+    outflows: Vec<RefundOutflow>,
+    reserved: Vec<(str, decimal.Decimal)>,
+) -> Option<RefundMatch> {
+    if target.amount.le(decimal.Decimal.ZERO) {
+        return Option<RefundMatch>.None
+    }
+
+    let has_best: bool = false
+    let best_idx: u64 = 0u64
+    let best_exact: bool = false
+    let best_sim: f64 = 0.0
+
+    for i in 0u64..outflows.len() {
+        let o: RefundOutflow = outflows[i].clone()
+        if o.tx_id == target.tx_id { continue }
+        if o.commodity != target.commodity { continue }
+        if o.amount.le(decimal.Decimal.ZERO) { continue }
+
+        let age_days: i64 = match iso_date_diff_days(target.date, o.date) {
+            Option.Some(d) => d,
+            Option.None => continue,
+        }
+        if age_days < 0i64 || age_days > REFUND_WINDOW_DAYS { continue }
+
+        if !refund_has_capacity(o.tx_id, o.amount, target.amount, reserved.clone()) {
+            continue
+        }
+
+        let exact: bool = refund_dec_eq(target.amount, o.amount)
+        if target.amount.lt(o.amount) && o.account_id != target.account_id {
+            continue
+        }
+
+        let sim: f64 = if refund_same_merchant_id(target.merchant_id.clone(), o.merchant_id.clone()) {
+            1.0
+        } else if target.descriptor_key.len() > 0u64 && target.descriptor_key == o.descriptor_key {
+            1.0
+        } else {
+            refund_trigram_similarity(target.descriptor_key, o.descriptor_key)
+        }
+        if sim < REFUND_SIMILAR_MIN { continue }
+
+        if !has_best || refund_candidate_better(
+            exact,
+            sim,
+            o.date,
+            o.tx_id,
+            best_exact,
+            best_sim,
+            outflows[best_idx].date,
+            outflows[best_idx].tx_id,
+        ) {
+            has_best = true
+            best_idx = i
+            best_exact = exact
+            best_sim = sim
+        }
+    }
+
+    if !has_best {
+        return Option<RefundMatch>.None
+    }
+
+    let winner: RefundOutflow = outflows[best_idx].clone()
+    let same_month: bool = refund_same_month(target.date, winner.date)
+    let allocated: Vec<RefundCategoryLine> = refund_allocate_lines(
+        same_month,
+        target.amount,
+        target.commodity,
+        winner.categories,
+    )
+    Option.Some(RefundMatch {
+        original_tx_id: winner.tx_id,
+        original_date: winner.date,
+        same_month: same_month,
+        exact_amount: best_exact,
+        similarity: best_sim,
+        allocated_lines: allocated,
+    })
+}
+
+/// Format a human-readable decision log message for a matched refund.
+pub fn refund_log_message(m: RefundMatch, label: str) -> str {
+    if m.same_month {
+        "Category: ${label} (same-month refund of ${m.original_date})"
+    } else {
+        "Category: ${label} (prior-month refund of ${m.original_date})"
+    }
+}

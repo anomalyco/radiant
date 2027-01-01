@@ -1,0 +1,398 @@
+/// Unit tests for pure refund matching and calendar-month allocation.
+namespace radiant.blood
+
+priv fn rt_dec(s: str) -> decimal.Decimal {
+    try {
+        parse_decimal_str(s)?
+    } catch {
+        _e => decimal.Decimal.ZERO
+    }
+}
+
+priv fn rt_line(account_id: str, amount: str) -> RefundCategoryLine {
+    RefundCategoryLine {
+        account_id: account_id.clone(),
+        amount: rt_dec(amount),
+    }
+}
+
+priv fn rt_out(
+    tx_id: str,
+    account_id: str,
+    date: str,
+    commodity: str,
+    amount: str,
+    key: str,
+    categories: Vec<RefundCategoryLine>,
+) -> RefundOutflow {
+    RefundOutflow {
+        tx_id: tx_id.clone(),
+        account_id: account_id.clone(),
+        date: date.clone(),
+        commodity: commodity.clone(),
+        amount: rt_dec(amount),
+        merchant_id: Option<str>.None,
+        descriptor_key: key.clone(),
+        categories: categories.clone(),
+    }
+}
+
+priv fn rt_in(
+    tx_id: str,
+    account_id: str,
+    date: str,
+    commodity: str,
+    amount: str,
+    key: str,
+) -> RefundInflow {
+    RefundInflow {
+        tx_id: tx_id.clone(),
+        account_id: account_id.clone(),
+        date: date.clone(),
+        commodity: commodity.clone(),
+        amount: rt_dec(amount),
+        merchant_id: Option<str>.None,
+        descriptor_key: key.clone(),
+    }
+}
+
+priv fn rt_sum(lines: Vec<RefundCategoryLine>) -> decimal.Decimal {
+    let total: decimal.Decimal = decimal.Decimal.ZERO
+    for i in 0u64..lines.len() {
+        total = try {
+            total.checked_add(lines[i].amount)?
+        } catch {
+            _e => decimal.Decimal.ZERO
+        }
+    }
+    total
+}
+
+test "refund: exact same-month single-category carries category and formats log" {
+    let orig: RefundOutflow = rt_out(
+        "tx_buy",
+        "acc_card",
+        "2026-03-02",
+        "USD",
+        "50.00",
+        "amazon mktplace",
+        [rt_line("cat_shopping", "50.00")],
+    )
+    let inflow: RefundInflow = rt_in("tx_ref", "acc_card", "2026-03-10", "USD", "50.00", "amazon mktplace")
+    let res: Option<RefundMatch> = find_refund_original(inflow, [orig.clone()], [])
+    match res {
+        Option.Some(m) => {
+            assert m.original_tx_id == "tx_buy"
+            assert m.original_date == "2026-03-02"
+            assert m.same_month
+            assert m.exact_amount
+            assert m.similarity == 1.0
+            assert m.allocated_lines.len() == 1u64
+            assert m.allocated_lines[0u64].account_id == "cat_shopping"
+            assert m.allocated_lines[0u64].amount == rt_dec("50.00")
+            assert refund_log_message(m, "Shopping") == "Category: Shopping (same-month refund of 2026-03-02)"
+        }
+        Option.None => assert false,
+    }
+
+    // Exact-amount refund across different accounts is allowed.
+    let cross_in: RefundInflow = rt_in("tx_ref2", "acc_checking", "2026-03-10", "USD", "50", "amazon mktplace")
+    let cross_res: Option<RefundMatch> = find_refund_original(cross_in, [orig], [])
+    match cross_res {
+        Option.Some(m) => {
+            assert m.original_tx_id == "tx_buy"
+            assert m.exact_amount
+        }
+        Option.None => assert false,
+    }
+}
+
+test "refund: partial same-month split allocates proportionally and sums to exact inflow" {
+    let orig: RefundOutflow = rt_out(
+        "tx_buy",
+        "acc_card",
+        "2026-03-02",
+        "USD",
+        "100.00",
+        "amazon mktplace",
+        [
+            rt_line("cat_goods", "33.34"),
+            rt_line("cat_shipping", "33.33"),
+            rt_line("cat_tax", "33.33"),
+        ],
+    )
+    let inflow: RefundInflow = rt_in("tx_ref", "acc_card", "2026-03-10", "USD", "10.00", "amazon mktplace")
+    match find_refund_original(inflow, [orig], []) {
+        Option.Some(m) => {
+            assert m.same_month
+            assert !m.exact_amount
+            assert m.allocated_lines.len() == 3u64
+            assert m.allocated_lines[0u64].account_id == "cat_goods"
+            assert m.allocated_lines[0u64].amount == rt_dec("3.34")
+            assert m.allocated_lines[1u64].account_id == "cat_shipping"
+            assert m.allocated_lines[1u64].amount == rt_dec("3.33")
+            assert m.allocated_lines[2u64].account_id == "cat_tax"
+            assert m.allocated_lines[2u64].amount == rt_dec("3.33")
+            assert rt_sum(m.allocated_lines) == rt_dec("10.00")
+        }
+        Option.None => assert false,
+    }
+
+    // Zero-amount rounded shares are filtered out while remaining shares sum to exact inflow.
+    let tiny_orig: RefundOutflow = rt_out(
+        "tx_tiny",
+        "acc_card",
+        "2026-03-02",
+        "USD",
+        "0.04",
+        "corner shop",
+        [
+            rt_line("cat_a", "0.01"),
+            rt_line("cat_b", "0.01"),
+            rt_line("cat_c", "0.01"),
+            rt_line("cat_d", "0.01"),
+        ],
+    )
+    let tiny_in: RefundInflow = rt_in("tx_tiny_ref", "acc_card", "2026-03-05", "USD", "0.02", "corner shop")
+    match find_refund_original(tiny_in, [tiny_orig], []) {
+        Option.Some(m) => {
+            assert m.allocated_lines.len() == 2u64
+            for i in 0u64..m.allocated_lines.len() {
+                assert m.allocated_lines[i].amount.gt(decimal.Decimal.ZERO)
+            }
+            assert rt_sum(m.allocated_lines) == rt_dec("0.02")
+        }
+        Option.None => assert false,
+    }
+
+    // Same-month uncategorized original leaves allocated_lines empty.
+    let uncat: RefundOutflow = rt_out("tx_u", "acc_card", "2026-03-02", "USD", "25.00", "corner shop", [])
+    let uncat_in: RefundInflow = rt_in("tx_ur", "acc_card", "2026-03-05", "USD", "25.00", "corner shop")
+    match find_refund_original(uncat_in, [uncat], []) {
+        Option.Some(m) => {
+            assert m.same_month
+            assert m.allocated_lines.len() == 0u64
+        }
+        Option.None => assert false,
+    }
+}
+
+test "refund: partial refund across different accounts is rejected" {
+    let orig: RefundOutflow = rt_out(
+        "tx_buy",
+        "acc_card_1",
+        "2026-03-02",
+        "USD",
+        "100.00",
+        "amazon mktplace",
+        [rt_line("cat_shopping", "100.00")],
+    )
+    let inflow: RefundInflow = rt_in("tx_ref", "acc_card_2", "2026-03-10", "USD", "40.00", "amazon mktplace")
+    assert find_refund_original(inflow, [orig], []) is Option.None
+}
+
+test "refund: different-month refund sets same_month false and empty allocated_lines" {
+    let orig: RefundOutflow = rt_out(
+        "tx_buy",
+        "acc_card",
+        "2026-02-20",
+        "USD",
+        "50.00",
+        "amazon mktplace",
+        [rt_line("cat_shopping", "50.00")],
+    )
+    let inflow: RefundInflow = rt_in("tx_ref", "acc_card", "2026-03-02", "USD", "50.00", "amazon mktplace")
+    match find_refund_original(inflow, [orig], []) {
+        Option.Some(m) => {
+            assert m.original_tx_id == "tx_buy"
+            assert !m.same_month
+            assert m.exact_amount
+            assert m.allocated_lines.len() == 0u64
+            assert refund_log_message(m, "Refunds") == "Category: Refunds (prior-month refund of 2026-02-20)"
+        }
+        Option.None => assert false,
+    }
+}
+
+test "refund: 120-day window is inclusive and rejects > 120 days and future outflows" {
+    let orig: RefundOutflow = rt_out("tx_buy", "acc_card", "2026-01-01", "USD", "50.00", "amazon mktplace", [])
+    // 2026 is not a leap year: Jan(30) + Feb(28) + Mar(31) + Apr(30) + May 1(1) = 120 days.
+    let at_120: RefundInflow = rt_in("tx_r1", "acc_card", "2026-05-01", "USD", "50.00", "amazon mktplace")
+    let at_121: RefundInflow = rt_in("tx_r2", "acc_card", "2026-05-02", "USD", "50.00", "amazon mktplace")
+    let same_day: RefundInflow = rt_in("tx_r3", "acc_card", "2026-01-01", "USD", "50.00", "amazon mktplace")
+    let before: RefundInflow = rt_in("tx_r4", "acc_card", "2025-12-31", "USD", "50.00", "amazon mktplace")
+
+    assert find_refund_original(at_120, [orig.clone()], []) is Option.Some
+    assert find_refund_original(at_121, [orig.clone()], []) is Option.None
+    assert find_refund_original(same_day, [orig.clone()], []) is Option.Some
+    assert find_refund_original(before, [orig], []) is Option.None
+}
+
+test "refund: merchant_id match gives similarity 1.0 even with unrelated descriptor keys" {
+    let orig: RefundOutflow = RefundOutflow {
+        tx_id: "tx_buy",
+        account_id: "acc_card",
+        date: "2026-03-01",
+        commodity: "USD",
+        amount: rt_dec("75.00"),
+        merchant_id: Option.Some("merch_amzn"),
+        descriptor_key: "amzn digital services",
+        categories: [rt_line("cat_media", "75.00")],
+    }
+    let inflow: RefundInflow = RefundInflow {
+        tx_id: "tx_ref",
+        account_id: "acc_card",
+        date: "2026-03-05",
+        commodity: "USD",
+        amount: rt_dec("75.00"),
+        merchant_id: Option.Some("merch_amzn"),
+        descriptor_key: "credit voucher 9981",
+    }
+    match find_refund_original(inflow, [orig], []) {
+        Option.Some(m) => {
+            assert m.original_tx_id == "tx_buy"
+            assert m.similarity == 1.0
+        }
+        Option.None => assert false,
+    }
+
+    // Empty merchant_id strings must NOT count as a match.
+    let empty_orig: RefundOutflow = RefundOutflow {
+        tx_id: "tx_e1",
+        account_id: "acc_card",
+        date: "2026-03-01",
+        commodity: "USD",
+        amount: rt_dec("20.00"),
+        merchant_id: Option.Some(""),
+        descriptor_key: "alpha bakery",
+        categories: [],
+    }
+    let empty_in: RefundInflow = RefundInflow {
+        tx_id: "tx_e2",
+        account_id: "acc_card",
+        date: "2026-03-02",
+        commodity: "USD",
+        amount: rt_dec("20.00"),
+        merchant_id: Option.Some(""),
+        descriptor_key: "zeta hardware",
+    }
+    assert find_refund_original(empty_in, [empty_orig], []) is Option.None
+}
+
+test "refund: trigram similarity threshold >= 0.7 vs < 0.7 and edge cases" {
+    assert refund_trigram_similarity("", "") == 0.0
+    assert refund_trigram_similarity("amazon", "") == 0.0
+    assert refund_trigram_similarity("", "amazon") == 0.0
+    assert refund_trigram_similarity("amazon", "amazon") == 1.0
+    assert refund_trigram_similarity("café", "café") == 1.0
+
+    let hi_sim: f64 = refund_trigram_similarity("amazon mktplace", "amazon mktplace pmts")
+    assert hi_sim >= REFUND_SIMILAR_MIN
+    assert hi_sim < 1.0
+
+    let lo_sim: f64 = refund_trigram_similarity("amazon mktplace", "whole foods market")
+    assert lo_sim < REFUND_SIMILAR_MIN
+
+    let orig_hi: RefundOutflow = rt_out("tx_hi", "acc_card", "2026-03-01", "USD", "50.00", "amazon mktplace", [])
+    let orig_lo: RefundOutflow = rt_out("tx_lo", "acc_card", "2026-03-01", "USD", "50.00", "whole foods market", [])
+    let in_hi: RefundInflow = rt_in("tx_r", "acc_card", "2026-03-05", "USD", "50.00", "amazon mktplace pmts")
+
+    match find_refund_original(in_hi.clone(), [orig_hi], []) {
+        Option.Some(m) => {
+            assert m.original_tx_id == "tx_hi"
+            assert m.similarity >= REFUND_SIMILAR_MIN
+        }
+        Option.None => assert false,
+    }
+    assert find_refund_original(in_hi, [orig_lo], []) is Option.None
+
+    // Empty descriptor keys on both sides do not match.
+    let orig_empty: RefundOutflow = rt_out("tx_oe", "acc_card", "2026-03-01", "USD", "10.00", "", [])
+    let in_empty: RefundInflow = rt_in("tx_ie", "acc_card", "2026-03-02", "USD", "10.00", "")
+    assert find_refund_original(in_empty, [orig_empty], []) is Option.None
+}
+
+test "refund: reserved prevents double-claiming and allows remaining partial capacity" {
+    let orig: RefundOutflow = rt_out("tx_buy", "acc_card", "2026-03-01", "USD", "50.00", "amazon mktplace", [])
+    let in_50: RefundInflow = rt_in("tx_r1", "acc_card", "2026-03-05", "USD", "50.00", "amazon mktplace")
+    let in_20: RefundInflow = rt_in("tx_r2", "acc_card", "2026-03-06", "USD", "20.00", "amazon mktplace")
+    let in_25: RefundInflow = rt_in("tx_r3", "acc_card", "2026-03-06", "USD", "25.00", "amazon mktplace")
+
+    // Fully reserved $50 purchase cannot be claimed again.
+    assert find_refund_original(in_50, [orig.clone()], [("tx_buy", rt_dec("50.00"))]) is Option.None
+
+    // Partially reserved ($30 of $50, split across two entries): $20 fits, $25 does not.
+    let reserved: Vec<(str, decimal.Decimal)> = [
+        ("tx_buy", rt_dec("10.00")),
+        ("tx_buy", rt_dec("20.00")),
+    ]
+    assert find_refund_original(in_20, [orig.clone()], reserved.clone()) is Option.Some
+    assert find_refund_original(in_25, [orig], reserved) is Option.None
+}
+
+test "refund: different commodity, self tx_id, non-positive inflow, and smaller outflow rejected" {
+    let orig_eur: RefundOutflow = rt_out("tx_buy", "acc_card", "2026-03-01", "EUR", "50.00", "amazon mktplace", [])
+    let in_usd: RefundInflow = rt_in("tx_ref", "acc_card", "2026-03-05", "USD", "50.00", "amazon mktplace")
+    assert find_refund_original(in_usd, [orig_eur], []) is Option.None
+
+    let orig_usd: RefundOutflow = rt_out("tx_same", "acc_card", "2026-03-01", "USD", "50.00", "amazon mktplace", [])
+    let in_self: RefundInflow = rt_in("tx_same", "acc_card", "2026-03-05", "USD", "50.00", "amazon mktplace")
+    assert find_refund_original(in_self, [orig_usd.clone()], []) is Option.None
+
+    let in_zero: RefundInflow = rt_in("tx_z", "acc_card", "2026-03-05", "USD", "0.00", "amazon mktplace")
+    let in_neg: RefundInflow = rt_in("tx_n", "acc_card", "2026-03-05", "USD", "-10.00", "amazon mktplace")
+    let in_big: RefundInflow = rt_in("tx_b", "acc_card", "2026-03-05", "USD", "50.01", "amazon mktplace")
+    assert find_refund_original(in_zero, [orig_usd.clone()], []) is Option.None
+    assert find_refund_original(in_neg, [orig_usd.clone()], []) is Option.None
+    assert find_refund_original(in_big, [orig_usd], []) is Option.None
+}
+
+test "refund: exact-amount beats newer partial even with higher similarity" {
+    let newer_partial: RefundOutflow = rt_out("tx_partial", "acc_card", "2026-03-08", "USD", "80.00", "amazon mktplace pmts", [])
+    let older_exact: RefundOutflow = rt_out("tx_exact", "acc_card", "2026-03-02", "USD", "50.00", "amazon mktplace", [])
+    let inflow: RefundInflow = rt_in("tx_ref", "acc_card", "2026-03-10", "USD", "50.00", "amazon mktplace pmts")
+
+    match find_refund_original(inflow.clone(), [newer_partial.clone(), older_exact.clone()], []) {
+        Option.Some(m) => {
+            assert m.original_tx_id == "tx_exact"
+            assert m.exact_amount
+        }
+        Option.None => assert false,
+    }
+    match find_refund_original(inflow, [older_exact, newer_partial], []) {
+        Option.Some(m) => assert m.original_tx_id == "tx_exact",
+        Option.None => assert false,
+    }
+}
+
+test "refund: deterministic tie-break by similarity, then date DESC, then tx_id ASC" {
+    // 1. Higher similarity beats newer lower similarity (both exact amount).
+    let sim_hi: RefundOutflow = rt_out("tx_z", "acc_card", "2026-03-01", "USD", "50.00", "amazon mktplace pmts", [])
+    let sim_lo: RefundOutflow = rt_out("tx_a", "acc_card", "2026-03-09", "USD", "50.00", "amazon mktplace", [])
+    let inflow: RefundInflow = rt_in("tx_ref", "acc_card", "2026-03-10", "USD", "50.00", "amazon mktplace pmts")
+    match find_refund_original(inflow.clone(), [sim_lo.clone(), sim_hi.clone()], []) {
+        Option.Some(m) => assert m.original_tx_id == "tx_z",
+        Option.None => assert false,
+    }
+
+    // 2. Same exact & similarity -> most recent date wins.
+    let older: RefundOutflow = rt_out("tx_a", "acc_card", "2026-03-02", "USD", "50.00", "amazon mktplace pmts", [])
+    let newer: RefundOutflow = rt_out("tx_z", "acc_card", "2026-03-05", "USD", "50.00", "amazon mktplace pmts", [])
+    match find_refund_original(inflow.clone(), [older.clone(), newer.clone()], []) {
+        Option.Some(m) => assert m.original_tx_id == "tx_z",
+        Option.None => assert false,
+    }
+
+    // 3. Same exact, similarity, and date -> lowest tx_id wins regardless of input order.
+    let id_b: RefundOutflow = rt_out("tx_002", "acc_card", "2026-03-05", "USD", "50.00", "amazon mktplace pmts", [])
+    let id_a: RefundOutflow = rt_out("tx_001", "acc_card", "2026-03-05", "USD", "50.00", "amazon mktplace pmts", [])
+    let id_c: RefundOutflow = rt_out("tx_003", "acc_card", "2026-03-05", "USD", "50.00", "amazon mktplace pmts", [])
+    match find_refund_original(inflow.clone(), [id_c.clone(), id_b.clone(), id_a.clone()], []) {
+        Option.Some(m) => assert m.original_tx_id == "tx_001",
+        Option.None => assert false,
+    }
+    match find_refund_original(inflow, [id_a, id_b, id_c], []) {
+        Option.Some(m) => assert m.original_tx_id == "tx_001",
+        Option.None => assert false,
+    }
+}

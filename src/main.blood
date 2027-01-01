@@ -1,7 +1,51 @@
 /// Native entrypoint for the radiant-blood HTTP and MCP server.
 namespace radiant.blood
 
-priv fn serve_with_db(config: ServerConfig) -> u8 needs { sql.Db, http.Client, Embedder, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+priv fn run_http_serve(port: u16) -> bool needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    try {
+        http.serve(port)?
+        true
+    } catch {
+        _e => {
+            std.sys.Stdio.eprintln("error: failed to serve HTTP on port ${port}")
+            false
+        }
+    }
+}
+
+priv fn run_webhook_drainer(
+    secs: u64,
+    keys: CryptoKeys,
+) -> bool needs { sql.Db, PlaidClient, Embedder, FxClient, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = try {
+        std.sys.Stdio.write_out("webhook drainer started (every ${secs}s)\n")?
+    } catch {
+        _e => ()
+    }
+    let delay: std.time.Duration = std.time.seconds(secs.to_i64())
+    while !std.tasks.scope_cancelled() {
+        let slept: bool = try {
+            std.tasks.sleep(delay)?
+            true
+        } catch {
+            _c => false
+        }
+        if !slept {
+            break
+        }
+        let n: u64 = drain_dirty_connections_background_with_emb(25u64, 60000u64, keys.clone())
+        if n > 0u64 {
+            let _ = try {
+                std.sys.Stdio.write_out("webhook drainer: synced ${n} connection(s)\n")?
+            } catch {
+                _e => ()
+            }
+        }
+    }
+    true
+}
+
+priv fn serve_with_db(config: ServerConfig) -> u8 needs { sql.Db, http.Client, Embedder, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     provide { PlaidClientLive(config.plaid.clone()) } {
         let schema_ok: bool = try {
             init_schema_v2()?
@@ -16,22 +60,21 @@ priv fn serve_with_db(config: ServerConfig) -> u8 needs { sql.Db, http.Client, E
             provide { OidcClientLive, FxClientLive } {
                 provide { PlaidWebhookCacheLive() } {
                     provide { RbHttpApp(config.clone()) } {
-                        // Webhook intake only marks connections dirty; a host background
-                        // loop can call drain_dirty_connections_background(100, 60000, config.crypto)
-                        // off the request path without blocking http.serve_service.
                         let _ = try {
                             std.sys.Stdio.write_out("radiant-blood listening on http://127.0.0.1:${config.port}\n")?
                         } catch {
                             _e => ()
                         }
-                        let serve_ok: bool = try {
-                            http.serve(config.port)?
-                            true
-                        } catch {
-                            _e => {
-                                std.sys.Stdio.eprintln("error: failed to serve HTTP on port ${config.port}")
-                                false
+                        let port: u16 = config.port
+                        let drain_secs: u64 = config.webhook_drain_interval_secs
+                        let serve_ok: bool = if drain_secs > 0u64 {
+                            let keys: CryptoKeys = config.crypto.clone()
+                            race {
+                                run_http_serve(port),
+                                run_webhook_drainer(drain_secs, keys),
                             }
+                        } else {
+                            run_http_serve(port)
                         }
                         if serve_ok { 0 } else { 1 }
                     }
@@ -72,7 +115,7 @@ priv fn load_embedding_model(path: str) -> Option<EmbeddingModel> needs { std.sy
     }
 }
 
-priv fn open_db_and_serve(config: ServerConfig) -> u8 needs { http.Client, Embedder, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { sql.Error } {
+priv fn open_db_and_serve(config: ServerConfig) -> u8 needs { http.Client, Embedder, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { sql.Error } {
     match config.database_url.clone() {
         Option.Some(url) => {
             if url.starts_with("mysql://") || url.starts_with("https://") || url.starts_with("http://") {
@@ -106,7 +149,7 @@ priv fn open_db_and_serve(config: ServerConfig) -> u8 needs { http.Client, Embed
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let config_res: Result<ServerConfig, AppError> = try {
             Result<ServerConfig, AppError>.Ok { value: ServerConfig.from_env()? }
         } catch {

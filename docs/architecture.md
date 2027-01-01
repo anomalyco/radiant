@@ -102,7 +102,7 @@ a unified `change` log + `reduce(source?, changes)`:
   directly. (`rule` lives beside the ledger in its own table, outside `change`.)
 
 **Bank syncs are NOT undoable** and never write to `batch` or `change` (sync history lives in
-`sync_run`; post-sync transfer matching and auto-categorization each write a separate undoable `pipeline` batch). User,
+`sync_run`; post-sync auto opening balances, transfer matching, and auto-categorization each write a separate undoable `pipeline` batch). User,
 agent, and pipeline mutations write to `batch` and `change`. Undo/redo toggles
 `change.active` (`0` on undo, `1` on redo) on the root `user` or `pipeline` batch and re-projects — **zero**
 inverse `change` rows and **zero** side-effect `change` rows; every undo/redo still inserts a
@@ -208,7 +208,20 @@ Manual re-import (Option 1 — `reduce_transaction_with_sys` / `decide_reimport_
   reusing the original `p1`/`p2` posting IDs so user edits (`payee`, `notes`, `date`, category,
   splits, transfers) stay intact and the re-import batch itself is undoable.
 
-Post-import pipeline order: `import / sync → match_transfers → rules → auto_categorize (Tiers 1–3)`
+Auto opening balance on initial sync (`ledger_ensure_opening_balances`):
+- Runs in `run_sync_with_emb` for newly created single-commodity `source_account`s; skips
+  multi-commodity `investment` accounts.
+- Dated 1 day before the earliest settled transaction, or `today` when none exist, with
+  `delta = bank_balance - settled_book` and `external_id = NULL`.
+- Idempotent and written as one undoable `pipeline` batch.
+
+Webhook drainer (`drain_dirty_connections_with_emb` /
+`drain_dirty_connections_background_with_emb`):
+- Drains dirty connections using `run_sync_with_emb` plus best-effort `ledger_refresh_fx_rates`.
+- Configured via `WEBHOOK_DRAIN_INTERVAL_SECS` (default `15`; `0` disables the background drainer).
+
+Post-import pipeline order:
+`import / sync → match_transfers → rules → refund month rule → auto_categorize (Tiers 1–3)`
 (runs in `run_sync_with_emb` and `ledger_import_manual_transactions`). Transfer matching is also
 available on demand via `POST /api/v1/workspaces/{ws}/transfers/match` (optional `{ dry_run?: bool }`)
 and MCP `transfers_match`.
@@ -260,6 +273,20 @@ schema `radiant.pattern/1`):
   deterministic `pat_<24 hex>` IDs, and per-commodity `recurring_totals`.
 - **Reserved kinds:** all 18 `PatternKind` names are reserved in the enum for future detectors.
 
+Refund month rule (`src/refund.blood`, pure, 120-day window, no `refund_of` column):
+- Runs after `rules` and before auto-categorization Tiers 1–3.
+- **Same calendar month:** copies the original transaction's expense category (or proportional
+  splits via `allocate_decimal_by_weights`); stays `Uncategorized` if the original is
+  uncategorized.
+- **Different calendar month:** restricts categorization to `income` categories only (hinting
+  `INCOME_REFUND` for Tier 3).
+
+Manual payee cleanup (`src/payee_clean.blood`, on-demand only, never on import):
+- Ports Cost's full `clean_payee` / `chosen_payee` display-name cleanup.
+- Exposed via `POST /api/v1/workspaces/{ws}/transactions/clean-payees`
+  (`{ transaction_ids?, dry_run? }`, writing one undoable `user` batch) and MCP
+  `transactions_clean_payees`.
+
 Auto-categorization (`src/categorize.blood`, deterministic, local-only):
 - **Triggers:** runs automatically after bank sync (`run_sync`, scoped to that sync's touched
   transactions) and after batch manual import (`POST /accounts/{id}/transactions/import` and MCP
@@ -267,7 +294,9 @@ Auto-categorization (`src/categorize.blood`, deterministic, local-only):
   `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional
   `{ dry_run?: bool, mode?: "hands_off" | "balanced" | "hands_on" }`, replacing `guess`)
   and MCP `transactions_categorize`.
-- **No LLM / no payee cleanup:** `transaction.payee` is never mutated; `descriptor_key` is
+- **No LLM / no automatic payee cleanup:** `transaction.payee` is never mutated on import or
+  auto-categorization (payee cleanup is strictly on-demand via
+  `POST /transactions/clean-payees` / MCP `transactions_clean_payees`); `descriptor_key` is
   matching-only. Static embeddings run locally in pure Blood with no network calls.
 - **Eligible targets:** active, non-transfer, single `Uncategorized` counter-posting, with zero
   prior posting-touching `change` rows (active or undone, so undoing a categorization is never
@@ -316,9 +345,13 @@ Multi-currency & FX (Phase 0 + Phase 1):
   via `Transfers in transit`, and 4 on the swap leg closing `Transfers in transit` and swapping
   through `Conversions` (avoiding any in-flight net-worth dip).
 - **Valuation:** `GET /spending` and `GET /categories` sum historical `base_amount` (`tx.date`
-  rate; `GET /spending` also reports `unpriced_commodities`). `GET /accounts` values assets and
-  liabilities at the latest spot rate (no `as_of` param), while `GET /balances/summary` accepts
-  `?as_of=` for spot-rate valuation (neither uses `SUM(base_amount)`).
+  rate; `GET /spending` also reports `unpriced_commodities`). Flat `CategorySpendingRow` includes
+  `parent_id`; `GET /spending?group_by=parent` (and MCP `spending` `group_by`) returns
+  `SpendingGroupRow` with `amount = direct_amount + sum(children)` and an explicit `"Other"` child
+  row (`direct: true`) whenever a parent group has direct spend so `children` always sum to
+  `amount`. `GET /accounts` values assets and liabilities at the latest spot rate (no `as_of`
+  param), while `GET /balances/summary` accepts `?as_of=` for spot-rate valuation (neither uses
+  `SUM(base_amount)`).
 
 Account delete vs. category delete (both soft-delete via `AccountOp.Update` setting
 `deleted_at`):
@@ -407,6 +440,12 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   reserved `PatternKind` variants, ported from Cost's `patterns.rs`.
 - `src/rules_patterns_store.blood` — `sql.Db` persistence for `rule` (CRUD, evaluation loading,
   `dev/reset` cleanup) and read-only ledger loading for on-the-fly pattern queries.
+- `src/payee_clean.blood` — pure, on-demand payee display-name cleaner (Cost's full `clean_payee`
+  / `chosen_payee`; never runs on import).
+- `src/refund.blood` — pure classify-time refund matcher and calendar-month rule (120-day window,
+  no `refund_of` column, proportional splits via `allocate_decimal_by_weights`).
+- `src/ledger_extras_store.blood` — `sql.Db` store helpers for auto opening balances
+  (`ledger_ensure_opening_balances`), on-demand payee cleanup, and `GET /spending` parent rollup.
 - `src/categorize.blood` — pure, deterministic 3-tier auto-categorizer (history + hybrid
   `potion-base-8M` `int8` embedding and IDF-weighted word & synonym Tier 3, with `hands_off`,
   `balanced`, and `hands_on` modes).
@@ -427,7 +466,9 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   for Frankfurter v2 ECB rates, and global `fx` rate storage, lookup, and refresh logic.
 - `src/sync.blood` — pure sync planner, connection handoff/save, linear `SyncLease` lifecycle
   (`acquire_sync_lease`, `commit_sync`, `fail_sync`, `v2_disconnect_connection`), webhook/cron
-  dirty helpers, `run_sync`, and `drain_dirty_connections`.
+  dirty helpers, `run_sync` / `run_sync_with_emb`, and `drain_dirty_connections` /
+  `drain_dirty_connections_with_emb` / `drain_dirty_connections_background_with_emb` (using
+  `run_sync_with_emb` + best-effort `ledger_refresh_fx_rates`).
 - `src/queries.blood` — typed v2 read queries for connections, sync runs, source mirror
   accounts/balances/transactions, and ledger views.
 - `src/http_api.blood` — v2 HTTP routes, bearer/cookie/OAuth token auth, workspace RBAC,
@@ -436,23 +477,26 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/web_shell.blood` — static assets from `web/dist`, HTML shell boot injection
   (`radiant-boot`), `/__RADIANT_BASE__` rewriting, Markdown negotiation/agent quickstart
   (`/index.md`), and security headers.
-- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 33 clean, unprefixed tools
+- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 34 clean, unprefixed tools
   (no `ledger_` prefix, no source mirror reads): sync (5), accounts (5), categories (4),
-  transactions (8), transfers/undo/reports (5), rules (4), and patterns (2).
+  transactions (9), transfers/undo/reports (5), rules (4), and patterns (2).
 - `src/main.blood` — native entrypoint wiring `PlanetScaleMySql` (when `DATABASE_URL` is set)
   or local `SqlitePool`, `ClientFetch`, `PlaidClientLive`, `FxClientLive`, OIDC client, `PlaidWebhookCacheLive`,
   `Embedder` (`EmbedderLive` / `EmbedderNone`), schema init, one-time startup loading of
   `data/potion-base-8m-i8.bin` via `EMBEDDING_MODEL_PATH` (default
-  `data/potion-base-8m-i8.bin`), and `http.serve_service` serving both the API and the
+  `data/potion-base-8m-i8.bin`), the background webhook drainer (`WEBHOOK_DRAIN_INTERVAL_SECS`,
+  default `15`, `0` disables), and `http.serve_service` serving both the API and the
   built web shell.
 
 ## HTTP surface
 
-80 REST routes (`0..79`):
+81 REST routes (`0..80`):
 
 - `GET /health` — `{"ok":true,"service":"radiant-blood"}`.
 - `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
-  returns `200 {"ok":true}` immediately (no inline sync).
+  returns `200 {"ok":true}` immediately (no inline sync; dirty connections are drained by
+  `drain_dirty_connections_with_emb` / `drain_dirty_connections_background_with_emb` every
+  `WEBHOOK_DRAIN_INTERVAL_SECS`, default `15`, `0` disables).
 - `GET /api/v1/me` — current session user and workspace memberships/roles.
 - `GET/POST /api/v1/workspaces`, `PATCH /api/v1/workspaces/{ws}` (rename, optional `currency`,
   `categorize_mode`, `default_expense_category_id`, `default_income_category_id`; `hands_off`
@@ -470,6 +514,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `/accounts`, `POST /api/v1/workspaces/{ws}/accounts/{id}/transactions/import`,
   `/categories`, `/transactions`,
   `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional `{ dry_run?: bool, mode?: "hands_off" | "balanced" | "hands_on" }`, replacing `guess`),
+  `POST /api/v1/workspaces/{ws}/transactions/clean-payees` (on-demand only, never on import; optional `{ transaction_ids?, dry_run? }`, one undoable `user` batch),
   `DELETE /api/v1/workspaces/{ws}/transactions/{id}`,
   `POST /api/v1/workspaces/{ws}/transactions/{id}/restore`,
   `/transactions/{id}/splits`, `/transactions/{id}/journal`, `/transfers/link`,
@@ -490,9 +535,12 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `/balances/summary`, and `/spending`.
   All REST and MCP monetary amounts are strict JSON decimal strings in major units
   (e.g. `"-50.00"`). `GET /spending` and `GET /categories` sum historical `base_amount` at the
-  `tx.date` rate (`GET /spending` also reports `unpriced_commodities`); `GET /accounts` values
-  assets/liabilities at the latest spot rate (no `as_of` param), while `GET /balances/summary`
-  accepts `?as_of=` for spot-rate valuation (never `SUM(base_amount)`).
+  `tx.date` rate (`GET /spending` also reports `unpriced_commodities`, includes `parent_id` on flat
+  `CategorySpendingRow`, and accepts `?group_by=parent` to return `SpendingGroupRow` with
+  `amount = direct_amount + sum(children)` plus an explicit `"Other"` child row with
+  `direct: true` whenever a parent group has direct spend so `children` always sum to `amount`);
+  `GET /accounts` values assets/liabilities at the latest spot rate (no `as_of` param), while
+  `GET /balances/summary` accepts `?as_of=` for spot-rate valuation (never `SUM(base_amount)`).
   `POST /transactions` (and MCP `transaction_create`) requires a stable `external_id`
   (`<= 191` chars), stored in `TransactionOp.Create` (which carries no separate external account
   field and reads the primary posting's `account_id`) and projected onto `NOT NULL`
@@ -558,19 +606,19 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   - Static assets (`scheme.js`, `favicon.svg`, `/assets/*`), one-click Plaid connect at
     `/connect/{token}`, and agent quickstart Markdown at `/index.md` (also returned when
     `Accept` prefers `text/markdown`).
-- `POST /mcp` — exposes 33 clean, unprefixed tools:
+- `POST /mcp` — exposes 34 clean, unprefixed tools:
   - Sync (5): `workspaces_list`, `connections_list`, `connection_create_handoff`,
     `connection_sync`, `activity_list`.
   - Accounts (5): `accounts_list` (with `include_deleted`), `account_create`, `account_update`,
     `account_delete`, `account_restore`.
   - Categories (4): `categories_list`, `category_create`, `category_update`,
     `category_delete`.
-  - Transactions (8): `transactions_list` (with `include_deleted` and `expand_splits`, default
+  - Transactions (9): `transactions_list` (with `include_deleted` and `expand_splits`, default
     `false`), `transaction_get`, `transaction_create`, `transaction_update` (with `deleted: bool`),
     `transaction_split`, `transactions_batch_update` (with `deleted: bool`),
-    `transactions_import`, `transactions_categorize`.
+    `transactions_import`, `transactions_categorize`, `transactions_clean_payees`.
   - Transfers, Undo & Reports (5): `transfer_link`, `transfers_match`, `batch_undo`,
-    `balances_summary`, `spending`.
+    `balances_summary`, `spending` (with `group_by`).
   - Rules (4): `rules_list`, `rule_create`, `rule_update`, `rule_delete`.
   - Patterns (2): `patterns_list`, `pattern_get`.
 
