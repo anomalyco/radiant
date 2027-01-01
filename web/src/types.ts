@@ -72,7 +72,6 @@ export interface Transaction {
   readonly amount: string
   readonly commodity: string
   readonly base_amount?: string | null
-  readonly reconciled: boolean
   readonly category_id: string | null
   readonly splits: ReadonlyArray<TransactionSplit> | null
   readonly transfer: TransactionTransfer | null

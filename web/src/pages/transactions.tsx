@@ -223,7 +223,7 @@ export function Transactions(props: Props) {
                         </td>
                       </Show>
                       <td class="muted">{categoryLabel(tx)}</td>
-                      <td class="hide-narrow muted">{tx.reconciled ? "reconciled" : tx.pending ? "pending" : "—"}</td>
+                      <td class="hide-narrow muted">{tx.pending ? "pending" : "—"}</td>
                       <td class="num" style={{ color: Number(tx.amount) > 0 ? "var(--positive)" : undefined }}>
                         <strong>{formatMoney(tx.amount, tx.commodity)}</strong>
                         <Show when={tx.commodity !== props.workspace.currency && tx.base_amount}>

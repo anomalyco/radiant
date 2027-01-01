@@ -221,7 +221,6 @@ pub enum LedgerError {
     MissingCreate
     Unbalanced { commodity: str, sum: str }
     TooFewPostings
-    ReconciledLocked
     CannotRemoveSourcePosting
     PostingNotFound { posting_id: str }
     DuplicatePostingId { posting_id: str }
@@ -291,15 +290,6 @@ impl<T: std.Json> std.Json for Patch<T> {
     }
 }
 
-@derive(Eq, Show, std.Json)
-pub struct ReconcileLock {
-    pub amount: decimal.Decimal,
-    pub commodity: str,
-    pub date: IsoDate,
-    pub base_amount: Option<decimal.Decimal> = Option.None,
-    pub base_commodity: Option<str> = Option.None,
-}
-
 priv fn json_put_sep(mut out: [u8], mut at: u64, mut first: bool) {
     if !first {
         std.json.put(mut out, mut at, ",")
@@ -352,13 +342,10 @@ pub struct ReducedTransaction {
     pub notes: Option<str>,
     pub pending: bool,
     pub voided: bool,
-    pub reconciled: bool = false,
     pub postings: Vec<Posting>,
     pub external_account_id: Option<Id<LedgerAccountTag>> = Option.None,
     pub external_id: Option<str> = Option.None,
     pub hidden_posting_ids: Vec<Id<PostingTag>> = [],
-    pub locked_base_amount: Option<decimal.Decimal> = Option.None,
-    pub locked_base_commodity: Option<str> = Option.None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -429,7 +416,6 @@ pub enum TransactionOp {
         payee: Patch<str> = Patch.Keep,
         notes: Patch<str> = Patch.Keep,
         voided: Option<bool> = Option.None,
-        reconciled: Patch<ReconcileLock> = Patch.Keep,
     }
     AddPosting {
         posting: Posting,
@@ -465,7 +451,6 @@ priv enum TransactionOpWire {
         payee: Patch<str> = Patch.Keep,
         notes: Patch<str> = Patch.Keep,
         voided: Option<bool> = Option.None,
-        reconciled: Patch<ReconcileLock> = Patch.Keep,
     }
     AddPosting {
         posting: Posting,
@@ -497,13 +482,12 @@ priv fn tx_op_from_wire(w: TransactionOpWire) -> TransactionOp {
                 external_account_id: external_account_id.clone(),
                 external_id: external_id.clone(),
             },
-        TransactionOpWire.Update { date, payee, notes, voided, reconciled } =>
+        TransactionOpWire.Update { date, payee, notes, voided } =>
             TransactionOp.Update {
                 date: date.clone(),
                 payee: payee.clone(),
                 notes: notes.clone(),
                 voided: voided.clone(),
-                reconciled: reconciled.clone(),
             },
         TransactionOpWire.AddPosting { posting } =>
             TransactionOp.AddPosting { posting: posting.clone() },
@@ -537,14 +521,13 @@ impl std.Json for TransactionOp {
                 json_put_field(mut out, mut at, mut first, "external_id", external_id)
                 std.json.put(mut out, mut at, "}}")
             }
-            TransactionOp.Update { date, payee, notes, voided, reconciled } => {
+            TransactionOp.Update { date, payee, notes, voided } => {
                 std.json.put(mut out, mut at, "{\"Update\":{")
                 let first: bool = true
                 json_put_opt(mut out, mut at, mut first, "date", date)
                 json_put_patch(mut out, mut at, mut first, "payee", payee)
                 json_put_patch(mut out, mut at, mut first, "notes", notes)
                 json_put_opt(mut out, mut at, mut first, "voided", voided)
-                json_put_patch(mut out, mut at, mut first, "reconciled", reconciled)
                 std.json.put(mut out, mut at, "}}")
             }
             TransactionOp.AddPosting { posting } => {
@@ -612,10 +595,8 @@ priv struct ReduceState {
     pending: bool,
     user_voided: bool,
     postings: Vec<Posting>,
-    reconciled_lock: Option<ReconcileLock>,
     external_account_id: Option<Id<LedgerAccountTag>> = Option.None,
     external_id: Option<str> = Option.None,
-    p2_commodity_explicit: bool = false,
 }
 
 priv struct FinalizedState {
@@ -623,7 +604,6 @@ priv struct FinalizedState {
     date: IsoDate,
     pending: bool,
     voided: bool,
-    reconciled: bool,
     postings: Vec<Posting>,
     hidden_posting_ids: Vec<Id<PostingTag>> = [],
 }
@@ -672,29 +652,6 @@ priv fn ensure_balanced_per_commodity(postings: Vec<Posting>) -> () fails { Ledg
             fail .Unbalanced { commodity: c, sum: format_decimal_db(sum) }
         }
     }
-}
-
-priv fn effective_postings_sum_commodity(
-    postings: Vec<Posting>,
-    reconciled_lock: Option<ReconcileLock>,
-    commodity: str,
-) -> decimal.Decimal fails { LedgerError } {
-    let total: decimal.Decimal = decimal.Decimal.ZERO
-    for i in 0u64..postings.len() {
-        let p: Posting = postings[i].clone()
-        let (pc, amt): (str, decimal.Decimal) = if p.primary {
-            match reconciled_lock.clone() {
-                Option.Some(lk) => (lk.commodity.clone(), lk.amount),
-                Option.None => (p.commodity.clone(), p.amount),
-            }
-        } else {
-            (p.commodity.clone(), p.amount)
-        }
-        if pc == commodity {
-            total = checked_add_dec(total, amt)?
-        }
-    }
-    total
 }
 
 pub fn find_primary_idx(postings: Vec<Posting>) -> Option<u64> {
@@ -870,25 +827,9 @@ priv fn ensure_posting_or_materialize_delta(
             match source.clone() {
                 Option.Some(base) => {
                     if is_delta_posting_id(posting_id.clone(), stem) {
-                        let eff_comm: str = match s.reconciled_lock.clone() {
-                            Option.Some(lk) => lk.commodity.clone(),
-                            Option.None => base.commodity.clone(),
-                        }
-                        let eff_posts: Vec<Posting> = s.postings.clone()
-                        match s.reconciled_lock.clone() {
-                            Option.Some(lk) => {
-                                if lk.commodity != base.commodity && !s.p2_commodity_explicit {
-                                    match posting_index(eff_posts.clone(), Id.new<PostingTag>("p_${stem}_2")) {
-                                        Option.Some(p2_idx) => { eff_posts[p2_idx].commodity = lk.commodity.clone() }
-                                        Option.None => (),
-                                    }
-                                }
-                            }
-                            Option.None => (),
-                        }
-                        let sum: decimal.Decimal = effective_postings_sum_commodity(
-                            eff_posts,
-                            s.reconciled_lock.clone(),
+                        let eff_comm: str = base.commodity.clone()
+                        let sum: decimal.Decimal = postings_sum_commodity(
+                            s.postings.clone(),
                             eff_comm.clone(),
                         )?
                         let amt: decimal.Decimal = sum.neg()
@@ -927,7 +868,7 @@ priv fn apply_op(
                 fail .InvalidInput { message: "Create must be the first change" }
             }
         }
-        TransactionOp.Update { date, payee, notes, voided, reconciled } => {
+        TransactionOp.Update { date, payee, notes, voided } => {
             match date {
                 Option.Some(d) => { s.date = d.clone() }
                 Option.None => (),
@@ -938,22 +879,6 @@ priv fn apply_op(
                 Option.Some(v) => { s.user_voided = v }
                 Option.None => (),
             }
-            match reconciled.clone() {
-                Patch.Set { value: lk } => {
-                    validate_amount(lk.amount)?
-                    validate_commodity(lk.commodity.clone())?
-                    match lk.base_amount {
-                        Option.Some(ba) => { validate_amount(ba)? }
-                        Option.None => (),
-                    }
-                    match lk.base_commodity.clone() {
-                        Option.Some(bc) => { validate_commodity(bc)? }
-                        Option.None => (),
-                    }
-                }
-                _ => (),
-            }
-            s.reconciled_lock = Patch.apply(reconciled.clone(), s.reconciled_lock.clone())
             s
         }
         TransactionOp.AddPosting { posting } => {
@@ -988,12 +913,7 @@ priv fn apply_op(
                 Option.None => (),
             }
             match commodity {
-                Option.Some(c) => {
-                    s2.postings[idx].commodity = c.clone()
-                    if s2.postings[idx].id.raw == "p_${stem}_2" {
-                        s2.p2_commodity_explicit = true
-                    }
-                }
+                Option.Some(c) => { s2.postings[idx].commodity = c.clone() }
                 Option.None => (),
             }
             match amount {
@@ -1072,7 +992,6 @@ priv fn reduce_state(
                 pending: base.pending,
                 user_voided: false,
                 postings: [p1, p2],
-                reconciled_lock: Option<ReconcileLock>.None,
                 external_account_id: Option<Id<LedgerAccountTag>>.None,
                 external_id: Option<str>.None,
             }
@@ -1110,7 +1029,6 @@ priv fn reduce_state(
                         pending: pending,
                         user_voided: false,
                         postings: postings.clone(),
-                        reconciled_lock: Option<ReconcileLock>.None,
                         external_account_id: external_account_id.clone(),
                         external_id: external_id.clone(),
                     }
@@ -1124,54 +1042,20 @@ priv fn reduce_state(
         current = apply_op(current, ch.op.clone(), source.clone(), stem.clone())?
     }
 
-    // Finalize: apply transaction-level ReconcileLock.
     let posts: Vec<Posting> = current.postings.clone()
-    let is_reconciled: bool = current.reconciled_lock is Option.Some
-    let effective_date: IsoDate = match current.reconciled_lock.clone() {
-        Option.Some(lk) => lk.date.clone(),
-        Option.None => current.date.clone(),
-    }
-    let effective_pending: bool = if is_reconciled { false } else { current.pending }
+    let effective_date: IsoDate = current.date.clone()
+    let effective_pending: bool = current.pending
     let source_removed: bool = match source.clone() {
         Option.Some(base) => base.removed,
         Option.None => false,
     }
-    let effective_voided: bool = if current.user_voided {
-        true
-    } else if is_reconciled {
-        false
-    } else {
-        source_removed
-    }
+    let effective_voided: bool = current.user_voided || source_removed
 
     let hidden: Vec<Id<PostingTag>> = []
     if !effective_voided {
         match source.clone() {
             Option.Some(base) => {
-                let eff_comm: str = match current.reconciled_lock.clone() {
-                    Option.Some(lk) => lk.commodity.clone(),
-                    Option.None => base.commodity.clone(),
-                }
-                match current.reconciled_lock.clone() {
-                    Option.Some(lk) => {
-                        match find_primary_idx(posts.clone()) {
-                            Option.Some(pidx) => {
-                                posts[pidx].amount = lk.amount
-                                posts[pidx].commodity = lk.commodity.clone()
-                            }
-                            Option.None => (),
-                        }
-                        if lk.commodity != base.commodity && !current.p2_commodity_explicit {
-                            match posting_index(posts.clone(), Id.new<PostingTag>("p_${stem}_2")) {
-                                Option.Some(p2_idx) => {
-                                    posts[p2_idx].commodity = lk.commodity.clone()
-                                }
-                                Option.None => (),
-                            }
-                        }
-                    }
-                    Option.None => (),
-                }
+                let eff_comm: str = base.commodity.clone()
                 if posts.len() >= 1u64 {
                     let base_sum: decimal.Decimal = postings_sum_commodity(posts.clone(), eff_comm.clone())?
                     if !base_sum.is_zero() {
@@ -1274,7 +1158,6 @@ priv fn reduce_state(
         date: effective_date,
         pending: effective_pending,
         voided: effective_voided,
-        reconciled: is_reconciled,
         postings: posts,
         hidden_posting_ids: hidden,
     }
@@ -1296,19 +1179,10 @@ pub fn reduce_transaction(
         notes: st.raw.notes.clone(),
         pending: st.pending,
         voided: st.voided,
-        reconciled: st.reconciled,
         postings: visible,
         external_account_id: st.raw.external_account_id.clone(),
         external_id: st.raw.external_id.clone(),
         hidden_posting_ids: hidden,
-        locked_base_amount: match st.raw.reconciled_lock.clone() {
-            Option.Some(lk) => lk.base_amount,
-            Option.None => Option<decimal.Decimal>.None,
-        },
-        locked_base_commodity: match st.raw.reconciled_lock {
-            Option.Some(lk) => lk.base_commodity,
-            Option.None => Option<str>.None,
-        },
     }
 }
 
@@ -1573,9 +1447,6 @@ pub fn decide_edit_header(
     let out_date: Option<IsoDate> = Option<IsoDate>.None
     match date.clone() {
         Option.Some(d) => {
-            if reduced.reconciled {
-                fail .ReconciledLocked
-            }
             if d.raw != reduced.date.raw {
                 out_date = Option.Some(d.clone())
             }
@@ -1615,9 +1486,6 @@ pub fn decide_categorize(
     let posts: Vec<Posting> = reduced.postings.clone()
     if posts.len() < 2u64 {
         fail .TooFewPostings
-    }
-    if reduced.reconciled {
-        fail .ReconciledLocked
     }
     let pidx: u64 = primary_index(reduced.clone())?
     let ops: Vec<TransactionOp> = []
@@ -1672,9 +1540,6 @@ pub fn decide_set_splits(
     let posts: Vec<Posting> = reduced.postings.clone()
     if posts.len() < 2u64 {
         fail .TooFewPostings
-    }
-    if reduced.reconciled {
-        fail .ReconciledLocked
     }
     let pidx: u64 = primary_index(reduced.clone())?
     let primary: Posting = posts[pidx].clone()
@@ -1747,61 +1612,7 @@ pub fn decide_set_splits(
     ops
 }
 
-pub fn decide_set_reconciled(
-    reduced: ReducedTransaction,
-    reconciled: bool,
-    current_base_amount: Option<decimal.Decimal>,
-    current_base_commodity: Option<str>,
-) -> Vec<TransactionOp> fails { LedgerError } {
-    if reconciled {
-        if reduced.pending {
-            fail .InvalidInput { message: "pending transactions cannot be reconciled" }
-        }
-        if reduced.voided {
-            fail .InvalidInput { message: "voided transactions cannot be reconciled" }
-        }
-        if reduced.reconciled {
-            let empty: Vec<TransactionOp> = []
-            return empty
-        }
-        let lock_base_comm: Option<str> = match current_base_amount {
-            Option.Some(ba) => {
-                validate_amount(ba)?
-                match current_base_commodity.clone() {
-                    Option.Some(bc) => {
-                        validate_commodity(bc.clone())?
-                        Option.Some(bc)
-                    }
-                    Option.None => Option<str>.None,
-                }
-            }
-            Option.None => Option<str>.None,
-        }
-        let pidx: u64 = primary_index(reduced.clone())?
-        [TransactionOp.Update {
-            reconciled: Patch.Set {
-                value: ReconcileLock {
-                    amount: reduced.postings[pidx].amount,
-                    commodity: reduced.postings[pidx].commodity.clone(),
-                    date: reduced.date.clone(),
-                    base_amount: current_base_amount,
-                    base_commodity: lock_base_comm,
-                },
-            },
-        }]
-    } else {
-        if !reduced.reconciled {
-            let empty: Vec<TransactionOp> = []
-            return empty
-        }
-        [TransactionOp.Update { reconciled: Patch.Clear }]
-    }
-}
-
 pub fn decide_void(reduced: ReducedTransaction, voided: bool) -> Vec<TransactionOp> fails { LedgerError } {
-    if reduced.reconciled {
-        fail .ReconciledLocked
-    }
     if reduced.voided == voided {
         let empty: Vec<TransactionOp> = []
         return empty
@@ -1812,9 +1623,6 @@ pub fn decide_void(reduced: ReducedTransaction, voided: bool) -> Vec<Transaction
 pub fn decide_journal(reduced: ReducedTransaction, postings: Vec<Posting>) -> Vec<TransactionOp> fails { LedgerError } {
     if reduced.voided {
         fail .InvalidInput { message: "cannot edit journal of voided transaction" }
-    }
-    if reduced.reconciled {
-        fail .ReconciledLocked
     }
     if postings.len() < 2u64 {
         fail .TooFewPostings
@@ -1926,9 +1734,6 @@ pub fn decide_link_transfer(
     let to_posts: Vec<Posting> = to_reduced.postings.clone()
     if from_posts.len() < 2u64 || to_posts.len() < 2u64 {
         fail .TooFewPostings
-    }
-    if from_reduced.reconciled || to_reduced.reconciled {
-        fail .ReconciledLocked
     }
     let fidx: u64 = primary_index(from_reduced.clone())?
     let tidx: u64 = primary_index(to_reduced.clone())?
@@ -2085,9 +1890,6 @@ pub fn decide_unlink_transfer(
     uncat_id: Id<LedgerAccountTag>,
     new_pid: Id<PostingTag>,
 ) -> Vec<TransactionOp> fails { LedgerError } {
-    if reduced.reconciled {
-        fail .ReconciledLocked
-    }
     let matched_idx: Vec<u64> = []
     let removed_posts: Vec<Posting> = []
     for i in 0u64..reduced.postings.len() {
@@ -2206,7 +2008,6 @@ pub struct TxSlots {
     pub payee: bool = false,
     pub notes: bool = false,
     pub voided: bool = false,
-    pub reconciled: bool = false,
     pub postings: bool = false,
 }
 
@@ -2226,15 +2027,13 @@ pub fn tx_op_slots(op: TransactionOp) -> TxSlots {
             payee: true,
             notes: true,
             voided: true,
-            reconciled: true,
             postings: true,
         },
-        TransactionOp.Update { date, payee, notes, voided, reconciled } => TxSlots {
+        TransactionOp.Update { date, payee, notes, voided } => TxSlots {
             date: date is Option.Some,
             payee: !(payee is Patch.Keep),
             notes: !(notes is Patch.Keep),
             voided: voided is Option.Some,
-            reconciled: !(reconciled is Patch.Keep),
             postings: false,
         },
         TransactionOp.AddPosting { .. } => TxSlots { postings: true },
@@ -2250,7 +2049,6 @@ pub fn tx_slots_union(a: TxSlots, b: TxSlots) -> TxSlots {
         payee: a.payee || b.payee,
         notes: a.notes || b.notes,
         voided: a.voided || b.voided,
-        reconciled: a.reconciled || b.reconciled,
         postings: a.postings || b.postings,
     }
 }
@@ -2260,13 +2058,7 @@ pub fn tx_slots_conflict(a: TxSlots, b: TxSlots) -> Option<str> {
     if a.payee && b.payee { return Option.Some("payee".clone()) }
     if a.notes && b.notes { return Option.Some("notes".clone()) }
     if a.voided && b.voided { return Option.Some("voided".clone()) }
-    if a.reconciled && b.reconciled { return Option.Some("reconciled".clone()) }
     if a.postings && b.postings { return Option.Some("postings".clone()) }
-    if (a.reconciled && (b.date || b.voided || b.postings))
-        || (b.reconciled && (a.date || a.voided || a.postings))
-    {
-        return Option.Some("reconciled".clone())
-    }
     if (a.voided && b.postings) || (b.voided && a.postings) {
         return Option.Some("voided".clone())
     }
