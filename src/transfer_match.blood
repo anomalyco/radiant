@@ -1,0 +1,1275 @@
+/// Pure, rules-only, zero-AI, deterministic transfer matcher.
+/// No SQL, no I/O, no clocks, no randomness, no effects.
+///
+/// HARD RULE: Cross-currency transfers (`a.commodity != b.commodity`) are
+/// NEVER auto-linked — not even in `CategorizeMode.HandsOff`. They may only
+/// ever appear in `TransferMatchPlan.suggestions` with `kind: "cross_currency"`.
+namespace radiant.blood
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+pub const TM_CARD_EARLY_CAL_DAYS: i64 = 3i64
+pub const TM_CARD_LATE_BIZ_DAYS: i64 = 1i64
+pub const TM_GENERIC_STRICT_BIZ_DAYS: i64 = 1i64
+pub const TM_GENERIC_CLUE_BIZ_DAYS: i64 = 3i64
+pub const TM_FX_MAX_BIZ_DAYS: i64 = 5i64
+pub const TM_FX_MAX_DIFF_BPS: i64 = 500i64
+
+priv const TM_EXACT_CLUSTER_MAX_EDGES: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct TmAccount {
+    pub id: str,
+    pub name: str,
+    pub kind: AccountKind,
+    pub mask: Option<str> = Option.None,
+    pub institution_name: Option<str> = Option.None,
+}
+
+@derive(Eq, Show)
+pub struct TmCandidate {
+    pub tx_id: str,
+    pub account_id: str,
+    pub date: str,
+    pub commodity: str,
+    pub amount: decimal.Decimal,
+    pub base_amount: Option<decimal.Decimal> = Option.None,
+    pub pending: bool = false,
+    pub text: str,
+    pub category_primary: Option<str> = Option.None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TmPair {
+    pub from_tx_id: str,
+    pub to_tx_id: str,
+    pub kind: str,
+    pub gap_days: i64,
+    pub gap_business_days: i64,
+    pub clues: Vec<str>,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct TransferMatchPlan {
+    pub links: Vec<TmPair>,
+    pub suggestions: Vec<TmPair>,
+    pub ambiguous_count: u64,
+    pub cross_currency_count: u64,
+    pub vetoed_count: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Internal types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct TmAccMeta {
+    pub acc: TmAccount,
+    pub last4: Option<str>,
+    pub issuers: Vec<str>,
+}
+
+@derive(Eq, Show)
+priv struct TmPrep {
+    pub cand: TmCandidate,
+    pub acc_idx: u64,
+    pub text_lower: str,
+    pub outflow: bool,
+}
+
+@derive(Eq, Show)
+priv struct TmEdge {
+    pub from_idx: u64,
+    pub to_idx: u64,
+    pub strict: bool,
+    pub score: i64,
+    pub pair: TmPair,
+}
+
+@derive(Eq, Show)
+priv struct TmFxEdge {
+    pub from_idx: u64,
+    pub to_idx: u64,
+    pub base_diff: decimal.Decimal,
+    pub pair: TmPair,
+}
+
+// ---------------------------------------------------------------------------
+// ASCII, string & numeric helpers
+// ---------------------------------------------------------------------------
+
+priv fn tm_abs_i64(x: i64) -> i64 {
+    if x < 0i64 { 0i64 - x } else { x }
+}
+
+priv fn tm_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn tm_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn tm_ascii_lower_alpha(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn tm_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn tm_ascii_alnum(b: u8) -> bool {
+    tm_ascii_alpha(b) || tm_ascii_digit(b)
+}
+
+priv fn tm_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn tm_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn tm_trim_ascii(raw: str) -> str {
+    let n: u64 = raw.len()
+    let start: u64 = 0u64
+    while start < n && tm_ascii_ws(std.text.byte(raw, start)) {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && tm_ascii_ws(std.text.byte(raw, end - 1u64)) {
+        end -= 1u64
+    }
+    raw[start..end].clone()
+}
+
+priv fn tm_ascii_lower(raw: str) -> str {
+    let n: u64 = raw.len()
+    let out: str = std.text.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(tm_lower_byte(std.text.byte(raw, i)))
+    }
+    out
+}
+
+priv fn tm_trim_ascii_upper(raw: str) -> str {
+    let trimmed: str = tm_trim_ascii(raw)
+    let n: u64 = trimmed.len()
+    let out: str = std.text.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(tm_upper_byte(std.text.byte(trimmed, i)))
+    }
+    out
+}
+
+priv fn tm_str_cmp(a: str, b: str) -> i64 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let limit: u64 = if na < nb { na } else { nb }
+    for i in 0u64..limit {
+        let ba: u8 = std.text.byte(a, i)
+        let bb: u8 = std.text.byte(b, i)
+        if ba < bb { return -1i64 }
+        if ba > bb { return 1i64 }
+    }
+    if na < nb { -1i64 }
+    else if na > nb { 1i64 }
+    else { 0i64 }
+}
+
+priv fn tm_find_sub(hay: str, needle: str) -> Option<u64> {
+    let hn: u64 = hay.len()
+    let nn: u64 = needle.len()
+    if nn == 0u64 { return Option.Some(0u64) }
+    if nn > hn { return Option<u64>.None }
+    let limit: u64 = hn - nn
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok: bool = true
+        for j in 0u64..nn {
+            if std.text.byte(hay, i + j) != std.text.byte(needle, j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return Option.Some(i) }
+        i += 1u64
+    }
+    Option<u64>.None
+}
+
+priv fn tm_contains(hay: str, needle: str) -> bool {
+    tm_find_sub(hay, needle) is Option.Some(_)
+}
+
+priv fn tm_contains_any(hay: str, needles: Vec<str>) -> bool {
+    for i in 0u64..needles.len() {
+        if tm_contains(hay, needles[i]) { return true }
+    }
+    false
+}
+
+priv fn tm_vec_contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn tm_push_unique(mut items: Vec<str>, val: str) {
+    if !tm_vec_contains(items.clone(), val) {
+        items.push(val.clone())
+    }
+}
+
+priv fn tm_amounts_cancel(a: decimal.Decimal, b: decimal.Decimal) -> bool {
+    try {
+        let sum: decimal.Decimal = a.checked_add(b)?
+        sum.is_zero()
+    } catch {
+        _e => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Date helper
+// ---------------------------------------------------------------------------
+
+/// Signed count of weekdays (Mon-Fri) stepped from ISO date `a` to `b`.
+/// Positive when `b > a`, negative when `b < a`, `0` when `a == b`.
+/// Returns `None` if either date is malformed.
+pub fn tm_business_days_between(a: str, b: str) -> Option<i64> {
+    let za: i64 = match iso_date_diff_days(a, "1970-01-01") {
+        Option.Some(v) => v,
+        Option.None => return Option<i64>.None,
+    }
+    let zb: i64 = match iso_date_diff_days(b, "1970-01-01") {
+        Option.Some(v) => v,
+        Option.None => return Option<i64>.None,
+    }
+    if za == zb {
+        return Option.Some(0i64)
+    }
+    let neg: bool = zb < za
+    let lo: i64 = if neg { zb } else { za }
+    let hi: i64 = if neg { za } else { zb }
+    let diff: i64 = hi - lo
+    let full_weeks: i64 = diff / 7i64
+    let rem: i64 = diff % 7i64
+    let count: i64 = full_weeks * 5i64
+    let k: i64 = 1i64
+    while k <= rem {
+        let d: i64 = lo + k
+        // 1970-01-01 (z = 0) is Thursday (4); 0 = Sun, 6 = Sat.
+        let dow: i64 = ((d + 4i64) % 7i64 + 7i64) % 7i64
+        if dow >= 1i64 && dow <= 5i64 {
+            count += 1i64
+        }
+        k += 1i64
+    }
+    if neg { Option.Some(0i64 - count) } else { Option.Some(count) }
+}
+
+// ---------------------------------------------------------------------------
+// Clue & veto helpers
+// ---------------------------------------------------------------------------
+
+pub fn tm_account_last4(acc: TmAccount) -> Option<str> {
+    match acc.mask.clone() {
+        Option.Some(raw_mask) => {
+            let trimmed: str = tm_trim_ascii(raw_mask)
+            let digits: str = std.text.with_capacity(trimmed.len())
+            for i in 0u64..trimmed.len() {
+                let b: u8 = std.text.byte(trimmed, i)
+                if tm_ascii_digit(b) {
+                    digits.push_byte(b)
+                }
+            }
+            if digits.len() >= 4u64 {
+                let start: u64 = digits.len() - 4u64
+                return Option.Some(digits[start..digits.len()].clone())
+            }
+        }
+        Option.None => {}
+    }
+    let name: str = acc.name
+    let n: u64 = name.len()
+    let found: Option<str> = Option<str>.None
+    let i: u64 = 0u64
+    while i < n {
+        if tm_ascii_digit(std.text.byte(name, i)) {
+            let start: u64 = i
+            while i < n && tm_ascii_digit(std.text.byte(name, i)) {
+                i += 1u64
+            }
+            if i - start == 4u64 {
+                found = Option.Some(name[start..i].clone())
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    found
+}
+
+priv fn tm_generic_issuer_word(w: str) -> bool {
+    let words: Vec<str> = [
+        "checking", "savings", "credit", "card", "bank", "account",
+        "my", "the", "joint", "personal", "business", "cash",
+        "money", "market", "loan", "mortgage", "auto", "high",
+        "yield", "online", "total", "premier", "platinum", "gold",
+        "rewards", "everyday", "interest", "360",
+    ]
+    tm_vec_contains(words, w)
+}
+
+priv fn tm_first_issuer_word(raw: str) -> Option<str> {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n && !tm_ascii_alnum(std.text.byte(raw, i)) {
+        i += 1u64
+    }
+    let start: u64 = i
+    let all_alpha: bool = true
+    let out: str = std.text.with_capacity(16u64)
+    while i < n && tm_ascii_alnum(std.text.byte(raw, i)) {
+        let lb: u8 = tm_lower_byte(std.text.byte(raw, i))
+        if !tm_ascii_lower_alpha(lb) {
+            all_alpha = false
+        }
+        out.push_byte(lb)
+        i += 1u64
+    }
+    if i - start < 3u64 || !all_alpha {
+        return Option<str>.None
+    }
+    if tm_generic_issuer_word(out) {
+        return Option<str>.None
+    }
+    Option.Some(out)
+}
+
+pub fn tm_account_issuers(acc: TmAccount) -> Vec<str> {
+    let out: Vec<str> = []
+    match acc.institution_name.clone() {
+        Option.Some(inst) => match tm_first_issuer_word(inst) {
+            Option.Some(w) => tm_push_unique(mut out, w),
+            Option.None => {}
+        },
+        Option.None => {}
+    }
+    match tm_first_issuer_word(acc.name) {
+        Option.Some(w) => tm_push_unique(mut out, w),
+        Option.None => {}
+    }
+    out
+}
+
+pub fn tm_has_last4(text_lower: str, last4: str) -> bool {
+    let tn: u64 = text_lower.len()
+    let ln: u64 = last4.len()
+    if ln == 0u64 || ln > tn { return false }
+    let limit: u64 = tn - ln
+    let i: u64 = 0u64
+    while i <= limit {
+        let prev_ok: bool = i == 0u64 || !tm_ascii_digit(std.text.byte(text_lower, i - 1u64))
+        let next_ok: bool = (i + ln == tn) || !tm_ascii_digit(std.text.byte(text_lower, i + ln))
+        if prev_ok && next_ok {
+            let ok: bool = true
+            for j in 0u64..ln {
+                if std.text.byte(text_lower, i + j) != std.text.byte(last4, j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn tm_has_word(text_lower: str, word: str) -> bool {
+    let tn: u64 = text_lower.len()
+    let wn: u64 = word.len()
+    if wn == 0u64 || wn > tn { return false }
+    let limit: u64 = tn - wn
+    let i: u64 = 0u64
+    while i <= limit {
+        let prev_ok: bool = i == 0u64 || !tm_ascii_alnum(std.text.byte(text_lower, i - 1u64))
+        let next_ok: bool = (i + wn == tn) || !tm_ascii_alnum(std.text.byte(text_lower, i + wn))
+        if prev_ok && next_ok {
+            let ok: bool = true
+            for j in 0u64..wn {
+                if std.text.byte(text_lower, i + j) != std.text.byte(word, j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn tm_has_payment_phrase(text_lower: str) -> bool {
+    let phrases: Vec<str> = [
+        "payment", "thank you", "autopay", "auto pay", "epay", "e-pay",
+        "online pmt", "ach pmt", "bill pay", "pmt rcvd", "pymt",
+    ]
+    tm_contains_any(text_lower, phrases)
+}
+
+pub fn tm_has_explicit_transfer_phrase(text_lower: str) -> bool {
+    let phrases: Vec<str> = [
+        "transfer", "xfer", "deposit from", "withdrawal to",
+        "withdrawal from", "ach transfer", "wire from", "wire to",
+    ]
+    tm_contains_any(text_lower, phrases)
+}
+
+pub fn tm_has_balance_transfer_phrase(text_lower: str) -> bool {
+    let phrases: Vec<str> = [
+        "balance transfer", "bal transfer", "bal xfer",
+    ]
+    tm_contains_any(text_lower, phrases)
+}
+
+pub fn tm_strip_after_transfer_prep(text_lower: str) -> str {
+    let preps: Vec<str> = [
+        "transfer from ", "transfer to ", "deposit from ",
+        "withdrawal from ", "withdrawal to ", "payment to ",
+    ]
+    let best: Option<u64> = Option<u64>.None
+    for i in 0u64..preps.len() {
+        match tm_find_sub(text_lower, preps[i]) {
+            Option.Some(pos) => match best {
+                Option.None => { best = Option.Some(pos) }
+                Option.Some(cur) => {
+                    if pos < cur { best = Option.Some(pos) }
+                }
+            },
+            Option.None => {}
+        }
+    }
+    match best {
+        Option.Some(pos) => text_lower[0u64..pos].clone(),
+        Option.None => text_lower.clone(),
+    }
+}
+
+pub fn tm_refund_or_waiver(text_lower: str) -> bool {
+    let head: str = tm_strip_after_transfer_prep(text_lower)
+    let words: Vec<str> = [
+        "refund", "waiver", "fee reversal", "cashback",
+        "cash back", "dividend", "interest",
+    ]
+    tm_contains_any(head, words)
+}
+
+pub fn tm_provider_transfer_tag(cat_pri: Option<str>) -> bool {
+    match cat_pri {
+        Option.None => false,
+        Option.Some(raw) => {
+            let upper: str = tm_trim_ascii_upper(raw)
+            upper == "TRANSFER_IN" || upper == "TRANSFER_OUT" || upper == "LOAN_PAYMENTS"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One-sided transfer hold
+// ---------------------------------------------------------------------------
+
+/// Returns true when a single-sided transaction descriptor looks like a transfer
+/// or card/loan payment involving another tracked account, so auto-categorization
+/// should hold it back pending the matching leg.
+pub fn tm_looks_like_transfer_hold(text: str, own_account_id: str, accounts: Vec<TmAccount>) -> bool {
+    let tl: str = tm_ascii_lower(text)
+    if tm_refund_or_waiver(tl) {
+        return false
+    }
+    let has_xfer: bool = tm_has_explicit_transfer_phrase(tl)
+    let has_pmt: bool = tm_has_payment_phrase(tl)
+    if !has_xfer && !has_pmt {
+        return false
+    }
+    let own_issuers: Vec<str> = []
+    for i in 0u64..accounts.len() {
+        if accounts[i].id == own_account_id {
+            own_issuers = tm_account_issuers(accounts[i].clone())
+            break
+        }
+    }
+    for i in 0u64..accounts.len() {
+        let other: TmAccount = accounts[i].clone()
+        if other.id == own_account_id {
+            continue
+        }
+        match tm_account_last4(other.clone()) {
+            Option.Some(l4) => {
+                if tm_has_last4(tl, l4) {
+                    return true
+                }
+            }
+            Option.None => {}
+        }
+        let issuers: Vec<str> = tm_account_issuers(other.clone())
+        for j in 0u64..issuers.len() {
+            let iss: str = issuers[j].clone()
+            if tm_has_word(tl, iss) {
+                let _shared_issuer: bool = tm_vec_contains(own_issuers.clone(), iss)
+                if other.kind is AccountKind.Liability {
+                    if has_xfer || has_pmt {
+                        return true
+                    }
+                } else {
+                    if has_xfer {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Sorting helpers (deterministic merge sorts)
+// ---------------------------------------------------------------------------
+
+priv fn tm_sort_candidates(items: Vec<TmCandidate>) -> Vec<TmCandidate> {
+    let n: u64 = items.len()
+    if n <= 1u64 { return items.clone() }
+    let mid: u64 = n / 2u64
+    let left_in: Vec<TmCandidate> = []
+    let right_in: Vec<TmCandidate> = []
+    for i in 0u64..mid { left_in.push(items[i].clone()) }
+    for i in mid..n { right_in.push(items[i].clone()) }
+    let left: Vec<TmCandidate> = tm_sort_candidates(left_in)
+    let right: Vec<TmCandidate> = tm_sort_candidates(right_in)
+    let out: Vec<TmCandidate> = []
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    while li < left.len() && ri < right.len() {
+        let dc: i64 = tm_str_cmp(left[li].date, right[ri].date)
+        let c: i64 = if dc != 0i64 { dc } else { tm_str_cmp(left[li].tx_id, right[ri].tx_id) }
+        if c <= 0i64 {
+            out.push(left[li].clone())
+            li += 1u64
+        } else {
+            out.push(right[ri].clone())
+            ri += 1u64
+        }
+    }
+    while li < left.len() {
+        out.push(left[li].clone())
+        li += 1u64
+    }
+    while ri < right.len() {
+        out.push(right[ri].clone())
+        ri += 1u64
+    }
+    out
+}
+
+priv fn tm_edge_cmp(a: TmEdge, b: TmEdge) -> i64 {
+    if a.score > b.score { return -1i64 }
+    if a.score < b.score { return 1i64 }
+    if a.pair.gap_days < b.pair.gap_days { return -1i64 }
+    if a.pair.gap_days > b.pair.gap_days { return 1i64 }
+    let fc: i64 = tm_str_cmp(a.pair.from_tx_id, b.pair.from_tx_id)
+    if fc != 0i64 { return fc }
+    tm_str_cmp(a.pair.to_tx_id, b.pair.to_tx_id)
+}
+
+priv fn tm_sort_edges(items: Vec<TmEdge>) -> Vec<TmEdge> {
+    let n: u64 = items.len()
+    if n <= 1u64 { return items.clone() }
+    let mid: u64 = n / 2u64
+    let left_in: Vec<TmEdge> = []
+    let right_in: Vec<TmEdge> = []
+    for i in 0u64..mid { left_in.push(items[i].clone()) }
+    for i in mid..n { right_in.push(items[i].clone()) }
+    let left: Vec<TmEdge> = tm_sort_edges(left_in)
+    let right: Vec<TmEdge> = tm_sort_edges(right_in)
+    let out: Vec<TmEdge> = []
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    while li < left.len() && ri < right.len() {
+        if tm_edge_cmp(left[li].clone(), right[ri].clone()) <= 0i64 {
+            out.push(left[li].clone())
+            li += 1u64
+        } else {
+            out.push(right[ri].clone())
+            ri += 1u64
+        }
+    }
+    while li < left.len() {
+        out.push(left[li].clone())
+        li += 1u64
+    }
+    while ri < right.len() {
+        out.push(right[ri].clone())
+        ri += 1u64
+    }
+    out
+}
+
+priv fn tm_fx_edge_cmp(a: TmFxEdge, b: TmFxEdge) -> i64 {
+    if b.base_diff.gt(a.base_diff) { return -1i64 }
+    if a.base_diff.gt(b.base_diff) { return 1i64 }
+    if a.pair.gap_days < b.pair.gap_days { return -1i64 }
+    if a.pair.gap_days > b.pair.gap_days { return 1i64 }
+    let fc: i64 = tm_str_cmp(a.pair.from_tx_id, b.pair.from_tx_id)
+    if fc != 0i64 { return fc }
+    tm_str_cmp(a.pair.to_tx_id, b.pair.to_tx_id)
+}
+
+priv fn tm_sort_fx_edges(items: Vec<TmFxEdge>) -> Vec<TmFxEdge> {
+    let n: u64 = items.len()
+    if n <= 1u64 { return items.clone() }
+    let mid: u64 = n / 2u64
+    let left_in: Vec<TmFxEdge> = []
+    let right_in: Vec<TmFxEdge> = []
+    for i in 0u64..mid { left_in.push(items[i].clone()) }
+    for i in mid..n { right_in.push(items[i].clone()) }
+    let left: Vec<TmFxEdge> = tm_sort_fx_edges(left_in)
+    let right: Vec<TmFxEdge> = tm_sort_fx_edges(right_in)
+    let out: Vec<TmFxEdge> = []
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    while li < left.len() && ri < right.len() {
+        if tm_fx_edge_cmp(left[li].clone(), right[ri].clone()) <= 0i64 {
+            out.push(left[li].clone())
+            li += 1u64
+        } else {
+            out.push(right[ri].clone())
+            ri += 1u64
+        }
+    }
+    while li < left.len() {
+        out.push(left[li].clone())
+        li += 1u64
+    }
+    while ri < right.len() {
+        out.push(right[ri].clone())
+        ri += 1u64
+    }
+    out
+}
+
+priv fn tm_sort_pairs(items: Vec<TmPair>) -> Vec<TmPair> {
+    let n: u64 = items.len()
+    if n <= 1u64 { return items.clone() }
+    let mid: u64 = n / 2u64
+    let left_in: Vec<TmPair> = []
+    let right_in: Vec<TmPair> = []
+    for i in 0u64..mid { left_in.push(items[i].clone()) }
+    for i in mid..n { right_in.push(items[i].clone()) }
+    let left: Vec<TmPair> = tm_sort_pairs(left_in)
+    let right: Vec<TmPair> = tm_sort_pairs(right_in)
+    let out: Vec<TmPair> = []
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    while li < left.len() && ri < right.len() {
+        let fc: i64 = tm_str_cmp(left[li].from_tx_id, right[ri].from_tx_id)
+        let c: i64 = if fc != 0i64 { fc } else { tm_str_cmp(left[li].to_tx_id, right[ri].to_tx_id) }
+        if c <= 0i64 {
+            out.push(left[li].clone())
+            li += 1u64
+        } else {
+            out.push(right[ri].clone())
+            ri += 1u64
+        }
+    }
+    while li < left.len() {
+        out.push(left[li].clone())
+        li += 1u64
+    }
+    while ri < right.len() {
+        out.push(right[ri].clone())
+        ri += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pair-level helpers & cluster assignment
+// ---------------------------------------------------------------------------
+
+priv fn tm_pair_seen(seen_pairs: Vec<(str, str)>, id_a: str, id_b: str) -> bool {
+    let (lo, hi) = if tm_str_cmp(id_a, id_b) <= 0i64 {
+        (id_a.clone(), id_b.clone())
+    } else {
+        (id_b.clone(), id_a.clone())
+    }
+    for i in 0u64..seen_pairs.len() {
+        let (sa, sb) = seen_pairs[i].clone()
+        let (slo, shi) = if tm_str_cmp(sa, sb) <= 0i64 { (sa, sb) } else { (sb, sa) }
+        if slo == lo && shi == hi {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tm_pair_vetoed(
+    a: TmPrep,
+    b: TmPrep,
+    metas: Vec<TmAccMeta>,
+    seen_pairs: Vec<(str, str)>,
+) -> bool {
+    if a.cand.account_id == b.cand.account_id || a.cand.tx_id == b.cand.tx_id {
+        return true
+    }
+    if tm_pair_seen(seen_pairs, a.cand.tx_id, b.cand.tx_id) {
+        return true
+    }
+    let a_liab: bool = metas[a.acc_idx].acc.kind is AccountKind.Liability
+    let b_liab: bool = metas[b.acc_idx].acc.kind is AccountKind.Liability
+    if a_liab && b_liab {
+        if !tm_has_balance_transfer_phrase(a.text_lower) && !tm_has_balance_transfer_phrase(b.text_lower) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tm_add_account_clues(
+    mut clues: Vec<str>,
+    a_text: str,
+    b_text: str,
+    meta_a: TmAccMeta,
+    meta_b: TmAccMeta,
+) {
+    match meta_b.last4.clone() {
+        Option.Some(l4) => {
+            if tm_has_last4(a_text, l4) {
+                tm_push_unique(mut clues, "last4:${l4}")
+            }
+        }
+        Option.None => {}
+    }
+    match meta_a.last4.clone() {
+        Option.Some(l4) => {
+            if tm_has_last4(b_text, l4) {
+                tm_push_unique(mut clues, "last4:${l4}")
+            }
+        }
+        Option.None => {}
+    }
+    for i in 0u64..meta_b.issuers.len() {
+        let iss: str = meta_b.issuers[i].clone()
+        if tm_has_word(a_text, iss) {
+            tm_push_unique(mut clues, "issuer:${iss}")
+        }
+    }
+    for i in 0u64..meta_a.issuers.len() {
+        let iss: str = meta_a.issuers[i].clone()
+        if tm_has_word(b_text, iss) {
+            tm_push_unique(mut clues, "issuer:${iss}")
+        }
+    }
+}
+
+priv fn tm_format_reason(label: str, gap_days: i64, clues: Vec<str>) -> str {
+    let out: str = "${label}, ${gap_days}d gap"
+    for i in 0u64..clues.len() {
+        std.text.push(mut out, ", ")
+        std.text.push(mut out, clues[i])
+    }
+    out
+}
+
+priv fn tm_backtrack_match(
+    edges: Vec<TmEdge>,
+    idx: u64,
+    cur_score: i64,
+    cur_gap: i64,
+    rem_pos: i64,
+    mut node_used: Vec<bool>,
+    mut cur_pick: Vec<bool>,
+    mut best_score: i64,
+    mut best_gap: i64,
+    mut best_pick: Vec<bool>,
+) {
+    if cur_score + rem_pos < best_score {
+        return
+    }
+    if idx == edges.len() {
+        let better: bool = cur_score > best_score || (cur_score == best_score && cur_gap < best_gap)
+        if better {
+            best_score = cur_score
+            best_gap = cur_gap
+            for i in 0u64..cur_pick.len() {
+                best_pick[i] = cur_pick[i]
+            }
+        }
+        return
+    }
+    let e: TmEdge = edges[idx].clone()
+    let pos_w: i64 = if e.score > 0i64 { e.score } else { 0i64 }
+    let next_rem: i64 = rem_pos - pos_w
+    if !node_used[e.from_idx] && !node_used[e.to_idx] {
+        node_used[e.from_idx] = true
+        node_used[e.to_idx] = true
+        cur_pick[idx] = true
+        tm_backtrack_match(
+            edges.clone(), idx + 1u64, cur_score + e.score, cur_gap + e.pair.gap_days,
+            next_rem, mut node_used, mut cur_pick, mut best_score, mut best_gap, mut best_pick,
+        )
+        cur_pick[idx] = false
+        node_used[e.from_idx] = false
+        node_used[e.to_idx] = false
+    }
+    tm_backtrack_match(
+        edges, idx + 1u64, cur_score, cur_gap,
+        next_rem, mut node_used, mut cur_pick, mut best_score, mut best_gap, mut best_pick,
+    )
+}
+
+priv fn tm_pick_cluster(cluster: Vec<TmEdge>, pool_len: u64) -> Vec<TmEdge> {
+    let sorted: Vec<TmEdge> = tm_sort_edges(cluster)
+    let m: u64 = sorted.len()
+    if m <= 1u64 {
+        return sorted
+    }
+    let node_used: Vec<bool> = []
+    for _i in 0u64..pool_len { node_used.push(false) }
+    if m <= TM_EXACT_CLUSTER_MAX_EDGES {
+        let cur_pick: Vec<bool> = []
+        let best_pick: Vec<bool> = []
+        let rem_pos: i64 = 0i64
+        for i in 0u64..m {
+            cur_pick.push(false)
+            best_pick.push(false)
+            if sorted[i].score > 0i64 {
+                rem_pos += sorted[i].score
+            }
+        }
+        let best_score: i64 = -1i64
+        let best_gap: i64 = 0i64
+        tm_backtrack_match(
+            sorted.clone(), 0u64, 0i64, 0i64, rem_pos,
+            mut node_used, mut cur_pick, mut best_score, mut best_gap, mut best_pick,
+        )
+        let chosen: Vec<TmEdge> = []
+        for i in 0u64..m {
+            if best_pick[i] {
+                chosen.push(sorted[i].clone())
+            }
+        }
+        return chosen
+    }
+    let chosen: Vec<TmEdge> = []
+    for i in 0u64..m {
+        let e: TmEdge = sorted[i].clone()
+        if !node_used[e.from_idx] && !node_used[e.to_idx] {
+            node_used[e.from_idx] = true
+            node_used[e.to_idx] = true
+            chosen.push(e)
+        }
+    }
+    chosen
+}
+
+priv fn tm_resolve_same_currency_edges(
+    edges: Vec<TmEdge>,
+    pool_len: u64,
+    mode: CategorizeMode,
+    mut used: Vec<bool>,
+    mut plan: TransferMatchPlan,
+) {
+    let n: u64 = edges.len()
+    if n == 0u64 { return }
+    let visited: Vec<bool> = []
+    for _i in 0u64..n { visited.push(false) }
+    let hands_off: bool = mode is CategorizeMode.HandsOff
+
+    for start in 0u64..n {
+        if visited[start] { continue }
+        visited[start] = true
+        let queue: Vec<u64> = [start]
+        let head: u64 = 0u64
+        while head < queue.len() {
+            let ei: u64 = queue[head]
+            head += 1u64
+            let ef: u64 = edges[ei].from_idx
+            let et: u64 = edges[ei].to_idx
+            for j in 0u64..n {
+                if !visited[j] && (edges[j].from_idx == ef || edges[j].to_idx == et) {
+                    visited[j] = true
+                    queue.push(j)
+                }
+            }
+        }
+        let cluster: Vec<TmEdge> = []
+        for k in 0u64..queue.len() {
+            cluster.push(edges[queue[k]].clone())
+        }
+        let cluster_len: u64 = cluster.len()
+        let chosen: Vec<TmEdge> = tm_pick_cluster(cluster, pool_len)
+        for k in 0u64..chosen.len() {
+            let e: TmEdge = chosen[k].clone()
+            used[e.from_idx] = true
+            used[e.to_idx] = true
+            if (cluster_len == 1u64 && e.strict) || hands_off {
+                plan.links.push(e.pair)
+            } else {
+                plan.suggestions.push(e.pair)
+                plan.ambiguous_count += 1u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Matching stages
+// ---------------------------------------------------------------------------
+
+priv fn tm_prepare_pool(
+    metas: Vec<TmAccMeta>,
+    sorted: Vec<TmCandidate>,
+    mut vetoed_count: u64,
+) -> Vec<TmPrep> {
+    let pool: Vec<TmPrep> = []
+    for i in 0u64..sorted.len() {
+        let c: TmCandidate = sorted[i].clone()
+        if c.pending || c.amount.is_zero() {
+            vetoed_count += 1u64
+            continue
+        }
+        let found_idx: Option<u64> = Option<u64>.None
+        for ai in 0u64..metas.len() {
+            if metas[ai].acc.id == c.account_id {
+                found_idx = Option.Some(ai)
+                break
+            }
+        }
+        let acc_idx: u64 = match found_idx {
+            Option.Some(v) => v,
+            Option.None => {
+                vetoed_count += 1u64
+                continue
+            }
+        }
+        let tl: str = tm_ascii_lower(c.text)
+        if tm_refund_or_waiver(tl) {
+            vetoed_count += 1u64
+            continue
+        }
+        let inflow: bool = c.amount.gt(decimal.Decimal.ZERO)
+        if (metas[acc_idx].acc.kind is AccountKind.Liability) && inflow {
+            if !tm_has_payment_phrase(tl) && !tm_provider_transfer_tag(c.category_primary.clone()) {
+                vetoed_count += 1u64
+                continue
+            }
+        }
+        pool.push(TmPrep {
+            cand: c,
+            acc_idx: acc_idx,
+            text_lower: tl,
+            outflow: !inflow,
+        })
+    }
+    pool
+}
+
+priv fn tm_build_card_edges(
+    pool: Vec<TmPrep>,
+    metas: Vec<TmAccMeta>,
+    seen_pairs: Vec<(str, str)>,
+) -> Vec<TmEdge> {
+    let edges: Vec<TmEdge> = []
+    let n: u64 = pool.len()
+    for i in 0u64..n {
+        if !pool[i].outflow { continue }
+        let a: TmPrep = pool[i].clone()
+        if !(metas[a.acc_idx].acc.kind is AccountKind.Asset) { continue }
+        for j in 0u64..n {
+            if pool[j].outflow { continue }
+            let b: TmPrep = pool[j].clone()
+            if !(metas[b.acc_idx].acc.kind is AccountKind.Liability) { continue }
+            if a.cand.commodity != b.cand.commodity { continue }
+            if !tm_amounts_cancel(a.cand.amount, b.cand.amount) { continue }
+            if tm_pair_vetoed(a.clone(), b.clone(), metas.clone(), seen_pairs.clone()) { continue }
+            let cal_diff: i64 = match iso_date_diff_days(b.cand.date, a.cand.date) {
+                Option.Some(v) => v,
+                Option.None => continue,
+            }
+            let biz_diff: i64 = match tm_business_days_between(a.cand.date, b.cand.date) {
+                Option.Some(v) => v,
+                Option.None => continue,
+            }
+            if cal_diff < (0i64 - TM_CARD_EARLY_CAL_DAYS) || biz_diff > TM_CARD_LATE_BIZ_DAYS {
+                continue
+            }
+            let clues: Vec<str> = []
+            if tm_has_payment_phrase(a.text_lower) || tm_has_payment_phrase(b.text_lower) {
+                tm_push_unique(mut clues, "card_payment_phrase")
+            }
+            tm_add_account_clues(
+                mut clues, a.text_lower, b.text_lower,
+                metas[a.acc_idx].clone(), metas[b.acc_idx].clone(),
+            )
+            if tm_provider_transfer_tag(a.cand.category_primary.clone())
+                || tm_provider_transfer_tag(b.cand.category_primary.clone())
+            {
+                tm_push_unique(mut clues, "provider_transfer")
+            }
+            let gap_cal: i64 = tm_abs_i64(cal_diff)
+            let gap_biz: i64 = tm_abs_i64(biz_diff)
+            let score: i64 = 200i64 + clues.len().to_i64() * 100i64 - gap_cal
+            let reason: str = tm_format_reason("card payment", gap_cal, clues.clone())
+            edges.push(TmEdge {
+                from_idx: i,
+                to_idx: j,
+                strict: true,
+                score: score,
+                pair: TmPair {
+                    from_tx_id: a.cand.tx_id.clone(),
+                    to_tx_id: b.cand.tx_id.clone(),
+                    kind: "card_payment".clone(),
+                    gap_days: gap_cal,
+                    gap_business_days: gap_biz,
+                    clues: clues,
+                    reason: reason,
+                },
+            })
+        }
+    }
+    edges
+}
+
+priv fn tm_build_generic_edges(
+    pool: Vec<TmPrep>,
+    used: Vec<bool>,
+    metas: Vec<TmAccMeta>,
+    seen_pairs: Vec<(str, str)>,
+) -> Vec<TmEdge> {
+    let edges: Vec<TmEdge> = []
+    let n: u64 = pool.len()
+    for i in 0u64..n {
+        if used[i] || !pool[i].outflow { continue }
+        let a: TmPrep = pool[i].clone()
+        for j in 0u64..n {
+            if used[j] || pool[j].outflow { continue }
+            let b: TmPrep = pool[j].clone()
+            if a.cand.commodity != b.cand.commodity { continue }
+            if !tm_amounts_cancel(a.cand.amount, b.cand.amount) { continue }
+            if tm_pair_vetoed(a.clone(), b.clone(), metas.clone(), seen_pairs.clone()) { continue }
+            let cal_diff: i64 = match iso_date_diff_days(b.cand.date, a.cand.date) {
+                Option.Some(v) => v,
+                Option.None => continue,
+            }
+            let biz_diff: i64 = match tm_business_days_between(a.cand.date, b.cand.date) {
+                Option.Some(v) => v,
+                Option.None => continue,
+            }
+            let gap_cal: i64 = tm_abs_i64(cal_diff)
+            let gap_biz: i64 = tm_abs_i64(biz_diff)
+            if gap_biz > TM_GENERIC_CLUE_BIZ_DAYS { continue }
+            let clues: Vec<str> = []
+            tm_add_account_clues(
+                mut clues, a.text_lower, b.text_lower,
+                metas[a.acc_idx].clone(), metas[b.acc_idx].clone(),
+            )
+            if tm_provider_transfer_tag(a.cand.category_primary.clone())
+                && tm_provider_transfer_tag(b.cand.category_primary.clone())
+            {
+                tm_push_unique(mut clues, "provider_transfer")
+            }
+            let strict: bool = gap_biz <= TM_GENERIC_STRICT_BIZ_DAYS
+            if !strict && clues.len() == 0u64 { continue }
+            let score: i64 = 1000i64 + clues.len().to_i64() * 100i64 - gap_cal
+            let reason: str = tm_format_reason("generic", gap_cal, clues.clone())
+            edges.push(TmEdge {
+                from_idx: i,
+                to_idx: j,
+                strict: strict,
+                score: score,
+                pair: TmPair {
+                    from_tx_id: a.cand.tx_id.clone(),
+                    to_tx_id: b.cand.tx_id.clone(),
+                    kind: "generic".clone(),
+                    gap_days: gap_cal,
+                    gap_business_days: gap_biz,
+                    clues: clues,
+                    reason: reason,
+                },
+            })
+        }
+    }
+    edges
+}
+
+priv fn tm_fx_within_tolerance(ba: decimal.Decimal, bb: decimal.Decimal) -> Option<decimal.Decimal> {
+    let aba: decimal.Decimal = ba.abs()
+    let abb: decimal.Decimal = bb.abs()
+    if !aba.gt(decimal.Decimal.ZERO) || !abb.gt(decimal.Decimal.ZERO) {
+        return Option<decimal.Decimal>.None
+    }
+    let hi: decimal.Decimal = if aba.ge(abb) { aba } else { abb }
+    let lo: decimal.Decimal = if aba.ge(abb) { abb } else { aba }
+    try {
+        let diff: decimal.Decimal = hi.checked_sub(lo)?
+        let lhs: decimal.Decimal = diff.checked_mul(decimal.Decimal.from_u64(10000u64))?
+        let rhs: decimal.Decimal = hi.checked_mul(decimal.Decimal.from_u64(TM_FX_MAX_DIFF_BPS.to_u64()))?
+        if lhs.le(rhs) {
+            Option.Some(diff)
+        } else {
+            Option<decimal.Decimal>.None
+        }
+    } catch {
+        _e => Option<decimal.Decimal>.None
+    }
+}
+
+priv fn tm_resolve_cross_currency_suggestions(
+    pool: Vec<TmPrep>,
+    mut used: Vec<bool>,
+    metas: Vec<TmAccMeta>,
+    seen_pairs: Vec<(str, str)>,
+    mut plan: TransferMatchPlan,
+) {
+    let edges: Vec<TmFxEdge> = []
+    let n: u64 = pool.len()
+    for i in 0u64..n {
+        if used[i] || !pool[i].outflow { continue }
+        let a: TmPrep = pool[i].clone()
+        let ba: decimal.Decimal = match a.cand.base_amount {
+            Option.Some(v) => v,
+            Option.None => continue,
+        }
+        for j in 0u64..n {
+            if used[j] || pool[j].outflow { continue }
+            let b: TmPrep = pool[j].clone()
+            if a.cand.commodity == b.cand.commodity { continue }
+            let bb: decimal.Decimal = match b.cand.base_amount {
+                Option.Some(v) => v,
+                Option.None => continue,
+            }
+            if tm_pair_vetoed(a.clone(), b.clone(), metas.clone(), seen_pairs.clone()) { continue }
+            let cal_diff: i64 = match iso_date_diff_days(b.cand.date, a.cand.date) {
+                Option.Some(v) => v,
+                Option.None => continue,
+            }
+            let biz_diff: i64 = match tm_business_days_between(a.cand.date, b.cand.date) {
+                Option.Some(v) => v,
+                Option.None => continue,
+            }
+            let gap_cal: i64 = tm_abs_i64(cal_diff)
+            let gap_biz: i64 = tm_abs_i64(biz_diff)
+            if gap_biz > TM_FX_MAX_BIZ_DAYS { continue }
+            let clues: Vec<str> = []
+            tm_add_account_clues(
+                mut clues, a.text_lower, b.text_lower,
+                metas[a.acc_idx].clone(), metas[b.acc_idx].clone(),
+            )
+            if tm_provider_transfer_tag(a.cand.category_primary.clone())
+                || tm_provider_transfer_tag(b.cand.category_primary.clone())
+            {
+                tm_push_unique(mut clues, "provider_transfer")
+            }
+            if tm_has_explicit_transfer_phrase(a.text_lower)
+                || tm_has_explicit_transfer_phrase(b.text_lower)
+            {
+                tm_push_unique(mut clues, "transfer_phrase")
+            }
+            if clues.len() == 0u64 { continue }
+            let diff: decimal.Decimal = match tm_fx_within_tolerance(ba, bb) {
+                Option.Some(d) => d,
+                Option.None => continue,
+            }
+            let reason: str = "cross-currency (${a.cand.commodity} -> ${b.cand.commodity}), ${gap_cal}d gap"
+            edges.push(TmFxEdge {
+                from_idx: i,
+                to_idx: j,
+                base_diff: diff,
+                pair: TmPair {
+                    from_tx_id: a.cand.tx_id.clone(),
+                    to_tx_id: b.cand.tx_id.clone(),
+                    kind: "cross_currency".clone(),
+                    gap_days: gap_cal,
+                    gap_business_days: gap_biz,
+                    clues: clues,
+                    reason: reason,
+                },
+            })
+        }
+    }
+    let sorted: Vec<TmFxEdge> = tm_sort_fx_edges(edges)
+    for i in 0u64..sorted.len() {
+        let e: TmFxEdge = sorted[i].clone()
+        if !used[e.from_idx] && !used[e.to_idx] {
+            used[e.from_idx] = true
+            used[e.to_idx] = true
+            // HARD RULE: NEVER push cross-currency pairs to `plan.links`!
+            plan.suggestions.push(e.pair)
+            plan.cross_currency_count += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Deterministically matches transfer candidates across tracked accounts.
+/// `seen_pairs` holds normalized `(min_id, max_id)` pairs that were ever
+/// previously linked (active or undone/unlinked).
+pub fn match_transfers(
+    accounts: Vec<TmAccount>,
+    candidates: Vec<TmCandidate>,
+    seen_pairs: Vec<(str, str)>,
+    mode: CategorizeMode,
+) -> TransferMatchPlan {
+    let metas: Vec<TmAccMeta> = []
+    for i in 0u64..accounts.len() {
+        let acc: TmAccount = accounts[i].clone()
+        metas.push(TmAccMeta {
+            last4: tm_account_last4(acc.clone()),
+            issuers: tm_account_issuers(acc.clone()),
+            acc: acc,
+        })
+    }
+
+    let sorted: Vec<TmCandidate> = tm_sort_candidates(candidates)
+    let vetoed: u64 = 0u64
+    let pool: Vec<TmPrep> = tm_prepare_pool(metas.clone(), sorted, mut vetoed)
+    let pool_len: u64 = pool.len()
+    let used: Vec<bool> = []
+    for _i in 0u64..pool_len { used.push(false) }
+
+    let plan: TransferMatchPlan = TransferMatchPlan {
+        links: [],
+        suggestions: [],
+        ambiguous_count: 0u64,
+        cross_currency_count: 0u64,
+        vetoed_count: vetoed,
+    }
+
+    // Step 2: Same-currency card payments (Asset -> Liability).
+    let card_edges: Vec<TmEdge> = tm_build_card_edges(pool.clone(), metas.clone(), seen_pairs.clone())
+    tm_resolve_same_currency_edges(card_edges, pool_len, mode, mut used, mut plan)
+
+    // Step 3: Same-currency generic transfers.
+    let gen_edges: Vec<TmEdge> = tm_build_generic_edges(pool.clone(), used.clone(), metas.clone(), seen_pairs.clone())
+    tm_resolve_same_currency_edges(gen_edges, pool_len, mode, mut used, mut plan)
+
+    // Step 4: Cross-currency suggestions ONLY (never auto-linked, even in HandsOff).
+    tm_resolve_cross_currency_suggestions(pool, mut used, metas, seen_pairs, mut plan)
+
+    plan.links = tm_sort_pairs(plan.links)
+    plan.suggestions = tm_sort_pairs(plan.suggestions)
+    plan
+}

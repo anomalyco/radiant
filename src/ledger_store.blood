@@ -105,6 +105,17 @@ pub struct CategorizeResult {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct MatchTransfersResult {
+    pub batch_id: Option<Id<BatchTag>>,
+    pub linked_count: u64,
+    pub ambiguous_count: u64,
+    pub cross_currency_count: u64,
+    pub vetoed_count: u64,
+    pub linked: Vec<TmPair>,
+    pub suggestions: Vec<TmPair>,
+}
+
+@derive(Eq, Show, std.Json)
 pub struct DeleteAccountResult {
     pub deleted: bool,
     pub batch_id: Option<Id<BatchTag>>,
@@ -4534,6 +4545,7 @@ pub fn ledger_import_manual_transactions(
     }
     let res: ImportTransactionsResult = pair.0
     if pair.1.len() > 0u64 {
+        let _ = ledger_match_transfers(ws_id.clone(), false)?
         let cat_res: CategorizeResult = ledger_auto_categorize(ws_id, Option.Some(pair.1), false, Option<CategorizeMode>.None, false)?
         res.categorized_count = cat_res.categorized_count
     }
@@ -4852,6 +4864,7 @@ priv fn lg_build_categorize_input(
         "SELECT transaction_id, id, account_id, amount, transfer_id, \"primary\" FROM posting WHERE workspace_id = ?",
         [sql.text(ws_raw.clone())],
     )?
+    let tm_accs: Vec<TmAccount> = lg_load_tm_accounts(ws_raw.clone())?
     let all_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_raw)?
 
     let targets: Vec<CatTarget> = []
@@ -4903,6 +4916,8 @@ priv fn lg_build_categorize_input(
                 Option.Some(ids) => lg_vec_contains(ids, t.id.clone()),
             }
             if in_scope && !flags.0 {
+                let hold_text: str = lg_cat_hold_raw_text(t.clone())
+                let transfer_hold: bool = tm_looks_like_transfer_hold(hold_text, prim.account_id.clone(), tm_accs.clone())
                 targets.push(CatTarget {
                     tx_id: t.id.clone(),
                     date: t.date.clone(),
@@ -4912,6 +4927,7 @@ priv fn lg_build_categorize_input(
                     descriptor_key: dkey,
                     category_primary: t.category_primary.clone(),
                     category_detailed: t.category_detailed.clone(),
+                    transfer_hold: transfer_hold,
                 })
                 target_uncat_postings.push((t.id.clone(), non_primary[0u64].id.clone()))
                 target_has_source.push((t.id.clone(), t.source_transaction_id is Option.Some))
@@ -5157,6 +5173,544 @@ pub fn ledger_auto_categorize_with_emb(
         }
     } catch {
         e => Result<CategorizeResult, sql.Error>.Err { error: e }
+    }
+    let saved_err: Option<AppError> = std.sync.Shared.with_mutex<Option<AppError>, Option<AppError>>(
+        abort_err,
+        |mut slot: Option<AppError>| -> Option<AppError> { slot.clone() },
+    )
+    std.sync.Shared.release_mutex(move abort_err)
+    match tx_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => match saved_err {
+            Option.Some(app_err) => fail app_err,
+            Option.None => fail lg_map_sql(error),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic rules-only transfer matching (pipeline batch)
+// ---------------------------------------------------------------------------
+
+@derive(sql.Row)
+priv struct LgTmAccountRow {
+    id: str,
+    name: str,
+    kind: str,
+    mask: Option<str>,
+    institution_name: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LgTmTxRow {
+    id: str,
+    source_transaction_id: Option<str>,
+    account_id: str,
+    date: str,
+    payee: Option<str>,
+    pending: i64,
+    merchant_name: Option<str>,
+    merchant_name_raw: Option<str>,
+    category_primary: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LgTmPostingRow {
+    transaction_id: str,
+    id: str,
+    account_id: str,
+    commodity: str,
+    amount: str,
+    base_amount: Option<str>,
+    transfer_id: Option<str>,
+    primary_col: bool,
+}
+
+priv struct LgTmInput {
+    accounts: Vec<TmAccount>,
+    candidates: Vec<TmCandidate>,
+    seen_pairs: Vec<(str, str)>,
+    tx_has_source: Vec<(str, bool)>,
+    all_changes: Vec<LedgerChange>,
+}
+
+priv fn lg_cat_hold_raw_text(t: LgCatTxRow) -> str {
+    match t.merchant_name_raw.clone() {
+        Option.Some(s) => {
+            if s.len() > 0u64 { return s }
+        }
+        Option.None => (),
+    }
+    match t.merchant_name.clone() {
+        Option.Some(s) => {
+            if s.len() > 0u64 { return s }
+        }
+        Option.None => (),
+    }
+    match t.payee.clone() {
+        Option.Some(s) => {
+            if s.len() > 0u64 { return s }
+        }
+        Option.None => (),
+    }
+    "".clone()
+}
+
+priv fn lg_load_tm_accounts(ws_raw: str) -> Vec<TmAccount> needs { sql.Db } fails { AppError } {
+    let rows: Vec<LgTmAccountRow> = lg_query_as<LgTmAccountRow>(
+        "SELECT a.id, a.name, a.kind, sa.mask, sa.institution_name FROM account a LEFT JOIN source_account sa ON sa.workspace_id = a.workspace_id AND sa.id = a.source_account_id WHERE a.workspace_id = ? AND a.deleted_at IS NULL AND a.system_kind IS NULL AND (a.kind = 'asset' OR a.kind = 'liability') ORDER BY a.id ASC",
+        [sql.text(ws_raw)],
+    )?
+    let out: Vec<TmAccount> = []
+    for i in 0u64..rows.len() {
+        let r: LgTmAccountRow = rows[i].clone()
+        let kind: AccountKind = lg_parse_account_kind(r.kind)?
+        out.push(TmAccount {
+            id: r.id,
+            name: r.name,
+            kind: kind,
+            mask: r.mask,
+            institution_name: r.institution_name,
+        })
+    }
+    out
+}
+
+priv fn lg_tm_seen_pairs(all_changes: [LedgerChange]) -> Vec<(str, str)> {
+    let refs: Vec<(str, str)> = []
+    for i in 0u64..all_changes.len() {
+        let ch: LedgerChange = all_changes[i].clone()
+        match ch.op {
+            TransactionOp.AddPosting { posting } => {
+                match posting.transfer_id {
+                    Option.Some(tid) => refs.push((tid.raw, ch.transaction_id.raw)),
+                    Option.None => (),
+                }
+            }
+            TransactionOp.UpdatePosting { transfer_id, .. } => {
+                match transfer_id {
+                    Patch.Set { value } => refs.push((value.raw, ch.transaction_id.raw)),
+                    _ => (),
+                }
+            }
+            _ => (),
+        }
+    }
+    let seen: Vec<(str, str)> = []
+    for i in 0u64..refs.len() {
+        let tid_i: str = refs[i].0.clone()
+        let tx_i: str = refs[i].1.clone()
+        for j in (i + 1u64)..refs.len() {
+            if refs[j].0 != tid_i || refs[j].1 == tx_i {
+                continue
+            }
+            let tx_j: str = refs[j].1.clone()
+            let norm: (str, str) = if lg_str_cmp(tx_i.clone(), tx_j.clone()) <= 0i64 {
+                (tx_i.clone(), tx_j)
+            } else {
+                (tx_j, tx_i.clone())
+            }
+            let dup: bool = false
+            for k in 0u64..seen.len() {
+                if seen[k].0 == norm.0 && seen[k].1 == norm.1 {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                seen.push(norm)
+            }
+        }
+    }
+    seen
+}
+
+priv fn lg_tm_latest_posting_pipeline(all_changes: [LedgerChange], tx_id: str, uncat_id: str) -> bool {
+    let latest_pipeline: bool = false
+    for i in 0u64..all_changes.len() {
+        if !all_changes[i].active || all_changes[i].transaction_id.raw != tx_id {
+            continue
+        }
+        let ch: LedgerChange = all_changes[i].clone()
+        let touches: bool = false
+        match ch.op {
+            TransactionOp.UpdatePosting { account_id, .. } => {
+                if account_id is Option.Some { touches = true }
+            }
+            TransactionOp.AddPosting { .. } => { touches = true }
+            TransactionOp.RemovePosting { .. } => { touches = true }
+            TransactionOp.Create { postings, .. } => {
+                for j in 0u64..postings.len() {
+                    if !postings[j].primary && postings[j].account_id.raw != uncat_id {
+                        touches = true
+                        break
+                    }
+                }
+            }
+            _ => (),
+        }
+        if touches {
+            latest_pipeline = ch.batch_source == BatchSource.Pipeline
+        }
+    }
+    latest_pipeline
+}
+
+priv fn lg_tm_join_text(t: LgTmTxRow) -> str {
+    let out: str = "".clone()
+    match t.merchant_name_raw.clone() {
+        Option.Some(s) => {
+            if s.len() > 0u64 { out = s.clone() }
+        }
+        Option.None => (),
+    }
+    match t.merchant_name.clone() {
+        Option.Some(s) => {
+            if s.len() > 0u64 {
+                out = if out.len() == 0u64 { s.clone() } else { "${out} ${s}" }
+            }
+        }
+        Option.None => (),
+    }
+    match t.payee.clone() {
+        Option.Some(s) => {
+            if s.len() > 0u64 {
+                out = if out.len() == 0u64 { s.clone() } else { "${out} ${s}" }
+            }
+        }
+        Option.None => (),
+    }
+    out
+}
+
+priv fn lg_tm_build_input(ws_raw: str, sys: SystemAccounts) -> LgTmInput needs { sql.Db } fails { AppError } {
+    let tm_accs: Vec<TmAccount> = lg_load_tm_accounts(ws_raw.clone())?
+    let tx_rows: Vec<LgTmTxRow> = lg_query_as<LgTmTxRow>(
+        "SELECT t.id, t.source_transaction_id, t.account_id, t.date, t.payee, t.pending, st.merchant_name, st.merchant_name_raw, st.category_primary FROM \"transaction\" t LEFT JOIN source_transaction st ON st.workspace_id = t.workspace_id AND st.id = t.source_transaction_id WHERE t.workspace_id = ? AND t.deleted_at IS NULL ORDER BY t.date ASC, t.id ASC",
+        [sql.text(ws_raw.clone())],
+    )?
+    let posting_rows: Vec<LgTmPostingRow> = lg_query_as<LgTmPostingRow>(
+        "SELECT transaction_id, id, account_id, commodity, amount, base_amount, transfer_id, \"primary\" AS primary_col FROM posting WHERE workspace_id = ?",
+        [sql.text(ws_raw.clone())],
+    )?
+    let all_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_raw)?
+    let seen_pairs: Vec<(str, str)> = lg_tm_seen_pairs(all_changes.view_of())
+
+    let candidates: Vec<TmCandidate> = []
+    let tx_has_source: Vec<(str, bool)> = []
+    for i in 0u64..tx_rows.len() {
+        let t: LgTmTxRow = tx_rows[i].clone()
+        let p_count: u64 = 0u64
+        let has_transfer: bool = false
+        let prim_opt: Option<LgTmPostingRow> = Option<LgTmPostingRow>.None
+        let cp_opt: Option<LgTmPostingRow> = Option<LgTmPostingRow>.None
+        for j in 0u64..posting_rows.len() {
+            if posting_rows[j].transaction_id != t.id {
+                continue
+            }
+            p_count += 1u64
+            let p: LgTmPostingRow = posting_rows[j].clone()
+            if p.transfer_id is Option.Some {
+                has_transfer = true
+            }
+            if p.primary_col {
+                prim_opt = Option.Some(p)
+            } else {
+                cp_opt = Option.Some(p)
+            }
+        }
+        if p_count != 2u64 || has_transfer {
+            continue
+        }
+        let prim: LgTmPostingRow = match prim_opt {
+            Option.Some(p) => p,
+            Option.None => continue,
+        }
+        let cp: LgTmPostingRow = match cp_opt {
+            Option.Some(p) => p,
+            Option.None => continue,
+        }
+        if cp.account_id == sys.opening_balances.raw
+            || cp.account_id == sys.reconciliation_diff.raw
+            || cp.account_id == sys.conversions.raw
+        {
+            continue
+        }
+        let eligible: bool = if cp.account_id == sys.uncategorized.raw || cp.account_id == sys.in_transit.raw {
+            true
+        } else {
+            let flags: (bool, bool) = lg_cat_change_flags(all_changes.view_of(), t.id.clone(), sys.uncategorized.raw.clone())
+            !flags.1 && lg_tm_latest_posting_pipeline(all_changes.view_of(), t.id.clone(), sys.uncategorized.raw.clone())
+        }
+        if !eligible {
+            continue
+        }
+        let amt: decimal.Decimal = lg_parse_dec(prim.amount)?
+        let base_amt: Option<decimal.Decimal> = match prim.base_amount {
+            Option.Some(s) => Option.Some(lg_parse_dec(s)?),
+            Option.None => Option<decimal.Decimal>.None,
+        }
+        let text: str = lg_tm_join_text(t.clone())
+        tx_has_source.push((t.id.clone(), t.source_transaction_id is Option.Some))
+        candidates.push(TmCandidate {
+            tx_id: t.id,
+            account_id: prim.account_id,
+            date: t.date,
+            commodity: prim.commodity,
+            amount: amt,
+            base_amount: base_amt,
+            pending: t.pending != 0i64,
+            text: text,
+            category_primary: t.category_primary,
+        })
+    }
+    LgTmInput {
+        accounts: tm_accs,
+        candidates: candidates,
+        seen_pairs: seen_pairs,
+        tx_has_source: tx_has_source,
+        all_changes: all_changes,
+    }
+}
+
+priv fn lg_tm_primary_commodity(reduced: ReducedTransaction) -> Option<str> {
+    for i in 0u64..reduced.postings.len() {
+        if reduced.postings[i].primary {
+            return Option.Some(reduced.postings[i].commodity.clone())
+        }
+    }
+    Option<str>.None
+}
+
+priv fn lg_tm_account_name(accounts: [TmAccount], acc_id: str) -> str {
+    for i in 0u64..accounts.len() {
+        if accounts[i].id == acc_id {
+            return accounts[i].name.clone()
+        }
+    }
+    acc_id.clone()
+}
+
+priv fn lg_tm_has_source(entries: [(str, bool)], tx_id: str) -> bool {
+    for i in 0u64..entries.len() {
+        if entries[i].0 == tx_id {
+            return entries[i].1
+        }
+    }
+    false
+}
+
+priv fn lg_tm_find_source_base(
+    ws_raw: str,
+    tx_id: str,
+    has_src: bool,
+    winners: [(str, LgSourceTxRow, TxStatus)],
+    uncat_id: Id<LedgerAccountTag>,
+) -> Option<SourceTxBase> fails { AppError } {
+    if !has_src {
+        return Option<SourceTxBase>.None
+    }
+    for i in 0u64..winners.len() {
+        if winners[i].0 == tx_id {
+            return Option.Some(lg_source_tx_base(ws_raw, winners[i].1.clone(), winners[i].2.clone(), uncat_id)?)
+        }
+    }
+    Option<SourceTxBase>.None
+}
+
+priv fn lg_tm_apply_plan(
+    ws_raw: str,
+    sys: SystemAccounts,
+    batch_id: Id<BatchTag>,
+    now: str,
+    input: LgTmInput,
+    plan: TransferMatchPlan,
+) -> Vec<TmPair> needs { sql.Db } fails { AppError } {
+    let any_source: bool = false
+    for i in 0u64..plan.links.len() {
+        if lg_tm_has_source(input.tx_has_source.view_of(), plan.links[i].from_tx_id.clone())
+            || lg_tm_has_source(input.tx_has_source.view_of(), plan.links[i].to_tx_id.clone())
+        {
+            any_source = true
+            break
+        }
+    }
+    let winners: Vec<(str, LgSourceTxRow, TxStatus)> = if any_source {
+        let src_rows: Vec<LgSourceTxRow> = lg_load_source_tx_rows(ws_raw.clone())?
+        lg_pick_winning_source_txs(src_rows)?
+    } else {
+        []
+    }
+    let to_insert_changes: Vec<(Id<TransactionTag>, TransactionOp)> = []
+    let to_project: Vec<ReducedTransaction> = []
+    let applied: Vec<TmPair> = []
+    for i in 0u64..plan.links.len() {
+        let pair: TmPair = plan.links[i].clone()
+        let from_id: Id<TransactionTag> = Id.new<TransactionTag>(pair.from_tx_id.clone())
+        let to_id: Id<TransactionTag> = Id.new<TransactionTag>(pair.to_tx_id.clone())
+        let from_src: Option<SourceTxBase> = lg_tm_find_source_base(
+            ws_raw.clone(), pair.from_tx_id.clone(),
+            lg_tm_has_source(input.tx_has_source.view_of(), pair.from_tx_id.clone()),
+            winners.view_of(), sys.uncategorized.clone(),
+        )?
+        let to_src: Option<SourceTxBase> = lg_tm_find_source_base(
+            ws_raw.clone(), pair.to_tx_id.clone(),
+            lg_tm_has_source(input.tx_has_source.view_of(), pair.to_tx_id.clone()),
+            winners.view_of(), sys.uncategorized.clone(),
+        )?
+        let from_existing: Vec<LedgerChange> = lg_filter_tx_changes(input.all_changes.view_of(), pair.from_tx_id.clone())
+        let to_existing: Vec<LedgerChange> = lg_filter_tx_changes(input.all_changes.view_of(), pair.to_tx_id.clone())
+        let from_cur: ReducedTransaction = lg_reduce(ws_raw.clone(), from_id.clone(), from_src.clone(), from_existing.clone())?
+        let to_cur: ReducedTransaction = lg_reduce(ws_raw.clone(), to_id.clone(), to_src.clone(), to_existing.clone())?
+        // Defense in depth: never auto-link cross-currency pairs.
+        let same_comm: bool = match (lg_tm_primary_commodity(from_cur.clone()), lg_tm_primary_commodity(to_cur.clone())) {
+            (Option.Some(fc), Option.Some(tc)) => fc == tc,
+            _ => false,
+        }
+        if !same_comm {
+            continue
+        }
+        let tr_id: Id<TransferTag> = Id.new<TransferTag>("tr_${batch_id.raw}_${i}")
+        let new_pids: Vec<Id<PostingTag>> = [
+            Id.new<PostingTag>("p_tm_${batch_id.raw}_${i}_0"),
+            Id.new<PostingTag>("p_tm_${batch_id.raw}_${i}_1"),
+        ]
+        let decided: (Vec<TransactionOp>, Vec<TransactionOp>) = try {
+            decide_link_transfer(
+                from_cur.clone(),
+                to_cur.clone(),
+                sys.in_transit.clone(),
+                sys.conversions.clone(),
+                tr_id,
+                new_pids,
+            )?
+        } catch {
+            e => fail lg_map_ledger(e)
+        }
+        let from_acc_name: str = lg_tm_account_name(input.accounts.view_of(), from_cur.account_id.raw.clone())
+        let to_acc_name: str = lg_tm_account_name(input.accounts.view_of(), to_cur.account_id.raw.clone())
+        let from_ops: Vec<TransactionOp> = decided.0
+        let to_ops: Vec<TransactionOp> = decided.1
+        from_ops.push(TransactionOp.Log { message: "Transfer: linked to ${to_acc_name} (${pair.reason})" })
+        to_ops.push(TransactionOp.Log { message: "Transfer: linked from ${from_acc_name} (${pair.reason})" })
+        let from_prov: Vec<LedgerChange> = lg_append_tx_ops(from_existing, from_id.clone(), batch_id.clone(), BatchSource.Pipeline, from_ops.clone())
+        let to_prov: Vec<LedgerChange> = lg_append_tx_ops(to_existing, to_id.clone(), batch_id.clone(), BatchSource.Pipeline, to_ops.clone())
+        let from_next: ReducedTransaction = lg_reduce(ws_raw.clone(), from_id.clone(), from_src, from_prov)?
+        let to_next: ReducedTransaction = lg_reduce(ws_raw.clone(), to_id.clone(), to_src, to_prov)?
+        for k in 0u64..from_ops.len() {
+            to_insert_changes.push((from_id.clone(), from_ops[k].clone()))
+        }
+        for k in 0u64..to_ops.len() {
+            to_insert_changes.push((to_id.clone(), to_ops[k].clone()))
+        }
+        to_project.push(from_next)
+        to_project.push(to_next)
+        applied.push(pair)
+    }
+    if applied.len() > 0u64 {
+        let n: u64 = applied.len()
+        let proj_len: u64 = to_project.len()
+        let ops_len: u64 = to_insert_changes.len()
+        let summary: str = if n == 1u64 {
+            "Linked 1 transfer".clone()
+        } else {
+            "Linked ${n} transfers"
+        }
+        try {
+            lg_sql_insert_tx_changes_batch(ws_raw.clone(), batch_id.clone(), BatchSource.Pipeline, to_insert_changes, now.clone())?
+            lg_sql_project_reduced_batch(ws_raw.clone(), to_project)?
+            lg_sql_record_batch_with_summary(
+                ws_raw, batch_id, BatchSource.Pipeline, Option<Id<BatchTag>>.None,
+                0u64, proj_len, ops_len, summary, now,
+            )?
+        } catch {
+            e => fail lg_map_sql(e)
+        }
+    }
+    applied
+}
+
+pub fn ledger_match_transfers(
+    ws_id: Id<WorkspaceTag>,
+    dry_run: bool,
+) -> MatchTransfersResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let sys: SystemAccounts = ensure_system_accounts(ws_id.clone())?
+    let batch_id: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("bat")?)
+    let now: str = lg_now()
+    if dry_run {
+        let mode: CategorizeMode = lg_load_cat_policy(ws_id.raw.clone(), Option<CategorizeMode>.None, false)?.mode
+        let input: LgTmInput = lg_tm_build_input(ws_id.raw.clone(), sys)?
+        let plan: TransferMatchPlan = match_transfers(input.accounts, input.candidates, input.seen_pairs, mode)
+        let cnt: u64 = plan.links.len()
+        return MatchTransfersResult {
+            batch_id: Option<Id<BatchTag>>.None,
+            linked_count: cnt,
+            ambiguous_count: plan.ambiguous_count,
+            cross_currency_count: plan.cross_currency_count,
+            vetoed_count: plan.vetoed_count,
+            linked: plan.links,
+            suggestions: plan.suggestions,
+        }
+    }
+    let ws_in: str = ws_id.raw.clone()
+    let sys_in: SystemAccounts = sys.clone()
+    let batch_in: Id<BatchTag> = batch_id.clone()
+    let now_in: str = now.clone()
+    let abort_err: std.sync.Shared<std.sync.Mutex<Option<AppError>>> =
+        std.sync.Shared.new_mutex<Option<AppError>>(Option<AppError>.None)
+    let tx_res: Result<MatchTransfersResult, sql.Error> = try {
+        Result<MatchTransfersResult, sql.Error>.Ok {
+            value: sql.tx_write(|mut tx: sql.Tx| -> MatchTransfersResult {
+                let _ = provide { sql.InTx(tx.id()) } {
+                    lg_sql_lock_workspace(ws_in.clone())?
+                }
+                let inner: Result<MatchTransfersResult, AppError> = try {
+                    Result<MatchTransfersResult, AppError>.Ok {
+                        value: provide { sql.InTx(tx.id()) } {
+                            let mode: CategorizeMode = lg_load_cat_policy(ws_in.clone(), Option<CategorizeMode>.None, false)?.mode
+                            let input: LgTmInput = lg_tm_build_input(ws_in.clone(), sys_in.clone())?
+                            let plan: TransferMatchPlan = match_transfers(
+                                input.accounts.clone(), input.candidates.clone(), input.seen_pairs.clone(), mode,
+                            )
+                            let applied: Vec<TmPair> = if plan.links.len() > 0u64 {
+                                lg_tm_apply_plan(ws_in.clone(), sys_in.clone(), batch_in.clone(), now_in.clone(), input, plan.clone())?
+                            } else {
+                                []
+                            }
+                            let applied_batch: Option<Id<BatchTag>> = if applied.len() > 0u64 {
+                                Option.Some(batch_in.clone())
+                            } else {
+                                Option<Id<BatchTag>>.None
+                            }
+                            let cnt: u64 = applied.len()
+                            MatchTransfersResult {
+                                batch_id: applied_batch,
+                                linked_count: cnt,
+                                ambiguous_count: plan.ambiguous_count,
+                                cross_currency_count: plan.cross_currency_count,
+                                vetoed_count: plan.vetoed_count,
+                                linked: applied,
+                                suggestions: plan.suggestions,
+                            }
+                        }
+                    }
+                } catch {
+                    e => Result<MatchTransfersResult, AppError>.Err { error: e }
+                }
+                match inner {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => {
+                        let _ = std.sync.Shared.with_mutex<Option<AppError>, ()>(
+                            abort_err,
+                            |mut slot: Option<AppError>| -> () { slot = Option.Some(error.clone()) },
+                        )
+                        fail sql.Error.Internal
+                    }
+                }
+            })?
+        }
+    } catch {
+        e => Result<MatchTransfersResult, sql.Error>.Err { error: e }
     }
     let saved_err: Option<AppError> = std.sync.Shared.with_mutex<Option<AppError>, Option<AppError>>(
         abort_err,

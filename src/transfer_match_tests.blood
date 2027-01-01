@@ -1,0 +1,405 @@
+/// Unit tests for the pure, rules-only transfer matcher.
+namespace radiant.blood
+
+priv fn tmd(s: str) -> decimal.Decimal {
+    try {
+        parse_decimal_str(s)?
+    } catch {
+        _e => decimal.Decimal.ZERO
+    }
+}
+
+priv fn tmt_acc(
+    id: str,
+    name: str,
+    kind: AccountKind,
+    mask: Option<str>,
+    inst: Option<str>,
+) -> TmAccount {
+    TmAccount {
+        id: id.clone(),
+        name: name.clone(),
+        kind: kind.clone(),
+        mask: mask.clone(),
+        institution_name: inst.clone(),
+    }
+}
+
+priv fn tmt_cand(
+    tx_id: str,
+    acc_id: str,
+    date: str,
+    comm: str,
+    amt: str,
+    text: str,
+) -> TmCandidate {
+    TmCandidate {
+        tx_id: tx_id.clone(),
+        account_id: acc_id.clone(),
+        date: date.clone(),
+        commodity: comm.clone(),
+        amount: tmd(amt),
+        text: text.clone(),
+    }
+}
+
+priv fn tmt_base_accounts() -> Vec<TmAccount> {
+    [
+        tmt_acc("chk", "Everyday Checking", AccountKind.Asset, Option.Some("1111"), Option.Some("Ally Bank")),
+        tmt_acc("sav", "High Yield Savings", AccountKind.Asset, Option.Some("7327"), Option.Some("Marcus")),
+        tmt_acc("card1", "Sapphire Reserve", AccountKind.Liability, Option.Some("4242"), Option.Some("Chase")),
+        tmt_acc("card2", "Gold Card", AccountKind.Liability, Option.Some("9009"), Option.Some("Amex")),
+        tmt_acc("eur", "Wise EUR", AccountKind.Asset, Option.Some("8888"), Option.Some("Wise")),
+    ]
+}
+
+test "tm_business_days_between handles weekends and sign" {
+    assert tm_business_days_between("2026-01-02", "2026-01-05") == Option.Some(1i64)
+    assert tm_business_days_between("2026-01-02", "2026-01-03") == Option.Some(0i64)
+    assert tm_business_days_between("2026-01-02", "2026-01-04") == Option.Some(0i64)
+    assert tm_business_days_between("2026-01-05", "2026-01-06") == Option.Some(1i64)
+    assert tm_business_days_between("2026-01-05", "2026-01-08") == Option.Some(3i64)
+    assert tm_business_days_between("2026-01-05", "2026-01-02") == Option.Some(-1i64)
+    assert tm_business_days_between("2026-01-05", "2026-01-05") == Option.Some(0i64)
+    // Multi-week span: Mon 2026-01-05 -> Mon 2026-01-19 = 10 business days
+    assert tm_business_days_between("2026-01-05", "2026-01-19") == Option.Some(10i64)
+    assert tm_business_days_between("bad", "2026-01-05") == Option<i64>.None
+}
+
+test "tm vetoes pending, refund/cashback/interest, and preserves transfer-from interest checking" {
+    let accs: Vec<TmAccount> = tmt_base_accounts()
+
+    // Pending
+    let p_out: TmCandidate = tmt_cand("t1", "chk", "2026-01-05", "USD", "-100.00", "Transfer")
+    p_out.pending = true
+    let p_in: TmCandidate = tmt_cand("t2", "sav", "2026-01-05", "USD", "100.00", "Transfer")
+    let r_pend: TransferMatchPlan = match_transfers(accs.clone(), [p_out, p_in], [], CategorizeMode.Balanced)
+    assert r_pend.links.len() == 0u64
+    assert r_pend.vetoed_count == 1u64
+
+    // Refund / cashback / interest
+    let bad_texts: Vec<str> = ["Merchant Refund", "Cashback bonus", "Monthly Interest Paid"]
+    for i in 0u64..bad_texts.len() {
+        let a: TmCandidate = tmt_cand("a", "chk", "2026-01-05", "USD", "-50.00", "ACH")
+        let b: TmCandidate = tmt_cand("b", "sav", "2026-01-05", "USD", "50.00", bad_texts[i])
+        let r: TransferMatchPlan = match_transfers(accs.clone(), [a, b], [], CategorizeMode.HandsOff)
+        assert r.links.len() == 0u64
+        assert r.suggestions.len() == 0u64
+        assert r.vetoed_count == 1u64
+    }
+
+    // "Internet transfer from Interest Checking" is NOT vetoed!
+    let ok_a: TmCandidate = tmt_cand("ia", "chk", "2026-01-05", "USD", "-250.00", "Internet transfer to Savings")
+    let ok_b: TmCandidate = tmt_cand("ib", "sav", "2026-01-05", "USD", "250.00", "Internet transfer from Interest Checking")
+    let r_ok: TransferMatchPlan = match_transfers(accs, [ok_a, ok_b], [], CategorizeMode.Balanced)
+    assert r_ok.vetoed_count == 0u64
+    assert r_ok.links.len() == 1u64
+    assert r_ok.links[0u64].from_tx_id == "ia"
+    assert r_ok.links[0u64].to_tx_id == "ib"
+}
+
+test "tm vetoes card inflow without payment phrase, two liabilities, and seen_pairs" {
+    let accs: Vec<TmAccount> = tmt_base_accounts()
+
+    // Card inflow without payment phrase or provider tag -> vetoed
+    let a1: TmCandidate = tmt_cand("a1", "chk", "2026-01-05", "USD", "-80.00", "ACH")
+    let b1: TmCandidate = tmt_cand("b1", "card1", "2026-01-05", "USD", "80.00", "AMAZON.COM CREDIT")
+    let r1: TransferMatchPlan = match_transfers(accs.clone(), [a1.clone(), b1], [], CategorizeMode.HandsOff)
+    assert r1.links.len() == 0u64
+    assert r1.vetoed_count == 1u64
+
+    // Card inflow with "THANK YOU" -> allowed
+    let b2: TmCandidate = tmt_cand("b2", "card1", "2026-01-05", "USD", "80.00", "PAYMENT - THANK YOU")
+    let r2: TransferMatchPlan = match_transfers(accs.clone(), [a1.clone(), b2.clone()], [], CategorizeMode.Balanced)
+    assert r2.links.len() == 1u64
+    assert r2.links[0u64].kind == "card_payment"
+
+    // Card inflow with LOAN_PAYMENTS tag -> allowed
+    let b3: TmCandidate = tmt_cand("b3", "card1", "2026-01-05", "USD", "80.00", "ONLINE POSTING")
+    b3.category_primary = Option.Some("LOAN_PAYMENTS")
+    let r3: TransferMatchPlan = match_transfers(accs.clone(), [a1.clone(), b3], [], CategorizeMode.Balanced)
+    assert r3.links.len() == 1u64
+    assert r3.links[0u64].kind == "card_payment"
+
+    // Two liabilities without "balance transfer" -> skipped
+    let l1: TmCandidate = tmt_cand("l1", "card1", "2026-01-05", "USD", "-300.00", "CHARGE")
+    let l2: TmCandidate = tmt_cand("l2", "card2", "2026-01-05", "USD", "300.00", "PAYMENT THANK YOU")
+    let rl_no: TransferMatchPlan = match_transfers(accs.clone(), [l1, l2.clone()], [], CategorizeMode.HandsOff)
+    assert rl_no.links.len() == 0u64
+    assert rl_no.suggestions.len() == 0u64
+
+    // Two liabilities WITH "balance transfer" -> linked (generic)
+    let l1_bt: TmCandidate = tmt_cand("l1", "card1", "2026-01-05", "USD", "-300.00", "BALANCE TRANSFER")
+    let rl_yes: TransferMatchPlan = match_transfers(accs.clone(), [l1_bt, l2], [], CategorizeMode.Balanced)
+    assert rl_yes.links.len() == 1u64
+    assert rl_yes.links[0u64].kind == "generic"
+
+    // seen_pairs -> never re-linked or suggested, even in HandsOff
+    let r_seen: TransferMatchPlan = match_transfers(
+        accs, [a1, b2], [("a1".clone(), "b2".clone())], CategorizeMode.HandsOff,
+    )
+    assert r_seen.links.len() == 0u64
+    assert r_seen.suggestions.len() == 0u64
+}
+
+test "tm card payment asymmetric window" {
+    let accs: Vec<TmAccount> = tmt_base_accounts()
+
+    // card = bank - 3 cal days (Thu 2026-01-08 bank, Mon 2026-01-05 card) -> linked as card_payment
+    let r_e3: TransferMatchPlan = match_transfers(
+        accs.clone(),
+        [
+            tmt_cand("b", "chk", "2026-01-08", "USD", "-400.00", "ACH"),
+            tmt_cand("c", "card1", "2026-01-05", "USD", "400.00", "THANK YOU"),
+        ],
+        [],
+        CategorizeMode.Balanced,
+    )
+    assert r_e3.links.len() == 1u64
+    assert r_e3.links[0u64].kind == "card_payment"
+    assert r_e3.links[0u64].gap_days == 3i64
+
+    // card = bank - 4 cal days (Fri 2026-01-09 bank, Mon 2026-01-05 card) -> not linked
+    let r_e4: TransferMatchPlan = match_transfers(
+        accs.clone(),
+        [
+            tmt_cand("b", "chk", "2026-01-09", "USD", "-400.00", "ACH"),
+            tmt_cand("c", "card1", "2026-01-05", "USD", "400.00", "THANK YOU"),
+        ],
+        [],
+        CategorizeMode.Balanced,
+    )
+    assert r_e4.links.len() == 0u64
+    assert r_e4.suggestions.len() == 0u64
+
+    // card = bank + 1 biz day across weekend (Fri 2026-01-02 bank, Mon 2026-01-05 card) -> linked
+    let r_l1: TransferMatchPlan = match_transfers(
+        accs.clone(),
+        [
+            tmt_cand("b", "chk", "2026-01-02", "USD", "-400.00", "ACH"),
+            tmt_cand("c", "card1", "2026-01-05", "USD", "400.00", "AUTOPAY"),
+        ],
+        [],
+        CategorizeMode.Balanced,
+    )
+    assert r_l1.links.len() == 1u64
+    assert r_l1.links[0u64].kind == "card_payment"
+    assert r_l1.links[0u64].gap_business_days == 1i64
+
+    // card = bank + 2 biz days (Mon 2026-01-05 bank, Wed 2026-01-07 card) -> not linked in card stage
+    let r_l2: TransferMatchPlan = match_transfers(
+        accs.clone(),
+        [
+            tmt_cand("b", "chk", "2026-01-05", "USD", "-400.00", "ACH"),
+            tmt_cand("c", "card1", "2026-01-07", "USD", "400.00", "AUTOPAY"),
+        ],
+        [],
+        CategorizeMode.Balanced,
+    )
+    assert r_l2.links.len() == 0u64
+    assert r_l2.suggestions.len() == 0u64
+
+    // Even with a last4 clue at +2 biz days, it is NOT a card_payment link (only generic suggestion)
+    let r_l2_clue: TransferMatchPlan = match_transfers(
+        accs,
+        [
+            tmt_cand("b", "chk", "2026-01-05", "USD", "-400.00", "ACH xxxx4242"),
+            tmt_cand("c", "card1", "2026-01-07", "USD", "400.00", "AUTOPAY"),
+        ],
+        [],
+        CategorizeMode.Balanced,
+    )
+    assert r_l2_clue.links.len() == 0u64
+    assert r_l2_clue.suggestions.len() == 1u64
+    assert r_l2_clue.suggestions[0u64].kind == "generic"
+}
+
+test "tm generic window, clues, and mode policy" {
+    let accs: Vec<TmAccount> = tmt_base_accounts()
+
+    // <= 1 biz day (Fri -> Mon) auto-links without clue
+    let r_strict: TransferMatchPlan = match_transfers(
+        accs.clone(),
+        [
+            tmt_cand("a", "chk", "2026-01-02", "USD", "-200.00", "ACH DEBIT"),
+            tmt_cand("b", "sav", "2026-01-05", "USD", "200.00", "ACH CREDIT"),
+        ],
+        [],
+        CategorizeMode.HandsOn,
+    )
+    assert r_strict.links.len() == 1u64
+    assert r_strict.links[0u64].kind == "generic"
+
+    // 2-3 biz days without clue -> skipped
+    let r_noclue: TransferMatchPlan = match_transfers(
+        accs.clone(),
+        [
+            tmt_cand("a", "chk", "2026-01-05", "USD", "-200.00", "ACH DEBIT"),
+            tmt_cand("b", "sav", "2026-01-08", "USD", "200.00", "ACH CREDIT"),
+        ],
+        [],
+        CategorizeMode.HandsOff,
+    )
+    assert r_noclue.links.len() == 0u64
+    assert r_noclue.suggestions.len() == 0u64
+
+    // 3 biz days WITH mask clue (7327)
+    let c_mask: Vec<TmCandidate> = [
+        tmt_cand("a", "chk", "2026-01-05", "USD", "-200.00", "TO ...7327"),
+        tmt_cand("b", "sav", "2026-01-08", "USD", "200.00", "ACH CREDIT"),
+    ]
+    let rm_bal: TransferMatchPlan = match_transfers(accs.clone(), c_mask.clone(), [], CategorizeMode.Balanced)
+    assert rm_bal.links.len() == 0u64
+    assert rm_bal.suggestions.len() == 1u64
+    assert rm_bal.ambiguous_count == 1u64
+    let rm_on: TransferMatchPlan = match_transfers(accs.clone(), c_mask.clone(), [], CategorizeMode.HandsOn)
+    assert rm_on.links.len() == 0u64
+    assert rm_on.suggestions.len() == 1u64
+    let rm_off: TransferMatchPlan = match_transfers(accs.clone(), c_mask, [], CategorizeMode.HandsOff)
+    assert rm_off.links.len() == 1u64
+    assert rm_off.suggestions.len() == 0u64
+
+    // 2 biz days WITH institution_name clue (Marcus)
+    let c_inst: Vec<TmCandidate> = [
+        tmt_cand("a", "chk", "2026-01-05", "USD", "-200.00", "MARCUS ACH"),
+        tmt_cand("b", "sav", "2026-01-07", "USD", "200.00", "ACH CREDIT"),
+    ]
+    assert match_transfers(accs.clone(), c_inst.clone(), [], CategorizeMode.Balanced).suggestions.len() == 1u64
+    assert match_transfers(accs.clone(), c_inst, [], CategorizeMode.HandsOff).links.len() == 1u64
+
+    // 2 biz days WITH TRANSFER_OUT + TRANSFER_IN (both sides)
+    let pa: TmCandidate = tmt_cand("a", "chk", "2026-01-05", "USD", "-200.00", "ACH DEBIT")
+    pa.category_primary = Option.Some("TRANSFER_OUT")
+    let pb: TmCandidate = tmt_cand("b", "sav", "2026-01-07", "USD", "200.00", "ACH CREDIT")
+    pb.category_primary = Option.Some("TRANSFER_IN")
+    assert match_transfers(accs.clone(), [pa.clone(), pb.clone()], [], CategorizeMode.Balanced).suggestions.len() == 1u64
+    assert match_transfers(accs.clone(), [pa.clone(), pb], [], CategorizeMode.HandsOff).links.len() == 1u64
+
+    // Only one side tagged -> NOT enough for 2 biz days generic
+    let pb_untagged: TmCandidate = tmt_cand("b", "sav", "2026-01-07", "USD", "200.00", "ACH CREDIT")
+    let r_one: TransferMatchPlan = match_transfers(accs, [pa, pb_untagged], [], CategorizeMode.HandsOff)
+    assert r_one.links.len() == 0u64
+    assert r_one.suggestions.len() == 0u64
+}
+
+test "tm multi-edge ambiguity picks 1-to-1 best assignment preferring clue" {
+    let accs: Vec<TmAccount> = [
+        tmt_acc("chk", "Checking", AccountKind.Asset, Option.Some("1111"), Option.None),
+        tmt_acc("sav1", "Savings One", AccountKind.Asset, Option.Some("7327"), Option.None),
+        tmt_acc("sav2", "Savings Two", AccountKind.Asset, Option.Some("5555"), Option.None),
+    ]
+    let cands: Vec<TmCandidate> = [
+        tmt_cand("o1", "chk", "2026-01-05", "USD", "-500.00", "Transfer to xxxx5555"),
+        tmt_cand("o2", "chk", "2026-01-05", "USD", "-500.00", "Transfer"),
+        tmt_cand("i1", "sav1", "2026-01-05", "USD", "500.00", "Deposit"),
+        tmt_cand("i2", "sav2", "2026-01-05", "USD", "500.00", "Deposit"),
+    ]
+
+    let r_bal: TransferMatchPlan = match_transfers(accs.clone(), cands.clone(), [], CategorizeMode.Balanced)
+    assert r_bal.links.len() == 0u64
+    assert r_bal.suggestions.len() == 2u64
+    assert r_bal.ambiguous_count == 2u64
+    assert r_bal.suggestions[0u64].from_tx_id == "o1"
+    assert r_bal.suggestions[0u64].to_tx_id == "i2"
+    assert r_bal.suggestions[1u64].from_tx_id == "o2"
+    assert r_bal.suggestions[1u64].to_tx_id == "i1"
+
+    let r_on: TransferMatchPlan = match_transfers(accs.clone(), cands.clone(), [], CategorizeMode.HandsOn)
+    assert r_on.links.len() == 0u64
+    assert r_on.suggestions.len() == 2u64
+
+    let r_off: TransferMatchPlan = match_transfers(accs, cands, [], CategorizeMode.HandsOff)
+    assert r_off.links.len() == 2u64
+    assert r_off.suggestions.len() == 0u64
+    assert r_off.links[0u64].from_tx_id == "o1"
+    assert r_off.links[0u64].to_tx_id == "i2"
+    assert r_off.links[1u64].from_tx_id == "o2"
+    assert r_off.links[1u64].to_tx_id == "i1"
+}
+
+test "tm HARD RULE: cross-currency is NEVER auto-linked in any mode" {
+    let accs: Vec<TmAccount> = tmt_base_accounts()
+    let a: TmCandidate = tmt_cand("usd_out", "chk", "2026-01-05", "USD", "-1000.00", "Wise transfer")
+    a.base_amount = Option.Some(tmd("-1000.00"))
+    a.category_primary = Option.Some("TRANSFER_OUT")
+    let b: TmCandidate = tmt_cand("eur_in", "eur", "2026-01-07", "EUR", "910.00", "Received transfer")
+    b.base_amount = Option.Some(tmd("1001.00"))
+    b.category_primary = Option.Some("TRANSFER_IN")
+
+    let modes: Vec<CategorizeMode> = [
+        CategorizeMode.HandsOff,
+        CategorizeMode.Balanced,
+        CategorizeMode.HandsOn,
+    ]
+    for i in 0u64..modes.len() {
+        let r: TransferMatchPlan = match_transfers(accs.clone(), [a.clone(), b.clone()], [], modes[i])
+        assert r.links.len() == 0u64
+        assert r.suggestions.len() == 1u64
+        assert r.cross_currency_count == 1u64
+        assert r.suggestions[0u64].kind == "cross_currency"
+        assert r.suggestions[0u64].from_tx_id == "usd_out"
+        assert r.suggestions[0u64].to_tx_id == "eur_in"
+    }
+
+    // Outside 5% tolerance -> not even suggested
+    let b_far: TmCandidate = tmt_cand("eur_far", "eur", "2026-01-07", "EUR", "910.00", "Received transfer")
+    b_far.base_amount = Option.Some(tmd("1100.00"))
+    b_far.category_primary = Option.Some("TRANSFER_IN")
+    let r_far: TransferMatchPlan = match_transfers(accs, [a, b_far], [], CategorizeMode.HandsOff)
+    assert r_far.links.len() == 0u64
+    assert r_far.suggestions.len() == 0u64
+}
+
+test "tm shuffled input order produces identical TransferMatchPlan" {
+    let accs: Vec<TmAccount> = tmt_base_accounts()
+    let c1: TmCandidate = tmt_cand("t1", "chk", "2026-01-05", "USD", "-500.00", "Transfer")
+    let c2: TmCandidate = tmt_cand("t2", "chk", "2026-01-05", "USD", "-500.00", "Transfer")
+    let c3: TmCandidate = tmt_cand("t3", "sav", "2026-01-05", "USD", "500.00", "Deposit")
+    let c4: TmCandidate = tmt_cand("t4", "sav", "2026-01-05", "USD", "500.00", "Deposit")
+    let c5: TmCandidate = tmt_cand("t5", "chk", "2026-01-06", "USD", "-120.00", "Chase payment")
+    let c6: TmCandidate = tmt_cand("t6", "card1", "2026-01-06", "USD", "120.00", "THANK YOU")
+
+    let p1: TransferMatchPlan = match_transfers(
+        accs.clone(),
+        [c1.clone(), c2.clone(), c3.clone(), c4.clone(), c5.clone(), c6.clone()],
+        [],
+        CategorizeMode.Balanced,
+    )
+    let p2: TransferMatchPlan = match_transfers(
+        accs.clone(),
+        [c6.clone(), c4.clone(), c2.clone(), c5.clone(), c1.clone(), c3.clone()],
+        [],
+        CategorizeMode.Balanced,
+    )
+    let p3: TransferMatchPlan = match_transfers(
+        accs,
+        [c3, c5, c1, c6, c4, c2],
+        [],
+        CategorizeMode.Balanced,
+    )
+    assert p1 == p2
+    assert p2 == p3
+}
+
+test "tm_looks_like_transfer_hold rules" {
+    let accs: Vec<TmAccount> = tmt_base_accounts()
+
+    // last-4 + transfer -> true; 5-digit non-boundary -> false
+    assert tm_looks_like_transfer_hold("Online transfer to xxxx7327", "chk", accs.clone())
+    assert !tm_looks_like_transfer_hold("Online transfer to 73279", "chk", accs.clone())
+
+    // issuer + payment to liability -> true
+    assert tm_looks_like_transfer_hold("CHASE CREDIT CRD EPAY", "chk", accs.clone())
+
+    // issuer + payment to asset -> false (generic bill, not transfer)
+    assert !tm_looks_like_transfer_hold("MARCUS ONLINE PAYMENT", "chk", accs.clone())
+
+    // issuer + "transfer" to asset -> true
+    assert tm_looks_like_transfer_hold("MARCUS ACH TRANSFER", "chk", accs.clone())
+
+    // own account ignored
+    assert !tm_looks_like_transfer_hold("ALLY TRANSFER 1111", "chk", accs.clone())
+
+    // refund ignored
+    assert !tm_looks_like_transfer_hold("CHASE PAYMENT REFUND", "chk", accs)
+}
