@@ -1076,6 +1076,30 @@ const R_LEDGER_TX_RESTORE: u64 = 70u64
 const R_LEDGER_TX_IMPORT: u64 = 71u64
 const R_LEDGER_TX_CATEGORIZE: u64 = 72u64
 const R_LEDGER_TRANSFERS_MATCH: u64 = 73u64
+const R_RULES_LIST: u64 = 74u64
+const R_RULES_CREATE: u64 = 75u64
+const R_RULE_UPDATE: u64 = 76u64
+const R_RULE_DELETE: u64 = 77u64
+const R_PATTERNS_LIST: u64 = 78u64
+const R_PATTERN_GET: u64 = 79u64
+
+@derive(std.Json)
+priv struct CreateRuleBody {
+    name: str,
+    matcher: RuleMatch,
+    action: RuleAction,
+    priority: Option<i64> = Option.None,
+    enabled: Option<bool> = Option.None,
+}
+
+@derive(std.Json)
+priv struct UpdateRuleBody {
+    name: Option<str> = Option.None,
+    matcher: Option<RuleMatch> = Option.None,
+    action: Option<RuleAction> = Option.None,
+    priority: Option<i64> = Option.None,
+    enabled: Option<bool> = Option.None,
+}
 
 @derive(std.Json)
 priv struct CategorizeTransactionsBody {
@@ -1164,6 +1188,12 @@ pub fn api_routes() -> Vec<http.Endpoint> {
     routes.push(http.post_route("/api/v1/workspaces/{ws}/accounts/{id}/transactions/import"))
     routes.push(http.post_route("/api/v1/workspaces/{ws}/transactions/categorize"))
     routes.push(http.post_route("/api/v1/workspaces/{ws}/transfers/match"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/rules"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/rules"))
+    routes.push(http.patch_route("/api/v1/workspaces/{ws}/rules/{id}"))
+    routes.push(http.delete_route("/api/v1/workspaces/{ws}/rules/{id}"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/patterns"))
+    routes.push(http.get_route("/api/v1/workspaces/{ws}/patterns/{id}"))
     routes
 }
 
@@ -2343,7 +2373,9 @@ priv fn handle_route_fallible(
     headers: Vec<(str, str)>,
     body: str,
 ) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
-    if index == R_MCP || index >= R_OAUTH_TOKEN {
+    if index >= R_RULES_LIST {
+        handle_route_rules_patterns(index, ws, id, query, headers, body)?
+    } else if index == R_MCP || index >= R_OAUTH_TOKEN {
         handle_route_oauth_web(config, index, ws, id, slug, tab, token, file, query, headers, body)?
     } else if index < R_CONNECTIONS_GET {
         handle_route_core_conn(config, index, ws, id, headers, body)?
@@ -3816,6 +3848,133 @@ priv fn handle_route_oauth_web(
     if index == R_MCP {
         let auth_header: Option<str> = header_get(headers.clone(), "Authorization")
         return handle_mcp(config.clone(), auth_header, body.clone())
+    }
+    fail .NotFound { resource: "route" }
+}
+
+priv fn http_require_opt_str_field(c: std.json.Cursor, key: str) -> () fails { AppError } {
+    try {
+        let _ = c.opt_str(key)?
+    } catch {
+        _e => fail .BadRequest { message: "matcher.amount.${key} must be a decimal string" }
+    }
+}
+
+priv fn http_check_amount_obj_decimals(c: std.json.Cursor) -> () fails { AppError } {
+    http_require_opt_str_field(c, "amount")?
+    http_require_opt_str_field(c, "min")?
+    http_require_opt_str_field(c, "max")?
+}
+
+pub fn http_check_rule_matcher_decimals(matcher_c: std.json.Cursor) -> () fails { AppError } {
+    let amt_opt: Option<std.json.Cursor> = try {
+        matcher_c.opt_field("amount")?
+    } catch {
+        _e => fail .BadRequest { message: "Invalid JSON body" }
+    }
+    let amt_c: std.json.Cursor = match amt_opt {
+        Option.Some(c) => c,
+        Option.None => return (),
+    }
+    http_check_amount_obj_decimals(amt_c)?
+    for variant in ["Exact", "Range", "exact", "range"] {
+        let inner_opt: Option<std.json.Cursor> = try {
+            amt_c.opt_field(variant)?
+        } catch {
+            _e => Option<std.json.Cursor>.None
+        }
+        match inner_opt {
+            Option.Some(inner) => http_check_amount_obj_decimals(inner)?,
+            Option.None => (),
+        }
+    }
+}
+
+priv fn http_check_rule_body_decimals(body: str) -> () fails { AppError } {
+    let trimmed: str = std.text.trim(body)
+    if trimmed.len() == 0u64 {
+        return ()
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let m_opt: Option<std.json.Cursor> = try {
+        root.opt_field("matcher")?
+    } catch {
+        _e => fail .BadRequest { message: "Invalid JSON body" }
+    }
+    match m_opt {
+        Option.Some(mc) => http_check_rule_matcher_decimals(mc)?,
+        Option.None => (),
+    }
+}
+
+priv fn handle_route_rules_patterns(
+    index: u64,
+    ws: str,
+    id: str,
+    query: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let ws_id: Id<WorkspaceTag> = Id.new<WorkspaceTag>(ws.clone())
+    if index == R_RULES_LIST {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws, .Viewer)?
+        let rules: Vec<Rule> = ledger_list_rules(ws_id)?
+        return http.Response.json(200u16, rules)
+    }
+    if index == R_RULES_CREATE {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws, .Member)?
+        let req: CreateRuleBody = decode_json_body<CreateRuleBody>(body.clone())?
+        http_check_rule_body_decimals(body)?
+        let created: Rule = ledger_create_rule(
+            ws_id,
+            req.name,
+            req.matcher,
+            req.action,
+            req.priority ?? 0i64,
+            req.enabled ?? true,
+        )?
+        return http.Response.json(201u16, created)
+    }
+    if index == R_RULE_UPDATE {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws, .Member)?
+        let req: UpdateRuleBody = decode_json_body<UpdateRuleBody>(body.clone())?
+        http_check_rule_body_decimals(body)?
+        let updated: Rule = ledger_update_rule(
+            ws_id,
+            id,
+            req.name,
+            req.matcher,
+            req.action,
+            req.priority,
+            req.enabled,
+        )?
+        return http.Response.json(200u16, updated)
+    }
+    if index == R_RULE_DELETE {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws, .Member)?
+        ledger_delete_rule(ws_id, id)?
+        return raw_json_response(200u16, r#"{"deleted":true}"#.clone())
+    }
+    if index == R_PATTERNS_LIST {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws, .Viewer)?
+        let as_of: Option<IsoDate> = query_iso_date_opt(query.clone(), "as_of")?
+        let detectors: Option<Vec<str>> = rp_parse_detectors_param(query_nonempty(query.clone(), "detector"))
+        let kind: Option<str> = query_nonempty(query.clone(), "kind")
+        let include_ended: bool = query_bool_or(query, "include_ended", false)?
+        let result: PatternScanResult = ledger_scan_patterns(ws_id, as_of, detectors, kind, include_ended)?
+        return http.Response.json(200u16, result)
+    }
+    if index == R_PATTERN_GET {
+        let auth: AuthContext = authenticate_headers(headers)?
+        let _ = authorize_workspace(auth, ws, .Viewer)?
+        let as_of: Option<IsoDate> = query_iso_date_opt(query, "as_of")?
+        let record: PatternRecord = ledger_get_pattern(ws_id, id, as_of)?
+        return http.Response.json(200u16, record)
     }
     fail .NotFound { resource: "route" }
 }

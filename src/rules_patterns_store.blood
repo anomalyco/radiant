@@ -1,0 +1,535 @@
+/// Store functions for structural rules (CRUD, stored beside the ledger) and
+/// read-only pattern scans (zero DB writes, bulk queries).
+namespace radiant.blood
+
+@derive(sql.Row)
+priv struct RpRuleRow {
+    id: str,
+    name: str,
+    matcher_json: str,
+    action_json: str,
+    priority: i64,
+    enabled: i64,
+    origin_json: str,
+    created_at: str,
+    updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct RpAccountIdRow {
+    id: str,
+}
+
+@derive(sql.Row)
+priv struct RpSysAccountRow {
+    id: str,
+    system_kind: str,
+}
+
+@derive(sql.Row)
+priv struct RpPatternTxRow {
+    id: str,
+    account_id: str,
+    date: str,
+    payee: Option<str>,
+    pending: i64,
+    merchant_id: Option<str>,
+    merchant_name: Option<str>,
+    merchant_name_raw: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct RpPatternPostingRow {
+    transaction_id: str,
+    account_id: str,
+    commodity: str,
+    amount: str,
+    transfer_id: Option<str>,
+    primary_col: bool,
+}
+
+priv fn rp_decode_rule_row(r: RpRuleRow) -> Rule fails { AppError } {
+    let matcher: RuleMatch = try {
+        std.json.decode<RuleMatch>(r.matcher_json)?
+    } catch {
+        _e => fail .Internal { message: "invalid rule matcher JSON in database" }
+    }
+    let action: RuleAction = try {
+        std.json.decode<RuleAction>(r.action_json)?
+    } catch {
+        _e => fail .Internal { message: "invalid rule action JSON in database" }
+    }
+    let origin: RuleOrigin = try {
+        std.json.decode<RuleOrigin>(r.origin_json)?
+    } catch {
+        _e => fail .Internal { message: "invalid rule origin JSON in database" }
+    }
+    Rule {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        matcher: matcher,
+        action: action,
+        priority: r.priority,
+        enabled: r.enabled != 0i64,
+        origin: origin,
+        created_at: r.created_at.clone(),
+        updated_at: r.updated_at.clone(),
+    }
+}
+
+priv fn rp_validate_rule_accounts(
+    ws_raw: str,
+    matcher: RuleMatch,
+    action: RuleAction,
+) -> () needs { sql.Db } fails { AppError } {
+    match action {
+        RuleAction.Transfer { account_id } => {
+            let found: Option<RpAccountIdRow> = lg_opt<RpAccountIdRow>(
+                "SELECT id FROM account WHERE workspace_id = ? AND id = ? AND deleted_at IS NULL AND closed = 0 AND system_kind IS NULL AND (kind = 'asset' OR kind = 'liability') LIMIT 1",
+                [sql.text(ws_raw.clone()), sql.text(account_id)],
+            )?
+            if found is Option.None {
+                fail .BadRequest { message: "transfer rule target must be an open asset or liability account" }
+            }
+        }
+        RuleAction.WaitForLink => (),
+        RuleAction.Ask => (),
+    }
+    match matcher.account_id {
+        Option.Some(aid) => {
+            let found: Option<RpAccountIdRow> = lg_opt<RpAccountIdRow>(
+                "SELECT id FROM account WHERE workspace_id = ? AND id = ? AND deleted_at IS NULL AND system_kind IS NULL AND (kind = 'asset' OR kind = 'liability') LIMIT 1",
+                [sql.text(ws_raw), sql.text(aid)],
+            )?
+            if found is Option.None {
+                fail .BadRequest { message: "rule matcher account_id must be an active asset or liability account" }
+            }
+        }
+        Option.None => (),
+    }
+}
+
+pub fn ledger_list_rules(ws_id: Id<WorkspaceTag>) -> Vec<Rule> needs { sql.Db } fails { AppError } {
+    let rows: Vec<RpRuleRow> = lg_query_as<RpRuleRow>(
+        "SELECT id, name, matcher_json, action_json, priority, enabled, origin_json, created_at, updated_at FROM rule WHERE workspace_id = ? ORDER BY priority DESC, id ASC",
+        [sql.text(ws_id.raw.clone())],
+    )?
+    let out: Vec<Rule> = []
+    for i in 0u64..rows.len() {
+        out.push(rp_decode_rule_row(rows[i].clone())?)
+    }
+    out
+}
+
+pub fn ledger_load_enabled_rules(ws_raw: str) -> Vec<Rule> needs { sql.Db } fails { AppError } {
+    let rows: Vec<RpRuleRow> = lg_query_as<RpRuleRow>(
+        "SELECT id, name, matcher_json, action_json, priority, enabled, origin_json, created_at, updated_at FROM rule WHERE workspace_id = ? AND enabled = 1 ORDER BY priority DESC, id ASC",
+        [sql.text(ws_raw)],
+    )?
+    let out: Vec<Rule> = []
+    for i in 0u64..rows.len() {
+        out.push(rp_decode_rule_row(rows[i].clone())?)
+    }
+    out
+}
+
+pub fn ledger_create_rule(
+    ws_id: Id<WorkspaceTag>,
+    name: str,
+    matcher: RuleMatch,
+    action: RuleAction,
+    priority: i64,
+    enabled: bool,
+) -> Rule needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let clean_name: str = std.text.trim(name).clone()
+    match validate_rule(clean_name.clone(), matcher.clone(), action.clone()) {
+        Result.Ok { .. } => (),
+        Result.Err { error } => fail .BadRequest { message: error },
+    }
+    let id: str = lg_new_id("rule")?
+    let now: str = lg_now()
+    let origin: RuleOrigin = RuleOrigin.Person
+    let matcher_json: str = std.json.encode<RuleMatch>(matcher.clone())
+    let action_json: str = std.json.encode<RuleAction>(action.clone())
+    let origin_json: str = std.json.encode<RuleOrigin>(origin.clone())
+    let enabled_i: i64 = if enabled { 1i64 } else { 0i64 }
+    let ws_in: str = ws_id.raw.clone()
+    let id_in: str = id.clone()
+    let name_in: str = clean_name.clone()
+    let matcher_in: RuleMatch = matcher.clone()
+    let action_in: RuleAction = action.clone()
+    let now_in: str = now.clone()
+    let outcome: Result<Rule, AppError> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Result<Rule, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let pre: Result<bool, AppError> = try {
+                Result<bool, AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        rp_validate_rule_accounts(ws_in.clone(), matcher_in.clone(), action_in.clone())?
+                        true
+                    }
+                }
+            } catch {
+                e => Result<bool, AppError>.Err { error: e }
+            }
+            match pre {
+                Result.Ok { .. } => (),
+                Result.Err { error } => return Result<Rule, AppError>.Err { error: error },
+            }
+            let _ = provide { sql.InTx(tx.id()) } {
+                sql.exec(
+                    "INSERT INTO rule (workspace_id, id, name, matcher_json, action_json, priority, enabled, origin_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        sql.text(ws_in.clone()),
+                        sql.text(id_in.clone()),
+                        sql.text(name_in.clone()),
+                        sql.text(matcher_json.clone()),
+                        sql.text(action_json.clone()),
+                        sql.int(priority),
+                        sql.int(enabled_i),
+                        sql.text(origin_json.clone()),
+                        sql.text(now_in.clone()),
+                        sql.text(now_in.clone()),
+                    ],
+                )?
+            }
+            Result<Rule, AppError>.Ok {
+                value: Rule {
+                    id: id_in.clone(),
+                    name: name_in.clone(),
+                    matcher: matcher_in.clone(),
+                    action: action_in.clone(),
+                    priority: priority,
+                    enabled: enabled,
+                    origin: origin.clone(),
+                    created_at: now_in.clone(),
+                    updated_at: now_in.clone(),
+                },
+            }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    match outcome {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail error,
+    }
+}
+
+pub fn ledger_update_rule(
+    ws_id: Id<WorkspaceTag>,
+    rule_id: str,
+    name: Option<str>,
+    matcher: Option<RuleMatch>,
+    action: Option<RuleAction>,
+    priority: Option<i64>,
+    enabled: Option<bool>,
+) -> Rule needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let now_in: str = lg_now()
+    let ws_in: str = ws_id.raw.clone()
+    let id_in: str = rule_id.clone()
+    let name_in: Option<str> = name.clone()
+    let matcher_in: Option<RuleMatch> = matcher.clone()
+    let action_in: Option<RuleAction> = action.clone()
+    let outcome: Result<Rule, AppError> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Result<Rule, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let prep: Result<Rule, AppError> = try {
+                Result<Rule, AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        let row_opt: Option<RpRuleRow> = lg_opt<RpRuleRow>(
+                            "SELECT id, name, matcher_json, action_json, priority, enabled, origin_json, created_at, updated_at FROM rule WHERE workspace_id = ? AND id = ? LIMIT 1",
+                            [sql.text(ws_in.clone()), sql.text(id_in.clone())],
+                        )?
+                        let existing: Rule = match row_opt {
+                            Option.Some(r) => rp_decode_rule_row(r)?,
+                            Option.None => fail .NotFound { resource: "rule" },
+                        }
+                        let next_name: str = match name_in.clone() {
+                            Option.Some(n) => std.text.trim(n).clone(),
+                            Option.None => existing.name.clone(),
+                        }
+                        let next_matcher: RuleMatch = match matcher_in.clone() {
+                            Option.Some(m) => m,
+                            Option.None => existing.matcher.clone(),
+                        }
+                        let next_action: RuleAction = match action_in.clone() {
+                            Option.Some(a) => a,
+                            Option.None => existing.action.clone(),
+                        }
+                        let next_priority: i64 = priority ?? existing.priority
+                        let next_enabled: bool = enabled ?? existing.enabled
+                        match validate_rule(next_name.clone(), next_matcher.clone(), next_action.clone()) {
+                            Result.Ok { .. } => (),
+                            Result.Err { error } => fail .BadRequest { message: error },
+                        }
+                        rp_validate_rule_accounts(ws_in.clone(), next_matcher.clone(), next_action.clone())?
+                        Rule {
+                            id: existing.id,
+                            name: next_name,
+                            matcher: next_matcher,
+                            action: next_action,
+                            priority: next_priority,
+                            enabled: next_enabled,
+                            origin: existing.origin,
+                            created_at: existing.created_at,
+                            updated_at: now_in.clone(),
+                        }
+                    }
+                }
+            } catch {
+                e => Result<Rule, AppError>.Err { error: e }
+            }
+            let updated: Rule = match prep {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<Rule, AppError>.Err { error: error },
+            }
+            let m_json: str = std.json.encode<RuleMatch>(updated.matcher.clone())
+            let a_json: str = std.json.encode<RuleAction>(updated.action.clone())
+            let en_i: i64 = if updated.enabled { 1i64 } else { 0i64 }
+            let _ = provide { sql.InTx(tx.id()) } {
+                sql.exec(
+                    "UPDATE rule SET name = ?, matcher_json = ?, action_json = ?, priority = ?, enabled = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                    [
+                        sql.text(updated.name.clone()),
+                        sql.text(m_json),
+                        sql.text(a_json),
+                        sql.int(updated.priority),
+                        sql.int(en_i),
+                        sql.text(updated.updated_at.clone()),
+                        sql.text(ws_in.clone()),
+                        sql.text(id_in.clone()),
+                    ],
+                )?
+            }
+            Result<Rule, AppError>.Ok { value: updated }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    match outcome {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail error,
+    }
+}
+
+pub fn ledger_delete_rule(
+    ws_id: Id<WorkspaceTag>,
+    rule_id: str,
+) -> () needs { sql.Db } fails { AppError } {
+    let ws_in: str = ws_id.raw.clone()
+    let id_in: str = rule_id.clone()
+    let outcome: Result<bool, AppError> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Result<bool, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let cnt: i64 = provide { sql.InTx(tx.id()) } {
+                sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM rule WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws_in.clone()), sql.text(id_in.clone())],
+                )?
+            }
+            if cnt == 0i64 {
+                return Result<bool, AppError>.Err { error: .NotFound { resource: "rule" } }
+            }
+            let _ = provide { sql.InTx(tx.id()) } {
+                sql.exec(
+                    "DELETE FROM rule WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws_in.clone()), sql.text(id_in.clone())],
+                )?
+            }
+            Result<bool, AppError>.Ok { value: true }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    match outcome {
+        Result.Ok { .. } => (),
+        Result.Err { error } => fail error,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Patterns (read-only scan)
+// ---------------------------------------------------------------------------
+
+priv fn rp_nonempty(v: Option<str>) -> Option<str> {
+    match v {
+        Option.Some(s) => if s.len() > 0u64 { Option.Some(s.clone()) } else { Option<str>.None },
+        Option.None => Option<str>.None,
+    }
+}
+
+priv fn rp_first_nonempty2(a: Option<str>, b: Option<str>) -> Option<str> {
+    match rp_nonempty(a) {
+        Option.Some(s) => Option.Some(s),
+        Option.None => rp_nonempty(b),
+    }
+}
+
+priv fn rp_first_nonempty3(a: Option<str>, b: Option<str>, c: Option<str>) -> Option<str> {
+    match rp_nonempty(a) {
+        Option.Some(s) => Option.Some(s),
+        Option.None => rp_first_nonempty2(b, c),
+    }
+}
+
+pub fn rp_parse_detectors_param(raw: Option<str>) -> Option<Vec<str>> {
+    match raw {
+        Option.None => Option<Vec<str>>.None,
+        Option.Some(s) => {
+            let trimmed: str = std.text.trim(s).clone()
+            if trimmed.len() == 0u64 {
+                return Option<Vec<str>>.None
+            }
+            let parts: Vec<str> = std.text.split(trimmed, ",")
+            let out: Vec<str> = []
+            for i in 0u64..parts.len() {
+                let item: str = std.text.trim(parts[i]).clone()
+                if item.len() > 0u64 {
+                    out.push(item)
+                }
+            }
+            if out.len() == 0u64 {
+                Option<Vec<str>>.None
+            } else {
+                Option.Some(out)
+            }
+        }
+    }
+}
+
+pub fn ledger_scan_patterns(
+    ws_id: Id<WorkspaceTag>,
+    as_of: Option<IsoDate>,
+    detectors: Option<Vec<str>>,
+    kind: Option<str>,
+    include_ended: bool,
+) -> PatternScanResult needs { sql.Db, std.sys.Clock } fails { AppError } {
+    match kind.clone() {
+        Option.Some(k) => {
+            if !pattern_kind_valid(k.clone()) {
+                fail .BadRequest { message: "unknown pattern kind: ${k}" }
+            }
+        }
+        Option.None => (),
+    }
+    let as_of_str: str = match as_of {
+        Option.Some(d) => d.raw.clone(),
+        Option.None => lg_today(),
+    }
+    let ws_raw: str = ws_id.raw.clone()
+    let sys_rows: Vec<RpSysAccountRow> = lg_query_as<RpSysAccountRow>(
+        "SELECT id, system_kind FROM account WHERE workspace_id = ? AND system_kind IS NOT NULL AND deleted_at IS NULL",
+        [sql.text(ws_raw.clone())],
+    )?
+    let uncat_id: str = "".clone()
+    let transit_id: str = "".clone()
+    let opening_id: str = "".clone()
+    let recon_id: str = "".clone()
+    let conv_id: str = "".clone()
+    for i in 0u64..sys_rows.len() {
+        let r: RpSysAccountRow = sys_rows[i].clone()
+        if r.system_kind == "uncategorized" {
+            uncat_id = r.id
+        } else if r.system_kind == "transfers_in_transit" {
+            transit_id = r.id
+        } else if r.system_kind == "opening_balances" {
+            opening_id = r.id
+        } else if r.system_kind == "reconciliation_differences" {
+            recon_id = r.id
+        } else if r.system_kind == "conversions" {
+            conv_id = r.id
+        }
+    }
+
+    let tx_rows: Vec<RpPatternTxRow> = lg_query_as<RpPatternTxRow>(
+        "SELECT t.id, t.account_id, t.date, t.payee, t.pending, st.merchant_id, st.merchant_name, st.merchant_name_raw FROM \"transaction\" t LEFT JOIN source_transaction st ON st.workspace_id = t.workspace_id AND st.id = t.source_transaction_id WHERE t.workspace_id = ? AND t.deleted_at IS NULL AND t.date <= ? ORDER BY t.date ASC, t.id ASC",
+        [sql.text(ws_raw.clone()), sql.text(as_of_str.clone())],
+    )?
+    let posting_rows: Vec<RpPatternPostingRow> = lg_query_as<RpPatternPostingRow>(
+        "SELECT transaction_id, account_id, commodity, amount, transfer_id, \"primary\" AS primary_col FROM posting WHERE workspace_id = ?",
+        [sql.text(ws_raw)],
+    )?
+
+    let txns: Vec<PatternTxn> = []
+    for i in 0u64..tx_rows.len() {
+        let t: RpPatternTxRow = tx_rows[i].clone()
+        let prim_opt: Option<RpPatternPostingRow> = Option<RpPatternPostingRow>.None
+        let non_primary: Vec<RpPatternPostingRow> = []
+        let transfer: bool = false
+        for j in 0u64..posting_rows.len() {
+            if posting_rows[j].transaction_id != t.id {
+                continue
+            }
+            let p: RpPatternPostingRow = posting_rows[j].clone()
+            if (p.transfer_id is Option.Some)
+                || (transit_id.len() > 0u64 && p.account_id == transit_id)
+                || (opening_id.len() > 0u64 && p.account_id == opening_id)
+                || (recon_id.len() > 0u64 && p.account_id == recon_id)
+                || (conv_id.len() > 0u64 && p.account_id == conv_id)
+            {
+                transfer = true
+            }
+            if p.primary_col {
+                prim_opt = Option.Some(p)
+            } else {
+                non_primary.push(p)
+            }
+        }
+        let prim: RpPatternPostingRow = match prim_opt {
+            Option.Some(p) => p,
+            Option.None => continue,
+        }
+        let amount: decimal.Decimal = lg_parse_dec(prim.amount)?
+        let category_id: Option<str> = if non_primary.len() == 1u64
+            && (uncat_id.len() == 0u64 || non_primary[0u64].account_id != uncat_id)
+        {
+            Option.Some(non_primary[0u64].account_id.clone())
+        } else {
+            Option<str>.None
+        }
+        let payee: Option<str> = rp_first_nonempty3(t.payee.clone(), t.merchant_name.clone(), t.merchant_name_raw.clone())
+        let raw_payee: Option<str> = rp_first_nonempty2(t.merchant_name_raw.clone(), t.payee.clone())
+        let dk_src: str = rp_first_nonempty3(t.merchant_name, t.merchant_name_raw, t.payee) ?? "".clone()
+        let dk: str = descriptor_key(dk_src)
+        let group_key: Option<str> = if dk.len() > 0u64 { Option.Some(dk) } else { Option<str>.None }
+        txns.push(PatternTxn {
+            id: t.id,
+            date: t.date,
+            amount: amount,
+            commodity: prim.commodity,
+            account_id: t.account_id,
+            merchant_id: t.merchant_id,
+            payee: payee,
+            raw_payee: raw_payee,
+            group_key: group_key,
+            category_id: category_id,
+            pending: t.pending != 0i64,
+            transfer: transfer,
+        })
+    }
+    scan_patterns(txns, as_of_str, detectors, kind, include_ended)
+}
+
+pub fn ledger_get_pattern(
+    ws_id: Id<WorkspaceTag>,
+    pattern_id: str,
+    as_of: Option<IsoDate>,
+) -> PatternRecord needs { sql.Db, std.sys.Clock } fails { AppError } {
+    if !pattern_id.starts_with("pat_") || pattern_id.len() != 28u64 {
+        fail .BadRequest { message: "invalid pattern id" }
+    }
+    let scan: PatternScanResult = ledger_scan_patterns(ws_id, as_of, Option<Vec<str>>.None, Option<str>.None, true)?
+    for i in 0u64..scan.patterns.len() {
+        if scan.patterns[i].id == pattern_id {
+            return scan.patterns[i].clone()
+        }
+    }
+    fail .NotFound { resource: "pattern" }
+}
