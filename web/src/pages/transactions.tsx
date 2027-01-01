@@ -77,7 +77,7 @@ export function Transactions(props: Props) {
     const comm = accountCommodity()
     let sum = "0"
     for (const t of rows()) {
-      if (t.pending || t.voided) continue
+      if (t.pending || Boolean(t.deleted_at)) continue
       if (!accId || t.account_id === accId) {
         if (t.commodity === comm) sum = addDecimalStrings(sum, t.amount)
       } else if (t.splits) {
@@ -201,7 +201,7 @@ export function Transactions(props: Props) {
                       ? { kind: "workspace" as const, slug: props.workspace.slug, tab: "accounts" as const, accountId: tx.account_id }
                       : null
                   return (
-                    <tr data-dim={tx.pending || tx.voided ? "" : undefined}>
+                    <tr data-dim={tx.pending || Boolean(tx.deleted_at) ? "" : undefined}>
                       <td class="mono muted" style={{ "white-space": "nowrap" }}>{tx.date}</td>
                       <td>
                         <span class="cell-title">
