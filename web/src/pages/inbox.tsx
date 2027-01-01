@@ -2,7 +2,7 @@ import { createMemo, createResource, createSignal, For, Show } from "solid-js"
 import { Button } from "@opencode/ui/button"
 import { wsApi, wsRead } from "../api"
 import type { BootWorkspace } from "../boot"
-import { formatMoney } from "../format"
+import { formatCategoryName, formatMoney } from "../format"
 import type { Account, InboxItem, InboxResult, LoanChangeReason, Proposal } from "../types"
 import { attempt } from "../ui/feedback"
 
@@ -64,8 +64,7 @@ export function Inbox(props: Props) {
     const expense: Array<CategoryOption> = []
     const income: Array<CategoryOption> = []
     for (const cat of all) {
-      const parent = cat.parent_id ? byId.get(cat.parent_id) : undefined
-      const label = parent ? `${parent.name} > ${cat.name}` : cat.name
+      const label = formatCategoryName(cat, byId)
       labelById.set(cat.id, label)
       if (cat.closed || cat.deleted_at) continue
       if (cat.kind === "expense") expense.push({ id: cat.id, label })
