@@ -171,6 +171,10 @@ system accounts) in 2 passes: all `source_*` winners first, then `change` entity
 Each workspace has five system accounts (`SystemAccountKind`), seeded directly with 0 `change`
 rows unless renamed or edited: `Uncategorized`, `Transfers in transit`, `Opening balances`,
 `Reconciliation differences`, and `Conversions` (`conversions`, `equity`, multi-commodity).
+Every new workspace (and `POST /api/v1/workspaces/{ws}/dev/reset`) is also seeded with the 46
+default categories documented in [docs/categories.md](categories.md) (4 flat `income` + 11
+`expense` groups + 31 `expense` children). They are normal, editable `account` rows with
+`commodity = NULL`, seeded via `AccountOp.Create` in `change` with no `batch` row.
 
 ID prefixes and order-independent pending → posted: source rows use 24-hex deterministic hashes
 with distinct prefixes (`sacc_`, `stx_`, `snp_`); bridged ledger rows use clean `acc_`, `tx_`,
@@ -270,6 +274,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/types.blood` — shared `WorkspaceRole`, `SyncTrigger`, `SyncRunStatus`, `ConnectMode`,
   `AppError`, and prefixed UUIDv7 `new_id`.
 - `src/domain.blood` — typed provider-neutral domain core and normalized sync records.
+- `src/default_categories.blood` — 46 default income/expense categories seeded into new workspaces and on `dev/reset`.
 - `src/schema_v2.blood` — 23-table idempotent SQLite DDL (`init_schema_v2`) and MySQL/Vitess
   DDL (`SCHEMA_V2_MYSQL_SQL`).
 - `src/planetscale_mysql.blood` — `PlanetScaleMySql` `sql.Db` adapter for PlanetScale

@@ -5879,3 +5879,146 @@ test "ledger_store batch manual import Option 1 re-import, undo, rebuild, and va
         }
     }
 }
+
+test "ledger_store default categories seeded on workspace create, idempotent, editable, undoable, rebuildable" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let owner: V2User = v2_upsert_user("iss", "s22_def", "s22@example.com", Option.None)?
+                let ws: Id<WorkspaceTag> = v2_create_workspace(owner.id, "S22 Defaults", "s22-defaults", Currency.parse("USD")?)?.id
+
+                // 1. Exact 46 default categories (4 flat income, 11 expense parents, 31 expense children)
+                let specs: Vec<DefaultCategorySpec> = default_categories()
+                assert specs.len() == DEFAULT_CATEGORY_COUNT
+                assert DEFAULT_CATEGORY_COUNT == 46u64
+
+                let cats: Vec<LedgerAccountRow> = ledger_list_categories(ws.clone(), false, false)?
+                assert cats.len() == 46u64
+                let income_flat: u64 = 0u64
+                let expense_parents: u64 = 0u64
+                let expense_children: u64 = 0u64
+                let gas_under_bills: bool = false
+                let gas_under_trans: bool = false
+                let bills_id: str = "cat_bills_utilities_${ws.raw.clone()}"
+                let trans_id: str = "cat_transportation_${ws.raw.clone()}"
+                for i in 0u64..cats.len() {
+                    let c: LedgerAccountRow = cats[i].clone()
+                    assert c.commodity == Option.None
+                    assert c.system_kind == Option.None
+                    assert !c.closed
+                    if c.kind == AccountKind.Income {
+                        assert c.parent_id == Option.None
+                        income_flat = income_flat + 1u64
+                    } else {
+                        assert c.kind == AccountKind.Expense
+                        match c.parent_id.clone() {
+                            Option.None => {
+                                expense_parents = expense_parents + 1u64
+                                assert c.description == Option.None
+                            }
+                            Option.Some(pid) => {
+                                expense_children = expense_children + 1u64
+                                if c.name == "Gas" {
+                                    if pid.raw == bills_id {
+                                        gas_under_bills = true
+                                    }
+                                    if pid.raw == trans_id {
+                                        gas_under_trans = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                assert income_flat == 4u64
+                assert expense_parents == 11u64
+                assert expense_children == 31u64
+                assert gas_under_bills
+                assert gas_under_trans
+
+                // Verify every spec matches its projected row verbatim (name, kind, parent, description)
+                for i in 0u64..specs.len() {
+                    let s: DefaultCategorySpec = specs[i].clone()
+                    let expected_id: str = "cat_${s.slug.clone()}_${ws.raw.clone()}"
+                    let row: LedgerAccountRow = ls_find_account(cats.clone(), expected_id)?
+                    assert row.name == s.name
+                    assert row.kind == s.kind
+                    assert row.description == s.description
+                    let expected_parent: Option<Id<LedgerAccountTag>> = match s.parent_slug.clone() {
+                        Option.Some(p) => Option.Some(Id.new<LedgerAccountTag>("cat_${p}_${ws.raw.clone()}")),
+                        Option.None => Option<Id<LedgerAccountTag>>.None,
+                    }
+                    assert row.parent_id == expected_parent
+                }
+                assert ls_find_account(cats.clone(), "cat_home_insurance_${ws.raw.clone()}")?.description == Option.Some("home insurane")
+                assert ls_find_account(cats.clone(), "cat_health_insurance_${ws.raw.clone()}")?.description == Option.Some("health insurnace premiums")
+                assert ls_find_account(cats.clone(), "cat_refunds_${ws.raw.clone()}")?.description == Option.Some("Consulting, contract, and side income")
+
+                // 2. Activity (ledger_list_batches) starts empty on a fresh workspace
+                assert ledger_list_batches(ws.clone(), 50u64)?.batches.len() == 0u64
+
+                // 3. Idempotent re-seed keeps 46
+                ledger_seed_default_categories(ws.clone())?
+                assert ledger_list_categories(ws.clone(), false, false)?.len() == 46u64
+                assert ledger_list_batches(ws.clone(), 50u64)?.batches.len() == 0u64
+
+                // 4. Rename + delete default categories, re-seed does NOT resurrect, rebuild preserves, undo works
+                let groc_id: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("cat_groceries_${ws.raw.clone()}")
+                let trash_id: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("cat_trash_${ws.raw.clone()}")
+                let renamed: LedgerAccountRow = ledger_update_account(
+                    ws.clone(),
+                    groc_id.clone(),
+                    Option.Some("Groceries & Market"),
+                    false,
+                    Option<Id<LedgerAccountTag>>.None,
+                    false,
+                    Option<str>.None,
+                    Option<bool>.None,
+                )?
+                assert renamed.name == "Groceries & Market"
+                let rename_batch: Id<BatchTag> = ledger_list_batches(ws.clone(), 1u64)?.batches[0u64].id.clone()
+
+                let del_res: DeleteAccountResult = ledger_delete_account(ws.clone(), trash_id.clone(), Option<Id<LedgerAccountTag>>.None)?
+                assert del_res.deleted
+                let del_batch: Id<BatchTag> = match del_res.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.NotFound { resource: "batch" },
+                }
+                assert ledger_list_categories(ws.clone(), false, false)?.len() == 45u64
+
+                // Re-seed must NOT resurrect the deleted default category or overwrite the rename
+                ledger_seed_default_categories(ws.clone())?
+                let after_reseed: Vec<LedgerAccountRow> = ledger_list_categories(ws.clone(), false, false)?
+                assert after_reseed.len() == 45u64
+                assert ls_find_account(after_reseed, groc_id.raw.clone())?.name == "Groceries & Market"
+
+                // Rebuild after wiping account projection preserves rename and delete
+                let _ = sql.exec("DELETE FROM account WHERE workspace_id = ?", [sql.text(ws.raw.clone())])?
+                let _ = rebuild_workspace_ledger(ws.clone())?
+                let after_rb1: Vec<LedgerAccountRow> = ledger_list_categories(ws.clone(), false, false)?
+                assert after_rb1.len() == 45u64
+                assert ls_find_account(after_rb1, groc_id.raw.clone())?.name == "Groceries & Market"
+
+                // Undo delete and undo rename
+                let _ = ledger_undo_batch(ws.clone(), del_batch)?
+                let after_undo_del: Vec<LedgerAccountRow> = ledger_list_categories(ws.clone(), false, false)?
+                assert after_undo_del.len() == 46u64
+                assert ls_find_account(after_undo_del, trash_id.raw.clone())?.name == "Trash"
+
+                let _ = ledger_undo_batch(ws.clone(), rename_batch)?
+                let after_undo_ren: Vec<LedgerAccountRow> = ledger_list_categories(ws.clone(), false, false)?
+                assert after_undo_ren.len() == 46u64
+                assert ls_find_account(after_undo_ren, groc_id.raw.clone())?.name == "Groceries"
+
+                // Rebuild preserves all 46 restored defaults
+                let _ = sql.exec("DELETE FROM account WHERE workspace_id = ?", [sql.text(ws.raw.clone())])?
+                let _ = rebuild_workspace_ledger(ws.clone())?
+                let after_rb2: Vec<LedgerAccountRow> = ledger_list_categories(ws.clone(), false, false)?
+                assert after_rb2.len() == 46u64
+                assert ls_find_account(after_rb2.clone(), groc_id.raw.clone())?.name == "Groceries"
+                assert ls_find_account(after_rb2, trash_id.raw.clone())?.name == "Trash"
+            }
+        }
+    }
+}
