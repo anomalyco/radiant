@@ -100,7 +100,7 @@ Both transactions and accounts follow a unified `change` log + `reduce(source?, 
   `changes[0] = Create*`. The 5 system accounts are seeded directly.
 
 **Bank syncs are NOT undoable** and never write to `batch` or `change` (sync history lives in
-`sync_run`; post-sync auto-categorization writes a separate undoable `pipeline` batch). User,
+`sync_run`; post-sync transfer matching and auto-categorization each write a separate undoable `pipeline` batch). User,
 agent, and pipeline mutations write to `batch` and `change`. Undo/redo toggles
 `change.active` (`0` on undo, `1` on redo) on the root `user` or `pipeline` batch and re-projects — **zero**
 inverse `change` rows and **zero** side-effect `change` rows; every undo/redo still inserts a
@@ -200,6 +200,35 @@ Manual re-import (Option 1 — `reduce_transaction_with_sys` / `decide_reimport_
   changed (same commodity; `409` on commodity mismatch), appends a new `TransactionOp.Create`
   reusing the original `p1`/`p2` posting IDs so user edits (`payee`, `notes`, `date`, category,
   splits, transfers) stay intact and the re-import batch itself is undoable.
+
+Post-import pipeline order: `import / sync → match_transfers → auto_categorize` (runs in
+`run_sync_with_emb` and `ledger_import_manual_transactions`). Transfer matching is also available
+on demand via `POST /api/v1/workspaces/{ws}/transfers/match` (optional `{ dry_run?: bool }`) and
+MCP `transfers_match`.
+
+Transfer matching (`src/transfer_match.blood`, pure, rules-only, zero-AI, ported from Cost's
+`cost-match`):
+- **Candidates:** live, settled, unlinked 2-posting rows on tracked `asset`/`liability` accounts
+  whose counter-posting is `Uncategorized`, unlinked `Transfers in transit`, or
+  `pipeline`-categorized (never `user`-categorized).
+- **Order:**
+  1. **Vetoes:** pending rows; previously linked & undone/unlinked pair from `change`; refunds/fee
+     waivers (ignoring account name after `transfer from|to`); card inflow without payment phrase
+     or provider transfer tag; two liabilities without balance-transfer text.
+  2. **Same-currency card payments:** `card_date ∈ [bank − 3 cal days, bank + 1 biz day]`.
+  3. **Same-currency generic:** `≤ 1` biz day strict, `≤ 3` biz days with `mask` /
+     `institution_name` / dual `TRANSFER_*` clue; 1-to-1 best assignment per cluster, no
+     subset-sum.
+  4. **Cross-currency suggestions:** `≤ 5` biz days, `base_amount` within 5%, transfer signal.
+- **Hard rule:** cross-currency transfers are **never** auto-linked — not even in `hands_off` mode
+  (always left unlinked and returned only in `suggestions` for the inbox; manual
+  `POST /transfers/link` still links them).
+- **Modes & writes:** `balanced` and `hands_on` auto-link strict 1-edge clusters; `hands_off` also
+  auto-links same-currency 2–3 biz day clue-backed and best-assignment pairs. Writes one undoable
+  `pipeline` batch (`"Linked N transfer(s)"`) with `TransactionOp.Log` on each leg.
+- **One-sided transfer hold (`tm_looks_like_transfer_hold`):** skips auto-categorizing rows naming
+  another tracked account's `mask`/issuer + transfer wording (in all 3 modes) while waiting for
+  the other leg.
 
 Auto-categorization (`src/categorize.blood`, deterministic, local-only):
 - **Triggers:** runs automatically after bank sync (`run_sync`, scoped to that sync's touched
@@ -312,6 +341,8 @@ Business logic depends only on injected services declared in `needs { ... }`:
   Frankfurter v2; `FxClientStub` in tests).
 - `std.sys.Clock` — timestamps, expiry checks, and UUIDv7 time bits.
 - `std.sys.Random` — UUIDv7 entropy, opaque tokens, and encryption IVs.
+- `Embedder` — local static-embedding boundary (`EmbedderLive` when the `RBEM` v1 model is
+  loaded; `EmbedderNone` when no model is loaded or for lexical-only fallback/tests).
 - `PlaidWebhookCache` — shared in-memory JWK cache (`PlaidWebhookCacheLive`) used by
   `verify_plaid_webhook_cached`; verification occurs before parsing webhook JSON.
 - `std.sys.Fs` — the SQLite layer/root and the web shell (`web/dist` static assets) need
@@ -334,6 +365,8 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `data/potion-base-8m-i8.bin`).
 - `scripts/build-potion-i8.mjs` — builds `data/potion-base-8m-i8.bin` (`RBEM` v1 `int8`) from
   `minishlab/potion-base-8M`.
+- `src/transfer_match.blood` — pure, rules-only, zero-AI transfer matcher + one-sided transfer
+  hold check (`tm_looks_like_transfer_hold`), ported from Cost's `cost-match`.
 - `src/categorize.blood` — pure, deterministic 3-tier auto-categorizer (history + hybrid
   `potion-base-8M` `int8` embedding and IDF-weighted word & synonym Tier 3, with `hands_off`,
   `balanced`, and `hands_on` modes).
@@ -363,18 +396,19 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/web_shell.blood` — static assets from `web/dist`, HTML shell boot injection
   (`radiant-boot`), `/__RADIANT_BASE__` rewriting, Markdown negotiation/agent quickstart
   (`/index.md`), and security headers.
-- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 26 clean, unprefixed tools
+- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 27 clean, unprefixed tools
   (no `ledger_` prefix, no source mirror reads): sync (5), accounts (5), categories (4),
-  transactions (8), and transfers/undo/reports (4).
+  transactions (8), and transfers/undo/reports (5).
 - `src/main.blood` — native entrypoint wiring `PlanetScaleMySql` (when `DATABASE_URL` is set)
   or local `SqlitePool`, `ClientFetch`, `PlaidClientLive`, `FxClientLive`, OIDC client, `PlaidWebhookCacheLive`,
-  schema init, one-time startup loading of `data/potion-base-8m-i8.bin` via `EMBEDDING_MODEL_PATH`
-  (default `data/potion-base-8m-i8.bin`), and `http.serve_service` serving both the API and the
+  `Embedder` (`EmbedderLive` / `EmbedderNone`), schema init, one-time startup loading of
+  `data/potion-base-8m-i8.bin` via `EMBEDDING_MODEL_PATH` (default
+  `data/potion-base-8m-i8.bin`), and `http.serve_service` serving both the API and the
   built web shell.
 
 ## HTTP surface
 
-73 REST routes (`0..72`):
+74 REST routes (`0..73`):
 
 - `GET /health` — `{"ok":true,"service":"radiant-blood"}`.
 - `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
@@ -399,6 +433,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `DELETE /api/v1/workspaces/{ws}/transactions/{id}`,
   `POST /api/v1/workspaces/{ws}/transactions/{id}/restore`,
   `/transactions/{id}/splits`, `/transactions/{id}/journal`, `/transfers/link`,
+  `POST /api/v1/workspaces/{ws}/transfers/match` (optional `{ dry_run?: bool }`),
   `GET /api/v1/workspaces/{ws}/activity` (merges `batch` and `sync_run` tables, which remain
   separate in the DB; supports `?kind=all|edit|sync`, `?connection_id=`,
   `?include_empty=true|false`, `?limit=`; returns `undoable`, `undo_blocked_reason`, and
@@ -479,7 +514,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   - Static assets (`scheme.js`, `favicon.svg`, `/assets/*`), one-click Plaid connect at
     `/connect/{token}`, and agent quickstart Markdown at `/index.md` (also returned when
     `Accept` prefers `text/markdown`).
-- `POST /mcp` — exposes 26 clean, unprefixed tools:
+- `POST /mcp` — exposes 27 clean, unprefixed tools:
   - Sync (5): `workspaces_list`, `connections_list`, `connection_create_handoff`,
     `connection_sync`, `activity_list`.
   - Accounts (5): `accounts_list` (with `include_deleted`), `account_create`, `account_update`,
@@ -490,8 +525,8 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
     `false`), `transaction_get`, `transaction_create`, `transaction_update` (with `deleted: bool`),
     `transaction_split`, `transactions_batch_update` (with `deleted: bool`),
     `transactions_import`, `transactions_categorize`.
-  - Transfers, Undo & Reports (4): `transfer_link`, `batch_undo`, `balances_summary`,
-    `spending`.
+  - Transfers, Undo & Reports (5): `transfer_link`, `transfers_match`, `batch_undo`,
+    `balances_summary`, `spending`.
 
 ## Web SPA (monorepo `web/`)
 

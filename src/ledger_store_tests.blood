@@ -6252,3 +6252,161 @@ test "ledger_auto_categorize hands_off fallback, hands_on strict initial_sync, a
         }
     }
 }
+
+priv fn ls_tm_insert_src_tx(
+    ws_raw: str,
+    sacc_id: str,
+    stx_id: str,
+    ext_id: str,
+    date: str,
+    amount: str,
+    currency: str,
+    merchant_raw: str,
+    cat_primary: Option<str>,
+    cat_detailed: Option<str>,
+) -> Id<TransactionTag> needs { sql.Db } fails { sql.Error } {
+    let status_json: str = std.json.encode<TxStatus>(TxStatus.Posted { replaces_pending_ext_id: Option<str>.None })
+    let _ = sql.exec(
+        "INSERT INTO source_transaction (workspace_id, id, source_account_id, connection_id, provider, external_id, status_json, amount, currency, date, authorized_date, merchant_name_raw, merchant_name, merchant_id, category_primary, category_detailed, created_at, updated_at) VALUES (?, ?, ?, 'conn_tm', 'plaid', ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+        [
+            sql.text(ws_raw), sql.text(stx_id), sql.text(sacc_id), sql.text(ext_id.clone()),
+            sql.text(status_json), sql.text(amount), sql.text(currency), sql.text(date),
+            sql.text(merchant_raw), rb_opt_text(cat_primary), rb_opt_text(cat_detailed),
+        ],
+    )?
+    Id.new<TransactionTag>(ledger_tx_id_for_source("plaid", ext_id, Option<str>.None))
+}
+
+test "ledger_match_transfers same-currency, undo veto, late leg override, cross-currency, and hold" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let owner: V2User = v2_upsert_user("iss", "tm_owner", "tm@example.com", Option.Some("Owner"))?
+                let ws_row: V2Workspace = v2_create_workspace(owner.id, "TM WS", "tm-ws", Currency.parse("USD")?)?
+                let ws: Id<WorkspaceTag> = ws_row.id.clone()
+                let ws_raw: str = ws.raw.clone()
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let groc_id: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("cat_groceries_${ws_raw.clone()}")
+                let def_exp: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("cat_shopping_${ws_raw.clone()}")
+                let def_inc: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("cat_other_income_${ws_raw.clone()}")
+
+                let _ = sql.exec(
+                    "INSERT INTO source_account (workspace_id, id, connection_id, provider, external_id, institution_id, institution_name, name, mask, type, currency, current_balance, created_at, updated_at) VALUES (?, 'sacc_chk', 'conn_tm', 'plaid', 'ext_chk', 'ins_1', 'Chase', 'Checking', '1111', 'depository', 'USD', '5000.00', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+                    [sql.text(ws_raw.clone())],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO source_account (workspace_id, id, connection_id, provider, external_id, institution_id, institution_name, name, mask, type, currency, current_balance, created_at, updated_at) VALUES (?, 'sacc_sav', 'conn_tm', 'plaid', 'ext_sav', 'ins_1', 'Chase', 'Savings', '7327', 'depository', 'USD', '2000.00', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+                    [sql.text(ws_raw.clone())],
+                )?
+                let _ = sql.exec(
+                    "INSERT INTO source_account (workspace_id, id, connection_id, provider, external_id, institution_id, institution_name, name, mask, type, currency, current_balance, created_at, updated_at) VALUES (?, 'sacc_eur', 'conn_tm', 'plaid', 'ext_eur', 'ins_2', 'Wise', 'EUR Account', '9900', 'depository', 'EUR', '1000.00', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+                    [sql.text(ws_raw.clone())],
+                )?
+
+                // 1. Same-currency Checking -$500 (Fri 2026-04-03) <-> Savings +$500 (Mon 2026-04-06).
+                let fri_out: Id<TransactionTag> = ls_tm_insert_src_tx(ws_raw.clone(), "sacc_chk", "stx_f1", "f1", "2026-04-03", "-500.00", "USD", "ACH OUT", Option<str>.None, Option<str>.None)?
+                let mon_in: Id<TransactionTag> = ls_tm_insert_src_tx(ws_raw.clone(), "sacc_sav", "stx_m1", "m1", "2026-04-06", "500.00", "USD", "ACH IN", Option<str>.None, Option<str>.None)?
+                let _ = sync_source_to_ledger(ws.clone())?
+
+                let r1: MatchTransfersResult = ledger_match_transfers(ws.clone(), false)?
+                assert r1.linked_count == 1u64
+                assert r1.linked.len() == 1u64
+                let b1: Id<BatchTag> = match r1.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected batch_id for r1" },
+                }
+                let b1_sum: LedgerBatchSummary = ls_find_batch(ledger_list_batches(ws.clone(), 20u64)?, b1.clone())?
+                assert b1_sum.source == BatchSource.Pipeline
+                assert b1_sum.summary == Option.Some("Linked 1 transfer".clone())
+                let log_from: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ? AND entity_id = ? AND batch_id = ? AND op_json LIKE '%\"Log\"%' AND op_json LIKE '%Transfer: linked to Savings%'",
+                    [sql.text(ws_raw.clone()), sql.text(fri_out.raw.clone()), sql.text(b1.raw.clone())],
+                )?
+                let log_to: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ? AND entity_id = ? AND batch_id = ? AND op_json LIKE '%\"Log\"%' AND op_json LIKE '%Transfer: linked from Checking%'",
+                    [sql.text(ws_raw.clone()), sql.text(mon_in.raw.clone()), sql.text(b1.raw.clone())],
+                )?
+                assert log_from == 1i64
+                assert log_to == 1i64
+                let bal1: LedgerBalancesSummary = ledger_balances_summary(ws.clone(), Option<IsoDate>.None)?
+                assert bal1.in_transit.is_zero()
+
+                let tx_snap_sql: str = "SELECT COALESCE(GROUP_CONCAT(line, ';'), '') FROM (SELECT id || '|' || COALESCE(source_transaction_id,'') || '|' || account_id || '|' || date || '|' || COALESCE(payee,'') || '|' || pending || '|' || COALESCE(deleted_at,'') AS line FROM \"transaction\" WHERE workspace_id = ? ORDER BY id ASC)"
+                let p_snap_sql: str = "SELECT COALESCE(GROUP_CONCAT(line, ';'), '') FROM (SELECT id || '|' || transaction_id || '|' || account_id || '|' || commodity || '|' || amount || '|' || pending || '|' || COALESCE(transfer_id,'') || '|' || \"primary\" AS line FROM posting WHERE workspace_id = ? ORDER BY id ASC)"
+                let tx_before: str = sql.scalar<str>(tx_snap_sql.clone(), [sql.text(ws_raw.clone())])?
+                let p_before: str = sql.scalar<str>(p_snap_sql.clone(), [sql.text(ws_raw.clone())])?
+                let _ = rebuild_workspace_ledger(ws.clone())?
+                assert sql.scalar<str>(tx_snap_sql, [sql.text(ws_raw.clone())])? == tx_before
+                assert sql.scalar<str>(p_snap_sql, [sql.text(ws_raw.clone())])? == p_before
+
+                // 2. Undo pipeline batch -> both return to Uncategorized; re-run does NOT re-link (seen_pairs veto).
+                let _ = ledger_undo_batch(ws.clone(), b1)?
+                assert ledger_get_transaction(ws.clone(), fri_out.clone(), false)?.category_id == Option.Some(sys.uncategorized.clone())
+                assert ledger_get_transaction(ws.clone(), mon_in.clone(), false)?.category_id == Option.Some(sys.uncategorized.clone())
+                let r2: MatchTransfersResult = ledger_match_transfers(ws.clone(), false)?
+                assert r2.linked_count == 0u64
+                assert r2.batch_id is Option.None
+
+                // 3. Late-arriving second leg: pipeline-categorized -$250 is overridden; user-categorized -$250 is NOT touched.
+                let pipe_out: Id<TransactionTag> = ls_tm_insert_src_tx(ws_raw.clone(), "sacc_chk", "stx_p1", "p1", "2026-04-13", "-250.00", "USD", "ALDI #1", Option.Some("FOOD_AND_DRINK".clone()), Option.Some("FOOD_AND_DRINK_GROCERIES".clone()))?
+                let _ = sync_source_to_ledger(ws.clone())?
+                let rc_pipe: CategorizeResult = ledger_auto_categorize(ws.clone(), Option.Some([pipe_out.raw.clone()]), false, Option<CategorizeMode>.None, false)?
+                assert rc_pipe.categorized_count == 1u64
+                assert ledger_get_transaction(ws.clone(), pipe_out.clone(), false)?.category_id == Option.Some(groc_id.clone())
+
+                let pipe_in: Id<TransactionTag> = ls_tm_insert_src_tx(ws_raw.clone(), "sacc_sav", "stx_p2", "p2", "2026-04-14", "250.00", "USD", "Online transfer from Checking ...1111", Option<str>.None, Option<str>.None)?
+                let user_out: Id<TransactionTag> = ls_tm_insert_src_tx(ws_raw.clone(), "sacc_chk", "stx_u1", "u1", "2026-04-20", "-250.00", "USD", "PAYMENT", Option<str>.None, Option<str>.None)?
+                let user_in: Id<TransactionTag> = ls_tm_insert_src_tx(ws_raw.clone(), "sacc_sav", "stx_u2", "u2", "2026-04-21", "250.00", "USD", "DEPOSIT", Option<str>.None, Option<str>.None)?
+                let _ = sync_source_to_ledger(ws.clone())?
+                let _ = ledger_patch_transaction(ws.clone(), user_out.clone(), Option.None, false, Option.None, false, Option.None, Option.Some(groc_id.clone()), Option.None)?
+
+                let r3: MatchTransfersResult = ledger_match_transfers(ws.clone(), false)?
+                assert r3.linked_count == 1u64
+                assert r3.linked[0u64].from_tx_id == pipe_out.raw
+                assert r3.linked[0u64].to_tx_id == pipe_in.raw
+                assert ledger_get_transaction(ws.clone(), pipe_out, false)?.transfer is Option.Some
+                assert ledger_get_transaction(ws.clone(), pipe_in, false)?.transfer is Option.Some
+                assert ledger_get_transaction(ws.clone(), user_out, false)?.category_id == Option.Some(groc_id)
+                assert ledger_get_transaction(ws.clone(), user_in, false)?.transfer is Option.None
+
+                // 4. Cross-currency in hands_off mode: -$1,000 USD <-> +€910 EUR (EUR->USD = 1.10) is ONLY a suggestion.
+                let _ = v2_update_workspace_categorization(
+                    ws.clone(),
+                    Option.Some(CategorizeMode.HandsOff),
+                    true, Option.Some(def_exp.raw.clone()),
+                    true, Option.Some(def_inc.raw.clone()),
+                )?
+                let _ = fx_upsert_rates([
+                    FxRate { from_commodity: "EUR".clone(), to_commodity: "USD".clone(), date: "2026-04-22".clone(), rate: ls_dec("1.10") },
+                ], "2026-04-22T00:00:00Z".clone())?
+                let fx_out: Id<TransactionTag> = ls_tm_insert_src_tx(ws_raw.clone(), "sacc_chk", "stx_fx1", "fx1", "2026-04-22", "-1000.00", "USD", "WISE TRANSFER OUT", Option.Some("TRANSFER_OUT".clone()), Option.Some("TRANSFER_OUT_ACCOUNT_TRANSFER".clone()))?
+                let fx_in: Id<TransactionTag> = ls_tm_insert_src_tx(ws_raw.clone(), "sacc_eur", "stx_fx2", "fx2", "2026-04-22", "910.00", "EUR", "WISE TRANSFER IN", Option.Some("TRANSFER_IN".clone()), Option.Some("TRANSFER_IN_ACCOUNT_TRANSFER".clone()))?
+                let _ = sync_source_to_ledger(ws.clone())?
+
+                let r4: MatchTransfersResult = ledger_match_transfers(ws.clone(), false)?
+                assert r4.linked_count == 0u64
+                assert r4.batch_id is Option.None
+                assert r4.cross_currency_count == 1u64
+                assert r4.suggestions.len() == 1u64
+                assert r4.suggestions[0u64].kind == "cross_currency"
+                let rc_fx: CategorizeResult = ledger_auto_categorize(ws.clone(), Option.Some([fx_out.raw.clone(), fx_in.raw.clone()]), false, Option<CategorizeMode>.None, false)?
+                assert rc_fx.categorized_count == 0u64
+                let fx_out_v: LedgerTransactionView = ledger_get_transaction(ws.clone(), fx_out, false)?
+                let fx_in_v: LedgerTransactionView = ledger_get_transaction(ws.clone(), fx_in, false)?
+                assert fx_out_v.transfer is Option.None
+                assert fx_in_v.transfer is Option.None
+                assert fx_out_v.category_id == Option.Some(sys.uncategorized.clone())
+                assert fx_in_v.category_id == Option.Some(sys.uncategorized.clone())
+
+                // 5. One-sided transfer hold in hands_off mode (no Plaid TRANSFER_OUT tag, no other leg yet).
+                let hold_tx: Id<TransactionTag> = ls_tm_insert_src_tx(ws_raw, "sacc_chk", "stx_hold", "hold1", "2026-04-24", "-300.00", "USD", "Online transfer to Savings ...7327", Option<str>.None, Option<str>.None)?
+                let _ = sync_source_to_ledger(ws.clone())?
+                let rc_hold: CategorizeResult = ledger_auto_categorize(ws.clone(), Option.Some([hold_tx.raw.clone()]), false, Option<CategorizeMode>.None, false)?
+                assert rc_hold.categorized_count == 0u64
+                assert rc_hold.skipped_transfer_count == 1u64
+                assert ledger_get_transaction(ws, hold_tx, false)?.category_id == Option.Some(sys.uncategorized)
+            }
+        }
+    }
+}
