@@ -17,7 +17,7 @@ manual transaction import) lives in [docs/deferred.md](deferred.md).
 ## Database: 23 provider-neutral tables
 
 All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
-and creates exactly these 23 tables (245 fields, +2 MySQL virtual columns) and 41 indexes.
+and creates exactly these 23 tables (246 fields, +1 MySQL virtual column: `posting.primary_flag`) and 41 indexes.
 Monetary amounts are stored in major units as MySQL `DECIMAL(28, 10)` (Blood `pkg/decimal`,
 serialized as strict JSON decimal strings on REST/MCP, e.g. `"-50.00"`); FX rates
 are `DECIMAL(28, 12)`; currency/commodity codes are `VARCHAR(64)`.
@@ -83,8 +83,10 @@ Only entities customized by the user carry the `source_` prefix: `source_account
   `merchant_website`, and nullable typed `meta_json` (`payment_channel`, `counterparties`,
   `location`, and `payment_meta` with `reference_number`, `payment_method`,
   `payment_processor`).
-- `sync_run` — audit record for each connection sync: trigger, status, counts, cursor range,
-  error, and timestamps.
+- `sync_run` — audit record for each connection sync: trigger, status, counts (`added_count`,
+  `modified_count`, `removed_count`, and `skipped_deleted_count` — incoming synced transactions
+  on active accounts that matched a locally-deleted transaction, not counted in `added`/`modified`),
+  cursor range, error, and timestamps.
 
 ### Double-entry ledger (6)
 
@@ -106,11 +108,11 @@ projection tables; skipped by `rebuild_workspace_ledger`). Undoing a pending pay
 synced account rename) resumes tracking `source_*` automatically.
 
 **Per-field-group + cross-entity conflict checks:** `TxSlots` (5 slots: `date`, `payee`, `notes`,
-`voided`, `postings`; `voided` conflicts with `postings`, `Create` with all, `Log` with none) and `AccountSlots` (`name`,
+`deleted_at`, `postings`; `deleted_at` conflicts with `postings`, `Create` with all, `Log` with none) and `AccountSlots` (`name`,
 `parent_id`, `description`, `closed`, `deleted_at`; `Create` and `deleted_at` conflict with
 all). Any overlapping later active edit or cross-entity conflict (referenced account/category,
 active child account, deleted parent/cycle, deleted category or orphaned transfer on restore,
-active transfer counterpart on remove, duplicate active `external_id`) returns `409 Conflict`
+active transfer counterpart on remove, duplicate `external_id`) returns `409 Conflict`
 and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
 
 - `batch` — header table with 1 row per user/agent mutation or undo/redo action:
@@ -123,7 +125,8 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   `op_json`, and `active` (`1` = active, `0` = undone; all other columns remain immutable, rows
   are never deleted). Covers `transaction` (projects to `"transaction"` and `posting`) and
   `account` (projects to `account`). `BatchSource` is `user | undo` only (no `import`, no
-  `system`). `TransactionOp` has **6** variants: `Create`, `Update`, `AddPosting`,
+  `system`). `TransactionOp` has **6** variants: `Create`, `Update` (with
+  `deleted_at: Patch<str>` for delete/restore), `AddPosting`,
   `UpdatePosting`, `RemovePosting`, and `Log`. `AccountOp` has **2** variants: `Create` (for
   manual `asset`/`liability` accounts and categories) and `Update` (with
   `deleted_at: Patch<str>` for delete/restore; same pattern for future CRUD entities like
@@ -138,13 +141,16 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   no MySQL virtual column, no `acc_<stem>_2` suffixing, and no restore-unlinked logic),
   optional `system_kind`, `closed`, and `deleted_at`. Categories also keep `closed`.
 - `"transaction"` — rebuildable header projection with `id`, nullable `source_transaction_id`
-  (`NULL` for manual transactions), nullable `external_account_id` and `external_id` (projected
-  from `TransactionOp.Create` for manual transactions, unique per `(workspace_id,
-  external_account_id, external_id)` for active `voided = 0` rows via
-  `uq_transaction_manual_ext`; MySQL uses virtual column `active_external_id`), `date`,
-  `payee`, `notes`, `pending`, and `voided` (`transaction` only tracks `pending` and `voided`;
-  no `reconciled`/`cleared`/`uncleared` status); there is no `refund_of` column and no
-  `source_txn` table.
+  (`NULL` for manual transactions), `account_id` (`NOT NULL`, always projected to the
+  transaction's primary ledger `account.id` — for synced, manual, opening-balance, and deleted
+  transactions), nullable `external_id` (projected from `TransactionOp.Create` for manual
+  transactions, which carries no separate external account field and reads the primary posting's
+  `account_id`; unique via `uq_transaction_manual_ext` as
+  `UNIQUE (workspace_id, account_id, external_id)`, with no MySQL virtual column), `date`,
+  `payee`, `notes`, `pending`, and nullable `deleted_at` (`VARCHAR(64)`, matching
+  `account.deleted_at`; set to `now` on user delete or `TxStatus.Removed.at` on bank removal;
+  `transaction` only tracks `pending` and `deleted_at`, with no `reconciled`/`cleared`/`uncleared`
+  status); there is no `refund_of` column and no `source_txn` table.
 - `posting` — rebuildable balanced postings with `id`, `transaction_id`, `account_id`
   (pointing to ledger `account.id`), `amount` (`DECIMAL(28, 10)`), required `commodity`
   (`VARCHAR(64)`), nullable `base_amount` (`DECIMAL(28, 10)`, store-projected in
@@ -171,7 +177,7 @@ with distinct prefixes (`sacc_`, `stx_`, `snp_`); bridged ledger rows use clean 
 and `p_<stem>_1`/`p_<stem>_2` prefixes (no double-prefixing). `transaction.id` is derived from
 `replaces_pending_ext_id ?? external_id` (`tx_<24-hex>`), with initial postings `p_<stem>_1`
 and `p_<stem>_2`. `Posted` always beats `Pending` (including a late `Pending` arriving in a
-later sync, marked `Superseded`); `Removed` only voids when no active `Posted`/`Pending` row
+later sync, marked `Superseded`); `Removed` only sets `deleted_at` (`TxStatus.Removed.at`) when no active `Posted`/`Pending` row
 remains; split amount deltas route to `Uncategorized`.
 
 Multi-currency & FX (Phase 0 + Phase 1):
@@ -193,7 +199,7 @@ Account delete vs. category delete (both soft-delete via `AccountOp.Update` sett
 `deleted_at`):
 - Deleting an `asset`/`liability` account (`DELETE /accounts/{id}`, both synced and manual)
   writes `AccountOp.Update` (`deleted_at`) on the account, deletes its primary transactions
-  directly from `"transaction"` and `posting` (no voiding `Update` spam), auto-unlinks any
+  directly from `"transaction"` and `posting` (no per-transaction delete `Update` spam), auto-unlinks any
   transfer counterpart legs back to `Uncategorized`, and reassigns non-primary legs to
   `Uncategorized` (or `?reassign_to=`). Manual accounts remain undoable from Activity in one
   atomic batch (re-projected on undo). For synced accounts, it also deletes
@@ -286,7 +292,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 
 ## HTTP surface
 
-69 REST routes (`0..68`):
+71 REST routes (`0..70`):
 
 - `GET /health` — `{"ok":true,"service":"radiant-blood"}`.
 - `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
@@ -303,11 +309,15 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `POST /api/v1/workspaces/{ws}/connections/{id}/sync`,
   `DELETE /api/v1/workspaces/{ws}/connections/{id}`.
 - Ergonomic personal-finance API under `/api/v1/workspaces/{ws}/`:
-  `/accounts`, `/categories`, `/transactions`, `/transactions/{id}/splits`,
-  `/transactions/{id}/journal`, `/transfers/link`,
+  `/accounts`, `/categories`, `/transactions`,
+  `DELETE /api/v1/workspaces/{ws}/transactions/{id}`,
+  `POST /api/v1/workspaces/{ws}/transactions/{id}/restore`,
+  `/transactions/{id}/splits`, `/transactions/{id}/journal`, `/transfers/link`,
   `GET /api/v1/workspaces/{ws}/activity` (merges `batch` and `sync_run` tables, which remain
   separate in the DB; supports `?kind=all|edit|sync`, `?connection_id=`,
-  `?include_empty=true|false`, `?limit=`; returns `undoable` and `undo_blocked_reason`),
+  `?include_empty=true|false`, `?limit=`; returns `undoable`, `undo_blocked_reason`, and
+  `ActivityItem.skipped_deleted_count`, rendered as `N skipped (deleted)` and kept visible when
+  `include_empty=false`),
   `POST /api/v1/workspaces/{ws}/activity/{id}/undo` (at most once per batch; toggles
   `change.active` on the root user batch; `409` on double-undo, overlapping later active edit or
   cross-entity conflict, or sync run ID; redo is undoing the undo batch),
@@ -319,12 +329,14 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   assets/liabilities at the latest spot rate (no `as_of` param), while `GET /balances/summary`
   accepts `?as_of=` for spot-rate valuation (never `SUM(base_amount)`).
   `POST /transactions` (and MCP `transaction_create`) requires a stable `external_id`
-  (`<= 191` chars), stored in `TransactionOp.Create` and projected onto nullable
-  `transaction.external_account_id` + `transaction.external_id`, unique per `(workspace_id,
-  external_account_id, external_id)` for active (`voided = 0`) rows via
-  `uq_transaction_manual_ext` (MySQL uses virtual column `active_external_id`).
-  Undoing/voiding a manual transaction or future CSV import frees its `external_id` for clean
-  re-import (`opening_balance` leaves `external_account_id` and `external_id` as `NULL`).
+  (`<= 191` chars), stored in `TransactionOp.Create` (which carries no separate external account
+  field and reads the primary posting's `account_id`) and projected onto `NOT NULL`
+  `transaction.account_id` + nullable `transaction.external_id`, unique via
+  `uq_transaction_manual_ext` (`UNIQUE (workspace_id, account_id, external_id)`). A manual
+  `POST /transactions` matching an already-deleted `(account_id, external_id)` is a quiet no-op
+  returning the existing deleted transaction (matching bank sync, no `409`); undoing the original
+  `Create` batch deletes the row and frees `external_id` for clean re-import (`opening_balance`
+  still sets `account_id` to the primary ledger `account.id` and leaves `external_id` as `NULL`).
   `GET /accounts?include_deleted=true` includes deleted synced accounts still reported by an
   active connection (`deleted_at IS NOT NULL`, `source_account.removed_at IS NULL`,
   `connection.disconnected_at IS NULL`), with `deleted_at`, `transaction_count`, and
@@ -341,11 +353,15 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   atomic batch, accepts optional `?reassign_to=<id>` (defaulting to `Uncategorized`), and
   refuses system accounts.
   `POST /transactions/batch` applies an atomic multi-transaction patch under one undoable
-  `batch_id`. REST and MCP transaction endpoints track only `pending` and `voided` (no
-  `reconciled`/`cleared`/`uncleared` status), and accept optional `?include=postings`.
-  `GET /transactions` (and MCP `transactions_list`) accepts `?expand_splits=true`
-  (default `false`) to expand split transactions into one flat row per matching non-primary
-  posting, setting `split_id` on expanded split slices and `splits: null`.
+  `batch_id`. `PATCH /transactions/{id}` and `POST /transactions/batch` (plus MCP
+  `transaction_update` and `transactions_batch_update`) accept `deleted: bool` (in addition to
+  `DELETE /api/v1/workspaces/{ws}/transactions/{id}` and
+  `POST /api/v1/workspaces/{ws}/transactions/{id}/restore`). REST and MCP transaction endpoints
+  track only `pending` and `deleted_at` (no `reconciled`/`cleared`/`uncleared` status), and accept
+  optional `?include=postings`. `GET /transactions` (and MCP `transactions_list`) accepts
+  `?include_deleted` and `?expand_splits=true` (default `false`) to expand split transactions
+  into one flat row per matching non-primary posting, setting `split_id` on expanded split slices
+  and `splits: null`.
 - Source mirror reads under `/api/v1/workspaces/{ws}/source/`: `GET /source/accounts`,
   `GET /source/balances/summary`, `GET /source/balances/history`, `GET /source/transactions`,
   and `GET /source/transactions/{tx_id}`.
@@ -370,9 +386,9 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
     `account_delete`, `account_restore`.
   - Categories (4): `categories_list`, `category_create`, `category_update`,
     `category_delete`.
-  - Transactions (6): `transactions_list` (with `expand_splits`, default `false`),
-    `transaction_get`, `transaction_create`, `transaction_update`, `transaction_split`,
-    `transactions_batch_update`.
+  - Transactions (6): `transactions_list` (with `include_deleted` and `expand_splits`, default
+    `false`), `transaction_get`, `transaction_create`, `transaction_update` (with `deleted: bool`),
+    `transaction_split`, `transactions_batch_update` (with `deleted: bool`).
   - Transfers, Undo & Reports (4): `transfer_link`, `batch_undo`, `balances_summary`,
     `spending`.
 

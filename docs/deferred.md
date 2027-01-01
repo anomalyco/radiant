@@ -29,4 +29,4 @@ Items deliberately postponed so the core bank-syncing server stays small and cle
 - **What it covers:** `POST /transactions/import` (e.g. CSV or batch of manual transactions sharing one `batch_id`). Single-transaction `POST /transactions` with required per-account `external_id` is live.
 
 ## 7. Statement reconciliation
-- **Status:** Deferred — statement reconciliation (e.g. balance assertions or per-posting `reconciled` on balance-sheet legs) is deferred; transactions currently track only `pending` (and `voided`).
+- **Status:** Deferred — statement reconciliation (e.g. balance assertions or per-posting `reconciled` on balance-sheet legs) is deferred; transactions currently track only `pending` (and `deleted_at`).

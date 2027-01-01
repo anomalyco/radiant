@@ -67,7 +67,7 @@ export interface Transaction {
   readonly payee: string | null
   readonly notes: string | null
   readonly pending: boolean
-  readonly voided: boolean
+  readonly deleted_at?: string | null
   readonly account_id: string | null
   readonly amount: string
   readonly commodity: string
@@ -96,6 +96,7 @@ export interface ActivityItem {
   readonly added_count?: number | null
   readonly modified_count?: number | null
   readonly removed_count?: number | null
+  readonly skipped_deleted_count?: number
   readonly error_code?: string | null
   readonly error_message?: string | null
   readonly started_at?: string | null
