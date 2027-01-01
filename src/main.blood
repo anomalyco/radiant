@@ -1,7 +1,7 @@
 /// Native entrypoint for the radiant-blood HTTP and MCP server.
 namespace radiant.blood
 
-priv fn serve_with_db(config: ServerConfig) -> u8 needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+priv fn serve_with_db(config: ServerConfig) -> u8 needs { sql.Db, http.Client, Embedder, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
     provide { PlaidClientLive(config.plaid.clone()) } {
         let schema_ok: bool = try {
             init_schema_v2()?
@@ -43,6 +43,68 @@ priv fn serve_with_db(config: ServerConfig) -> u8 needs { sql.Db, http.Client, s
     }
 }
 
+priv fn load_embedding_model(path: str) -> Option<EmbeddingModel> needs { std.sys.Fs, std.sys.Stdio } {
+    if path.len() == 0u64 {
+        return Option<EmbeddingModel>.None
+    }
+    let loaded: Option<EmbeddingModel> = match (try std.sys.Fs.read(path.clone())) {
+        .Ok(bytes) => match EmbeddingModel.parse(bytes) {
+            Result.Ok { value } => Option.Some(value),
+            Result.Err { error: _ } => Option<EmbeddingModel>.None,
+        },
+        .Err(_) => Option<EmbeddingModel>.None,
+    }
+    match loaded {
+        Option.Some(model) => {
+            let vocab: u64 = model.vocab_size
+            let dims: u64 = model.dims
+            let _ = try {
+                std.sys.Stdio.write_out("loaded embedding model: ${path} (${vocab} tokens, ${dims}d)\n")?
+            } catch {
+                _e => ()
+            }
+            Option.Some(model)
+        }
+        Option.None => {
+            std.sys.Stdio.eprintln("warning: embedding model not loaded (${path}); using lexical fallback")
+            Option<EmbeddingModel>.None
+        }
+    }
+}
+
+priv fn open_db_and_serve(config: ServerConfig) -> u8 needs { http.Client, Embedder, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    match config.database_url.clone() {
+        Option.Some(url) => {
+            if url.starts_with("mysql://") || url.starts_with("https://") || url.starts_with("http://") {
+                let ps_cfg_res: Result<PlanetScaleConfig, sql.Error> = try {
+                    Result<PlanetScaleConfig, sql.Error>.Ok { value: PlanetScaleConfig.from_url(url)? }
+                } catch {
+                    err => Result<PlanetScaleConfig, sql.Error>.Err { error: err }
+                }
+                match ps_cfg_res {
+                    Result.Ok { value: ps_cfg } => {
+                        provide { PlanetScaleMySql(ps_cfg) } {
+                            serve_with_db(config.clone())
+                        }
+                    }
+                    Result.Err { error: _ } => {
+                        std.sys.Stdio.eprintln("error: invalid DATABASE_URL")
+                        1
+                    }
+                }
+            } else {
+                std.sys.Stdio.eprintln("error: DATABASE_URL must use mysql://, https://, or http://")
+                1
+            }
+        }
+        Option.None => {
+            provide { sql.sqlite.Open(config.db_path.clone(), sql.sqlite.OpenOptions { readers: 4u64 }) } {
+                serve_with_db(config.clone())
+            }
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let config_res: Result<ServerConfig, AppError> = try {
@@ -57,37 +119,31 @@ pub fn main() -> u8 {
                 return 1
             }
         }
+        let loaded_emb: Option<EmbeddingModel> = load_embedding_model(config.embedding_model_path.clone())
         let result: Result<u8, sql.Error> = try {
             let code: u8 = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
-                match config.database_url.clone() {
-                    Option.Some(url) => {
-                        if url.starts_with("mysql://") || url.starts_with("https://") || url.starts_with("http://") {
-                            let ps_cfg_res: Result<PlanetScaleConfig, sql.Error> = try {
-                                Result<PlanetScaleConfig, sql.Error>.Ok { value: PlanetScaleConfig.from_url(url)? }
-                            } catch {
-                                err => Result<PlanetScaleConfig, sql.Error>.Err { error: err }
-                            }
-                            match ps_cfg_res {
-                                Result.Ok { value: ps_cfg } => {
-                                    provide { PlanetScaleMySql(ps_cfg) } {
-                                        serve_with_db(config.clone())
-                                    }
-                                }
-                                Result.Err { error: _ } => {
-                                    std.sys.Stdio.eprintln("error: invalid DATABASE_URL")
-                                    1
+                match loaded_emb {
+                    Option.Some(model) => {
+                        let emb_store: std.sync.Shared<std.sync.Mutex<EmbeddingModel>> =
+                            std.sync.Shared.new_mutex<EmbeddingModel>(move model)
+                        let inner: Result<u8, sql.Error> = try {
+                            Result<u8, sql.Error>.Ok {
+                                value: provide { EmbedderLive(emb_store) } {
+                                    open_db_and_serve(config)?
                                 }
                             }
-                        } else {
-                            std.sys.Stdio.eprintln("error: DATABASE_URL must use mysql://, https://, or http://")
-                            1
+                        } catch {
+                            e => Result<u8, sql.Error>.Err { error: e }
                         }
-                    }
-                    Option.None => {
-                        provide { sql.sqlite.Open(config.db_path.clone(), sql.sqlite.OpenOptions { readers: 4u64 }) } {
-                            serve_with_db(config.clone())
+                        std.sync.Shared.release_mutex(move emb_store)
+                        match inner {
+                            Result.Ok { value } => value,
+                            Result.Err { error } => fail error,
                         }
-                    }
+                    },
+                    Option.None => provide { EmbedderNone } {
+                        open_db_and_serve(config)?
+                    },
                 }
             }
             Result<u8, sql.Error>.Ok { value: code }

@@ -23,7 +23,7 @@ pub fn handle_mcp(
     config: ServerConfig,
     authorization: Option<str>,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, FxClient, std.sys.Clock, std.sys.Random } {
+) -> http.Response needs { sql.Db, PlaidClient, FxClient, Embedder, std.sys.Clock, std.sys.Random } {
     let auth: AuthContext = try {
         authenticate_bearer_header(authorization)?
     } catch {
@@ -95,7 +95,7 @@ priv fn mcp_tools_json() -> str {
 {"name":"transaction_get","description":"Get one ledger transaction by id","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"transaction_id":{"type":"string"},"include_postings":{"type":"boolean"}},"required":["transaction_id"]}},
 {"name":"transaction_create","description":"Create a manual double-entry transaction","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"account_id":{"type":"string"},"external_id":{"type":"string"},"date":{"type":"string"},"amount":{"type":"string","description":"Decimal string in major units, e.g. \"-50.00\""},"commodity":{"type":"string"},"payee":{"type":"string"},"category_id":{"type":"string"},"notes":{"type":"string"}},"required":["account_id","external_id","date","amount"]}},
 {"name":"transactions_import","description":"Batch-import posted manual transactions for one account (idempotent by external_id, max 500 per call, one undoable batch; rejects pending transactions)","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"account_id":{"type":"string"},"transactions":{"type":"array","items":{"type":"object","properties":{"external_id":{"type":"string"},"date":{"type":"string"},"amount":{"type":"string","description":"Decimal string in major units, e.g. \"-50.00\""},"commodity":{"type":"string"},"payee":{"type":"string"},"category_id":{"type":"string"},"notes":{"type":"string"}},"required":["external_id","date","amount"]}}},"required":["account_id","transactions"]}},
-{"name":"transactions_categorize","description":"Auto-categorize uncategorized transactions from workspace history and provider-category word/synonym matching (no AI; one undoable pipeline batch)","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"dry_run":{"type":"boolean"},"guess":{"type":"boolean","description":"When true, force a best-effort category on mixed history and low-confidence provider-category matches instead of leaving them Uncategorized"}}}},
+{"name":"transactions_categorize","description":"Auto-categorize uncategorized transactions from workspace history and provider-category matching (one undoable pipeline batch)","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"dry_run":{"type":"boolean"},"mode":{"type":"string","enum":["hands_off","balanced","hands_on"],"description":"Optional categorization mode override; defaults to the workspace's categorize_mode"}}}},
 {"name":"transaction_update","description":"Patch a ledger transaction header, category, or deleted flag","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"transaction_id":{"type":"string"},"date":{"type":"string"},"payee":{"type":["string","null"]},"notes":{"type":["string","null"]},"category_id":{"type":"string"},"deleted":{"type":"boolean"}},"required":["transaction_id"]}},
 {"name":"transaction_split","description":"Set split postings for a ledger transaction","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"transaction_id":{"type":"string"},"splits":{"type":"array","items":{"type":"object","properties":{"account_id":{"type":"string"},"amount":{"type":"string","description":"Decimal string in major units, e.g. \"-50.00\""}},"required":["account_id","amount"]}}},"required":["transaction_id","splits"]}},
 {"name":"transactions_batch_update","description":"Atomically patch multiple ledger transactions under one batch","inputSchema":{"type":"object","properties":{"workspace_id":{"type":"string"},"transaction_ids":{"type":"array","items":{"type":"string"}},"patch":{"type":"object","properties":{"date":{"type":"string"},"payee":{"type":["string","null"]},"notes":{"type":["string","null"]},"category_id":{"type":"string"},"deleted":{"type":"boolean"}}}},"required":["transaction_ids","patch"]}},
@@ -493,7 +493,7 @@ priv fn mcp_ledger_tool_call(
     auth: AuthContext,
     tool_name: str,
     args: std.json.Cursor,
-) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+) -> Option<str> needs { sql.Db, Embedder, std.sys.Clock, std.sys.Random } fails { AppError } {
     if tool_name == "accounts_list" {
         let ws: str = resolve_mcp_ws(auth, args, .Viewer)?
         let include_system: bool = arg_bool_or(args, "include_system", false)?
@@ -729,12 +729,19 @@ priv fn mcp_ledger_tool_call(
     if tool_name == "transactions_categorize" {
         let ws: str = resolve_mcp_ws(auth, args, .Member)?
         let dry_run: bool = arg_bool_or(args, "dry_run", false)?
-        let guess: bool = arg_bool_or(args, "guess", false)?
-        let result: CategorizeResult = ledger_auto_categorize(
+        let mode_override: Option<CategorizeMode> = match arg_str(args, "mode")? {
+            Option.Some(raw) => match CategorizeMode.parse(raw) {
+                Result.Ok { value } => Option.Some(value),
+                Result.Err { error } => fail .BadRequest { message: error },
+            },
+            Option.None => Option<CategorizeMode>.None,
+        }
+        let result: CategorizeResult = ledger_auto_categorize_with_emb(
             Id.new<WorkspaceTag>(ws),
             Option<Vec<str>>.None,
             dry_run,
-            guess,
+            mode_override,
+            false,
         )?
         return Option.Some(std.json.encode<CategorizeResult>(result))
     }
@@ -849,7 +856,7 @@ priv fn mcp_tool_call(
     auth: AuthContext,
     tool_name: str,
     args: std.json.Cursor,
-) -> str needs { sql.Db, PlaidClient, FxClient, std.sys.Clock, std.sys.Random } fails { AppError } {
+) -> str needs { sql.Db, PlaidClient, FxClient, Embedder, std.sys.Clock, std.sys.Random } fails { AppError } {
     if tool_name == "workspaces_list" {
         let workspaces: Vec<V2WorkspaceListing> = http_list_workspaces_for_auth(auth)?
         let views: Vec<WorkspaceListingView> = []
@@ -906,7 +913,7 @@ priv fn mcp_tool_call(
             Option.Some(t) => t,
             Option.None => fail .Validation { message: "Invalid sync trigger" },
         }
-        let summary: V2SyncRunSummary = http_run_sync(
+        let summary: V2SyncRunSummary = http_run_sync_with_emb(
             ws.clone(), conn_id, trigger, refresh, 60000u64, config.crypto.clone(),
         )?
         let _ = try {
@@ -946,7 +953,7 @@ priv fn mcp_dispatch(
     config: ServerConfig,
     auth: AuthContext,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, FxClient, std.sys.Clock, std.sys.Random } fails { std.json.Bad } {
+) -> http.Response needs { sql.Db, PlaidClient, FxClient, Embedder, std.sys.Clock, std.sys.Random } fails { std.json.Bad } {
     let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(body))
     let id_cursor: Option<std.json.Cursor> = root.opt_field("id")?
     let id_raw: str = match id_cursor {

@@ -17,7 +17,7 @@ lives in [docs/deferred.md](deferred.md).
 ## Database: 23 provider-neutral tables
 
 All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
-and creates exactly these 23 tables (246 fields, +1 MySQL virtual column: `posting.primary_flag`) and 41 indexes.
+and creates exactly these 23 tables (249 fields, +1 MySQL virtual column: `posting.primary_flag`) and 41 indexes.
 Monetary amounts are stored in major units as MySQL `DECIMAL(28, 10)` (Blood `pkg/decimal`,
 serialized as strict JSON decimal strings on REST/MCP, e.g. `"-50.00"`); FX rates
 are `DECIMAL(28, 12)`; currency/commodity codes are `VARCHAR(64)`.
@@ -28,7 +28,9 @@ are `DECIMAL(28, 12)`; currency/commodity codes are `VARCHAR(64)`.
 - `session` — browser sessions keyed by hashed bearer token, with expiry and revocation.
 - `api_token` — workspace-scoped hashed `rdt1_*` bearer tokens with role, expiry, and revocation.
   Verification is strictly read-only.
-- `workspace` — tenant boundary with unique slug, display name, base currency, and soft delete.
+- `workspace` — tenant boundary with unique slug, display name, base currency, categorization
+  settings (`categorize_mode`, `default_expense_category_id`, `default_income_category_id`), and
+  soft delete.
 - `workspace_member` — `(workspace_id, user_id)` membership and `WorkspaceRole`.
 
 ### OAuth and device flow (5)
@@ -199,42 +201,50 @@ Manual re-import (Option 1 — `reduce_transaction_with_sys` / `decide_reimport_
   reusing the original `p1`/`p2` posting IDs so user edits (`payee`, `notes`, `date`, category,
   splits, transfers) stay intact and the re-import batch itself is undoable.
 
-Auto-categorization (`src/categorize.blood`, deterministic, zero-AI):
+Auto-categorization (`src/categorize.blood`, deterministic, local-only):
 - **Triggers:** runs automatically after bank sync (`run_sync`, scoped to that sync's touched
   transactions) and after batch manual import (`POST /accounts/{id}/transactions/import` and MCP
   `transactions_import`, scoped to newly added transactions), plus on demand via
-  `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional `{ dry_run?: bool, guess?: bool }`)
+  `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional
+  `{ dry_run?: bool, mode?: "hands_off" | "balanced" | "hands_on" }`, replacing `guess`)
   and MCP `transactions_categorize`.
-- **No AI / no payee cleanup:** `transaction.payee` is never mutated; `descriptor_key` is
-  matching-only.
+- **No LLM / no payee cleanup:** `transaction.payee` is never mutated; `descriptor_key` is
+  matching-only. Static embeddings run locally in pure Blood with no network calls.
 - **Eligible targets:** active, non-transfer, single `Uncategorized` counter-posting, with zero
   prior posting-touching `change` rows (active or undone, so undoing a categorization is never
   re-applied). Pending rows are categorized, never used as evidence. Skips `TRANSFER_IN`,
   `TRANSFER_OUT`, `LOAN_PAYMENTS`, and `LOAN_DISBURSEMENTS`.
-- **3-tier matching** (stops at the first tier with `>= 1` match; never falls through on
-  mixed/`SPLIT`):
+- **3-tier matching** (stops at the first tier with `>= 1` match; does not fall through on
+  mixed/`SPLIT`, except `SPLIT` falls through to Tier 3 / default fallback in `hands_off`):
   - **Tier 1 (`merchant_id`)** and **Tier 2 (`descriptor_key`):** all-dates (past, same-day,
     and future; no `row.date < target.date` restriction), **3 closest in date**, no in-batch
     self-chaining (order-independent), and **`user_owned` beats `pipeline`** whenever any
     user-owned match exists. Stops at the first tier with `>= 1` match.
-  - **Tier 3 (IDF-weighted word & synonym match, no history needed; replaces the old
-    `category_detailed`-history tier):** scores provider `category_detailed` suffix (`3.0`),
-    `category_primary` (`1.5`), official PFCv2 description (`1.0`, from `src/pfc_taxonomy.blood`),
-    and `descriptor_key` (`0.5`) against each open direction-eligible workspace category's `name`
-    (`4.0`), `parent.name` (`2.5`), and `description` (`1.2`) with stemming, ~33 synonym groups
-    (`0.65×`), IDF weighting, and parent fallback when a child has 0 own hits. Works on any
-    custom categories (zero hardcoded category IDs). Computes
-    `confidence = min(1, best / 35) * (best / (best + runner_up))` (excluding `best`'s own parent
-    from `runner_up`), logged in `TransactionOp.Log`.
-- **Inbox gate (`guess: bool`):** `guess: false` (default, ongoing syncs) leaves mixed/`SPLIT`
-  history and Tier 3 matches with `confidence < 0.70` as `Uncategorized`
-  (`skipped_low_confidence_count`). `guess: true` (automatically set on initial bank sync when
-  `cursor_before IS NULL`, or passed to `POST /transactions/categorize` / MCP
-  `transactions_categorize`) forces a decision: picks the closest match on mixed history (still
-  skips `SPLIT`) and takes the top Tier 3 match whenever `score > 0` (still skips
-  `TRANSFER_*`/`LOAN_*`).
+  - **Tier 3 (Hybrid `potion-base-8M` `int8` + lexical match, no history needed; replaces the old
+    `category_detailed`-history tier):** combines cosine similarity from the local `RBEM` v1
+    `int8` static-embedding model (`src/embedding.blood`, `data/potion-base-8m-i8.bin`) with the
+    IDF-weighted lexical score via `0.65 * max(0, emb_cos) + 0.35 * min(1, lex_score / 50)`,
+    falling back to lexical-only when no model is loaded. The lexical scorer weights provider
+    `category_detailed` suffix (`3.0`), `category_primary` (`1.5`), official PFCv2 description
+    (`1.0`, from `src/pfc_taxonomy.blood`), and `descriptor_key` (`0.5`) against each open
+    direction-eligible workspace category's `name` (`4.0`), `parent.name` (`2.5`), and
+    `description` (`1.2`) with stemming, ~33 synonym groups (`0.65×`), IDF weighting, and parent
+    fallback when a child has 0 own hits. Works on any custom categories (zero hardcoded category
+    IDs).
+- **Workspace categorization modes (`workspace.categorize_mode`):** configured via
+  `PATCH /api/v1/workspaces/{ws}` (and optionally overridden per call via `mode` on
+  `POST /transactions/categorize` / MCP `transactions_categorize`):
+  - `hands_off` — requires both open `default_expense_category_id` and
+    `default_income_category_id` (`409` on deleting or closing an assigned default category);
+    uses a noise floor of `0.15`, else falls back to the direction's default category; `SPLIT`
+    falls through to Tier 3 / default fallback; `TRANSFER_*` and `LOAN_*` are still skipped.
+  - `balanced` (default) — `0.35` / `0.08` (score / margin) on ongoing syncs, and a `0.15` floor
+    on `initial_sync` (when `cursor_before IS NULL`); leaves lower-confidence matches as
+    `Uncategorized` (`skipped_low_confidence_count`).
+  - `hands_on` — `0.55` / `0.12` (score / margin) on all syncs, leaving the rest as
+    `Uncategorized` for review.
 - **Writes:** `UpdatePosting` + `TransactionOp.Log` (`"Category: Parent > Child (...)"`, including
-  Tier 3 `confidence`) in one undoable `pipeline` batch (`"Categorized N transaction(s)"`).
+  Tier 3 score/confidence) in one undoable `pipeline` batch (`"Categorized N transaction(s)"`).
 
 Multi-currency & FX (Phase 0 + Phase 1):
 - **Per-commodity balance invariant:** `∀c: SUM(amount) == 0` in every transaction. Categories,
@@ -262,7 +272,9 @@ Account delete vs. category delete (both soft-delete via `AccountOp.Update` sett
   `source_transaction` and `balance_snapshot` rows and sets those transactions'
   `change.active = 0` (not undoable from Activity; restore via `POST /accounts/{id}/restore`).
 - Deleting an `income`/`expense` category reassigns all its postings to `Uncategorized` (or
-  `?reassign_to=`) without deleting transactions (undoable in one atomic batch).
+  `?reassign_to=`) without deleting transactions (undoable in one atomic batch). Deleting or
+  closing a category assigned as a workspace default (`default_expense_category_id` /
+  `default_income_category_id`) returns `409 Conflict`.
 
 Re-link and deleted-account sync semantics (strict 1-to-1 `source_account` ↔ `account`):
 `sync_find_account` step 1 (`external_id`) still matches deleted accounts, keeping
@@ -315,7 +327,16 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/domain.blood` — typed provider-neutral domain core and normalized sync records.
 - `src/default_categories.blood` — 46 default income/expense categories seeded into new workspaces and on `dev/reset`.
 - `src/pfc_taxonomy.blood` — 127 official Plaid PFCv2 descriptions used by Tier 3 of `src/categorize.blood`.
-- `src/categorize.blood` — pure, zero-AI, deterministic 3-tier auto-categorizer (history + IDF-weighted word & synonym matching).
+- `src/embedding.blood` — pure-Blood `RBEM` v1 `int8` static-embedding loader, WordPiece
+  tokenizer, sum pooling, and cosine similarity.
+- `data/potion-base-8m-i8.bin` — ~7.7 MB MIT `minishlab/potion-base-8M` static-embedding model
+  (`29,523 × 256` `int8`), loaded once at startup via `EMBEDDING_MODEL_PATH` (default
+  `data/potion-base-8m-i8.bin`).
+- `scripts/build-potion-i8.mjs` — builds `data/potion-base-8m-i8.bin` (`RBEM` v1 `int8`) from
+  `minishlab/potion-base-8M`.
+- `src/categorize.blood` — pure, deterministic 3-tier auto-categorizer (history + hybrid
+  `potion-base-8M` `int8` embedding and IDF-weighted word & synonym Tier 3, with `hands_off`,
+  `balanced`, and `hands_on` modes).
 - `src/schema_v2.blood` — 23-table idempotent SQLite DDL (`init_schema_v2`) and MySQL/Vitess
   DDL (`SCHEMA_V2_MYSQL_SQL`).
 - `src/planetscale_mysql.blood` — `PlanetScaleMySql` `sql.Db` adapter for PlanetScale
@@ -347,7 +368,9 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   transactions (8), and transfers/undo/reports (4).
 - `src/main.blood` — native entrypoint wiring `PlanetScaleMySql` (when `DATABASE_URL` is set)
   or local `SqlitePool`, `ClientFetch`, `PlaidClientLive`, `FxClientLive`, OIDC client, `PlaidWebhookCacheLive`,
-  schema init, and `http.serve_service` serving both the API and the built web shell.
+  schema init, one-time startup loading of `data/potion-base-8m-i8.bin` via `EMBEDDING_MODEL_PATH`
+  (default `data/potion-base-8m-i8.bin`), and `http.serve_service` serving both the API and the
+  built web shell.
 
 ## HTTP surface
 
@@ -357,7 +380,9 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
   returns `200 {"ok":true}` immediately (no inline sync).
 - `GET /api/v1/me` — current session user and workspace memberships/roles.
-- `GET/POST /api/v1/workspaces`, `PATCH /api/v1/workspaces/{ws}` (rename, optional `currency`),
+- `GET/POST /api/v1/workspaces`, `PATCH /api/v1/workspaces/{ws}` (rename, optional `currency`,
+  `categorize_mode`, `default_expense_category_id`, `default_income_category_id`; `hands_off`
+  requires both open default categories),
   `GET /api/v1/workspaces/{ws}/members`, `GET/POST /api/v1/workspaces/{ws}/tokens`,
   `DELETE /api/v1/workspaces/{ws}/tokens/{id}`.
 - Provider-neutral connections:
@@ -370,7 +395,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - Ergonomic personal-finance API under `/api/v1/workspaces/{ws}/`:
   `/accounts`, `POST /api/v1/workspaces/{ws}/accounts/{id}/transactions/import`,
   `/categories`, `/transactions`,
-  `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional `{ dry_run?: bool, guess?: bool }`),
+  `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional `{ dry_run?: bool, mode?: "hands_off" | "balanced" | "hands_on" }`, replacing `guess`),
   `DELETE /api/v1/workspaces/{ws}/transactions/{id}`,
   `POST /api/v1/workspaces/{ws}/transactions/{id}/restore`,
   `/transactions/{id}/splits`, `/transactions/{id}/journal`, `/transfers/link`,
@@ -424,8 +449,9 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `closed`, and resets `connection.sync_cursor_json = NULL` + `sync_dirty = 1` so the next sync
   reloads available history.
   `DELETE /categories/{id}` soft-deletes via `AccountOp.Update` (`deleted_at`) in one undoable
-  atomic batch, accepts optional `?reassign_to=<id>` (defaulting to `Uncategorized`), and
-  refuses system accounts.
+  atomic batch, accepts optional `?reassign_to=<id>` (defaulting to `Uncategorized`), refuses
+  system accounts, and returns `409` (along with closing via `PATCH`) for an assigned workspace
+  default category.
   `POST /transactions/batch` applies an atomic multi-transaction patch under one undoable
   `batch_id`. `PATCH /transactions/{id}` and `POST /transactions/batch` (plus MCP
   `transaction_update` and `transactions_batch_update`) accept `deleted: bool` (in addition to

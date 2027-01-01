@@ -1,0 +1,267 @@
+/// Unit tests for the pure RBEM v1 static-embedding loader, WordPiece tokenizer,
+/// weighted sum pooling, and cosine similarity (plus smoke check on potion-base-8m-i8.bin).
+namespace radiant.blood
+
+priv fn et_push_u32_le(mut out: Vec<u8>, v: u64) {
+    out.push((v % 256u64).to_u8())
+    out.push(((v / 256u64) % 256u64).to_u8())
+    out.push(((v / 65536u64) % 256u64).to_u8())
+    out.push(((v / 16777216u64) % 256u64).to_u8())
+}
+
+priv fn et_i8_byte(q: i64) -> u8 {
+    if q < 0i64 { (q + 256i64).to_u8() } else { q.to_u8() }
+}
+
+priv fn et_abs(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn et_build_rbem(
+    tokens: Vec<str>,
+    dims: u64,
+    scales_e9: Vec<u64>,
+    weights: Vec<i64>,
+) -> Vec<u8> {
+    let v: u64 = tokens.len()
+    let blob_len: u64 = 0u64
+    for i in 0u64..v {
+        blob_len += tokens[i].len()
+    }
+    let out: Vec<u8> = []
+    out.push(0x52u8) // 'R'
+    out.push(0x42u8) // 'B'
+    out.push(0x45u8) // 'E'
+    out.push(0x4Du8) // 'M'
+    et_push_u32_le(mut out, 1u64)
+    et_push_u32_le(mut out, v)
+    et_push_u32_le(mut out, dims)
+    et_push_u32_le(mut out, blob_len)
+
+    let off: u64 = 0u64
+    for i in 0u64..v {
+        et_push_u32_le(mut out, off)
+        off += tokens[i].len()
+    }
+    et_push_u32_le(mut out, off)
+
+    for i in 0u64..v {
+        let t: str = tokens[i].clone()
+        for j in 0u64..t.len() {
+            out.push(std.text.byte(t, j))
+        }
+    }
+    for i in 0u64..v {
+        et_push_u32_le(mut out, scales_e9[i])
+    }
+    for i in 0u64..weights.len() {
+        out.push(et_i8_byte(weights[i]))
+    }
+    out
+}
+
+priv fn et_sample_bytes() -> Vec<u8> {
+    // Strictly sorted by unsigned UTF-8 byte order: '#' (0x23) < 'a' (0x61) < 'c' < 'f' < 'p'
+    let tokens: Vec<str> = [
+        "##ing",
+        "##s",
+        "apple",
+        "cat",
+        "flight",
+        "play",
+    ]
+    let scales: Vec<u64> = [
+        1000000000u64, // 1.0
+        500000000u64,  // 0.5
+        1000000000u64, // 1.0
+        1000000000u64, // 1.0
+        250000000u64,  // 0.25
+        1000000000u64, // 1.0
+    ]
+    // dims = 2
+    let weights: Vec<i64> = [
+        0i64, 4i64,     // ##ing -> (0, 4)
+        2i64, 0i64,     // ##s   -> (1, 0) after scale 0.5
+        3i64, -4i64,    // apple -> (3, -4)
+        -10i64, 0i64,   // cat   -> (-10, 0)
+        0i64, -12i64,   // flight -> (0, -3) after scale 0.25
+        3i64, 0i64,     // play  -> (3, 0)
+    ]
+    et_build_rbem(tokens, 2u64, scales, weights)
+}
+
+test "rbem parse rejects invalid headers, truncation, and non-monotonic offsets" {
+    assert EmbeddingModel.parse([0x52u8, 0x42u8, 0x45u8]) is Result.Err
+
+    let bad_magic: Vec<u8> = et_sample_bytes()
+    bad_magic[0u64] = 0x58u8
+    assert EmbeddingModel.parse(bad_magic) is Result.Err
+
+    let bad_ver: Vec<u8> = et_sample_bytes()
+    bad_ver[4u64] = 2u8
+    assert EmbeddingModel.parse(bad_ver) is Result.Err
+
+    let full: Vec<u8> = et_sample_bytes()
+    let trunc: Vec<u8> = []
+    for i in 0u64..(full.len() - 1u64) {
+        trunc.push(full[i])
+    }
+    assert EmbeddingModel.parse(trunc) is Result.Err
+
+    let extra: Vec<u8> = et_sample_bytes()
+    extra.push(0u8)
+    assert EmbeddingModel.parse(extra) is Result.Err
+
+    let bad_off0: Vec<u8> = et_sample_bytes()
+    bad_off0[20u64] = 1u8
+    assert EmbeddingModel.parse(bad_off0) is Result.Err
+
+    // Non-monotonic offset: offsets[1] = 5 ("##ing"), offsets[2] = 8 ("##s") -> set offsets[2] = 3
+    let bad_mono: Vec<u8> = et_sample_bytes()
+    bad_mono[28u64] = 3u8
+    assert EmbeddingModel.parse(bad_mono) is Result.Err
+
+    // offsets[V] != blob_len (V = 6 -> offset at 20 + 24 = 44)
+    let bad_end: Vec<u8> = et_sample_bytes()
+    bad_end[44u64] = 250u8
+    assert EmbeddingModel.parse(bad_end) is Result.Err
+
+    let bad_d0: Vec<u8> = et_sample_bytes()
+    bad_d0[12u64] = 0u8
+    assert EmbeddingModel.parse(bad_d0) is Result.Err
+
+    let bad_dmax: Vec<u8> = et_sample_bytes()
+    bad_dmax[12u64] = 1u8
+    bad_dmax[13u64] = 16u8 // 4097
+    assert EmbeddingModel.parse(bad_dmax) is Result.Err
+
+    let bad_v0: Vec<u8> = et_sample_bytes()
+    bad_v0[8u64] = 0u8
+    assert EmbeddingModel.parse(bad_v0) is Result.Err
+}
+
+test "rbem lookup, wordpiece, int8 scaling, L2 normalization, and emb_dot" {
+    let model: EmbeddingModel = match EmbeddingModel.parse(et_sample_bytes()) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            assert false
+            return
+        }
+    }
+    assert model.vocab_size == 6u64
+    assert model.dims == 2u64
+
+    assert emb_lookup(model, std.bytes.of_str("##ing")) == Option.Some(0u64)
+    assert emb_lookup(model, std.bytes.of_str("##s")) == Option.Some(1u64)
+    assert emb_lookup(model, std.bytes.of_str("apple")) == Option.Some(2u64)
+    assert emb_lookup(model, std.bytes.of_str("play")) == Option.Some(5u64)
+    assert emb_lookup(model, std.bytes.of_str("!")) == Option<u64>.None
+    assert emb_lookup(model, std.bytes.of_str("banana")) == Option<u64>.None
+    assert emb_lookup(model, std.bytes.of_str("zebra")) == Option<u64>.None
+    assert emb_lookup(model, std.bytes.of_str("")) == Option<u64>.None
+
+    // WordPiece: lowercase, punctuation split, ## subwords, drop whole word on unknown piece
+    let ids: Vec<u64> = emb_wordpiece(model, "Playing, APPLES! playxyz unknown_word cats")
+    assert ids == [5u64, 0u64, 2u64, 1u64, 3u64, 1u64]
+
+    // Word longer than 100 bytes is skipped
+    let long_w: str = std.text.with_capacity(105u64)
+    for _i in 0u64..105u64 {
+        long_w.push_byte('a')
+    }
+    assert emb_wordpiece(model, long_w).len() == 0u64
+
+    // Negative int8 + L2 normalization: "apple" = (3, -4) -> (0.6, -0.8)
+    let v_apple: Vec<f64> = emb_encode_parts(model, [("apple".clone(), 1.0)])
+    assert et_abs(v_apple[0u64] - 0.6) < 0.000001
+    assert et_abs(v_apple[1u64] - (-0.8)) < 0.000001
+    assert et_abs(emb_dot(v_apple, v_apple) - 1.0) < 0.000001
+
+    // Sum pooling across subwords: "playing" = (3, 0) + (0, 4) = (3, 4) -> (0.6, 0.8)
+    let v_play: Vec<f64> = emb_encode_parts(model, [("playing".clone(), 1.0)])
+    assert et_abs(v_play[0u64] - 0.6) < 0.000001
+    assert et_abs(v_play[1u64] - 0.8) < 0.000001
+
+    // Weighted sum pooling + scales_e9:
+    // "play" (3, 0) * 1.0 + "flight" (0, -3) * (4/3) = (3, -4) -> (0.6, -0.8); weight 0 ignored
+    let v_mix: Vec<f64> = emb_encode_parts(model, [
+        ("play".clone(), 1.0),
+        ("flight".clone(), 4.0 / 3.0),
+        ("cat".clone(), 0.0),
+    ])
+    assert et_abs(v_mix[0u64] - 0.6) < 0.000001
+    assert et_abs(v_mix[1u64] - (-0.8)) < 0.000001
+
+    // Dot product between (0.6, -0.8) and (0.6, 0.8) = 0.36 - 0.64 = -0.28
+    assert et_abs(emb_dot(v_apple, v_play) - (-0.28)) < 0.000001
+
+    // Zero vector on unknown words
+    let v_zero: Vec<f64> = emb_encode_parts(model, [("zzzz qqqq".clone(), 2.0)])
+    assert v_zero == [0.0, 0.0]
+
+    // emb_score_matrix skips targets without provider category and aligns 1:1 with options
+    let opts: Vec<CatOption> = [
+        CatOption { id: "o_play".clone(), label: "Playing".clone(), kind: AccountKind.Expense, name: "playing".clone() },
+        CatOption { id: "o_flt".clone(), label: "Flight".clone(), kind: AccountKind.Expense, name: "flight".clone() },
+    ]
+    let targets: Vec<CatTarget> = [
+        CatTarget {
+            tx_id: "t_none".clone(), date: "2026-01-01".clone(), pending: false,
+            direction: TxDirection.Outflow, merchant_id: Option<str>.None,
+            descriptor_key: "playing".clone(),
+            category_primary: Option<str>.None, category_detailed: Option<str>.None,
+        },
+        CatTarget {
+            tx_id: "t_flt".clone(), date: "2026-01-02".clone(), pending: false,
+            direction: TxDirection.Outflow, merchant_id: Option<str>.None,
+            descriptor_key: "".clone(),
+            category_primary: Option.Some("TRAVEL".clone()),
+            category_detailed: Option.Some("TRAVEL_FLIGHT".clone()),
+        },
+    ]
+    let mat: Vec<(str, Vec<f64>)> = emb_score_matrix(model, targets, opts)
+    assert mat.len() == 1u64
+    assert mat[0u64].0 == "t_flt"
+    assert mat[0u64].1.len() == 2u64
+    assert mat[0u64].1[1u64] > mat[0u64].1[0u64]
+}
+
+test "rbem smoke check on data/potion-base-8m-i8.bin" {
+    provide { std.sys.Host } {
+        let bytes: Vec<u8> = match (try std.sys.Fs.read("data/potion-base-8m-i8.bin")) {
+            .Ok(data) => data,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert bytes.len() == 7984232u64
+        let model: EmbeddingModel = match EmbeddingModel.parse(bytes) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => {
+                assert false
+                return
+            }
+        }
+        assert model.vocab_size == 29523u64
+        assert model.dims == 256u64
+
+        let v_groc: Vec<f64> = emb_encode_parts(model, [("groceries supermarket".clone(), 1.0)])
+        let v_meals: Vec<f64> = emb_encode_parts(model, [("meals and snacks".clone(), 1.0)])
+        let v_air: Vec<f64> = emb_encode_parts(model, [("airfare flights".clone(), 1.0)])
+        let cos_meals: f64 = emb_dot(v_groc, v_meals)
+        let cos_air: f64 = emb_dot(v_groc, v_air)
+        assert cos_meals > cos_air
+        assert cos_meals > 0.2
+
+        // Repeated lookups must borrow `model` without copying the 8 MB buffer.
+        let hits: u64 = 0u64
+        let probe: Vec<u8> = std.bytes.of_str("groceries")
+        for _i in 0u64..500u64 {
+            if emb_lookup(model, probe) is Option.Some {
+                hits += 1u64
+            }
+        }
+        assert hits == 500u64
+    }
+}

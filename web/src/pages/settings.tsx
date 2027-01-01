@@ -1,4 +1,4 @@
-import { createResource, createSignal, For, Show } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, For, Show } from "solid-js"
 import { Avatar } from "@opencode/ui/avatar"
 import { Badge } from "@opencode/ui/badge"
 import { Button } from "@opencode/ui/button"
@@ -8,7 +8,7 @@ import type { BootWorkspace } from "../boot"
 import { formatAgo } from "../format"
 import { navigate } from "../route"
 import { boot } from "../state"
-import type { ApiToken, Member } from "../types"
+import type { Account, ApiToken, CategorizeMode, Member } from "../types"
 import { attempt, copy } from "../ui/feedback"
 import { CreateWorkspace } from "./app"
 
@@ -25,6 +25,9 @@ export function Settings(props: Props) {
       <Members workspace={props.workspace} />
       <Show when={admin()}>
         <Tokens workspace={props.workspace} />
+      </Show>
+      <Categorization workspace={props.workspace} editable={admin()} onChanged={props.onWorkspacesChanged} />
+      <Show when={admin()}>
         <Rename workspace={props.workspace} onChanged={props.onWorkspacesChanged} />
       </Show>
       <section class="section">
@@ -196,6 +199,165 @@ function Tokens(props: { workspace: BootWorkspace }) {
           </div>
         )}
       </Show>
+    </section>
+  )
+}
+
+const CATEGORIZE_MODES: ReadonlyArray<{ value: CategorizeMode; label: string; description: string }> = [
+  {
+    value: "hands_off",
+    label: "Hands off",
+    description: "Always picks a category; falls back to your default expense and income categories when unsure.",
+  },
+  {
+    value: "balanced",
+    label: "Lightly hands on",
+    description: "Auto-categorizes confident matches and leaves confusing ones uncategorized.",
+  },
+  {
+    value: "hands_on",
+    label: "More hands on",
+    description: "Only auto-categorizes very clear matches so you review the rest.",
+  },
+]
+
+function Categorization(props: {
+  workspace: BootWorkspace
+  editable: boolean
+  onChanged: () => Promise<ReadonlyArray<BootWorkspace>>
+}) {
+  const ws = () => props.workspace.id
+  const [categories] = createResource(ws, (id) => wsRead<ReadonlyArray<Account>>(id, "/categories"))
+  const [mode, setMode] = createSignal<CategorizeMode>(props.workspace.categorize_mode ?? "balanced")
+  const [expenseId, setExpenseId] = createSignal(props.workspace.default_expense_category_id ?? "")
+  const [incomeId, setIncomeId] = createSignal(props.workspace.default_income_category_id ?? "")
+  const [busy, setBusy] = createSignal(false)
+
+  createEffect(() => {
+    setMode(props.workspace.categorize_mode ?? "balanced")
+    setExpenseId(props.workspace.default_expense_category_id ?? "")
+    setIncomeId(props.workspace.default_income_category_id ?? "")
+  })
+
+  const options = createMemo(() => {
+    const all = categories.latest ?? []
+    const byId = new Map(all.map((cat) => [cat.id, cat]))
+    const expense: Array<{ id: string; label: string }> = []
+    const income: Array<{ id: string; label: string }> = []
+    for (const cat of all) {
+      if (cat.closed || cat.deleted_at) continue
+      const parent = cat.parent_id ? byId.get(cat.parent_id) : undefined
+      const label = parent ? `${parent.name} > ${cat.name}` : cat.name
+      if (cat.kind === "expense") expense.push({ id: cat.id, label })
+      else if (cat.kind === "income") income.push({ id: cat.id, label })
+    }
+    expense.sort((a, b) => a.label.localeCompare(b.label))
+    income.sort((a, b) => a.label.localeCompare(b.label))
+    return { expense, income }
+  })
+
+  const missingDefaults = () => mode() === "hands_off" && (!expenseId() || !incomeId())
+
+  const save = async (event: SubmitEvent) => {
+    event.preventDefault()
+    if (!props.editable || missingDefaults()) return
+    setBusy(true)
+    const ok = await attempt(
+      () =>
+        wsApi(props.workspace.id, "", {
+          method: "PATCH",
+          body: {
+            categorize_mode: mode(),
+            default_expense_category_id: expenseId() || null,
+            default_income_category_id: incomeId() || null,
+          },
+        }),
+      "Categorization settings saved",
+    )
+    setBusy(false)
+    if (ok) await props.onChanged()
+  }
+
+  return (
+    <section class="section">
+      <div class="section-heading">
+        <h2>Categorization</h2>
+        <Show when={!props.editable}>
+          <span class="section-hint">Only owners and admins can edit</span>
+        </Show>
+      </div>
+      <form class="card" onSubmit={save}>
+        <div class="mode-list" role="radiogroup" aria-label="Categorization mode">
+          <For each={CATEGORIZE_MODES}>
+            {(item) => (
+              <label
+                class="mode-option"
+                data-selected={mode() === item.value ? "" : undefined}
+                data-disabled={!props.editable || busy() ? "" : undefined}
+              >
+                <input
+                  type="radio"
+                  name="categorize_mode"
+                  value={item.value}
+                  checked={mode() === item.value}
+                  disabled={!props.editable || busy()}
+                  onChange={() => setMode(item.value)}
+                />
+                <span class="mode-option-body">
+                  <strong>{item.label}</strong>
+                  <span>{item.description}</span>
+                </span>
+              </label>
+            )}
+          </For>
+        </div>
+        <Show when={mode() === "hands_off"}>
+          <div class="form-row">
+            <label class="field-label grow">
+              <span>
+                Default expense category <span class="muted">(required)</span>
+              </span>
+              <select
+                class="field-select"
+                value={expenseId()}
+                disabled={!props.editable || busy()}
+                onChange={(event) => setExpenseId(event.currentTarget.value)}
+                aria-label="Default expense category"
+                required
+              >
+                <option value="">Select an expense category…</option>
+                <For each={options().expense}>{(opt) => <option value={opt.id}>{opt.label}</option>}</For>
+              </select>
+            </label>
+            <label class="field-label grow">
+              <span>
+                Default income category <span class="muted">(required)</span>
+              </span>
+              <select
+                class="field-select"
+                value={incomeId()}
+                disabled={!props.editable || busy()}
+                onChange={(event) => setIncomeId(event.currentTarget.value)}
+                aria-label="Default income category"
+                required
+              >
+                <option value="">Select an income category…</option>
+                <For each={options().income}>{(opt) => <option value={opt.id}>{opt.label}</option>}</For>
+              </select>
+            </label>
+          </div>
+        </Show>
+        <Show when={props.editable}>
+          <div class="actions">
+            <Button type="submit" variant={busy() ? "loading" : "neutral"} disabled={busy() || missingDefaults()}>
+              Save
+            </Button>
+            <Show when={missingDefaults()}>
+              <span class="section-hint danger">Choose both a default expense and income category for Hands off mode.</span>
+            </Show>
+          </div>
+        </Show>
+      </form>
     </section>
   )
 }
