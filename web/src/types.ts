@@ -1,5 +1,7 @@
 // Shapes the Blood JSON API returns, as far as the pages read them.
 
+export type CategorizeMode = "hands_off" | "balanced" | "hands_on"
+
 export interface Connection {
   readonly workspace_id: string
   readonly id: string

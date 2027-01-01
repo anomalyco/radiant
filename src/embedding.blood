@@ -1,0 +1,391 @@
+/// Pure, zero-I/O RBEM v1 int8 static-embedding loader, WordPiece tokenizer,
+/// weighted sum pooling, and cosine similarity.
+namespace radiant.blood
+
+priv const EMB_HEADER_LEN: u64 = 20u64
+priv const EMB_VERSION: u64 = 1u64
+priv const EMB_MAX_DIMS: u64 = 4096u64
+priv const EMB_MAX_WORD_LEN: u64 = 100u64
+priv const EMB_SCALE_DIV: f64 = 1000000000.0
+
+pub struct EmbeddingModel {
+    pub vocab_size: u64,
+    pub dims: u64,
+    offsets_pos: u64,
+    blob_pos: u64,
+    scales_pos: u64,
+    weights_pos: u64,
+    data: Vec<u8>,
+}
+
+priv fn emb_read_u32_le(data: [u8], pos: u64) -> u64 {
+    let b0: u64 = data[pos].to_u64()
+    let b1: u64 = data[pos + 1u64].to_u64()
+    let b2: u64 = data[pos + 2u64].to_u64()
+    let b3: u64 = data[pos + 3u64].to_u64()
+    b0 + b1 * 256u64 + b2 * 65536u64 + b3 * 16777216u64
+}
+
+priv fn emb_err(msg: str) -> Result<EmbeddingModel, str> {
+    Result<EmbeddingModel, str>.Err { error: msg.clone() }
+}
+
+/// Parse and validate an RBEM v1 binary buffer. Keeps a single flat `Vec<u8>`
+/// with zero per-token heap allocation.
+pub fn EmbeddingModel.parse(bytes: Vec<u8>) -> Result<EmbeddingModel, str> {
+    let n: u64 = bytes.len()
+    if n < EMB_HEADER_LEN {
+        return emb_err("rbem: buffer shorter than 20-byte header")
+    }
+    if bytes[0u64] != 0x52u8 || bytes[1u64] != 0x42u8 || bytes[2u64] != 0x45u8 || bytes[3u64] != 0x4Du8 {
+        return emb_err("rbem: invalid magic (expected RBEM)")
+    }
+    let version: u64 = emb_read_u32_le(bytes, 4u64)
+    if version != EMB_VERSION {
+        return emb_err("rbem: unsupported version ${version}")
+    }
+    let vocab_size: u64 = emb_read_u32_le(bytes, 8u64)
+    let dims: u64 = emb_read_u32_le(bytes, 12u64)
+    let blob_len: u64 = emb_read_u32_le(bytes, 16u64)
+    if vocab_size == 0u64 {
+        return emb_err("rbem: vocab_size must be > 0")
+    }
+    if dims == 0u64 || dims > EMB_MAX_DIMS {
+        return emb_err("rbem: dims must be in 1..=4096")
+    }
+
+    // vocab_size, dims (<= 4096), and blob_len are u32 values, so these sums cannot overflow u64.
+    let offsets_pos: u64 = EMB_HEADER_LEN
+    let blob_pos: u64 = offsets_pos + (vocab_size + 1u64) * 4u64
+    let scales_pos: u64 = blob_pos + blob_len
+    let weights_pos: u64 = scales_pos + vocab_size * 4u64
+    let total_len: u64 = weights_pos + vocab_size * dims
+    if total_len != n {
+        return emb_err("rbem: length mismatch (expected ${total_len}, got ${n})")
+    }
+
+    let prev: u64 = emb_read_u32_le(bytes, offsets_pos)
+    if prev != 0u64 {
+        return emb_err("rbem: offsets[0] must be 0")
+    }
+    for i in 1u64..(vocab_size + 1u64) {
+        let cur: u64 = emb_read_u32_le(bytes, offsets_pos + i * 4u64)
+        if cur < prev {
+            return emb_err("rbem: token offsets are not monotonic at index ${i}")
+        }
+        prev = cur
+    }
+    if prev != blob_len {
+        return emb_err("rbem: offsets[V] (${prev}) does not equal token_blob_len (${blob_len})")
+    }
+
+    Result<EmbeddingModel, str>.Ok {
+        value: EmbeddingModel {
+            vocab_size: vocab_size,
+            dims: dims,
+            offsets_pos: offsets_pos,
+            blob_pos: blob_pos,
+            scales_pos: scales_pos,
+            weights_pos: weights_pos,
+            data: bytes.clone(),
+        },
+    }
+}
+
+priv fn emb_cmp_token(data: [u8], tok_start: u64, tok_end: u64, piece: [u8]) -> i64 {
+    let tok_len: u64 = tok_end - tok_start
+    let p_len: u64 = piece.len()
+    let limit: u64 = if tok_len < p_len { tok_len } else { p_len }
+    for i in 0u64..limit {
+        let a: u8 = data[tok_start + i]
+        let b: u8 = piece[i]
+        if a < b { return -1i64 }
+        if a > b { return 1i64 }
+    }
+    if tok_len < p_len { -1i64 }
+    else if tok_len > p_len { 1i64 }
+    else { 0i64 }
+}
+
+/// Binary search the strictly-sorted UTF-8 token table in unsigned byte order.
+pub fn emb_lookup(model: EmbeddingModel, piece: [u8]) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = model.vocab_size
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let off0: u64 = emb_read_u32_le(model.data, model.offsets_pos + mid * 4u64)
+        let off1: u64 = emb_read_u32_le(model.data, model.offsets_pos + (mid + 1u64) * 4u64)
+        let c: i64 = emb_cmp_token(model.data, model.blob_pos + off0, model.blob_pos + off1, piece)
+        if c == 0i64 {
+            return Option.Some(mid)
+        } else if c < 0i64 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn emb_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn emb_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn emb_alnum_lower(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+priv fn emb_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn emb_push_wordpiece(model: EmbeddingModel, word: [u8], mut out: Vec<u64>) {
+    let wlen: u64 = word.len()
+    if wlen == 0u64 || wlen > EMB_MAX_WORD_LEN {
+        return
+    }
+    let word_ids: Vec<u64> = []
+    let start: u64 = 0u64
+    while start < wlen {
+        let end: u64 = wlen
+        let found: Option<u64> = Option<u64>.None
+        while end > start {
+            let piece: Vec<u8> = []
+            if start > 0u64 {
+                piece.push('#')
+                piece.push('#')
+            }
+            for k in start..end {
+                piece.push(word[k])
+            }
+            match emb_lookup(model, piece) {
+                Option.Some(id) => {
+                    found = Option.Some(id)
+                    break
+                }
+                Option.None => {
+                    end -= 1u64
+                }
+            }
+        }
+        match found {
+            Option.Some(id) => {
+                word_ids.push(id)
+                start = end
+            }
+            Option.None => {
+                return
+            }
+        }
+    }
+    for i in 0u64..word_ids.len() {
+        out.push(word_ids[i])
+    }
+}
+
+/// ASCII-lowercase `text`, split on non-`[a-z0-9]`, and apply greedy longest-prefix
+/// WordPiece matching (prepending `"##"` for `start > 0`). Drops words with length > 100
+/// or any unmatched subword piece.
+pub fn emb_wordpiece(model: EmbeddingModel, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && !emb_alnum_lower(emb_lower_byte(std.text.byte(text, i))) {
+            i += 1u64
+        }
+        let word: Vec<u8> = []
+        while i < n {
+            let b: u8 = emb_lower_byte(std.text.byte(text, i))
+            if emb_alnum_lower(b) {
+                word.push(b)
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if word.len() > 0u64 {
+            emb_push_wordpiece(model, word, mut out)
+        }
+    }
+    out
+}
+
+/// Square root for non-negative `f64` via range reduction by 4 and Newton-Raphson.
+priv fn emb_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let m: f64 = x
+    let scale: f64 = 1.0
+    while m > 4.0 {
+        m = m * 0.25
+        scale = scale * 2.0
+    }
+    while m < 0.25 {
+        m = m * 4.0
+        scale = scale * 0.5
+    }
+    let g: f64 = 0.5 * (m + 1.0)
+    for _i in 0u64..8u64 {
+        g = 0.5 * (g + m / g)
+    }
+    g * scale
+}
+
+/// Weighted sum pooling across `(text, weight)` parts (Model2Vec already bakes Zipf
+/// weights into the rows), followed by L2 normalization. Returns all zeros if norm is 0.
+pub fn emb_encode_parts(model: EmbeddingModel, parts: Vec<(str, f64)>) -> Vec<f64> {
+    let dims: u64 = model.dims
+    let out: Vec<f64> = []
+    for _d in 0u64..dims {
+        out.push(0.0)
+    }
+    for pi in 0u64..parts.len() {
+        let weight: f64 = parts[pi].1
+        if weight <= 0.0 { continue }
+        let ids: Vec<u64> = emb_wordpiece(model, parts[pi].0)
+        for ti in 0u64..ids.len() {
+            let id: u64 = ids[ti]
+            let sc_e9: u64 = emb_read_u32_le(model.data, model.scales_pos + id * 4u64)
+            let sc: f64 = (sc_e9.to_f64() / EMB_SCALE_DIV) * weight
+            if sc == 0.0 { continue }
+            let row_pos: u64 = model.weights_pos + id * dims
+            for d in 0u64..dims {
+                let b: u8 = model.data[row_pos + d]
+                let q: i64 = if b >= 128u8 { b.to_i64() - 256i64 } else { b.to_i64() }
+                out[d] = out[d] + q.to_f64() * sc
+            }
+        }
+    }
+    let sum_sq: f64 = 0.0
+    for d in 0u64..dims {
+        sum_sq = sum_sq + out[d] * out[d]
+    }
+    let norm: f64 = emb_sqrt(sum_sq)
+    if norm == 0.0 {
+        return out
+    }
+    let inv: f64 = 1.0 / norm
+    for d in 0u64..dims {
+        out[d] = out[d] * inv
+    }
+    out
+}
+
+/// Dot product of two equal-length `f64` slices (cosine similarity for L2-normalized vectors).
+pub fn emb_dot(a: [f64], b: [f64]) -> f64 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let n: u64 = if na < nb { na } else { nb }
+    let acc: f64 = 0.0
+    for i in 0u64..n {
+        acc = acc + a[i] * b[i]
+    }
+    acc
+}
+
+priv fn emb_opt_trim_upper(raw: Option<str>) -> str {
+    match raw {
+        Option.None => "".clone(),
+        Option.Some(s) => {
+            let n: u64 = s.len()
+            let start: u64 = 0u64
+            while start < n && emb_ws(std.text.byte(s, start)) {
+                start += 1u64
+            }
+            let end: u64 = n
+            while end > start && emb_ws(std.text.byte(s, end - 1u64)) {
+                end -= 1u64
+            }
+            let out: str = std.text.with_capacity(end - start)
+            for i in start..end {
+                out.push_byte(emb_upper_byte(std.text.byte(s, i)))
+            }
+            out
+        }
+    }
+}
+
+priv fn emb_underscores_to_spaces(s: str) -> str {
+    let n: u64 = s.len()
+    let out: str = std.text.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = std.text.byte(s, i)
+        if b == '_' { out.push_byte(' ') } else { out.push_byte(b) }
+    }
+    out
+}
+
+/// Encode `options` once, then score each target that has a non-empty `category_primary`
+/// or `category_detailed`. Returns `(tx_id, cos_per_option)` rows aligned 1:1 with `options`,
+/// ready to pass directly into `plan_categorize_with_emb`.
+pub fn emb_score_matrix(
+    model: EmbeddingModel,
+    targets: Vec<CatTarget>,
+    options: Vec<CatOption>,
+) -> Vec<(str, Vec<f64>)> {
+    let opt_vecs: Vec<Vec<f64>> = []
+    for i in 0u64..options.len() {
+        let o: CatOption = options[i].clone()
+        let name_src: str = if o.name.len() > 0u64 { o.name } else { o.label }
+        let parts: Vec<(str, f64)> = [(name_src, 1.5)]
+        match o.parent_name {
+            Option.Some(pn) => {
+                if pn.len() > 0u64 { parts.push((pn, 1.0)) }
+            }
+            Option.None => {}
+        }
+        match o.description {
+            Option.Some(desc) => {
+                if desc.len() > 0u64 { parts.push((desc, 1.5)) }
+            }
+            Option.None => {}
+        }
+        opt_vecs.push(emb_encode_parts(model, parts))
+    }
+
+    let rows: Vec<(str, Vec<f64>)> = []
+    for ti in 0u64..targets.len() {
+        let primary_upper: str = emb_opt_trim_upper(targets[ti].category_primary)
+        let detailed_upper: str = emb_opt_trim_upper(targets[ti].category_detailed)
+        if primary_upper.len() == 0u64 && detailed_upper.len() == 0u64 {
+            continue
+        }
+        let suffix: str = if primary_upper.len() > 0u64 && detailed_upper.len() > 0u64 {
+            let prefix: str = "${primary_upper}_"
+            if detailed_upper.starts_with(prefix) {
+                detailed_upper[prefix.len()..detailed_upper.len()].clone()
+            } else {
+                detailed_upper.clone()
+            }
+        } else {
+            detailed_upper.clone()
+        }
+        let q_parts: Vec<(str, f64)> = []
+        if suffix.len() > 0u64 {
+            q_parts.push((emb_underscores_to_spaces(suffix), 2.5))
+        }
+        if primary_upper.len() > 0u64 {
+            q_parts.push((emb_underscores_to_spaces(primary_upper), 1.2))
+        }
+        if detailed_upper.len() > 0u64 {
+            match pfc_v2_description(detailed_upper) {
+                Option.Some(d) => { q_parts.push((d, 1.0)) }
+                Option.None => {}
+            }
+        }
+        if targets[ti].descriptor_key.len() > 0u64 {
+            q_parts.push((targets[ti].descriptor_key.clone(), 0.8))
+        }
+        let q_vec: Vec<f64> = emb_encode_parts(model, q_parts)
+        let scores: Vec<f64> = []
+        for oi in 0u64..opt_vecs.len() {
+            scores.push(emb_dot(q_vec, opt_vecs[oi]))
+        }
+        rows.push((targets[ti].tx_id.clone(), scores))
+    }
+    rows
+}

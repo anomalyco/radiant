@@ -1,6 +1,8 @@
 // What the Worker tells the page it serves (packages/worker/src/shell.ts). The Worker writes it into index.html as
 // a JSON script element, so a page renders without a round trip and no inline script runs.
 
+import type { CategorizeMode } from "./types"
+
 export interface BootUser {
   readonly email: string
   readonly name: string | null
@@ -11,6 +13,9 @@ export interface BootWorkspace {
   readonly slug: string
   readonly name: string
   readonly currency: string
+  readonly categorize_mode?: CategorizeMode
+  readonly default_expense_category_id?: string | null
+  readonly default_income_category_id?: string | null
   readonly role: "owner" | "admin" | "member" | "viewer"
 }
 

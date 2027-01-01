@@ -12,6 +12,7 @@ pub struct ServerConfig {
     pub web_dist_dir: str = "web/dist",
     pub oidc: OidcConfig = OidcConfig { issuer: "https://account.anoma.ly", client_id: "" },
     pub dev_mode: bool = false,
+    pub embedding_model_path: str = "data/potion-base-8m-i8.bin",
 }
 
 priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
@@ -113,6 +114,10 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } fails { App
             Option.Some(v) => v == "1" || v == "true" || v == "TRUE",
             Option.None => false,
         },
+        embedding_model_path: match env_nonempty("EMBEDDING_MODEL_PATH") {
+            Option.Some(v) => v,
+            Option.None => "data/potion-base-8m-i8.bin".clone(),
+        },
     }
 }
 
@@ -141,6 +146,9 @@ pub struct WorkspaceView {
     pub slug: str,
     pub name: str,
     pub currency: str,
+    pub categorize_mode: str,
+    pub default_expense_category_id: Option<str>,
+    pub default_income_category_id: Option<str>,
     pub created_by: str,
     pub created_at: str,
     pub updated_at: str,
@@ -152,6 +160,9 @@ pub struct WorkspaceListingView {
     pub slug: str,
     pub name: str,
     pub currency: str,
+    pub categorize_mode: str,
+    pub default_expense_category_id: Option<str>,
+    pub default_income_category_id: Option<str>,
     pub role: str,
     pub created_at: str,
 }
@@ -381,6 +392,9 @@ priv struct BootWorkspaceView {
     slug: str,
     name: str,
     currency: str,
+    categorize_mode: str,
+    default_expense_category_id: Option<str>,
+    default_income_category_id: Option<str>,
     role: str,
 }
 
@@ -396,12 +410,6 @@ priv struct ConsentFieldsView {
 @derive(std.Json)
 priv struct MeView {
     workspaces: Vec<BootWorkspaceView>,
-}
-
-@derive(std.Json)
-priv struct RenameWorkspaceReq {
-    name: Option<str> = Option.None,
-    currency: Option<str> = Option.None,
 }
 
 
@@ -868,8 +876,21 @@ pub fn http_run_sync(
     lease_ms: u64,
     keys: CryptoKeys,
 ) -> V2SyncRunSummary needs { sql.Db, PlaidClient, std.sys.Clock, std.sys.Random } fails { AppError } {
+    provide { EmbedderNone } {
+        http_run_sync_with_emb(ws_id, conn_id, trigger, refresh, lease_ms, keys)?
+    }
+}
+
+pub fn http_run_sync_with_emb(
+    ws_id: str,
+    conn_id: str,
+    trigger: SyncTrigger,
+    refresh: bool,
+    lease_ms: u64,
+    keys: CryptoKeys,
+) -> V2SyncRunSummary needs { sql.Db, PlaidClient, Embedder, std.sys.Clock, std.sys.Random } fails { AppError } {
     try {
-        run_sync(ws_id, conn_id, trigger, refresh, lease_ms, keys)?
+        run_sync_with_emb(ws_id, conn_id, trigger, refresh, lease_ms, keys)?
     } catch {
         AuthError.Conflict { message } => fail .Conflict { message: message },
         AuthError.NotFound => fail .NotFound { resource: "connection" },
@@ -1058,7 +1079,7 @@ const R_LEDGER_TX_CATEGORIZE: u64 = 72u64
 @derive(std.Json)
 priv struct CategorizeTransactionsBody {
     dry_run: Option<bool> = Option.None,
-    guess: Option<bool> = Option.None,
+    mode: Option<str> = Option.None,
 }
 
 pub fn api_routes() -> Vec<http.Endpoint> {
@@ -1609,6 +1630,9 @@ priv fn boot_workspace_view(w: V2WorkspaceListing) -> BootWorkspaceView {
         slug: w.slug.clone(),
         name: w.name.clone(),
         currency: w.currency.code.clone(),
+        categorize_mode: CategorizeMode.as_str(w.categorize_mode).clone(),
+        default_expense_category_id: w.default_expense_category_id.clone(),
+        default_income_category_id: w.default_income_category_id.clone(),
         role: w.role.as_str().clone(),
     }
 }
@@ -1619,6 +1643,9 @@ priv fn boot_workspace_from_ws(w: V2Workspace, role: WorkspaceRole) -> BootWorks
         slug: w.slug.clone(),
         name: w.name.clone(),
         currency: w.currency.code.clone(),
+        categorize_mode: CategorizeMode.as_str(w.categorize_mode).clone(),
+        default_expense_category_id: w.default_expense_category_id.clone(),
+        default_income_category_id: w.default_income_category_id.clone(),
         role: role.as_str().clone(),
     }
 }
@@ -1792,6 +1819,9 @@ pub fn workspace_view(ws: V2Workspace) -> WorkspaceView {
         slug: ws.slug.clone(),
         name: ws.name.clone(),
         currency: ws.currency.code.clone(),
+        categorize_mode: CategorizeMode.as_str(ws.categorize_mode).clone(),
+        default_expense_category_id: ws.default_expense_category_id.clone(),
+        default_income_category_id: ws.default_income_category_id.clone(),
         created_by: ws.created_by.raw.clone(),
         created_at: ws.created_at.clone(),
         updated_at: ws.updated_at.clone(),
@@ -1804,6 +1834,9 @@ pub fn listing_view(w: V2WorkspaceListing) -> WorkspaceListingView {
         slug: w.slug.clone(),
         name: w.name.clone(),
         currency: w.currency.code.clone(),
+        categorize_mode: CategorizeMode.as_str(w.categorize_mode).clone(),
+        default_expense_category_id: w.default_expense_category_id.clone(),
+        default_income_category_id: w.default_income_category_id.clone(),
         role: w.role.as_str().clone(),
         created_at: w.created_at.clone(),
     }
@@ -2281,7 +2314,7 @@ priv fn handle_route(
     query: str,
     headers: Vec<(str, str)>,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } {
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } {
     try {
         handle_route_fallible(config, index, ws, id, tx_id, slug, tab, token, file, query, headers, body)?
     } catch {
@@ -2302,7 +2335,7 @@ priv fn handle_route_fallible(
     query: str,
     headers: Vec<(str, str)>,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
     if index == R_MCP || index >= R_OAUTH_TOKEN {
         handle_route_oauth_web(config, index, ws, id, slug, tab, token, file, query, headers, body)?
     } else if index < R_CONNECTIONS_GET {
@@ -2323,7 +2356,7 @@ priv fn handle_route_core_conn(
     id: str,
     headers: Vec<(str, str)>,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
     if index == R_HEALTH {
         return http.Response.json(200u16, HealthView { ok: true, service: "radiant-blood".clone() })
     }
@@ -2564,7 +2597,7 @@ priv fn handle_route_core_conn(
             )?,
         }
         let trigger: SyncTrigger = if is_update { SyncTrigger.Manual } else { SyncTrigger.Initial }
-        let summary: V2SyncRunSummary = http_run_sync(
+        let summary: V2SyncRunSummary = http_run_sync_with_emb(
             ws.clone(), conn_id.clone(), trigger, false, 60000u64, config.crypto.clone(),
         )?
         let _ = try {
@@ -2593,7 +2626,7 @@ priv fn handle_route_source_ledger_a(
     query: str,
     headers: Vec<(str, str)>,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
     if index == R_CONNECTIONS_GET {
         let auth: AuthContext = authenticate_headers(headers)?
         let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
@@ -2613,7 +2646,7 @@ priv fn handle_route_source_ledger_a(
             Option.None => false,
         }
         let trigger: SyncTrigger = parse_trigger_opt(req.trigger.clone(), .Manual)?
-        let summary: V2SyncRunSummary = http_run_sync(
+        let summary: V2SyncRunSummary = http_run_sync_with_emb(
             ws.clone(), id.clone(), trigger, refresh, 60000u64, config.crypto.clone(),
         )?
         let _ = try {
@@ -2854,7 +2887,7 @@ priv fn handle_route_ledger_tx(
     query: str,
     headers: Vec<(str, str)>,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
     if index == R_LEDGER_TX_LIST {
         let auth: AuthContext = authenticate_headers(headers)?
         let _ = authorize_workspace(auth, ws.clone(), .Viewer)?
@@ -3124,7 +3157,7 @@ priv fn handle_route_ledger_auth(
     query: str,
     headers: Vec<(str, str)>,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
     if index == R_LEDGER_ACCOUNT_DELETE {
         let auth: AuthContext = authenticate_headers(headers)?
         let _ = authorize_workspace(auth, ws.clone(), .Member)?
@@ -3403,6 +3436,82 @@ priv fn handle_route_ledger_auth(
     fail .NotFound { resource: "route" }
 }
 
+priv fn handle_workspace_patch(
+    ws: str,
+    body: str,
+) -> http.Response needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let trimmed: str = std.text.trim(body)
+    let text: str = if trimmed.len() == 0u64 { "{}".clone() } else { trimmed }
+    let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    try {
+        let _ = root.get_field("__radiant_probe__")?
+    } catch {
+        _e => fail .BadRequest { message: "Invalid JSON body" }
+    }
+    let name_opt: Option<str> = match json_opt_str(root, "name")? {
+        Option.Some(n) => {
+            if n.len() == 0u64 {
+                fail .BadRequest { message: "Missing required field: name" }
+            }
+            Option.Some(n)
+        }
+        Option.None => Option<str>.None,
+    }
+    let cur_opt: Option<Currency> = match json_opt_str(root, "currency")? {
+        Option.Some(c) => {
+            if c.len() == 0u64 {
+                fail .BadRequest { message: "currency must not be empty" }
+            }
+            Option.Some(http_parse_currency(c)?)
+        }
+        Option.None => Option<Currency>.None,
+    }
+    let mode_set: bool = json_field_present(root, "categorize_mode")?
+    let mode_opt: Option<CategorizeMode> = if mode_set {
+        match json_opt_str(root, "categorize_mode")? {
+            Option.Some(raw) => match CategorizeMode.parse(raw) {
+                Result.Ok { value } => Option.Some(value),
+                Result.Err { error } => fail .BadRequest { message: error },
+            },
+            Option.None => fail .BadRequest { message: "categorize_mode must be hands_off, balanced, or hands_on" },
+        }
+    } else {
+        Option<CategorizeMode>.None
+    }
+    let exp_set: bool = json_field_present(root, "default_expense_category_id")?
+    let exp_id: Option<str> = json_opt_str(root, "default_expense_category_id")?
+    let inc_set: bool = json_field_present(root, "default_income_category_id")?
+    let inc_id: Option<str> = json_opt_str(root, "default_income_category_id")?
+    let cat_set: bool = mode_set || exp_set || inc_set
+    if (name_opt is Option.None) && (cur_opt is Option.None) && !cat_set {
+        fail .BadRequest { message: "at least one workspace field is required" }
+    }
+    let ws_id: Id<WorkspaceTag> = Id.new<WorkspaceTag>(ws.clone())
+    let updated_opt: Option<V2Workspace> = Option<V2Workspace>.None
+    if cat_set {
+        updated_opt = Option.Some(v2_update_workspace_categorization(
+            ws_id.clone(), mode_opt, exp_set, exp_id, inc_set, inc_id,
+        )?)
+    }
+    match name_opt {
+        Option.Some(name) => {
+            updated_opt = Option.Some(v2_update_workspace_name(ws_id.clone(), name)?)
+        }
+        Option.None => (),
+    }
+    match cur_opt {
+        Option.Some(cur) => {
+            updated_opt = Option.Some(ledger_change_workspace_currency(ws_id.clone(), cur)?)
+        }
+        Option.None => (),
+    }
+    let updated: V2Workspace = match updated_opt {
+        Option.Some(u) => u,
+        Option.None => fail .Internal { message: "Failed to update workspace" },
+    }
+    http.Response.json(200u16, workspace_view(updated))
+}
+
 priv fn handle_route_oauth_web(
     config: ServerConfig,
     index: u64,
@@ -3415,7 +3524,7 @@ priv fn handle_route_oauth_web(
     query: str,
     headers: Vec<(str, str)>,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
     if index == R_OAUTH_TOKEN {
         let form: Vec<(str, str)> = read_form_or_json(headers.clone(), body.clone())
         let grant_type: str = kv_get(form.clone(), "grant_type") ?? "".clone()
@@ -3530,47 +3639,7 @@ priv fn handle_route_oauth_web(
     if index == R_WORKSPACE_PATCH {
         let auth: AuthContext = authenticate_headers(headers)?
         let _ = authorize_workspace(auth, ws.clone(), .Admin)?
-        let req: RenameWorkspaceReq = decode_json_body(body)?
-        let name_opt: Option<str> = match req.name.clone() {
-            Option.Some(n) => {
-                if n.len() == 0u64 {
-                    fail .BadRequest { message: "Missing required field: name" }
-                }
-                Option.Some(n)
-            }
-            Option.None => Option<str>.None,
-        }
-        let cur_opt: Option<Currency> = match req.currency.clone() {
-            Option.Some(c) => {
-                if c.len() == 0u64 {
-                    fail .BadRequest { message: "currency must not be empty" }
-                }
-                Option.Some(http_parse_currency(c)?)
-            }
-            Option.None => Option<Currency>.None,
-        }
-        if (name_opt is Option.None) && (cur_opt is Option.None) {
-            fail .BadRequest { message: "name or currency is required" }
-        }
-        let ws_id: Id<WorkspaceTag> = Id.new<WorkspaceTag>(ws.clone())
-        let updated_opt: Option<V2Workspace> = Option<V2Workspace>.None
-        match name_opt {
-            Option.Some(name) => {
-                updated_opt = Option.Some(v2_update_workspace_name(ws_id.clone(), name)?)
-            }
-            Option.None => (),
-        }
-        match cur_opt {
-            Option.Some(cur) => {
-                updated_opt = Option.Some(ledger_change_workspace_currency(ws_id.clone(), cur)?)
-            }
-            Option.None => (),
-        }
-        let updated: V2Workspace = match updated_opt {
-            Option.Some(u) => u,
-            Option.None => fail .Internal { message: "Failed to update workspace" },
-        }
-        return http.Response.json(200u16, workspace_view(updated))
+        return handle_workspace_patch(ws, body)?
     }
     if index == R_ASSET {
         return web_serve_static(config.web_dist_dir.clone(), "assets/${file}")
@@ -3710,12 +3779,19 @@ priv fn handle_route_oauth_web(
         let _ = authorize_workspace(auth, ws.clone(), .Member)?
         let req: CategorizeTransactionsBody = decode_json_body<CategorizeTransactionsBody>(body)?
         let dry_run: bool = req.dry_run ?? false
-        let guess: bool = req.guess ?? false
-        let result: CategorizeResult = ledger_auto_categorize(
+        let mode_override: Option<CategorizeMode> = match req.mode {
+            Option.Some(raw) => match CategorizeMode.parse(raw) {
+                Result.Ok { value } => Option.Some(value),
+                Result.Err { error } => fail .BadRequest { message: error },
+            },
+            Option.None => Option<CategorizeMode>.None,
+        }
+        let result: CategorizeResult = ledger_auto_categorize_with_emb(
             Id.new<WorkspaceTag>(ws.clone()),
             Option<Vec<str>>.None,
             dry_run,
-            guess,
+            mode_override,
+            false,
         )?
         return http.Response.json(200u16, result)
     }
@@ -3731,7 +3807,7 @@ priv fn handle_hit(
     hit: http.Hit,
     headers: Vec<(str, str)>,
     body: str,
-) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } {
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } {
     let index: u64 = hit.index
     let ws: str = param_of(hit, "ws")
     let id: str = param_of(hit, "id")
@@ -3771,6 +3847,15 @@ pub fn dispatch_with_services(
     config: ServerConfig,
     input: ApiRequest,
 ) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } {
+    provide { EmbedderNone } {
+        dispatch_with_embedder(config, input)
+    }
+}
+
+pub fn dispatch_with_embedder(
+    config: ServerConfig,
+    input: ApiRequest,
+) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } {
     let routes: Vec<http.Endpoint> = api_routes()
     let hit: http.Hit = http.Hit { index: 0u64, params: [], query: "" }
     let path: str = strip_base_path(config.clone(), input.path.clone())
@@ -3818,7 +3903,7 @@ pub fn dispatch(
     }
 }
 
-pub layer RbHttpApp(config: ServerConfig): http.App needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } {
+pub layer RbHttpApp(config: ServerConfig): http.App needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let routes: Vec<http.Endpoint> = api_routes()
         for i in 0u64..routes.len() {
@@ -3853,6 +3938,6 @@ pub layer RbHttpApp(config: ServerConfig): http.App needs { sql.Db, PlaidClient,
             headers: headers,
             body: body,
         }
-        dispatch_with_services(config, input)
+        dispatch_with_embedder(config, input)
     }
 }

@@ -96,6 +96,7 @@ pub struct ImportTransactionsResult {
 pub struct CategorizeResult {
     pub batch_id: Option<Id<BatchTag>>,
     pub categorized_count: u64,
+    pub fallback_count: u64 = 0u64,
     pub skipped_transfer_count: u64,
     pub skipped_ambiguous_count: u64,
     pub skipped_split_count: u64,
@@ -995,7 +996,7 @@ priv fn lg_append_tx_ops(
 // Low-level SQL write helpers (safe to call under sql.InTx)
 // ---------------------------------------------------------------------------
 
-priv fn lg_sql_lock_workspace(ws_id: str) -> () needs { sql.Db } fails { sql.Error } {
+pub fn lg_sql_lock_workspace(ws_id: str) -> () needs { sql.Db } fails { sql.Error } {
     if sql.Db.dialect() == sql.Dialect.Mysql {
         let _ = sql.query_opt<LgTextRow>(
             "SELECT id AS val FROM workspace WHERE id = ? FOR UPDATE",
@@ -2442,6 +2443,9 @@ pub fn ledger_update_account(
                         let current: ReducedAccount = lg_reduce_account(acc_in.clone(), src.clone(), existing.clone())?
                         if current.deleted_at is Option.Some {
                             fail .NotFound { resource: "account" }
+                        }
+                        if closed_in == Option.Some(true) {
+                            lg_guard_not_default_category(ws_in.clone(), acc_in.raw.clone())?
                         }
                         if parent_id_set {
                             match parent_in.clone() {
@@ -4530,7 +4534,7 @@ pub fn ledger_import_manual_transactions(
     }
     let res: ImportTransactionsResult = pair.0
     if pair.1.len() > 0u64 {
-        let cat_res: CategorizeResult = ledger_auto_categorize(ws_id, Option.Some(pair.1), false, false)?
+        let cat_res: CategorizeResult = ledger_auto_categorize(ws_id, Option.Some(pair.1), false, Option<CategorizeMode>.None, false)?
         res.categorized_count = cat_res.categorized_count
     }
     res
@@ -4584,10 +4588,143 @@ priv struct LgCatInput {
     all_changes: Vec<LedgerChange>,
 }
 
+@derive(sql.Row)
+priv struct LgWsDefaultsRow {
+    default_expense_category_id: Option<str>,
+    default_income_category_id: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LgWsCatPolicyRow {
+    categorize_mode: str,
+    default_expense_category_id: Option<str>,
+    default_income_category_id: Option<str>,
+}
+
+priv fn lg_guard_not_default_category(ws_raw: str, account_id_raw: str) -> () needs { sql.Db } fails { AppError } {
+    let found: Option<LgWsDefaultsRow> = try {
+        sql.query_opt<LgWsDefaultsRow>(
+            "SELECT default_expense_category_id, default_income_category_id FROM workspace WHERE id = ? LIMIT 1",
+            [sql.text(ws_raw)],
+        )?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    match found {
+        Option.Some(row) => {
+            let matches_exp: bool = match row.default_expense_category_id {
+                Option.Some(eid) => eid == account_id_raw,
+                Option.None => false,
+            }
+            let matches_inc: bool = match row.default_income_category_id {
+                Option.Some(iid) => iid == account_id_raw,
+                Option.None => false,
+            }
+            if matches_exp || matches_inc {
+                fail .Conflict { message: "category is set as a workspace default category; change it in Settings first" }
+            }
+        }
+        Option.None => (),
+    }
+}
+
+priv fn lg_load_cat_policy(
+    ws_raw: str,
+    mode_override: Option<CategorizeMode>,
+    initial_sync: bool,
+) -> CatPolicy needs { sql.Db } fails { AppError } {
+    let found: Option<LgWsCatPolicyRow> = try {
+        sql.query_opt<LgWsCatPolicyRow>(
+            "SELECT categorize_mode, default_expense_category_id, default_income_category_id FROM workspace WHERE id = ? LIMIT 1",
+            [sql.text(ws_raw)],
+        )?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    let tup: (CategorizeMode, Option<str>, Option<str>) = match found {
+        Option.Some(row) => {
+            let parsed: CategorizeMode = match CategorizeMode.parse(row.categorize_mode) {
+                Result.Ok { value } => value,
+                Result.Err { error: _ } => fail .Internal { message: "Invalid categorize_mode in database" },
+            }
+            (parsed, row.default_expense_category_id, row.default_income_category_id)
+        }
+        Option.None => (CategorizeMode.Balanced, Option<str>.None, Option<str>.None),
+    }
+    let ws_mode: CategorizeMode = tup.0
+    let def_exp: Option<str> = tup.1
+    let def_inc: Option<str> = tup.2
+    match mode_override {
+        Option.Some(m) => {
+            if (m is CategorizeMode.HandsOff) && ((def_exp is Option.None) || (def_inc is Option.None)) {
+                fail .BadRequest { message: "hands_off mode requires both default_expense_category_id and default_income_category_id to be configured on the workspace" }
+            }
+        }
+        Option.None => (),
+    }
+    CatPolicy {
+        mode: mode_override ?? ws_mode,
+        initial_sync: initial_sync,
+        default_expense_category_id: def_exp,
+        default_income_category_id: def_inc,
+    }
+}
+
+/// Shared static-embedding scorer backed by one in-memory `EmbeddingModel` per provided layer.
+pub service Embedder {
+    fn score_matrix(targets: Vec<CatTarget>, options: Vec<CatOption>) -> Option<Vec<(str, Vec<f64>)>>;
+}
+
+pub layer EmbedderNone: Embedder {
+    fn score_matrix(_targets: Vec<CatTarget>, _options: Vec<CatOption>) -> Option<Vec<(str, Vec<f64>)>> {
+        Option<Vec<(str, Vec<f64>)>>.None
+    }
+}
+
+priv fn embedder_score_with_store(
+    store: std.sync.Shared<std.sync.Mutex<EmbeddingModel>>,
+    targets: Vec<CatTarget>,
+    options: Vec<CatOption>,
+) -> Option<Vec<(str, Vec<f64>)>> {
+    if targets.len() == 0u64 {
+        return Option<Vec<(str, Vec<f64>)>>.None
+    }
+    let t_in: Vec<CatTarget> = targets.clone()
+    let o_in: Vec<CatOption> = options.clone()
+    let scores: Vec<(str, Vec<f64>)> = std.sync.Shared.with_mutex<EmbeddingModel, Vec<(str, Vec<f64>)>>(
+        store,
+        |mut model: EmbeddingModel| -> Vec<(str, Vec<f64>)> {
+            emb_score_matrix(model, t_in, o_in)
+        },
+    )
+    Option.Some(scores)
+}
+
+pub layer EmbedderLive(store: std.sync.Shared<std.sync.Mutex<EmbeddingModel>>): Embedder {
+    fn score_matrix(targets: Vec<CatTarget>, options: Vec<CatOption>) -> Option<Vec<(str, Vec<f64>)>> {
+        embedder_score_with_store(store, targets, options)
+    }
+}
+
+priv fn lg_run_cat_plan(
+    targets: Vec<CatTarget>,
+    history: Vec<CatHistoryRow>,
+    options: Vec<CatOption>,
+    policy: CatPolicy,
+) -> CatPlan needs { Embedder } {
+    let emb_scores: Option<Vec<(str, Vec<f64>)>> = if targets.len() > 0u64 {
+        Embedder.score_matrix(targets.clone(), options.clone())
+    } else {
+        Option<Vec<(str, Vec<f64>)>>.None
+    }
+    plan_categorize_with_emb(targets, history, options, policy, emb_scores)
+}
+
 priv fn lg_cat_empty_result() -> CategorizeResult {
     CategorizeResult {
         batch_id: Option<Id<BatchTag>>.None,
         categorized_count: 0u64,
+        fallback_count: 0u64,
         skipped_transfer_count: 0u64,
         skipped_ambiguous_count: 0u64,
         skipped_split_count: 0u64,
@@ -4916,8 +5053,21 @@ pub fn ledger_auto_categorize(
     ws_id: Id<WorkspaceTag>,
     only_tx_ids: Option<Vec<str>>,
     dry_run: bool,
-    guess: bool,
+    mode_override: Option<CategorizeMode>,
+    initial_sync: bool,
 ) -> CategorizeResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    provide { EmbedderNone } {
+        ledger_auto_categorize_with_emb(ws_id, only_tx_ids, dry_run, mode_override, initial_sync)?
+    }
+}
+
+pub fn ledger_auto_categorize_with_emb(
+    ws_id: Id<WorkspaceTag>,
+    only_tx_ids: Option<Vec<str>>,
+    dry_run: bool,
+    mode_override: Option<CategorizeMode>,
+    initial_sync: bool,
+) -> CategorizeResult needs { sql.Db, Embedder, std.sys.Clock, std.sys.Random } fails { AppError } {
     match only_tx_ids.clone() {
         Option.Some(ids) => {
             if ids.len() == 0u64 {
@@ -4928,13 +5078,15 @@ pub fn ledger_auto_categorize(
     }
     let sys: SystemAccounts = ensure_system_accounts(ws_id.clone())?
     if dry_run {
+        let policy: CatPolicy = lg_load_cat_policy(ws_id.raw.clone(), mode_override, initial_sync)?
         let input: LgCatInput = lg_build_categorize_input(
             ws_id.raw.clone(), sys.uncategorized.raw.clone(), sys.in_transit.raw.clone(), only_tx_ids,
         )?
-        let plan: CatPlan = plan_categorize(input.targets, input.history, input.options, guess)
+        let plan: CatPlan = lg_run_cat_plan(input.targets, input.history, input.options, policy)
         return CategorizeResult {
             batch_id: Option<Id<BatchTag>>.None,
             categorized_count: plan.decisions.len(),
+            fallback_count: plan.fallback_count,
             skipped_transfer_count: plan.skipped_transfer_count,
             skipped_ambiguous_count: plan.skipped_ambiguous_count,
             skipped_split_count: plan.skipped_split_count,
@@ -4950,6 +5102,7 @@ pub fn ledger_auto_categorize(
     let only_in: Option<Vec<str>> = only_tx_ids.clone()
     let batch_in: Id<BatchTag> = batch_id.clone()
     let now_in: str = now.clone()
+    let mode_in: Option<CategorizeMode> = mode_override.clone()
     let abort_err: std.sync.Shared<std.sync.Mutex<Option<AppError>>> =
         std.sync.Shared.new_mutex<Option<AppError>>(Option<AppError>.None)
     let tx_res: Result<CategorizeResult, sql.Error> = try {
@@ -4961,10 +5114,11 @@ pub fn ledger_auto_categorize(
                 let inner: Result<CategorizeResult, AppError> = try {
                     Result<CategorizeResult, AppError>.Ok {
                         value: provide { sql.InTx(tx.id()) } {
+                            let policy: CatPolicy = lg_load_cat_policy(ws_in.clone(), mode_in, initial_sync)?
                             let input: LgCatInput = lg_build_categorize_input(
                                 ws_in.clone(), uncat_in.raw.clone(), transit_in.clone(), only_in.clone(),
                             )?
-                            let plan: CatPlan = plan_categorize(input.targets.clone(), input.history.clone(), input.options.clone(), guess)
+                            let plan: CatPlan = lg_run_cat_plan(input.targets.clone(), input.history.clone(), input.options.clone(), policy)
                             let applied_batch: Option<Id<BatchTag>> = if plan.decisions.len() > 0u64 {
                                 lg_apply_categorize_plan(
                                     ws_in.clone(), uncat_in.clone(), batch_in.clone(), now_in.clone(),
@@ -4977,6 +5131,7 @@ pub fn ledger_auto_categorize(
                             CategorizeResult {
                                 batch_id: applied_batch,
                                 categorized_count: plan.decisions.len(),
+                                fallback_count: plan.fallback_count,
                                 skipped_transfer_count: plan.skipped_transfer_count,
                                 skipped_ambiguous_count: plan.skipped_ambiguous_count,
                                 skipped_split_count: plan.skipped_split_count,
@@ -5055,6 +5210,7 @@ priv fn lg_plan_delete_account(
     if current_acc.system_kind is Option.Some {
         fail .BadRequest { message: "cannot delete system account" }
     }
+    lg_guard_not_default_category(ws_raw.clone(), account_id.raw.clone())?
     let target_id: Id<LedgerAccountTag> = match reassign_to.clone() {
         Option.Some(rid) => {
             if rid.raw == account_id.raw {
@@ -9429,6 +9585,9 @@ pub fn ledger_change_workspace_currency(
                                     slug: existing.slug,
                                     name: existing.name,
                                     currency: cur_in.clone(),
+                                    categorize_mode: existing.categorize_mode,
+                                    default_expense_category_id: existing.default_expense_category_id,
+                                    default_income_category_id: existing.default_income_category_id,
                                     created_by: existing.created_by,
                                     created_at: existing.created_at,
                                     updated_at: now_in.clone(),

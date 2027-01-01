@@ -10,6 +10,18 @@ pub const CATEGORY_WINDOW: u64 = 3u64
 pub const CATEGORY_MATCH_MIN_CONFIDENCE_PERMILLE: u64 = 700u64
 pub const CATEGORY_MATCH_STRENGTH_SCALE: f64 = 35.0
 
+pub const HYBRID_EMB_WEIGHT: f64 = 0.65
+pub const HYBRID_LEX_WEIGHT: f64 = 0.35
+pub const HYBRID_LEX_SCALE: f64 = 50.0
+pub const HYBRID_NOISE_FLOOR: f64 = 0.15
+pub const HYBRID_BALANCED_MIN_SCORE: f64 = 0.35
+pub const HYBRID_BALANCED_MIN_MARGIN: f64 = 0.08
+pub const HYBRID_HANDS_ON_MIN_SCORE: f64 = 0.55
+pub const HYBRID_HANDS_ON_MIN_MARGIN: f64 = 0.12
+
+pub const LEX_BALANCED_MIN_CONF_PERMILLE: u64 = 700u64
+pub const LEX_HANDS_ON_MIN_CONF_PERMILLE: u64 = 850u64
+
 priv const CAT_DATE_DIST_FALLBACK: i64 = 999999i64
 priv const CAT_LN2: f64 = 0.6931471805599453
 priv const CAT_SQRT2: f64 = 1.4142135623730951
@@ -67,11 +79,88 @@ pub struct CatTarget {
     pub category_detailed: Option<str>,
 }
 
+@derive(Eq, Show, Copy)
+pub enum CategorizeMode {
+    HandsOff
+    Balanced
+    HandsOn
+}
+
+pub fn CategorizeMode.as_str(mode: CategorizeMode) -> str {
+    match mode {
+        CategorizeMode.HandsOff => "hands_off",
+        CategorizeMode.Balanced => "balanced",
+        CategorizeMode.HandsOn => "hands_on",
+    }
+}
+
+pub fn CategorizeMode.parse(s: str) -> Result<CategorizeMode, str> {
+    if s == "hands_off" {
+        Result<CategorizeMode, str>.Ok { value: CategorizeMode.HandsOff }
+    } else if s == "balanced" {
+        Result<CategorizeMode, str>.Ok { value: CategorizeMode.Balanced }
+    } else if s == "hands_on" {
+        Result<CategorizeMode, str>.Ok { value: CategorizeMode.HandsOn }
+    } else {
+        Result<CategorizeMode, str>.Err { error: "invalid categorize mode: ${s}" }
+    }
+}
+
+impl std.Json for CategorizeMode {
+    fn to_json(x: CategorizeMode, mut out: [u8], mut at: u64) {
+        let s: str = CategorizeMode.as_str(x)
+        std.json.put_str(mut out, mut at, s)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> CategorizeMode fails { std.json.Bad } {
+        let start: u64 = at
+        let raw: str = std.Json.from_json(bytes, mut at)?
+        match CategorizeMode.parse(raw) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => fail std.json.Bad {
+                at: start,
+                field: Option<str>.None,
+                expected: "categorize mode",
+                found: std.json.Token.Str,
+            },
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CategorizeMode fails { std.json.Bad } {
+        let start: u64 = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        match CategorizeMode.parse(raw) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => fail std.json.Bad {
+                at: start,
+                field: Option<str>.None,
+                expected: "categorize mode",
+                found: std.json.Token.Str,
+            },
+        }
+    }
+    fn absent() -> CategorizeMode fails { std.json.Bad } {
+        fail std.json.Bad {
+            at: 0u64,
+            field: Option<str>.None,
+            expected: "categorize mode",
+            found: std.json.Token.Missing,
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct CatPolicy {
+    pub mode: CategorizeMode = CategorizeMode.Balanced,
+    pub initial_sync: bool = false,
+    pub default_expense_category_id: Option<str> = Option.None,
+    pub default_income_category_id: Option<str> = Option.None,
+}
+
 @derive(Eq, Show)
 pub enum CatReason {
     MerchantHistory
     PayeeHistory
     CategoryMatch
+    DefaultFallback
 }
 
 @derive(Eq, Show)
@@ -90,6 +179,7 @@ pub struct CatPlan {
     pub skipped_ambiguous_count: u64,
     pub skipped_split_count: u64,
     pub skipped_low_confidence_count: u64 = 0u64,
+    pub fallback_count: u64 = 0u64,
     pub unmatched_count: u64,
 }
 
@@ -687,6 +777,8 @@ priv fn cat_match_word(count: u64) -> str {
     if count == 1u64 { "match" } else { "matches" }
 }
 
+/// Returns `true` when the target was handled (decided or skipped), or `false`
+/// when `HandsOff` mode should fall through from a `Split` vote to Tier 3.
 priv fn cat_apply_history_tier(
     mut plan: CatPlan,
     t: CatTarget,
@@ -694,11 +786,12 @@ priv fn cat_apply_history_tier(
     raw_cands: Vec<CatHistoryRow>,
     reason: CatReason,
     tier_label: str,
-    guess: bool,
-) {
+    force_guess: bool,
+    hands_off: bool,
+) -> bool {
     let cands: Vec<CatHistoryRow> = cat_prefer_user_owned(raw_cands)
     let total: u64 = cands.len()
-    match cat_window_rule(cands, t.date.clone(), guess) {
+    match cat_window_rule(cands, t.date.clone(), force_guess) {
         CatOutcome.Decide { account_id, guessed } => {
             let label: str = match cat_find_label(eligible, account_id.clone()) {
                 Option.Some(l) => l,
@@ -717,10 +810,53 @@ priv fn cat_apply_history_tier(
                 log_message: msg,
                 confidence_permille: 1000u64,
             })
+            true
         }
-        CatOutcome.SkipSplit => { plan.skipped_split_count += 1u64 }
-        CatOutcome.SkipAmbiguous => { plan.skipped_ambiguous_count += 1u64 }
+        CatOutcome.SkipSplit => {
+            if hands_off {
+                false
+            } else {
+                plan.skipped_split_count += 1u64
+                true
+            }
+        }
+        CatOutcome.SkipAmbiguous => {
+            plan.skipped_ambiguous_count += 1u64
+            true
+        }
     }
+}
+
+priv fn cat_default_option(policy: CatPolicy, eligible: Vec<CatOption>, dir: TxDirection) -> Option<CatOption> {
+    if !(policy.mode is CategorizeMode.HandsOff) {
+        return Option<CatOption>.None
+    }
+    let want_id: Option<str> = match dir {
+        TxDirection.Outflow => policy.default_expense_category_id.clone(),
+        TxDirection.Inflow => policy.default_income_category_id.clone(),
+    }
+    match want_id {
+        Option.None => Option<CatOption>.None,
+        Option.Some(id) => {
+            for i in 0u64..eligible.len() {
+                if eligible[i].id == id {
+                    return Option.Some(eligible[i].clone())
+                }
+            }
+            Option<CatOption>.None
+        }
+    }
+}
+
+priv fn cat_emit_default_fallback(mut plan: CatPlan, tx_id: str, def_opt: CatOption) {
+    plan.decisions.push(CatDecision {
+        tx_id: tx_id.clone(),
+        category_id: def_opt.id.clone(),
+        reason: CatReason.DefaultFallback,
+        log_message: "Category: ${def_opt.label} (default fallback, hands off)",
+        confidence_permille: 0u64,
+    })
+    plan.fallback_count += 1u64
 }
 
 // ---------------------------------------------------------------------------
@@ -833,7 +969,7 @@ priv fn cat_synonym_groups_raw() -> Vec<Vec<str>> {
         ["dental", "dentist", "vision", "eye", "optometrist", "glass"],
         ["fitness", "gym", "sport", "athletic", "workout", "wellness"],
         ["clothing", "apparel", "clothe", "shoe", "fashion", "accessory"],
-        ["electronic", "computer", "gadget", "hardware", "tech", "device"],
+        ["electronic", "computer", "gadget", "tech", "device"],
         ["home", "house", "housing", "household", "residential"],
         ["rent", "mortgage", "lease"],
         ["maintenance", "repair", "improvement", "renovation", "plumbing", "cleaning", "lawn", "landscaping"],
@@ -1095,34 +1231,44 @@ priv fn cat_sort_scored(items: Vec<CatScoredDoc>) -> Vec<CatScoredDoc> {
     out
 }
 
-priv fn cat_apply_match_tier(
-    mut plan: CatPlan,
-    t: CatTarget,
+priv fn cat_find_emb_row(
+    emb_scores: Option<Vec<(str, Vec<f64>)>>,
+    tx_id: str,
+    expected_len: u64,
+) -> Option<Vec<f64>> {
+    match emb_scores {
+        Option.None => Option<Vec<f64>>.None,
+        Option.Some(rows) => {
+            for i in 0u64..rows.len() {
+                if rows[i].0 == tx_id && rows[i].1.len() == expected_len {
+                    return Option.Some(rows[i].1.clone())
+                }
+            }
+            Option<Vec<f64>>.None
+        }
+    }
+}
+
+priv fn cat_lex_scores(
     docs: Vec<CatDoc>,
     syns: Vec<Vec<str>>,
+    want: AccountKind,
     primary_upper: str,
     detailed_upper: str,
-    guess: bool,
-) {
-    let want: AccountKind = match t.direction {
-        TxDirection.Outflow => AccountKind.Expense,
-        TxDirection.Inflow => AccountKind.Income,
+    desc_key: str,
+) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for _i in 0u64..docs.len() {
+        out.push(0.0)
     }
-    let terms: Vec<CatQueryTerm> = cat_build_query(
-        primary_upper.clone(),
-        detailed_upper.clone(),
-        t.descriptor_key.clone(),
-    )
+    let terms: Vec<CatQueryTerm> = cat_build_query(primary_upper, detailed_upper, desc_key)
     if terms.len() == 0u64 {
-        plan.unmatched_count += 1u64
-        return
+        return out
     }
     let idfs: Vec<f64> = []
     for qi in 0u64..terms.len() {
         idfs.push(cat_idf(docs.clone(), terms[qi].token.clone()))
     }
-
-    let scored: Vec<CatScoredDoc> = []
     for di in 0u64..docs.len() {
         let d: CatDoc = docs[di].clone()
         if d.opt.kind != want { continue }
@@ -1146,28 +1292,122 @@ priv fn cat_apply_match_tier(
         if (d.opt.parent_id is Option.Some) && own_hits == 0u64 {
             sc = 0.0
         }
-        scored.push(CatScoredDoc {
-            id: d.opt.id.clone(),
-            label: d.opt.label.clone(),
-            parent_id: d.opt.parent_id.clone(),
-            score: sc,
-        })
+        out[di] = sc
     }
+    out
+}
 
-    let ranked: Vec<CatScoredDoc> = cat_sort_scored(scored)
-    if ranked.len() == 0u64 || ranked[0u64].score <= 0.0 {
-        plan.unmatched_count += 1u64
-        return
-    }
-    let best: CatScoredDoc = ranked[0u64].clone()
-    let runner_up: f64 = 0.0
+priv fn cat_runner_up_score(ranked: Vec<CatScoredDoc>, best: CatScoredDoc) -> f64 {
     for i in 1u64..ranked.len() {
         let other: CatScoredDoc = ranked[i].clone()
         if other.id != best.id && best.parent_id != Option.Some(other.id.clone()) {
-            runner_up = other.score
-            break
+            return other.score
         }
     }
+    0.0
+}
+
+priv fn cat_apply_hybrid_tier(
+    mut plan: CatPlan,
+    t: CatTarget,
+    docs: Vec<CatDoc>,
+    want: AccountKind,
+    lex: Vec<f64>,
+    emb_row: Vec<f64>,
+    code_label: str,
+    mode: CategorizeMode,
+    force_guess: bool,
+    default_opt: Option<CatOption>,
+) {
+    let scored: Vec<CatScoredDoc> = []
+    for di in 0u64..docs.len() {
+        if docs[di].opt.kind != want { continue }
+        let e: f64 = if emb_row[di] > 0.0 { emb_row[di] } else { 0.0 }
+        let l_raw: f64 = lex[di] / HYBRID_LEX_SCALE
+        let l_norm: f64 = if l_raw > 1.0 { 1.0 } else if l_raw < 0.0 { 0.0 } else { l_raw }
+        let h: f64 = HYBRID_EMB_WEIGHT * e + HYBRID_LEX_WEIGHT * l_norm
+        scored.push(CatScoredDoc {
+            id: docs[di].opt.id.clone(),
+            label: docs[di].opt.label.clone(),
+            parent_id: docs[di].opt.parent_id.clone(),
+            score: h,
+        })
+    }
+    let ranked: Vec<CatScoredDoc> = cat_sort_scored(scored)
+    if ranked.len() == 0u64 {
+        match default_opt {
+            Option.Some(def_opt) => cat_emit_default_fallback(mut plan, t.tx_id, def_opt),
+            Option.None => { plan.unmatched_count += 1u64 }
+        }
+        return
+    }
+    let best: CatScoredDoc = ranked[0u64].clone()
+    let runner_up: f64 = cat_runner_up_score(ranked, best.clone())
+    let margin: f64 = best.score - runner_up
+    let conf_permille: u64 = cat_round_permille(best.score * 1000.0)
+    let accepted: bool = if force_guess {
+        best.score >= HYBRID_NOISE_FLOOR
+    } else {
+        match mode {
+            CategorizeMode.HandsOff => best.score >= HYBRID_NOISE_FLOOR,
+            CategorizeMode.Balanced => best.score >= HYBRID_BALANCED_MIN_SCORE && margin >= HYBRID_BALANCED_MIN_MARGIN,
+            CategorizeMode.HandsOn => best.score >= HYBRID_HANDS_ON_MIN_SCORE && margin >= HYBRID_HANDS_ON_MIN_MARGIN,
+        }
+    }
+    if accepted {
+        let conf_str: str = cat_format_conf(conf_permille)
+        plan.decisions.push(CatDecision {
+            tx_id: t.tx_id.clone(),
+            category_id: best.id,
+            reason: CatReason.CategoryMatch,
+            log_message: "Category: ${best.label} (hybrid match ${code_label}, ${conf_str})",
+            confidence_permille: conf_permille,
+        })
+    } else {
+        match default_opt {
+            Option.Some(def_opt) => cat_emit_default_fallback(mut plan, t.tx_id, def_opt),
+            Option.None => {
+                if best.score >= HYBRID_NOISE_FLOOR {
+                    plan.skipped_low_confidence_count += 1u64
+                } else {
+                    plan.unmatched_count += 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn cat_apply_lex_tier(
+    mut plan: CatPlan,
+    t: CatTarget,
+    docs: Vec<CatDoc>,
+    want: AccountKind,
+    lex: Vec<f64>,
+    code_label: str,
+    mode: CategorizeMode,
+    force_guess: bool,
+    default_opt: Option<CatOption>,
+) {
+    let scored: Vec<CatScoredDoc> = []
+    for di in 0u64..docs.len() {
+        if docs[di].opt.kind != want { continue }
+        scored.push(CatScoredDoc {
+            id: docs[di].opt.id.clone(),
+            label: docs[di].opt.label.clone(),
+            parent_id: docs[di].opt.parent_id.clone(),
+            score: lex[di],
+        })
+    }
+    let ranked: Vec<CatScoredDoc> = cat_sort_scored(scored)
+    if ranked.len() == 0u64 || ranked[0u64].score <= 0.0 {
+        match default_opt {
+            Option.Some(def_opt) => cat_emit_default_fallback(mut plan, t.tx_id, def_opt),
+            Option.None => { plan.unmatched_count += 1u64 }
+        }
+        return
+    }
+    let best: CatScoredDoc = ranked[0u64].clone()
+    let runner_up: f64 = cat_runner_up_score(ranked, best.clone())
     let strength: f64 = if best.score >= CATEGORY_MATCH_STRENGTH_SCALE {
         1.0
     } else {
@@ -1175,41 +1415,94 @@ priv fn cat_apply_match_tier(
     }
     let share: f64 = best.score / (best.score + runner_up)
     let conf_permille: u64 = cat_round_permille(strength * share * 1000.0)
-    if guess || conf_permille >= CATEGORY_MATCH_MIN_CONFIDENCE_PERMILLE {
+    let min_conf: u64 = match mode {
+        CategorizeMode.HandsOn => LEX_HANDS_ON_MIN_CONF_PERMILLE,
+        _ => LEX_BALANCED_MIN_CONF_PERMILLE,
+    }
+    if force_guess || conf_permille >= min_conf {
         let conf_str: str = cat_format_conf(conf_permille)
-        let code_label: str = if detailed_upper.len() > 0u64 { detailed_upper.clone() } else { primary_upper.clone() }
-        let msg: str = "Category: ${best.label} (category match ${code_label}, ${conf_str})"
         plan.decisions.push(CatDecision {
             tx_id: t.tx_id.clone(),
             category_id: best.id,
             reason: CatReason.CategoryMatch,
-            log_message: msg,
+            log_message: "Category: ${best.label} (category match ${code_label}, ${conf_str})",
             confidence_permille: conf_permille,
         })
     } else {
-        plan.skipped_low_confidence_count += 1u64
+        match default_opt {
+            Option.Some(def_opt) => cat_emit_default_fallback(mut plan, t.tx_id, def_opt),
+            Option.None => { plan.skipped_low_confidence_count += 1u64 }
+        }
+    }
+}
+
+priv fn cat_apply_match_tier(
+    mut plan: CatPlan,
+    t: CatTarget,
+    docs: Vec<CatDoc>,
+    syns: Vec<Vec<str>>,
+    primary_upper: str,
+    detailed_upper: str,
+    mode: CategorizeMode,
+    force_guess: bool,
+    default_opt: Option<CatOption>,
+    emb_row_opt: Option<Vec<f64>>,
+) {
+    let want: AccountKind = match t.direction {
+        TxDirection.Outflow => AccountKind.Expense,
+        TxDirection.Inflow => AccountKind.Income,
+    }
+    let lex: Vec<f64> = cat_lex_scores(
+        docs.clone(),
+        syns,
+        want.clone(),
+        primary_upper.clone(),
+        detailed_upper.clone(),
+        t.descriptor_key.clone(),
+    )
+    let code_label: str = if detailed_upper.len() > 0u64 { detailed_upper.clone() } else { primary_upper.clone() }
+    match emb_row_opt {
+        Option.Some(emb_row) => cat_apply_hybrid_tier(
+            mut plan, t, docs, want, lex, emb_row, code_label, mode, force_guess, default_opt,
+        ),
+        Option.None => cat_apply_lex_tier(
+            mut plan, t, docs, want, lex, code_label, mode, force_guess, default_opt,
+        ),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Entry point
+// Entry points
 // ---------------------------------------------------------------------------
 
 pub fn plan_categorize(
     targets: Vec<CatTarget>,
     history: Vec<CatHistoryRow>,
     options: Vec<CatOption>,
-    guess: bool,
+    policy: CatPolicy,
+) -> CatPlan {
+    plan_categorize_with_emb(targets, history, options, policy, Option<Vec<(str, Vec<f64>)>>.None)
+}
+
+pub fn plan_categorize_with_emb(
+    targets: Vec<CatTarget>,
+    history: Vec<CatHistoryRow>,
+    options: Vec<CatOption>,
+    policy: CatPolicy,
+    emb_scores: Option<Vec<(str, Vec<f64>)>>,
 ) -> CatPlan {
     let sorted_targets: Vec<CatTarget> = cat_sort_targets(targets)
     let docs: Vec<CatDoc> = cat_build_docs(options.clone())
     let syns: Vec<Vec<str>> = cat_synonym_groups_stemmed()
+    let hands_off: bool = policy.mode is CategorizeMode.HandsOff
+    let force_guess: bool = hands_off || ((policy.mode is CategorizeMode.Balanced) && policy.initial_sync)
     let plan: CatPlan = CatPlan {
         decisions: [],
         skipped_transfer_count: 0u64,
         skipped_ambiguous_count: 0u64,
         skipped_split_count: 0u64,
         skipped_low_confidence_count: 0u64,
+        fallback_count: 0u64,
         unmatched_count: 0u64,
     }
 
@@ -1226,6 +1519,7 @@ pub fn plan_categorize(
         }
 
         let handled: bool = false
+        let skip_tier2: bool = false
 
         // Tier 1: merchant_id
         match t.merchant_id.clone() {
@@ -1241,11 +1535,11 @@ pub fn plan_categorize(
                         }
                     }
                     if cands.len() > 0u64 {
-                        cat_apply_history_tier(
+                        skip_tier2 = true
+                        handled = cat_apply_history_tier(
                             mut plan, t.clone(), eligible.clone(),
-                            cands, CatReason.MerchantHistory, "merchant history", guess,
+                            cands, CatReason.MerchantHistory, "merchant history", force_guess, hands_off,
                         )
-                        handled = true
                     }
                 }
             }
@@ -1253,7 +1547,7 @@ pub fn plan_categorize(
         }
 
         // Tier 2: descriptor_key
-        if !handled && t.descriptor_key.len() > 0u64 {
+        if !handled && !skip_tier2 && t.descriptor_key.len() > 0u64 {
             let cands: Vec<CatHistoryRow> = []
             for i in 0u64..history.len() {
                 let row: CatHistoryRow = history[i].clone()
@@ -1264,29 +1558,30 @@ pub fn plan_categorize(
                 }
             }
             if cands.len() > 0u64 {
-                cat_apply_history_tier(
+                handled = cat_apply_history_tier(
                     mut plan, t.clone(), eligible.clone(),
-                    cands, CatReason.PayeeHistory, "payee history", guess,
+                    cands, CatReason.PayeeHistory, "payee history", force_guess, hands_off,
                 )
-                handled = true
             }
         }
 
-        // Tier 3: IDF-weighted word & synonym matcher
+        // Tier 3: hybrid (embedding + lexical) or lexical-only matcher
         if !handled {
+            let default_opt: Option<CatOption> = cat_default_option(policy.clone(), eligible, t.direction)
             let primary_upper: str = cat_opt_upper(t.category_primary.clone())
             let detailed_upper: str = cat_opt_upper(t.category_detailed.clone())
             if primary_upper.len() > 0u64 || detailed_upper.len() > 0u64 {
+                let emb_row_opt: Option<Vec<f64>> = cat_find_emb_row(emb_scores, t.tx_id, docs.len())
                 cat_apply_match_tier(
                     mut plan, t, docs.clone(), syns.clone(),
-                    primary_upper, detailed_upper, guess,
+                    primary_upper, detailed_upper, policy.mode, force_guess, default_opt, emb_row_opt,
                 )
-                handled = true
+            } else {
+                match default_opt {
+                    Option.Some(def_opt) => cat_emit_default_fallback(mut plan, t.tx_id, def_opt),
+                    Option.None => { plan.unmatched_count += 1u64 }
+                }
             }
-        }
-
-        if !handled {
-            plan.unmatched_count += 1u64
         }
     }
 
