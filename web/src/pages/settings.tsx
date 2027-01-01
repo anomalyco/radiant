@@ -5,7 +5,7 @@ import { Button } from "@opencode/ui/button"
 import { TextInput } from "@opencode/ui/text-input"
 import { wsApi, wsRead } from "../api"
 import type { BootWorkspace } from "../boot"
-import { formatAgo } from "../format"
+import { formatAgo, formatCategoryName } from "../format"
 import { navigate } from "../route"
 import { boot } from "../state"
 import type { Account, ApiToken, CategorizeMode, Member } from "../types"
@@ -246,8 +246,7 @@ function Categorization(props: {
     const income: Array<{ id: string; label: string }> = []
     for (const cat of all) {
       if (cat.closed || cat.deleted_at) continue
-      const parent = cat.parent_id ? byId.get(cat.parent_id) : undefined
-      const label = parent ? `${parent.name} > ${cat.name}` : cat.name
+      const label = formatCategoryName(cat, byId)
       if (cat.kind === "expense") expense.push({ id: cat.id, label })
       else if (cat.kind === "income") income.push({ id: cat.id, label })
     }

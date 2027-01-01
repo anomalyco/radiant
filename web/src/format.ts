@@ -77,3 +77,20 @@ export const accountLabel = (account: { name: string; nickname: string | null; m
   const mask = accountMask(account)
   return mask ? `${accountName(account)} ••${mask}` : accountName(account)
 }
+
+type CategoryNode = { readonly id: string; readonly name: string; readonly parent_id: string | null }
+
+/** A category's full path as "Parent::Child" (or just "Name" when top-level). */
+export const formatCategoryName = (category: CategoryNode, byId: ReadonlyMap<string, CategoryNode>): string => {
+  const parts = [category.name]
+  const seen = new Set<string>([category.id])
+  let parentId = category.parent_id
+  while (parentId && !seen.has(parentId)) {
+    const parent = byId.get(parentId)
+    if (!parent) break
+    seen.add(parent.id)
+    parts.unshift(parent.name)
+    parentId = parent.parent_id
+  }
+  return parts.join("::")
+}

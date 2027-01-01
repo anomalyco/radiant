@@ -1,7 +1,7 @@
 import { createMemo, createResource, For, Show } from "solid-js"
 import { wsRead } from "../api"
 import type { BootWorkspace } from "../boot"
-import { formatMoney } from "../format"
+import { formatCategoryName, formatMoney } from "../format"
 import { follow, hrefFor } from "../route"
 import type { Account, Transaction } from "../types"
 
@@ -52,7 +52,9 @@ export function Transactions(props: Props) {
   const nameById = createMemo(() => {
     const map = new Map<string, string>()
     for (const a of accounts.latest ?? []) map.set(a.id, a.name)
-    for (const c of categories.latest ?? []) map.set(c.id, c.name)
+    const cats = categories.latest ?? []
+    const catById = new Map(cats.map((c) => [c.id, c]))
+    for (const c of cats) map.set(c.id, formatCategoryName(c, catById))
     return map
   })
 
