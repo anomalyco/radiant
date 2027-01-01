@@ -2309,3 +2309,236 @@ test "run_sync matches transfers before auto-categorizing" {
         }
     }
 }
+
+priv fn st_snapshot_ledger(ws_raw: str) -> (str, str) needs { sql.Db } fails { sql.Error } {
+    let txs: str = sql.scalar<str>(
+        "SELECT COALESCE(GROUP_CONCAT(line, char(10)), '') FROM (SELECT id || '|' || COALESCE(source_transaction_id, '') || '|' || account_id || '|' || COALESCE(external_id, '') || '|' || date || '|' || COALESCE(payee, '') || '|' || COALESCE(notes, '') || '|' || CAST(pending AS TEXT) || '|' || COALESCE(deleted_at, '') AS line FROM \"transaction\" WHERE workspace_id = ? ORDER BY id ASC)",
+        [sql.text(ws_raw.clone())],
+    )?
+    let posts: str = sql.scalar<str>(
+        "SELECT COALESCE(GROUP_CONCAT(line, char(10)), '') FROM (SELECT id || '|' || transaction_id || '|' || account_id || '|' || commodity || '|' || CAST(amount AS TEXT) || '|' || COALESCE(CAST(base_amount AS TEXT), '') || '|' || date || '|' || CAST(pending AS TEXT) || '|' || COALESCE(transfer_id, '') || '|' || CAST(\"primary\" AS TEXT) AS line FROM posting WHERE workspace_id = ? ORDER BY transaction_id ASC, id ASC)",
+        [sql.text(ws_raw)],
+    )?
+    (txs, posts)
+}
+
+priv fn st_assert_rebuild_parity(ws_raw: str) -> () needs { sql.Db } fails { AppError, sql.Error } {
+    let before: (str, str) = st_snapshot_ledger(ws_raw.clone())?
+    let _ = rebuild_workspace_ledger(Id.new<WorkspaceTag>(ws_raw.clone()))?
+    let after: (str, str) = st_snapshot_ledger(ws_raw)?
+    assert before.0 == after.0
+    assert before.1 == after.1
+}
+
+test "commit_sync incremental projection matches rebuild_workspace_ledger across lifecycle steps" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let ws_raw: str = "ws_incr_parity".clone()
+                let conn_id: str = v2_save_new_connection(
+                    ws_raw.clone(), "usr_ip", .Plaid, "ext_item_ip", "ins_ip", "Parity Bank",
+                    ProviderSecret.Plaid { access_token: "tok-ip".clone() }, Option<str>.None, keys,
+                )?
+                let acc: NormAccount = st_account(
+                    "ext_acc_ip", "ins_ip", "Checking", "1111", "depository", "checking",
+                    Option.Some(50000i64), Option<i64>.None, Option<i64>.None,
+                )
+
+                // Step 1: 5 txns (including pending p1, pending hold h1, and p3 with replaces=None)
+                let l1: SyncLease = acquire_sync_lease(ws_raw.clone(), conn_id.clone(), .Initial, 60000u64, keys)?
+                let s1: V2SyncRunSummary = commit_sync(move l1, SyncBatch {
+                    accounts: [acc.clone()]
+                    upserted: [
+                        st_tx("p1", "ext_acc_ip", TxStatus.Pending, 1200i64, "2026-03-01", "CAFE PEND"),
+                        st_tx("h1", "ext_acc_ip", TxStatus.Pending, 5000i64, "2026-03-01", "GAS HOLD"),
+                        st_tx("t1", "ext_acc_ip", TxStatus.Posted { replaces_pending_ext_id: Option<str>.None }, 2500i64, "2026-03-02", "GROCERY"),
+                        st_tx("t2", "ext_acc_ip", TxStatus.Posted { replaces_pending_ext_id: Option<str>.None }, 900i64, "2026-03-02", "BAKERY"),
+                        st_tx("p3", "ext_acc_ip", TxStatus.Posted { replaces_pending_ext_id: Option<str>.None }, 3100i64, "2026-03-03", "BOOKSHOP"),
+                    ]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-ip-1".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                assert s1.added == 5u64
+                st_assert_rebuild_parity(ws_raw.clone())?
+
+                // Step 2: p2 replaces p1 + 1 new tx t3 + remove hold h1
+                let l2: SyncLease = acquire_sync_lease(ws_raw.clone(), conn_id.clone(), .Manual, 60000u64, keys)?
+                let _ = commit_sync(move l2, SyncBatch {
+                    accounts: [acc.clone()]
+                    upserted: [
+                        st_tx("p2", "ext_acc_ip", TxStatus.Posted { replaces_pending_ext_id: Option.Some("p1".clone()) }, 1250i64, "2026-03-03", "CAFE POSTED"),
+                        st_tx("t3", "ext_acc_ip", TxStatus.Posted { replaces_pending_ext_id: Option<str>.None }, 4200i64, "2026-03-04", "HARDWARE"),
+                    ]
+                    removed: ["h1".clone()]
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-ip-2".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                st_assert_rebuild_parity(ws_raw.clone())?
+
+                // Step 3: 0/0/0 no-op sync
+                let l3: SyncLease = acquire_sync_lease(ws_raw.clone(), conn_id.clone(), .Manual, 60000u64, keys)?
+                let s3: V2SyncRunSummary = commit_sync(move l3, SyncBatch {
+                    accounts: [acc.clone()]
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-ip-3".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                assert s3.added == 0u64
+                assert s3.modified == 0u64
+                assert s3.removed == 0u64
+                assert s3.touched_tx_ids.len() == 0u64
+                st_assert_rebuild_parity(ws_raw.clone())?
+
+                // Step 4: late pending p4 arriving after posted p5 (replaces p4)
+                let l4a: SyncLease = acquire_sync_lease(ws_raw.clone(), conn_id.clone(), .Manual, 60000u64, keys)?
+                let _ = commit_sync(move l4a, SyncBatch {
+                    accounts: [acc.clone()]
+                    upserted: [
+                        st_tx("p5", "ext_acc_ip", TxStatus.Posted { replaces_pending_ext_id: Option.Some("p4".clone()) }, 1800i64, "2026-03-05", "DINER POSTED"),
+                    ]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-ip-4a".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                st_assert_rebuild_parity(ws_raw.clone())?
+
+                let l4b: SyncLease = acquire_sync_lease(ws_raw.clone(), conn_id.clone(), .Manual, 60000u64, keys)?
+                let _ = commit_sync(move l4b, SyncBatch {
+                    accounts: [acc.clone()]
+                    upserted: [
+                        st_tx("p4", "ext_acc_ip", TxStatus.Pending, 1800i64, "2026-03-04", "DINER PEND"),
+                    ]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-ip-4b".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                st_assert_rebuild_parity(ws_raw.clone())?
+
+                // Step 5: retroactively shifted pending_transaction_id (p3: None -> Some("p0"))
+                let old_p3_id: str = ledger_tx_id_for_source("plaid", "p3", Option<str>.None)
+                let new_p3_id: str = ledger_tx_id_for_source("plaid", "p3", Option.Some("p0".clone()))
+                assert old_p3_id != new_p3_id
+                let l5: SyncLease = acquire_sync_lease(ws_raw.clone(), conn_id, .Manual, 60000u64, keys)?
+                let _ = commit_sync(move l5, SyncBatch {
+                    accounts: [acc]
+                    upserted: [
+                        st_tx("p3", "ext_acc_ip", TxStatus.Posted { replaces_pending_ext_id: Option.Some("p0".clone()) }, 3100i64, "2026-03-03", "BOOKSHOP"),
+                    ]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-ip-5".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                let old_cnt: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"transaction\" WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws_raw.clone()), sql.text(old_p3_id)],
+                )?
+                let new_cnt: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"transaction\" WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws_raw.clone()), sql.text(new_p3_id)],
+                )?
+                assert old_cnt == 0i64
+                assert new_cnt == 1i64
+                st_assert_rebuild_parity(ws_raw)?
+            }
+        }
+    }
+}
+
+test "commit_sync incremental projection leaves unrelated rows untouched and no-op returns 0" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                st_init()
+                let keys: CryptoKeys = st_keys()?
+                let ws_raw: str = "ws_incr_untouched".clone()
+                let conn_id: str = v2_save_new_connection(
+                    ws_raw.clone(), "usr_iu", .Plaid, "ext_item_iu", "ins_iu", "Untouched Bank",
+                    ProviderSecret.Plaid { access_token: "tok-iu".clone() }, Option<str>.None, keys,
+                )?
+                let acc: NormAccount = st_account(
+                    "ext_acc_iu", "ins_iu", "Checking", "2222", "depository", "checking",
+                    Option.Some(10000i64), Option<i64>.None, Option<i64>.None,
+                )
+                let l1: SyncLease = acquire_sync_lease(ws_raw.clone(), conn_id.clone(), .Initial, 60000u64, keys)?
+                let _ = commit_sync(move l1, SyncBatch {
+                    accounts: [acc.clone()]
+                    upserted: [
+                        st_tx("tx_a", "ext_acc_iu", TxStatus.Posted { replaces_pending_ext_id: Option<str>.None }, 1000i64, "2026-04-01", "ALPHA"),
+                    ]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-iu-1".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                let tx_a_id: str = ledger_tx_id_for_source("plaid", "tx_a", Option<str>.None)
+                let tx_b_id: str = ledger_tx_id_for_source("plaid", "tx_b", Option<str>.None)
+                // Plant a sentinel directly in tx_a's projection row; re-projecting tx_a would wipe it to NULL.
+                let _ = sql.exec(
+                    "UPDATE \"transaction\" SET notes = 'sentinel-untouched' WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws_raw.clone()), sql.text(tx_a_id.clone())],
+                )?
+
+                // Sync tx_b only: tx_a must remain untouched.
+                let l2: SyncLease = acquire_sync_lease(ws_raw.clone(), conn_id.clone(), .Manual, 60000u64, keys)?
+                let _ = commit_sync(move l2, SyncBatch {
+                    accounts: [acc.clone()]
+                    upserted: [
+                        st_tx("tx_b", "ext_acc_iu", TxStatus.Posted { replaces_pending_ext_id: Option<str>.None }, 2000i64, "2026-04-02", "BETA"),
+                    ]
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-iu-2".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                let a_notes: str = sql.scalar<str>(
+                    "SELECT COALESCE(notes, '') FROM \"transaction\" WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws_raw.clone()), sql.text(tx_a_id.clone())],
+                )?
+                assert a_notes == "sentinel-untouched"
+                let b_cnt: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"transaction\" WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws_raw.clone()), sql.text(tx_b_id)],
+                )?
+                assert b_cnt == 1i64
+
+                // Direct 0/0/0 incremental call returns 0 and preserves sentinel.
+                let sys: SystemAccounts = ensure_system_accounts(Id.new<WorkspaceTag>(ws_raw.clone()))?
+                let noop_n: u64 = lg_sync_source_incremental_in_tx(
+                    ws_raw.clone(), "plaid".clone(), sys.uncategorized, [], [], [],
+                )?
+                assert noop_n == 0u64
+
+                // 0/0/0 commit_sync also preserves sentinel and both rows.
+                let l3: SyncLease = acquire_sync_lease(ws_raw.clone(), conn_id, .Manual, 60000u64, keys)?
+                let s3: V2SyncRunSummary = commit_sync(move l3, SyncBatch {
+                    accounts: [acc]
+                    upserted: []
+                    removed: []
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-iu-3".clone()) }
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None }
+                })?
+                assert s3.added == 0u64 && s3.modified == 0u64 && s3.removed == 0u64
+                let a_notes_after: str = sql.scalar<str>(
+                    "SELECT COALESCE(notes, '') FROM \"transaction\" WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws_raw.clone()), sql.text(tx_a_id.clone())],
+                )?
+                assert a_notes_after == "sentinel-untouched"
+                let total_cnt: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"transaction\" WHERE workspace_id = ?",
+                    [sql.text(ws_raw.clone())],
+                )?
+                assert total_cnt == 2i64
+
+                // Confirm full rebuild would indeed overwrite the sentinel.
+                let _ = rebuild_workspace_ledger(Id.new<WorkspaceTag>(ws_raw.clone()))?
+                let a_notes_rebuilt: str = sql.scalar<str>(
+                    "SELECT COALESCE(notes, '') FROM \"transaction\" WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws_raw), sql.text(tx_a_id)],
+                )?
+                assert a_notes_rebuilt == ""
+            }
+        }
+    }
+}

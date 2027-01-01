@@ -228,7 +228,7 @@ Auto opening balance on initial sync (`ledger_ensure_opening_balances`):
 
 Webhook drainer (`drain_dirty_connections_with_emb` /
 `drain_dirty_connections_background_with_emb`):
-- Drains dirty connections using `run_sync_with_emb` plus best-effort `ledger_refresh_fx_rates`.
+- Drains dirty connections using `run_sync_with_emb` plus best-effort `sync_refresh_fx_and_rematch` (skipped on `0`-touched no-op syncs; re-runs `ledger_match_transfers` whenever FX refresh re-projects `> 0` rows so cross-currency transfer proposals appear on the first sync). `commit_sync` runs incremental `lg_sync_source_incremental_in_tx` atomically inside the same `sql.tx_write` as `source_*`, `sync_cursor_json`, and `sync_run` (re-reducing only touched accounts/transactions and their pending/posted/superseded siblings; `0/0/0` syncs skip transaction projection).
 - Configured via `WEBHOOK_DRAIN_INTERVAL_SECS` (default `15`; `0` disables the background drainer).
 
 Post-import pipeline order:
@@ -542,7 +542,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   (`acquire_sync_lease`, `commit_sync`, `fail_sync`, `v2_disconnect_connection`), webhook/cron
   dirty helpers, `run_sync` / `run_sync_with_emb`, and `drain_dirty_connections` /
   `drain_dirty_connections_with_emb` / `drain_dirty_connections_background_with_emb` (using
-  `run_sync_with_emb` + best-effort `ledger_refresh_fx_rates`).
+  `run_sync_with_emb` + best-effort `sync_refresh_fx_and_rematch`, which re-runs `ledger_match_transfers` when FX refresh re-projects `> 0` rows; `commit_sync` projects touched rows incrementally via `lg_sync_source_incremental_in_tx` inside its single `sql.tx_write`).
 - `src/queries.blood` — typed v2 read queries for connections, sync runs, source mirror
   accounts/balances/transactions, and ledger views.
 - `src/http_api.blood` — v2 HTTP routes, bearer/cookie/OAuth token auth, workspace RBAC,
