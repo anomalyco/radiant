@@ -1,0 +1,422 @@
+/// Integration tests for Wave B zero-schema-change store features:
+/// - Auto opening balances on initial sync
+/// - Manual payee cleanup (dry_run, apply, user-history spelling, undo)
+/// - Grouped spending rollup with explicit "Other" bucket
+/// - Refund month rule in auto-categorize (same-month single/split/uncat, prior-month)
+namespace radiant.blood
+
+priv fn let_init() needs { sql.Db } {
+    try { init_schema_v2()? } catch { _e => assert false }
+}
+
+priv fn let_dec(s: str) -> decimal.Decimal {
+    try { parse_decimal_str(s)? } catch { _e => decimal.Decimal.ZERO }
+}
+
+priv fn let_dec_eq(a: decimal.Decimal, b: decimal.Decimal) -> bool {
+    a.le(b) && a.ge(b)
+}
+
+priv fn let_iso(s: str) -> IsoDate {
+    IsoDate { raw: s.clone() }
+}
+
+priv fn let_keys() -> CryptoKeys fails { AppError } {
+    let raw: [u8; 32] = [19u8; 32]
+    let b64: str = std.enc.base64_str(raw, std.enc.Base64.Standard)
+    CryptoKeys.from_b64(b64, "v1".clone(), Option<str>.None, Option<str>.None)?
+}
+
+priv fn let_create_acct(
+    ws: Id<WorkspaceTag>,
+    name: str,
+    kind: AccountKind,
+    parent: Option<Id<LedgerAccountTag>>,
+    desc: Option<str>,
+) -> LedgerAccountRow needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    ledger_create_account(
+        ws, name, kind, parent, desc,
+        Option<decimal.Decimal>.None, Option<IsoDate>.None, Option<str>.None,
+    )?
+}
+
+priv fn let_create_tx(
+    ws: Id<WorkspaceTag>,
+    acct: Id<LedgerAccountTag>,
+    ext_id: str,
+    date: str,
+    amount: str,
+    payee: str,
+    cat: Option<Id<LedgerAccountTag>>,
+) -> Id<TransactionTag> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let w: LedgerWriteResult = ledger_create_manual_transaction(
+        ws, acct, ext_id, let_iso(date), let_dec(amount),
+        Option.Some(payee.clone()), cat, Option<str>.None, Option<str>.None,
+    )?
+    w.transaction.id
+}
+
+priv fn let_find_acct(rows: Vec<LedgerAccountRow>, name: str) -> LedgerAccountRow {
+    for i in 0u64..rows.len() {
+        if rows[i].name == name {
+            return rows[i].clone()
+        }
+    }
+    assert false
+    rows[0u64].clone()
+}
+
+test "auto opening balance: asset, liability, investment skipped, idempotent, undoable" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    let_init()
+                    let keys: CryptoKeys = let_keys()?
+                    let ws_raw: str = "ws_ob_test"
+                    let ws: Id<WorkspaceTag> = Id.new<WorkspaceTag>(ws_raw.clone())
+                    let conn: str = v2_save_new_connection(
+                        ws_raw.clone(), "usr_ob", .Plaid, "item-ob", "ins-ob", "OB Bank",
+                        ProviderSecret.Plaid { access_token: "tok-ob".clone() }, Option<str>.None, keys,
+                    )?
+                    PlaidClientStubCtrl.set_accounts(PlaidAccountsResponse {
+                        accounts: [
+                            PlaidAccount {
+                                account_id: "acc-ob-chk".clone()
+                                name: "Checking".clone()
+                                account_type: "depository".clone()
+                                balances: PlaidBalances { current: Option.Some(let_dec("1000.00")), iso_currency_code: Option.Some("USD") }
+                            },
+                            PlaidAccount {
+                                account_id: "acc-ob-cc".clone()
+                                name: "Card".clone()
+                                account_type: "credit".clone()
+                                balances: PlaidBalances { current: Option.Some(let_dec("500.00")), iso_currency_code: Option.Some("USD") }
+                            },
+                            PlaidAccount {
+                                account_id: "acc-ob-inv".clone()
+                                name: "Brokerage".clone()
+                                account_type: "investment".clone()
+                                balances: PlaidBalances { current: Option.Some(let_dec("25000.00")), iso_currency_code: Option.Some("USD") }
+                            },
+                        ]
+                        item: PlaidItemSummary { item_id: "item-ob".clone(), institution_id: Option.Some("ins-ob") }
+                    })
+                    PlaidClientStubCtrl.set_institution(PlaidInstitutionResponse { institution_id: "ins-ob", name: "OB Bank" })
+                    PlaidClientStubCtrl.set_transactions_sync(PlaidSyncResponse {
+                        added: [
+                            PlaidTransaction {
+                                transaction_id: "tx-ob-1".clone()
+                                account_id: "acc-ob-chk".clone()
+                                amount: let_dec("50.00")
+                                iso_currency_code: Option.Some("USD")
+                                date: "2026-04-10".clone()
+                                name: "COFFEE SHOP".clone()
+                                pending: false
+                            },
+                            PlaidTransaction {
+                                transaction_id: "tx-ob-2".clone()
+                                account_id: "acc-ob-cc".clone()
+                                amount: let_dec("100.00")
+                                iso_currency_code: Option.Some("USD")
+                                date: "2026-04-12".clone()
+                                name: "BOOKSTORE".clone()
+                                pending: false
+                            },
+                        ]
+                        modified: []
+                        removed: []
+                        next_cursor: "cur-ob-1"
+                        has_more: false
+                    })
+
+                    let sum: V2SyncRunSummary = run_sync(ws_raw.clone(), conn, .Initial, false, 60000u64, keys)?
+                    assert sum.new_source_account_ids.len() == 3u64
+
+                    let accs: Vec<LedgerAccountRow> = ledger_list_accounts(ws.clone(), false, true)?
+                    let chk: LedgerAccountRow = let_find_acct(accs.clone(), "Checking")
+                    let cc: LedgerAccountRow = let_find_acct(accs.clone(), "Card")
+                    let inv: LedgerAccountRow = let_find_acct(accs, "Brokerage")
+
+                    assert let_dec_eq(chk.book_balance, let_dec("1000"))
+                    assert let_dec_eq(chk.drift ?? let_dec("999"), decimal.Decimal.ZERO)
+                    assert let_dec_eq(cc.book_balance, let_dec("-500"))
+                    assert let_dec_eq(cc.drift ?? let_dec("999"), decimal.Decimal.ZERO)
+                    assert inv.commodity is Option.None
+                    assert inv.transaction_count == 0u64
+
+                    // Verify opening balance tx amounts and dates (1 day before earliest settled tx).
+                    let chk_txs: Vec<LedgerTransactionView> = ledger_list_transactions(ws.clone(), LedgerTransactionFilter {
+                        account_id: Option.Some(chk.id.clone()),
+                    })?
+                    let found_chk_ob: bool = false
+                    for i in 0u64..chk_txs.len() {
+                        if chk_txs[i].payee == Option.Some("Opening balance".clone()) {
+                            assert let_dec_eq(chk_txs[i].amount, let_dec("1050"))
+                            assert chk_txs[i].date.raw == "2026-04-09"
+                            found_chk_ob = true
+                        }
+                    }
+                    assert found_chk_ob
+
+                    let cc_txs: Vec<LedgerTransactionView> = ledger_list_transactions(ws.clone(), LedgerTransactionFilter {
+                        account_id: Option.Some(cc.id.clone()),
+                    })?
+                    let found_cc_ob: bool = false
+                    for i in 0u64..cc_txs.len() {
+                        if cc_txs[i].payee == Option.Some("Opening balance".clone()) {
+                            assert let_dec_eq(cc_txs[i].amount, let_dec("-400"))
+                            assert cc_txs[i].date.raw == "2026-04-11"
+                            found_cc_ob = true
+                        }
+                    }
+                    assert found_cc_ob
+
+                    // Idempotent on second call.
+                    let again: u64 = ledger_ensure_opening_balances(ws.clone(), sum.new_source_account_ids)?
+                    assert again == 0u64
+
+                    // Undoable: find the "Added 2 opening balances" batch and undo it.
+                    let ob_batch_id: str = sql.scalar<str>(
+                        "SELECT id FROM batch WHERE workspace_id = ? AND summary = 'Added 2 opening balances' LIMIT 1",
+                        [sql.text(ws_raw)],
+                    )?
+                    let _ = ledger_undo_batch(ws.clone(), Id.new<BatchTag>(ob_batch_id))?
+                    let after: Vec<LedgerAccountRow> = ledger_list_accounts(ws, false, true)?
+                    let chk_after: LedgerAccountRow = let_find_acct(after.clone(), "Checking")
+                    let cc_after: LedgerAccountRow = let_find_acct(after, "Card")
+                    assert let_dec_eq(chk_after.book_balance, let_dec("-50"))
+                    assert let_dec_eq(cc_after.book_balance, let_dec("-100"))
+                }
+            }
+        }
+    }
+}
+
+test "ledger_clean_payees: dry_run, apply, user-chosen history spelling, undoable" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                let_init()
+                let ws: Id<WorkspaceTag> = Id.new<WorkspaceTag>("ws_clean_payees")
+                let _ = ensure_system_accounts(ws.clone())?
+                let chk: LedgerAccountRow = let_create_acct(ws.clone(), "Checking", AccountKind.Asset, Option.None, Option.None)?
+
+                let t1: Id<TransactionTag> = let_create_tx(ws.clone(), chk.id.clone(), "cp-1", "2026-04-01", "-5.50", "SQ *BLUE BOTTLE #42 OAKLAND CA", Option.None)?
+                let t2: Id<TransactionTag> = let_create_tx(ws.clone(), chk.id.clone(), "cp-2", "2026-04-02", "-30.00", "SPENARD BARBER CO", Option.None)?
+                let t_hist: Id<TransactionTag> = let_create_tx(ws.clone(), chk.id.clone(), "cp-3", "2026-04-03", "-12.00", "MCDONALD'S", Option.None)?
+                // User explicitly sets spelling "McDonald's" -> should be preserved in history_names.
+                let _ = ledger_patch_transaction(
+                    ws.clone(), t_hist, Option.None,
+                    true, Option.Some("McDonald's".clone()),
+                    false, Option.None, Option.None, Option.None,
+                )?
+                let t4: Id<TransactionTag> = let_create_tx(ws.clone(), chk.id.clone(), "cp-4", "2026-04-04", "-9.00", "MCDONALD'S", Option.None)?
+
+                // Empty explicit list -> zeros immediately.
+                let empty_res: CleanPayeesResult = ledger_clean_payees(ws.clone(), Option.Some([]), false)?
+                assert empty_res.cleaned_count == 0u64
+                assert empty_res.unchanged_count == 0u64
+                assert empty_res.batch_id is Option.None
+
+                // dry_run: true -> 0 writes.
+                let batches_before: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM batch WHERE workspace_id = ?", [sql.text(ws.raw.clone())])?
+                let dry: CleanPayeesResult = ledger_clean_payees(ws.clone(), Option<Vec<str>>.None, true)?
+                let batches_after_dry: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM batch WHERE workspace_id = ?", [sql.text(ws.raw.clone())])?
+                assert batches_before == batches_after_dry
+                assert dry.batch_id is Option.None
+                assert dry.cleaned_count == 3u64
+                assert dry.unchanged_count == 1u64
+                assert ledger_get_transaction(ws.clone(), t1.clone(), false)?.payee == Option.Some("SQ *BLUE BOTTLE #42 OAKLAND CA".clone())
+
+                // dry_run: false -> cleans and records 1 user batch.
+                let applied: CleanPayeesResult = ledger_clean_payees(ws.clone(), Option<Vec<str>>.None, false)?
+                assert applied.cleaned_count == 3u64
+                assert applied.unchanged_count == 1u64
+                let bid: Id<BatchTag> = match applied.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => { assert false; Id.new<BatchTag>("missing") }
+                }
+                assert ledger_get_transaction(ws.clone(), t1.clone(), false)?.payee == Option.Some("Blue Bottle".clone())
+                assert ledger_get_transaction(ws.clone(), t2.clone(), false)?.payee == Option.Some("Spenard Barber Co".clone())
+                assert ledger_get_transaction(ws.clone(), t4.clone(), false)?.payee == Option.Some("McDonald's".clone())
+
+                // Undo restores original payees.
+                let _ = ledger_undo_batch(ws.clone(), bid)?
+                assert ledger_get_transaction(ws.clone(), t1, false)?.payee == Option.Some("SQ *BLUE BOTTLE #42 OAKLAND CA".clone())
+                assert ledger_get_transaction(ws.clone(), t2, false)?.payee == Option.Some("SPENARD BARBER CO".clone())
+                assert ledger_get_transaction(ws, t4, false)?.payee == Option.Some("MCDONALD'S".clone())
+            }
+        }
+    }
+}
+
+test "ledger_spending_grouped: parent rollup, explicit Other bucket, direct-only parent, flat category" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                let_init()
+                let ws: Id<WorkspaceTag> = Id.new<WorkspaceTag>("ws_spend_grp")
+                let _ = ensure_system_accounts(ws.clone())?
+                let chk: LedgerAccountRow = let_create_acct(ws.clone(), "Checking", AccountKind.Asset, Option.None, Option.None)?
+                let food: LedgerAccountRow = let_create_acct(ws.clone(), "Food & Drink", AccountKind.Expense, Option.None, Option.None)?
+                let groc: LedgerAccountRow = let_create_acct(ws.clone(), "Groceries", AccountKind.Expense, Option.Some(food.id.clone()), Option.None)?
+                let rest: LedgerAccountRow = let_create_acct(ws.clone(), "Restaurants", AccountKind.Expense, Option.Some(food.id.clone()), Option.None)?
+                let salary: LedgerAccountRow = let_create_acct(ws.clone(), "Salary", AccountKind.Income, Option.None, Option.None)?
+
+                // April: Groceries 100, Restaurants 50, direct Food & Drink 25, Salary +2000.
+                let _ = let_create_tx(ws.clone(), chk.id.clone(), "sg-1", "2026-04-02", "-100", "Market", Option.Some(groc.id.clone()))?
+                let _ = let_create_tx(ws.clone(), chk.id.clone(), "sg-2", "2026-04-03", "-50", "Bistro", Option.Some(rest.id.clone()))?
+                let _ = let_create_tx(ws.clone(), chk.id.clone(), "sg-3", "2026-04-04", "-25", "Snack Stand", Option.Some(food.id.clone()))?
+                let _ = let_create_tx(ws.clone(), chk.id.clone(), "sg-4", "2026-04-05", "2000", "Employer", Option.Some(salary.id.clone()))?
+
+                // May: ONLY direct Food & Drink 25 (still has defined children!).
+                let _ = let_create_tx(ws.clone(), chk.id.clone(), "sg-5", "2026-05-04", "-25", "Vending", Option.Some(food.id.clone()))?
+
+                // Flat rows include parent_id.
+                let flat: Vec<CategorySpendingRow> = ledger_spending(ws.clone(), Option.Some(let_iso("2026-04-01")), Option.Some(let_iso("2026-04-30")))?
+                let saw_groc_parent: bool = false
+                for i in 0u64..flat.len() {
+                    if flat[i].account_id == groc.id {
+                        assert flat[i].parent_id == Option.Some(food.id.clone())
+                        saw_groc_parent = true
+                    }
+                }
+                assert saw_groc_parent
+
+                let apr: Vec<SpendingGroupRow> = ledger_spending_grouped(ws.clone(), Option.Some(let_iso("2026-04-01")), Option.Some(let_iso("2026-04-30")))?
+                assert apr.len() == 2u64
+                assert apr[0u64].name == "Food & Drink"
+                assert let_dec_eq(apr[0u64].amount, let_dec("175"))
+                assert let_dec_eq(apr[0u64].direct_amount, let_dec("25"))
+                assert apr[0u64].children.len() == 3u64
+                assert apr[0u64].children[0u64].name == "Groceries"
+                assert let_dec_eq(apr[0u64].children[0u64].amount, let_dec("100"))
+                assert !apr[0u64].children[0u64].direct
+                assert apr[0u64].children[1u64].name == "Restaurants"
+                assert let_dec_eq(apr[0u64].children[1u64].amount, let_dec("50"))
+                assert !apr[0u64].children[1u64].direct
+                assert apr[0u64].children[2u64].name == "Other"
+                assert let_dec_eq(apr[0u64].children[2u64].amount, let_dec("25"))
+                assert apr[0u64].children[2u64].direct
+                let child_sum: decimal.Decimal = apr[0u64].children[0u64].amount
+                    .checked_add(apr[0u64].children[1u64].amount)?
+                    .checked_add(apr[0u64].children[2u64].amount)?
+                assert let_dec_eq(child_sum, apr[0u64].amount)
+
+                assert apr[1u64].name == "Salary"
+                assert apr[1u64].children.len() == 0u64
+
+                // May: direct-only parent still gets explicit Other child.
+                let may: Vec<SpendingGroupRow> = ledger_spending_grouped(ws, Option.Some(let_iso("2026-05-01")), Option.Some(let_iso("2026-05-31")))?
+                assert may.len() == 1u64
+                assert may[0u64].name == "Food & Drink"
+                assert let_dec_eq(may[0u64].amount, let_dec("25"))
+                assert may[0u64].children.len() == 1u64
+                assert may[0u64].children[0u64].name == "Other"
+                assert may[0u64].children[0u64].direct
+                assert let_dec_eq(may[0u64].children[0u64].amount, let_dec("25"))
+            }
+        }
+    }
+}
+
+test "refund month rule: same-month single, same-month split, prior-month income, uncategorized stays uncat" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                let_init()
+                let owner: V2User = v2_upsert_user("iss", "rf1", "rf1@example.com", Option.None)?
+                let ws_rec: V2Workspace = v2_create_workspace(owner.id, "Refund WS", "refund-ws", Currency.parse("USD")?)?
+                let ws: Id<WorkspaceTag> = ws_rec.id.clone()
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let chk: LedgerAccountRow = let_create_acct(ws.clone(), "Checking", AccountKind.Asset, Option.None, Option.None)?
+                let groc_id: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("cat_groceries_${ws.raw}")
+                let rest_id: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("cat_restaurants_${ws.raw}")
+                let refunds_id: Id<LedgerAccountTag> = Id.new<LedgerAccountTag>("cat_refunds_${ws.raw}")
+                let other_inc_id: str = "cat_other_income_${ws.raw}"
+                let shop_id: str = "cat_shopping_${ws.raw}"
+
+                // 1. Same-month single-category refund: -80 Groceries on Apr 5, +80 on Apr 12.
+                let _ = let_create_tx(ws.clone(), chk.id.clone(), "rf-orig-1", "2026-04-05", "-80.00", "TRADER JOES", Option.Some(groc_id.clone()))?
+                let rf1: Id<TransactionTag> = let_create_tx(ws.clone(), chk.id.clone(), "rf-in-1", "2026-04-12", "80.00", "TRADER JOES", Option.None)?
+
+                // 2. Same-month split refund: -100 split 60/40 on Apr 6, +50 on Apr 15 -> -30/-20.
+                let orig_split: Id<TransactionTag> = let_create_tx(ws.clone(), chk.id.clone(), "rf-orig-2", "2026-04-06", "-100.00", "COSTCO WHOLESALE", Option.None)?
+                let _ = ledger_set_splits(ws.clone(), orig_split, [
+                    SplitInput { account_id: groc_id.clone(), amount: let_dec("-60.00") },
+                    SplitInput { account_id: rest_id.clone(), amount: let_dec("-40.00") },
+                ])?
+                let rf2: Id<TransactionTag> = let_create_tx(ws.clone(), chk.id.clone(), "rf-in-2", "2026-04-15", "50.00", "COSTCO WHOLESALE", Option.None)?
+
+                // 3. Different-month refund: -40 Groceries on Mar 20, +40 on Apr 10 -> Refunds (income), NOT Groceries.
+                let _ = let_create_tx(ws.clone(), chk.id.clone(), "rf-orig-3", "2026-03-20", "-40.00", "WHOLE FOODS", Option.Some(groc_id.clone()))?
+                let rf3: Id<TransactionTag> = let_create_tx(ws.clone(), chk.id.clone(), "rf-in-3", "2026-04-10", "40.00", "WHOLE FOODS", Option.None)?
+
+                // 4. Same-month refund of an uncategorized purchase: stays Uncategorized (even in HandsOff!).
+                let _ = let_create_tx(ws.clone(), chk.id.clone(), "rf-orig-4", "2026-04-07", "-25.00", "MYSTERY GADGET", Option.None)?
+                let rf4: Id<TransactionTag> = let_create_tx(ws.clone(), chk.id.clone(), "rf-in-4", "2026-04-14", "25.00", "MYSTERY GADGET", Option.None)?
+
+                let _ = v2_update_workspace_categorization(
+                    ws.clone(),
+                    Option.Some(CategorizeMode.HandsOff),
+                    true, Option.Some(shop_id),
+                    true, Option.Some(other_inc_id),
+                )?
+
+                let res: CategorizeResult = ledger_auto_categorize(
+                    ws.clone(),
+                    Option.Some([rf1.raw.clone(), rf2.raw.clone(), rf3.raw.clone(), rf4.raw.clone()]),
+                    false,
+                    Option.Some(CategorizeMode.HandsOff),
+                    false,
+                )?
+                assert res.refund_count == 2u64
+                assert res.categorized_count == 3u64
+                assert res.unmatched_count == 1u64
+
+                // 1. Single-category same-month -> Groceries.
+                let v1: LedgerTransactionView = ledger_get_transaction(ws.clone(), rf1, false)?
+                assert v1.category_id == Option.Some(groc_id.clone())
+
+                // 2. Split same-month -> -30 Groceries, -20 Restaurants.
+                let v2: LedgerTransactionView = ledger_get_transaction(ws.clone(), rf2, true)?
+                let p2s: Vec<Posting> = v2.postings ?? []
+                assert p2s.len() == 3u64
+                let saw_groc_30: bool = false
+                let saw_rest_20: bool = false
+                for i in 0u64..p2s.len() {
+                    if !p2s[i].primary && p2s[i].account_id == groc_id {
+                        assert let_dec_eq(p2s[i].amount, let_dec("-30"))
+                        saw_groc_30 = true
+                    }
+                    if !p2s[i].primary && p2s[i].account_id == rest_id {
+                        assert let_dec_eq(p2s[i].amount, let_dec("-20"))
+                        saw_rest_20 = true
+                    }
+                }
+                assert saw_groc_30
+                assert saw_rest_20
+
+                // 3. Prior-month -> Refunds (income), NOT Groceries.
+                let v3: LedgerTransactionView = ledger_get_transaction(ws.clone(), rf3, false)?
+                assert v3.category_id == Option.Some(refunds_id)
+
+                // 4. Same-month refund of uncategorized -> stays Uncategorized.
+                let v4: LedgerTransactionView = ledger_get_transaction(ws.clone(), rf4, false)?
+                assert v4.category_id == Option.Some(sys.uncategorized)
+
+                // Verify April Groceries spending netted down: 80 - 80 + 60 - 30 = 30.
+                let apr_spend: Vec<CategorySpendingRow> = ledger_spending(ws, Option.Some(let_iso("2026-04-01")), Option.Some(let_iso("2026-04-30")))?
+                let saw_net_groc: bool = false
+                for i in 0u64..apr_spend.len() {
+                    if apr_spend[i].account_id == groc_id {
+                        assert let_dec_eq(apr_spend[i].amount, let_dec("30"))
+                        saw_net_groc = true
+                    }
+                }
+                assert saw_net_groc
+            }
+        }
+    }
+}
