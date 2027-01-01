@@ -1,0 +1,1294 @@
+/// Pure, zero-AI, deterministic auto-categorizer.
+/// No SQL, no I/O, no clocks, no randomness.
+namespace radiant.blood
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+pub const CATEGORY_WINDOW: u64 = 3u64
+pub const CATEGORY_MATCH_MIN_CONFIDENCE_PERMILLE: u64 = 700u64
+pub const CATEGORY_MATCH_STRENGTH_SCALE: f64 = 35.0
+
+priv const CAT_DATE_DIST_FALLBACK: i64 = 999999i64
+priv const CAT_LN2: f64 = 0.6931471805599453
+priv const CAT_SQRT2: f64 = 1.4142135623730951
+
+/// 2-letter US state/DC codes (49 states + DC), excluding "co" so "BARBER CO" stays intact.
+priv const CAT_US_STATES_NO_CO: str = "alakazarcactdedcflgahiidiliniakskylamemdmamimnmsmomtnenvnhnjnmnyncndohokorpariscsdtntxutvtvawawvwiwy"
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, Copy)
+pub enum TxDirection {
+    Outflow
+    Inflow
+}
+
+@derive(Eq, Show)
+pub enum CatVote {
+    Category { account_id: str }
+    Split
+}
+
+@derive(Eq, Show)
+pub struct CatOption {
+    pub id: str,
+    pub label: str,
+    pub kind: AccountKind,
+    pub name: str = "",
+    pub parent_id: Option<str> = Option.None,
+    pub parent_name: Option<str> = Option.None,
+    pub description: Option<str> = Option.None,
+}
+
+@derive(Eq, Show)
+pub struct CatHistoryRow {
+    pub tx_id: str,
+    pub date: str,
+    pub direction: TxDirection,
+    pub merchant_id: Option<str>,
+    pub descriptor_key: str,
+    pub vote: CatVote,
+    pub user_owned: bool,
+}
+
+@derive(Eq, Show)
+pub struct CatTarget {
+    pub tx_id: str,
+    pub date: str,
+    pub pending: bool,
+    pub direction: TxDirection,
+    pub merchant_id: Option<str>,
+    pub descriptor_key: str,
+    pub category_primary: Option<str>,
+    pub category_detailed: Option<str>,
+}
+
+@derive(Eq, Show)
+pub enum CatReason {
+    MerchantHistory
+    PayeeHistory
+    CategoryMatch
+}
+
+@derive(Eq, Show)
+pub struct CatDecision {
+    pub tx_id: str,
+    pub category_id: str,
+    pub reason: CatReason,
+    pub log_message: str,
+    pub confidence_permille: u64 = 1000u64,
+}
+
+@derive(Eq, Show)
+pub struct CatPlan {
+    pub decisions: Vec<CatDecision>,
+    pub skipped_transfer_count: u64,
+    pub skipped_ambiguous_count: u64,
+    pub skipped_split_count: u64,
+    pub skipped_low_confidence_count: u64 = 0u64,
+    pub unmatched_count: u64,
+}
+
+// ---------------------------------------------------------------------------
+// ASCII & string helpers
+// ---------------------------------------------------------------------------
+
+priv fn cat_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn cat_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn cat_ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn cat_ascii_alpha(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn cat_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn cat_ascii_alnum(b: u8) -> bool {
+    cat_ascii_alpha(b) || cat_ascii_digit(b)
+}
+
+priv fn cat_trim_ascii(raw: str) -> str {
+    let n: u64 = raw.len()
+    let start: u64 = 0u64
+    while start < n && cat_ascii_ws(std.text.byte(raw, start)) {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && cat_ascii_ws(std.text.byte(raw, end - 1u64)) {
+        end -= 1u64
+    }
+    raw[start..end].clone()
+}
+
+priv fn cat_trim_ascii_lower(raw: str) -> str {
+    let trimmed: str = cat_trim_ascii(raw)
+    let n: u64 = trimmed.len()
+    let out: str = std.text.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(cat_ascii_lower_byte(std.text.byte(trimmed, i)))
+    }
+    out
+}
+
+priv fn cat_trim_ascii_upper(raw: str) -> str {
+    let trimmed: str = cat_trim_ascii(raw)
+    let n: u64 = trimmed.len()
+    let out: str = std.text.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(cat_ascii_upper_byte(std.text.byte(trimmed, i)))
+    }
+    out
+}
+
+priv fn cat_opt_upper(raw: Option<str>) -> str {
+    match raw {
+        Option.None => "".clone(),
+        Option.Some(s) => cat_trim_ascii_upper(s),
+    }
+}
+
+priv fn cat_str_cmp(a: str, b: str) -> i64 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let limit: u64 = if na < nb { na } else { nb }
+    for i in 0u64..limit {
+        let ba: u8 = std.text.byte(a, i)
+        let bb: u8 = std.text.byte(b, i)
+        if ba < bb { return -1i64 }
+        if ba > bb { return 1i64 }
+    }
+    if na < nb { -1i64 }
+    else if na > nb { 1i64 }
+    else { 0i64 }
+}
+
+priv fn cat_vec_contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Provider category helpers
+// ---------------------------------------------------------------------------
+
+pub fn cat_transfer_provider_category(category_primary: Option<str>) -> bool {
+    match category_primary {
+        Option.None => false,
+        Option.Some(raw) => {
+            let upper: str = cat_trim_ascii_upper(raw)
+            upper == "TRANSFER_IN"
+                || upper == "TRANSFER_OUT"
+                || upper == "LOAN_PAYMENTS"
+                || upper == "LOAN_DISBURSEMENTS"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor normalization (matching-only; never shown as payee)
+// ---------------------------------------------------------------------------
+
+priv fn cat_strip_one_prefix(s: str) -> Option<str> {
+    let prefixes: Vec<str> = [
+        "purchase authorized on ",
+        "debit card purchase ",
+        "pos purchase ",
+        "pos debit ",
+        "recurring ",
+        "checkcard ",
+        "paypal *",
+        "paypal*",
+        "tst* ",
+        "tst*",
+        "sq *",
+        "pp *",
+        "dd *",
+        "sp *",
+        "py *",
+        "in *",
+        "ic *",
+        "pos ",
+        "ach ",
+        "sq*",
+        "pp*",
+        "dd*",
+        "sp*",
+        "py*",
+        "in*",
+        "ic*",
+    ]
+    for i in 0u64..prefixes.len() {
+        let p: str = prefixes[i].clone()
+        if s.starts_with(p.clone()) {
+            let rest: str = s[p.len()..s.len()].clone()
+            return Option.Some(cat_trim_ascii(rest))
+        }
+    }
+    Option<str>.None
+}
+
+priv fn cat_strip_prefixes(s: str) -> str {
+    let cur: str = cat_trim_ascii(s)
+    while true {
+        match cat_strip_one_prefix(cur.clone()) {
+            Option.Some(next) => { cur = next }
+            Option.None => { break }
+        }
+    }
+    cur
+}
+
+priv fn cat_clean_punct(s: str) -> str {
+    let n: u64 = s.len()
+    let out: str = std.text.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = std.text.byte(s, i)
+        if cat_ascii_alnum(b) || b == '#' || b == '/' || b == '-' || b == ' ' {
+            out.push_byte(b)
+        } else if b == '\'' {
+            let inside: bool = i > 0u64
+                && i + 1u64 < n
+                && cat_ascii_alnum(std.text.byte(s, i - 1u64))
+                && cat_ascii_alnum(std.text.byte(s, i + 1u64))
+            if !inside {
+                out.push_byte(' ')
+            }
+        } else {
+            out.push_byte(' ')
+        }
+    }
+    out
+}
+
+priv fn cat_split_spaces(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && cat_ascii_ws(std.text.byte(s, i)) {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && !cat_ascii_ws(std.text.byte(s, i)) {
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn cat_all_digits_range(s: str, start: u64, end: u64) -> bool {
+    if end <= start { return false }
+    for i in start..end {
+        if !cat_ascii_digit(std.text.byte(s, i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cat_slash_date_token(tok: str) -> bool {
+    let n: u64 = tok.len()
+    let saw_slash: bool = false
+    let part_len: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = std.text.byte(tok, i)
+        if b == '/' {
+            if part_len == 0u64 { return false }
+            saw_slash = true
+            part_len = 0u64
+        } else if cat_ascii_digit(b) {
+            part_len += 1u64
+        } else {
+            return false
+        }
+    }
+    saw_slash && part_len > 0u64
+}
+
+priv fn cat_iso_date_token(tok: str) -> bool {
+    if tok.len() != 10u64 { return false }
+    if std.text.byte(tok, 4u64) != '-' || std.text.byte(tok, 7u64) != '-' {
+        return false
+    }
+    cat_all_digits_range(tok, 0u64, 4u64)
+        && cat_all_digits_range(tok, 5u64, 7u64)
+        && cat_all_digits_range(tok, 8u64, 10u64)
+}
+
+priv fn cat_masked_card_token(tok: str) -> bool {
+    let n: u64 = tok.len()
+    if tok.starts_with("xxxx") && cat_all_digits_range(tok, 4u64, n) {
+        return true
+    }
+    if tok.starts_with("xxx") && cat_all_digits_range(tok, 3u64, n) {
+        return true
+    }
+    false
+}
+
+priv fn cat_keep_subtoken(sub: str) -> bool {
+    let n: u64 = sub.len()
+    if n == 0u64 { return false }
+    let has_alpha: bool = false
+    let has_digit: bool = false
+    for i in 0u64..n {
+        let b: u8 = std.text.byte(sub, i)
+        if cat_ascii_alpha(b) { has_alpha = true }
+        else if cat_ascii_digit(b) { has_digit = true }
+    }
+    if !has_alpha && has_digit && n >= 3u64 {
+        return false
+    }
+    if n >= 5u64 && has_alpha && has_digit {
+        return false
+    }
+    true
+}
+
+priv fn cat_push_filtered_token(mut out: Vec<str>, tok: str) {
+    let n: u64 = tok.len()
+    if n == 0u64 { return }
+    if std.text.byte(tok, 0u64) == '#' && cat_all_digits_range(tok, 1u64, n) {
+        return
+    }
+    if cat_slash_date_token(tok) { return }
+    if cat_iso_date_token(tok) { return }
+    if cat_masked_card_token(tok) { return }
+
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let b: u8 = std.text.byte(tok, i)
+            if b == '#' || b == '/' || b == '-' { i += 1u64 } else { break }
+        }
+        let start: u64 = i
+        while i < n {
+            let b: u8 = std.text.byte(tok, i)
+            if b == '#' || b == '/' || b == '-' { break } else { i += 1u64 }
+        }
+        if i > start {
+            let sub: str = tok[start..i].clone()
+            if cat_keep_subtoken(sub.clone()) {
+                out.push(sub)
+            }
+        }
+    }
+}
+
+priv fn cat_us_state_no_co(tok: str) -> bool {
+    if tok.len() != 2u64 { return false }
+    let c0: u8 = std.text.byte(tok, 0u64)
+    let c1: u8 = std.text.byte(tok, 1u64)
+    let n: u64 = CAT_US_STATES_NO_CO.len()
+    let i: u64 = 0u64
+    while i + 2u64 <= n {
+        if std.text.byte(CAT_US_STATES_NO_CO, i) == c0
+            && std.text.byte(CAT_US_STATES_NO_CO, i + 1u64) == c1
+        {
+            return true
+        }
+        i += 2u64
+    }
+    false
+}
+
+priv fn cat_city_like(tok: str) -> bool {
+    let n: u64 = tok.len()
+    if n < 4u64 { return false }
+    let has_vowel: bool = false
+    for i in 0u64..n {
+        let b: u8 = std.text.byte(tok, i)
+        if !cat_ascii_alpha(b) { return false }
+        if b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u' {
+            has_vowel = true
+        }
+    }
+    has_vowel
+}
+
+priv fn cat_join_tokens(tokens: Vec<str>, count: u64) -> str {
+    let out: str = "".clone()
+    for i in 0u64..count {
+        if i > 0u64 {
+            out.push_byte(' ')
+        }
+        std.text.push(mut out, tokens[i])
+    }
+    out
+}
+
+priv fn cat_alnum_fallback(lowered: str) -> str {
+    let n: u64 = lowered.len()
+    let out: str = std.text.with_capacity(n)
+    let need_space: bool = false
+    for i in 0u64..n {
+        let b: u8 = std.text.byte(lowered, i)
+        if cat_ascii_alnum(b) {
+            if need_space && out.len() > 0u64 {
+                out.push_byte(' ')
+            }
+            out.push_byte(b)
+            need_space = false
+        } else {
+            need_space = true
+        }
+    }
+    out
+}
+
+priv fn cat_descriptor_key_once(raw: str) -> str {
+    let lowered: str = cat_trim_ascii_lower(raw)
+    let stripped: str = cat_strip_prefixes(lowered.clone())
+    let cleaned: str = cat_clean_punct(stripped.clone())
+    let raw_tokens: Vec<str> = cat_split_spaces(cleaned)
+    let tokens: Vec<str> = []
+    for i in 0u64..raw_tokens.len() {
+        cat_push_filtered_token(mut tokens, raw_tokens[i].clone())
+    }
+    let keep: u64 = tokens.len()
+    while keep >= 3u64
+        && cat_us_state_no_co(tokens[keep - 1u64].clone())
+        && cat_city_like(tokens[keep - 2u64].clone())
+    {
+        keep -= 2u64
+    }
+    if keep > 0u64 {
+        return cat_join_tokens(tokens, keep)
+    }
+    let fb_stripped: str = cat_alnum_fallback(stripped)
+    if fb_stripped.len() > 0u64 {
+        return fb_stripped
+    }
+    cat_alnum_fallback(lowered)
+}
+
+/// Pure, idempotent, matching-only descriptor key. Never display as a payee.
+pub fn descriptor_key(raw: str) -> str {
+    let cur: str = cat_descriptor_key_once(raw)
+    while true {
+        let next: str = cat_descriptor_key_once(cur.clone())
+        if next == cur || next.len() >= cur.len() {
+            return cur
+        }
+        cur = next
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// Sorting helpers
+// ---------------------------------------------------------------------------
+
+priv fn cat_key_cmp(date_a: str, id_a: str, date_b: str, id_b: str) -> i64 {
+    let dc: i64 = cat_str_cmp(date_a, date_b)
+    if dc != 0i64 { dc } else { cat_str_cmp(id_a, id_b) }
+}
+
+priv fn cat_sort_targets(items: Vec<CatTarget>) -> Vec<CatTarget> {
+    let n: u64 = items.len()
+    if n <= 1u64 { return items.clone() }
+    let mid: u64 = n / 2u64
+    let left_in: Vec<CatTarget> = []
+    let right_in: Vec<CatTarget> = []
+    for i in 0u64..mid { left_in.push(items[i].clone()) }
+    for i in mid..n { right_in.push(items[i].clone()) }
+    let left: Vec<CatTarget> = cat_sort_targets(left_in)
+    let right: Vec<CatTarget> = cat_sort_targets(right_in)
+    let out: Vec<CatTarget> = []
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    while li < left.len() && ri < right.len() {
+        let c: i64 = cat_key_cmp(left[li].date, left[li].tx_id, right[ri].date, right[ri].tx_id)
+        if c <= 0i64 {
+            out.push(left[li].clone())
+            li += 1u64
+        } else {
+            out.push(right[ri].clone())
+            ri += 1u64
+        }
+    }
+    while li < left.len() {
+        out.push(left[li].clone())
+        li += 1u64
+    }
+    while ri < right.len() {
+        out.push(right[ri].clone())
+        ri += 1u64
+    }
+    out
+}
+
+priv struct CatRankedRow {
+    dist: i64,
+    row: CatHistoryRow,
+}
+
+priv fn cat_date_dist(a: str, b: str) -> i64 {
+    match iso_date_diff_days(a, b) {
+        Option.Some(d) => if d < 0i64 { 0i64 - d } else { d },
+        Option.None => CAT_DATE_DIST_FALLBACK,
+    }
+}
+
+/// Sort key: (dist ASC, row.date DESC, row.tx_id ASC).
+priv fn cat_ranked_cmp(a: CatRankedRow, b: CatRankedRow) -> i64 {
+    if a.dist < b.dist { return -1i64 }
+    if a.dist > b.dist { return 1i64 }
+    let dc: i64 = cat_str_cmp(b.row.date, a.row.date)
+    if dc != 0i64 { return dc }
+    cat_str_cmp(a.row.tx_id, b.row.tx_id)
+}
+
+priv fn cat_sort_ranked(items: Vec<CatRankedRow>) -> Vec<CatRankedRow> {
+    let n: u64 = items.len()
+    if n <= 1u64 { return items.clone() }
+    let mid: u64 = n / 2u64
+    let left_in: Vec<CatRankedRow> = []
+    let right_in: Vec<CatRankedRow> = []
+    for i in 0u64..mid { left_in.push(items[i].clone()) }
+    for i in mid..n { right_in.push(items[i].clone()) }
+    let left: Vec<CatRankedRow> = cat_sort_ranked(left_in)
+    let right: Vec<CatRankedRow> = cat_sort_ranked(right_in)
+    let out: Vec<CatRankedRow> = []
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    while li < left.len() && ri < right.len() {
+        if cat_ranked_cmp(left[li].clone(), right[ri].clone()) <= 0i64 {
+            out.push(left[li].clone())
+            li += 1u64
+        } else {
+            out.push(right[ri].clone())
+            ri += 1u64
+        }
+    }
+    while li < left.len() {
+        out.push(left[li].clone())
+        li += 1u64
+    }
+    while ri < right.len() {
+        out.push(right[ri].clone())
+        ri += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tiers 1 & 2: history window & planning logic
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum CatOutcome {
+    Decide { account_id: str, guessed: bool }
+    SkipSplit
+    SkipAmbiguous
+}
+
+priv fn cat_find_label(eligible: Vec<CatOption>, account_id: str) -> Option<str> {
+    for i in 0u64..eligible.len() {
+        if eligible[i].id == account_id {
+            return Option.Some(eligible[i].label.clone())
+        }
+    }
+    Option<str>.None
+}
+
+priv fn cat_eligible_options(options: Vec<CatOption>, dir: TxDirection) -> Vec<CatOption> {
+    let want: AccountKind = match dir {
+        TxDirection.Outflow => AccountKind.Expense,
+        TxDirection.Inflow => AccountKind.Income,
+    }
+    let out: Vec<CatOption> = []
+    for i in 0u64..options.len() {
+        if options[i].kind == want {
+            out.push(options[i].clone())
+        }
+    }
+    out
+}
+
+priv fn cat_eligible_vote(row: CatHistoryRow, target: CatTarget, eligible: Vec<CatOption>) -> bool {
+    if row.tx_id == target.tx_id { return false }
+    if row.direction != target.direction { return false }
+    match row.vote {
+        CatVote.Split => true,
+        CatVote.Category { account_id } => cat_find_label(eligible, account_id) is Option.Some,
+    }
+}
+
+priv fn cat_prefer_user_owned(cands: Vec<CatHistoryRow>) -> Vec<CatHistoryRow> {
+    let owned: Vec<CatHistoryRow> = []
+    for i in 0u64..cands.len() {
+        if cands[i].user_owned {
+            owned.push(cands[i].clone())
+        }
+    }
+    if owned.len() > 0u64 { owned } else { cands.clone() }
+}
+
+/// Sort candidates by (dist ASC, date DESC, tx_id ASC) and return the first CATEGORY_WINDOW rows.
+priv fn cat_closest_window(cands: Vec<CatHistoryRow>, target_date: str) -> Vec<CatHistoryRow> {
+    let ranked: Vec<CatRankedRow> = []
+    for i in 0u64..cands.len() {
+        let r: CatHistoryRow = cands[i].clone()
+        let d: i64 = cat_date_dist(r.date.clone(), target_date.clone())
+        ranked.push(CatRankedRow { dist: d, row: r })
+    }
+    let sorted: Vec<CatRankedRow> = cat_sort_ranked(ranked)
+    let n: u64 = sorted.len()
+    let take: u64 = if n < CATEGORY_WINDOW { n } else { CATEGORY_WINDOW }
+    let w: Vec<CatHistoryRow> = []
+    for i in 0u64..take {
+        w.push(sorted[i].row.clone())
+    }
+    w
+}
+
+priv fn cat_window_rule(cands: Vec<CatHistoryRow>, target_date: str, guess: bool) -> CatOutcome {
+    let w: Vec<CatHistoryRow> = cat_closest_window(cands, target_date)
+    if w.len() == 1u64 || w[0u64].vote == w[1u64].vote {
+        match w[0u64].vote.clone() {
+            CatVote.Category { account_id } => CatOutcome.Decide { account_id, guessed: false },
+            CatVote.Split => CatOutcome.SkipSplit,
+        }
+    } else {
+        match w[0u64].vote.clone() {
+            CatVote.Category { account_id } => {
+                if guess {
+                    CatOutcome.Decide { account_id, guessed: true }
+                } else {
+                    CatOutcome.SkipAmbiguous
+                }
+            }
+            CatVote.Split => CatOutcome.SkipSplit,
+        }
+    }
+}
+
+priv fn cat_match_word(count: u64) -> str {
+    if count == 1u64 { "match" } else { "matches" }
+}
+
+priv fn cat_apply_history_tier(
+    mut plan: CatPlan,
+    t: CatTarget,
+    eligible: Vec<CatOption>,
+    raw_cands: Vec<CatHistoryRow>,
+    reason: CatReason,
+    tier_label: str,
+    guess: bool,
+) {
+    let cands: Vec<CatHistoryRow> = cat_prefer_user_owned(raw_cands)
+    let total: u64 = cands.len()
+    match cat_window_rule(cands, t.date.clone(), guess) {
+        CatOutcome.Decide { account_id, guessed } => {
+            let label: str = match cat_find_label(eligible, account_id.clone()) {
+                Option.Some(l) => l,
+                Option.None => account_id.clone(),
+            }
+            let word: str = cat_match_word(total)
+            let msg: str = if guessed {
+                "Category: ${label} (${tier_label}, ${total} ${word}, guessed)"
+            } else {
+                "Category: ${label} (${tier_label}, ${total} ${word})"
+            }
+            plan.decisions.push(CatDecision {
+                tx_id: t.tx_id.clone(),
+                category_id: account_id,
+                reason: reason.clone(),
+                log_message: msg,
+                confidence_permille: 1000u64,
+            })
+        }
+        CatOutcome.SkipSplit => { plan.skipped_split_count += 1u64 }
+        CatOutcome.SkipAmbiguous => { plan.skipped_ambiguous_count += 1u64 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 3: tokenizer, stemmer, synonyms, and IDF-weighted matcher
+// ---------------------------------------------------------------------------
+
+priv fn cat_stopword_a(w: str) -> bool {
+    w == "and" || w == "or" || w == "the" || w == "of" || w == "for"
+        || w == "to" || w == "in" || w == "on" || w == "a" || w == "an"
+        || w == "with" || w == "other" || w == "general" || w == "services" || w == "service"
+        || w == "miscellaneous" || w == "etc" || w == "including" || w == "includes" || w == "include"
+        || w == "when" || w == "not" || w == "from" || w == "by" || w == "at"
+        || w == "all" || w == "any" || w == "one" || w == "off" || w == "such"
+        || w == "as" || w == "this" || w == "that" || w == "are" || w == "is"
+        || w == "be" || w == "related" || w == "purchases" || w == "purchase" || w == "payments"
+        || w == "payment" || w == "expenses" || w == "expense" || w == "costs" || w == "cost"
+}
+
+priv fn cat_stopword_b(w: str) -> bool {
+    w == "stores" || w == "store" || w == "shops" || w == "shop" || w == "goods"
+        || w == "items" || w == "products" || w == "refers" || w == "made" || w == "used"
+        || w == "go" || w == "back" || w == "original" || w == "category" || w == "same"
+        || w == "full" || w == "splitting" || w == "into" || w == "than" || w == "non"
+        || w == "per" || w == "your" || w == "their" || w == "these" || w == "those"
+        || w == "both" || w == "also" || w == "may" || w == "can" || w == "only"
+        || w == "more" || w == "most" || w == "some" || w == "new" || w == "own"
+        || w == "like" || w == "out" || w == "up"
+}
+
+priv fn cat_stopword(w: str) -> bool {
+    cat_stopword_a(w) || cat_stopword_b(w)
+}
+
+priv fn cat_stem(w: str) -> str {
+    let n: u64 = w.len()
+    if n <= 3u64 { return w.clone() }
+    if n > 4u64 && w.ends_with("ies") {
+        let out: str = w[0u64..(n - 3u64)].clone()
+        out.push_byte('y')
+        return out
+    }
+    if n > 4u64 && w.ends_with("ves") {
+        let out: str = w[0u64..(n - 3u64)].clone()
+        out.push_byte('f')
+        return out
+    }
+    if w.ends_with("ses") || w.ends_with("xes") || w.ends_with("zes")
+        || w.ends_with("ches") || w.ends_with("shes")
+    {
+        return w[0u64..(n - 2u64)].clone()
+    }
+    if n > 6u64 && w.ends_with("ing") {
+        return w[0u64..(n - 3u64)].clone()
+    }
+    if n > 5u64 && w.ends_with("ed") {
+        return w[0u64..(n - 2u64)].clone()
+    }
+    if w.ends_with("s") && !w.ends_with("ss") && !w.ends_with("us") && !w.ends_with("is") {
+        return w[0u64..(n - 1u64)].clone()
+    }
+    w.clone()
+}
+
+priv fn cat_tokenize(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && !cat_ascii_alnum(cat_ascii_lower_byte(std.text.byte(raw, i))) {
+            i += 1u64
+        }
+        let start: u64 = i
+        let buf: str = "".clone()
+        while i < n {
+            let b: u8 = cat_ascii_lower_byte(std.text.byte(raw, i))
+            if cat_ascii_alnum(b) {
+                buf.push_byte(b)
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i > start && buf.len() >= 2u64 && !cat_stopword(buf.clone()) {
+            let st: str = cat_stem(buf)
+            if st.len() >= 2u64 && !cat_stopword(st.clone()) && !cat_vec_contains(out.clone(), st.clone()) {
+                out.push(st)
+            }
+        }
+    }
+    out
+}
+
+priv fn cat_synonym_groups_raw() -> Vec<Vec<str>> {
+    [
+        ["gas", "fuel", "petrol", "gasoline"],
+        ["trash", "garbage", "waste", "sewage", "sewer", "recycling", "sanitation"],
+        ["power", "electric", "electricity", "energy", "heating"],
+        ["phone", "mobile", "cell", "cellular", "wireless", "telephone", "telecom"],
+        ["internet", "broadband", "wifi", "cable", "isp"],
+        ["lodging", "hotel", "motel", "airbnb", "resort", "accommodation"],
+        ["flight", "airfare", "airline", "aviation"],
+        ["auto", "car", "vehicle", "automotive", "automobile"],
+        ["kid", "child", "childcare", "daycare", "babysitting", "children"],
+        ["pet", "vet", "veterinary", "animal"],
+        ["donation", "charity", "charitable", "nonprofit", "giving"],
+        ["salary", "wage", "paycheck", "payroll", "earned"],
+        ["restaurant", "dining", "takeout", "cafe", "coffee", "diner", "eatery", "fast"],
+        ["grocery", "supermarket", "market"],
+        ["medical", "doctor", "hospital", "clinic", "physician", "healthcare", "pharmacy", "prescription", "nursing"],
+        ["dental", "dentist", "vision", "eye", "optometrist", "glass"],
+        ["fitness", "gym", "sport", "athletic", "workout", "wellness"],
+        ["clothing", "apparel", "clothe", "shoe", "fashion", "accessory"],
+        ["electronic", "computer", "gadget", "hardware", "tech", "device"],
+        ["home", "house", "housing", "household", "residential"],
+        ["rent", "mortgage", "lease"],
+        ["maintenance", "repair", "improvement", "renovation", "plumbing", "cleaning", "lawn", "landscaping"],
+        ["fee", "overdraft", "atm", "charge", "interest", "penalty"],
+        ["subscription", "streaming", "software", "cloud", "membership", "recurring"],
+        ["event", "concert", "movie", "theater", "cinema", "museum", "ticket", "amusement"],
+        ["media", "book", "audiobook", "music", "video", "game", "digital", "news", "magazine"],
+        ["shopping", "merchandise", "retail", "superstore", "marketplace", "discount"],
+        ["tax", "irs", "revenue"],
+        ["refund", "reimbursement", "rebate", "return"],
+        ["dividend", "investment", "interest"],
+        ["personal", "hair", "salon", "barber", "spa", "laundry", "beauty", "cosmetic", "education", "tuition"],
+        ["insurance", "premium"],
+        ["transportation", "transit", "taxi", "rideshare", "parking", "toll", "bus", "train", "rail", "subway", "bike", "scooter", "ferry"],
+    ]
+}
+
+priv fn cat_synonym_groups_stemmed() -> Vec<Vec<str>> {
+    let raw: Vec<Vec<str>> = cat_synonym_groups_raw()
+    let out: Vec<Vec<str>> = []
+    for i in 0u64..raw.len() {
+        let g: Vec<str> = []
+        for j in 0u64..raw[i].len() {
+            let st: str = cat_stem(raw[i][j].clone())
+            if !cat_vec_contains(g.clone(), st.clone()) {
+                g.push(st)
+            }
+        }
+        out.push(g)
+    }
+    out
+}
+
+priv fn cat_are_synonyms(syns: Vec<Vec<str>>, a: str, b: str) -> bool {
+    for i in 0u64..syns.len() {
+        if cat_vec_contains(syns[i].clone(), a.clone())
+            && cat_vec_contains(syns[i].clone(), b.clone())
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Natural log for x > 0 via range reduction by 2 and atanh series (< 1e-10 error).
+priv fn cat_ln(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let m: f64 = x
+    let k: f64 = 0.0
+    while m >= 2.0 {
+        m = m * 0.5
+        k = k + 1.0
+    }
+    while m < 1.0 {
+        m = m * 2.0
+        k = k - 1.0
+    }
+    if m > CAT_SQRT2 {
+        m = m * 0.5
+        k = k + 1.0
+    }
+    let y: f64 = (m - 1.0) / (m + 1.0)
+    let y2: f64 = y * y
+    let y3: f64 = y * y2
+    let y5: f64 = y3 * y2
+    let y7: f64 = y5 * y2
+    let y9: f64 = y7 * y2
+    let y11: f64 = y9 * y2
+    k * CAT_LN2 + 2.0 * (y + y3 / 3.0 + y5 / 5.0 + y7 / 7.0 + y9 / 9.0 + y11 / 11.0)
+}
+
+priv fn cat_u64_to_f64(v: u64) -> f64 {
+    v.to_f64()
+}
+
+priv fn cat_round_permille(v: f64) -> u64 {
+    if v <= 0.0 { return 0u64 }
+    if v >= 1000.0 { return 1000u64 }
+    let r: u64 = (v + 0.5).to_u64()
+    if r > 1000u64 { 1000u64 } else { r }
+}
+
+priv fn cat_format_conf(permille: u64) -> str {
+    let clamped: u64 = if permille > 1000u64 { 1000u64 } else { permille }
+    let hundredths: u64 = (clamped + 5u64) / 10u64
+    let whole: u64 = hundredths / 100u64
+    let frac: u64 = hundredths % 100u64
+    if frac < 10u64 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+priv struct CatDoc {
+    opt: CatOption,
+    name_tokens: Vec<str>,
+    parent_tokens: Vec<str>,
+    desc_tokens: Vec<str>,
+    all_tokens: Vec<str>,
+}
+
+priv struct CatQueryTerm {
+    token: str,
+    weight: f64,
+}
+
+priv struct CatScoredDoc {
+    id: str,
+    label: str,
+    parent_id: Option<str>,
+    score: f64,
+}
+
+priv fn cat_build_docs(options: Vec<CatOption>) -> Vec<CatDoc> {
+    let docs: Vec<CatDoc> = []
+    for i in 0u64..options.len() {
+        let o: CatOption = options[i].clone()
+        let name_src: str = if o.name.len() > 0u64 { o.name.clone() } else { o.label.clone() }
+        let parent_src: str = match o.parent_name.clone() {
+            Option.Some(s) => s,
+            Option.None => "".clone(),
+        }
+        let desc_src: str = match o.description.clone() {
+            Option.Some(s) => s,
+            Option.None => "".clone(),
+        }
+        let nt: Vec<str> = cat_tokenize(name_src)
+        let pt: Vec<str> = cat_tokenize(parent_src)
+        let dt: Vec<str> = cat_tokenize(desc_src)
+        let all: Vec<str> = nt.clone()
+        for j in 0u64..pt.len() {
+            if !cat_vec_contains(all.clone(), pt[j].clone()) { all.push(pt[j].clone()) }
+        }
+        for j in 0u64..dt.len() {
+            if !cat_vec_contains(all.clone(), dt[j].clone()) { all.push(dt[j].clone()) }
+        }
+        docs.push(CatDoc {
+            opt: o,
+            name_tokens: nt,
+            parent_tokens: pt,
+            desc_tokens: dt,
+            all_tokens: all,
+        })
+    }
+    docs
+}
+
+priv fn cat_idf(docs: Vec<CatDoc>, token: str) -> f64 {
+    let n: u64 = docs.len()
+    let df: u64 = 0u64
+    for i in 0u64..n {
+        if cat_vec_contains(docs[i].all_tokens.clone(), token.clone()) {
+            df += 1u64
+        }
+    }
+    cat_ln(1.0 + cat_u64_to_f64(n) / (cat_u64_to_f64(df) + 1.0))
+}
+
+priv fn cat_add_query_text(mut terms: Vec<CatQueryTerm>, raw: str, weight: f64) {
+    if raw.len() == 0u64 { return }
+    let toks: Vec<str> = cat_tokenize(raw)
+    for i in 0u64..toks.len() {
+        let tok: str = toks[i].clone()
+        let found: bool = false
+        for j in 0u64..terms.len() {
+            if terms[j].token == tok {
+                if weight > terms[j].weight {
+                    terms[j].weight = weight
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            terms.push(CatQueryTerm { token: tok, weight: weight })
+        }
+    }
+}
+
+priv fn cat_build_query(primary_upper: str, detailed_upper: str, desc_key: str) -> Vec<CatQueryTerm> {
+    let terms: Vec<CatQueryTerm> = []
+    let suffix: str = if primary_upper.len() > 0u64 && detailed_upper.len() > 0u64 {
+        let prefix: str = "${primary_upper}_"
+        if detailed_upper.starts_with(prefix.clone()) {
+            detailed_upper[prefix.len()..detailed_upper.len()].clone()
+        } else {
+            detailed_upper.clone()
+        }
+    } else {
+        detailed_upper.clone()
+    }
+    cat_add_query_text(mut terms, suffix, 3.0)
+    cat_add_query_text(mut terms, primary_upper, 1.5)
+    if detailed_upper.len() > 0u64 {
+        match pfc_v2_description(detailed_upper) {
+            Option.Some(d) => { cat_add_query_text(mut terms, d, 1.0) }
+            Option.None => {}
+        }
+    }
+    cat_add_query_text(mut terms, desc_key, 0.5)
+    terms
+}
+
+priv fn cat_field_weight(
+    field_tokens: Vec<str>,
+    syns: Vec<Vec<str>>,
+    w: str,
+    exact_w: f64,
+    syn_w: f64,
+) -> f64 {
+    if cat_vec_contains(field_tokens.clone(), w.clone()) {
+        return exact_w
+    }
+    for i in 0u64..field_tokens.len() {
+        if cat_are_synonyms(syns.clone(), w.clone(), field_tokens[i].clone()) {
+            return syn_w
+        }
+    }
+    0.0
+}
+
+priv fn cat_scored_cmp(a: CatScoredDoc, b: CatScoredDoc) -> i64 {
+    if a.score > b.score { return -1i64 }
+    if a.score < b.score { return 1i64 }
+    let a_child: bool = a.parent_id is Option.Some
+    let b_child: bool = b.parent_id is Option.Some
+    if !a_child && b_child { return -1i64 }
+    if a_child && !b_child { return 1i64 }
+    cat_str_cmp(a.id, b.id)
+}
+
+priv fn cat_sort_scored(items: Vec<CatScoredDoc>) -> Vec<CatScoredDoc> {
+    let n: u64 = items.len()
+    if n <= 1u64 { return items.clone() }
+    let mid: u64 = n / 2u64
+    let left_in: Vec<CatScoredDoc> = []
+    let right_in: Vec<CatScoredDoc> = []
+    for i in 0u64..mid { left_in.push(items[i].clone()) }
+    for i in mid..n { right_in.push(items[i].clone()) }
+    let left: Vec<CatScoredDoc> = cat_sort_scored(left_in)
+    let right: Vec<CatScoredDoc> = cat_sort_scored(right_in)
+    let out: Vec<CatScoredDoc> = []
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    while li < left.len() && ri < right.len() {
+        if cat_scored_cmp(left[li].clone(), right[ri].clone()) <= 0i64 {
+            out.push(left[li].clone())
+            li += 1u64
+        } else {
+            out.push(right[ri].clone())
+            ri += 1u64
+        }
+    }
+    while li < left.len() {
+        out.push(left[li].clone())
+        li += 1u64
+    }
+    while ri < right.len() {
+        out.push(right[ri].clone())
+        ri += 1u64
+    }
+    out
+}
+
+priv fn cat_apply_match_tier(
+    mut plan: CatPlan,
+    t: CatTarget,
+    docs: Vec<CatDoc>,
+    syns: Vec<Vec<str>>,
+    primary_upper: str,
+    detailed_upper: str,
+    guess: bool,
+) {
+    let want: AccountKind = match t.direction {
+        TxDirection.Outflow => AccountKind.Expense,
+        TxDirection.Inflow => AccountKind.Income,
+    }
+    let terms: Vec<CatQueryTerm> = cat_build_query(
+        primary_upper.clone(),
+        detailed_upper.clone(),
+        t.descriptor_key.clone(),
+    )
+    if terms.len() == 0u64 {
+        plan.unmatched_count += 1u64
+        return
+    }
+    let idfs: Vec<f64> = []
+    for qi in 0u64..terms.len() {
+        idfs.push(cat_idf(docs.clone(), terms[qi].token.clone()))
+    }
+
+    let scored: Vec<CatScoredDoc> = []
+    for di in 0u64..docs.len() {
+        let d: CatDoc = docs[di].clone()
+        if d.opt.kind != want { continue }
+        let sc: f64 = 0.0
+        let own_hits: u64 = 0u64
+        for qi in 0u64..terms.len() {
+            let w: str = terms[qi].token.clone()
+            let fn_w: f64 = cat_field_weight(d.name_tokens.clone(), syns.clone(), w.clone(), 4.0, 2.6)
+            let fp_w: f64 = cat_field_weight(d.parent_tokens.clone(), syns.clone(), w.clone(), 2.5, 1.625)
+            let fd_w: f64 = cat_field_weight(d.desc_tokens.clone(), syns.clone(), w, 1.2, 0.78)
+            if fn_w > 0.0 || fd_w > 0.0 {
+                own_hits += 1u64
+            }
+            let best_fw: f64 = fn_w
+            if fp_w > best_fw { best_fw = fp_w }
+            if fd_w > best_fw { best_fw = fd_w }
+            if best_fw > 0.0 {
+                sc = sc + best_fw * terms[qi].weight * idfs[qi]
+            }
+        }
+        if (d.opt.parent_id is Option.Some) && own_hits == 0u64 {
+            sc = 0.0
+        }
+        scored.push(CatScoredDoc {
+            id: d.opt.id.clone(),
+            label: d.opt.label.clone(),
+            parent_id: d.opt.parent_id.clone(),
+            score: sc,
+        })
+    }
+
+    let ranked: Vec<CatScoredDoc> = cat_sort_scored(scored)
+    if ranked.len() == 0u64 || ranked[0u64].score <= 0.0 {
+        plan.unmatched_count += 1u64
+        return
+    }
+    let best: CatScoredDoc = ranked[0u64].clone()
+    let runner_up: f64 = 0.0
+    for i in 1u64..ranked.len() {
+        let other: CatScoredDoc = ranked[i].clone()
+        if other.id != best.id && best.parent_id != Option.Some(other.id.clone()) {
+            runner_up = other.score
+            break
+        }
+    }
+    let strength: f64 = if best.score >= CATEGORY_MATCH_STRENGTH_SCALE {
+        1.0
+    } else {
+        best.score / CATEGORY_MATCH_STRENGTH_SCALE
+    }
+    let share: f64 = best.score / (best.score + runner_up)
+    let conf_permille: u64 = cat_round_permille(strength * share * 1000.0)
+    if guess || conf_permille >= CATEGORY_MATCH_MIN_CONFIDENCE_PERMILLE {
+        let conf_str: str = cat_format_conf(conf_permille)
+        let code_label: str = if detailed_upper.len() > 0u64 { detailed_upper.clone() } else { primary_upper.clone() }
+        let msg: str = "Category: ${best.label} (category match ${code_label}, ${conf_str})"
+        plan.decisions.push(CatDecision {
+            tx_id: t.tx_id.clone(),
+            category_id: best.id,
+            reason: CatReason.CategoryMatch,
+            log_message: msg,
+            confidence_permille: conf_permille,
+        })
+    } else {
+        plan.skipped_low_confidence_count += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+pub fn plan_categorize(
+    targets: Vec<CatTarget>,
+    history: Vec<CatHistoryRow>,
+    options: Vec<CatOption>,
+    guess: bool,
+) -> CatPlan {
+    let sorted_targets: Vec<CatTarget> = cat_sort_targets(targets)
+    let docs: Vec<CatDoc> = cat_build_docs(options.clone())
+    let syns: Vec<Vec<str>> = cat_synonym_groups_stemmed()
+    let plan: CatPlan = CatPlan {
+        decisions: [],
+        skipped_transfer_count: 0u64,
+        skipped_ambiguous_count: 0u64,
+        skipped_split_count: 0u64,
+        skipped_low_confidence_count: 0u64,
+        unmatched_count: 0u64,
+    }
+
+    for ti in 0u64..sorted_targets.len() {
+        let t: CatTarget = sorted_targets[ti].clone()
+        if cat_transfer_provider_category(t.category_primary.clone()) {
+            plan.skipped_transfer_count += 1u64
+            continue
+        }
+        let eligible: Vec<CatOption> = cat_eligible_options(options.clone(), t.direction)
+        if eligible.len() == 0u64 {
+            plan.unmatched_count += 1u64
+            continue
+        }
+
+        let handled: bool = false
+
+        // Tier 1: merchant_id
+        match t.merchant_id.clone() {
+            Option.Some(mid) => {
+                if mid.len() > 0u64 {
+                    let cands: Vec<CatHistoryRow> = []
+                    for i in 0u64..history.len() {
+                        let row: CatHistoryRow = history[i].clone()
+                        if row.merchant_id == Option.Some(mid.clone())
+                            && cat_eligible_vote(row.clone(), t.clone(), eligible.clone())
+                        {
+                            cands.push(row)
+                        }
+                    }
+                    if cands.len() > 0u64 {
+                        cat_apply_history_tier(
+                            mut plan, t.clone(), eligible.clone(),
+                            cands, CatReason.MerchantHistory, "merchant history", guess,
+                        )
+                        handled = true
+                    }
+                }
+            }
+            Option.None => {}
+        }
+
+        // Tier 2: descriptor_key
+        if !handled && t.descriptor_key.len() > 0u64 {
+            let cands: Vec<CatHistoryRow> = []
+            for i in 0u64..history.len() {
+                let row: CatHistoryRow = history[i].clone()
+                if row.descriptor_key == t.descriptor_key
+                    && cat_eligible_vote(row.clone(), t.clone(), eligible.clone())
+                {
+                    cands.push(row)
+                }
+            }
+            if cands.len() > 0u64 {
+                cat_apply_history_tier(
+                    mut plan, t.clone(), eligible.clone(),
+                    cands, CatReason.PayeeHistory, "payee history", guess,
+                )
+                handled = true
+            }
+        }
+
+        // Tier 3: IDF-weighted word & synonym matcher
+        if !handled {
+            let primary_upper: str = cat_opt_upper(t.category_primary.clone())
+            let detailed_upper: str = cat_opt_upper(t.category_detailed.clone())
+            if primary_upper.len() > 0u64 || detailed_upper.len() > 0u64 {
+                cat_apply_match_tier(
+                    mut plan, t, docs.clone(), syns.clone(),
+                    primary_upper, detailed_upper, guess,
+                )
+                handled = true
+            }
+        }
+
+        if !handled {
+            plan.unmatched_count += 1u64
+        }
+    }
+
+    plan
+}

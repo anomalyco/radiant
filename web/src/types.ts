@@ -79,7 +79,7 @@ export interface Transaction {
 
 export interface ActivityItem {
   readonly id: string
-  readonly kind: "user" | "undo" | "sync"
+  readonly kind: "user" | "undo" | "pipeline" | "sync"
   readonly summary: string
   readonly count: number
   readonly undoable: boolean

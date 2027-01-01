@@ -2960,7 +2960,7 @@ test "GET /activity exposes undo_blocked_reason for conflicted batch and externa
 }
 
 test "HTTP strict decimal strings, POST /fx/refresh, and PATCH workspace currency" {
-    assert api_routes().len() == 72u64
+    assert api_routes().len() == 73u64
     provide { std.sys.MemFs } {
         provide { RbTestEnv } {
             provide { sql.sqlite.Memory } {
@@ -3219,7 +3219,7 @@ test "HTTP DELETE /accounts synced purge, GET /accounts?include_deleted=true, an
 }
 
 test "POST /accounts/{id}/transactions/import batch imports, re-imports, validates, and undoes" {
-    assert api_routes().len() == 72u64
+    assert api_routes().len() == 73u64
     provide { std.sys.MemFs } {
         provide { RbTestEnv } {
             provide { sql.sqlite.Memory } {
@@ -3324,6 +3324,156 @@ test "POST /accounts/{id}/transactions/import batch imports, re-imports, validat
                         let h2_after_v: LedgerTransactionView = std.json.decode<LedgerTransactionView>(rb_body_text(h2_after))?
                         assert h2_after_v.amount == parse_decimal_str("-20.00")?
                         assert h2_after_v.payee == Option.Some("Two Clean".clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "POST /transactions/categorize dry_run, apply, activity, undo, and no re-apply" {
+    assert api_routes().len() == 73u64
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        let owner: V2User = v2_upsert_user("iss", "cat1", "cat1@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session.clone())
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "Cat WS", "cat-ws", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+
+                        let chk_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "${base}/accounts", cookie.clone(), r#"{"name":"Checking","kind":"asset"}"#),
+                        )
+                        assert chk_resp.status == 201u16
+                        let checking: LedgerAccountRow = std.json.decode<LedgerAccountRow>(rb_body_text(chk_resp))?
+
+                        let groc_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "${base}/categories", cookie.clone(), r#"{"name":"Groceries","kind":"expense"}"#),
+                        )
+                        assert groc_resp.status == 201u16
+                        let groc: LedgerAccountRow = std.json.decode<LedgerAccountRow>(rb_body_text(groc_resp))?
+
+                        // Prior user-categorized tx and later uncategorized tx with matching descriptor.
+                        let t1_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"external_id\":\"c1\",\"date\":\"2026-04-01\",\"amount\":\"-25.00\",\"payee\":\"Trader Joe's #1\",\"category_id\":\"${groc.id.raw}\"}"),
+                        )
+                        assert t1_resp.status == 201u16
+                        let t2_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "${base}/transactions", cookie.clone(), "{\"account_id\":\"${checking.id.raw}\",\"external_id\":\"c2\",\"date\":\"2026-04-05\",\"amount\":\"-30.00\",\"payee\":\"Trader Joe's #2\"}"),
+                        )
+                        assert t2_resp.status == 201u16
+                        let t2_w: LedgerWriteResult = std.json.decode<LedgerWriteResult>(rb_body_text(t2_resp))?
+                        let t2_id: str = t2_w.transaction.id.raw.clone()
+
+                        let bat_before: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM batch WHERE workspace_id = ?", [sql.text(ws.id.raw.clone())])?
+                        let chg_before: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ?", [sql.text(ws.id.raw.clone())])?
+
+                        // 1. dry_run: true -> 0 writes.
+                        let dry_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "${base}/transactions/categorize", cookie.clone(), r#"{"dry_run":true}"#),
+                        )
+                        assert dry_resp.status == 200u16
+                        let dry_res: CategorizeResult = std.json.decode<CategorizeResult>(rb_body_text(dry_resp))?
+                        assert dry_res.batch_id is Option.None
+                        assert dry_res.categorized_count == 1u64
+                        assert sql.scalar<i64>("SELECT COUNT(*) FROM batch WHERE workspace_id = ?", [sql.text(ws.id.raw.clone())])? == bat_before
+                        assert sql.scalar<i64>("SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ?", [sql.text(ws.id.raw.clone())])? == chg_before
+
+                        // 2. dry_run: false -> applies, returns batch_id + categorized_count.
+                        let app_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "${base}/transactions/categorize", cookie.clone(), r#"{"dry_run":false}"#),
+                        )
+                        assert app_resp.status == 200u16
+                        let app_res: CategorizeResult = std.json.decode<CategorizeResult>(rb_body_text(app_resp))?
+                        assert app_res.categorized_count == 1u64
+                        let bid: Id<BatchTag> = match app_res.batch_id {
+                            Option.Some(b) => b,
+                            Option.None => fail AppError.Internal { message: "expected batch_id" },
+                        }
+                        let t2_after: LedgerTransactionView = std.json.decode<LedgerTransactionView>(rb_body_text(
+                            dispatch(cfg.clone(), api_request(http.Method.Get, "${base}/transactions/${t2_id}", cookie.clone(), "")),
+                        ))?
+                        assert t2_after.category_id == Option.Some(groc.id.clone())
+
+                        // 3. Appears in GET /activity with kind == "pipeline" and undoable == true.
+                        let act_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Get, "${base}/activity", cookie.clone(), ""),
+                        )
+                        assert act_resp.status == 200u16
+                        let act: ActivityList = std.json.decode<ActivityList>(rb_body_text(act_resp))?
+                        let found_act: bool = false
+                        for i in 0u64..act.items.len() {
+                            if act.items[i].id == bid.raw {
+                                assert act.items[i].kind == "pipeline"
+                                assert act.items[i].undoable
+                                found_act = true
+                            }
+                        }
+                        assert found_act
+
+                        // 4. Undo via POST /activity/{batch_id}/undo.
+                        let undo_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "${base}/activity/${bid.raw}/undo", cookie.clone(), ""),
+                        )
+                        assert undo_resp.status == 200u16
+
+                        // 5. Re-running with empty body does NOT re-apply it.
+                        let rerun_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "${base}/transactions/categorize", cookie.clone(), ""),
+                        )
+                        assert rerun_resp.status == 200u16
+                        let rerun_res: CategorizeResult = std.json.decode<CategorizeResult>(rb_body_text(rerun_resp))?
+                        assert rerun_res.categorized_count == 0u64
+                        assert rerun_res.batch_id is Option.None
+
+                        // 6. Low-confidence Tier 3 returns skipped_low_confidence_count and { "guess": true } applies it.
+                        let ws2: V2Workspace = v2_create_workspace(owner.id, "Cat Guess WS", "cat-guess-ws", Currency.parse("USD")?)?
+                        let base2: str = "/api/v1/workspaces/${ws2.id.raw}"
+                        ledger_seed_default_categories(ws2.id.clone())?
+                        let _ = sql.exec(
+                            "INSERT INTO source_account (workspace_id, id, connection_id, provider, external_id, institution_id, institution_name, name, type, currency, current_balance, created_at, updated_at) VALUES (?, 'sacc_g', 'conn_g', 'plaid', 'ext_sa_g', 'ins_1', 'Bank', 'Checking', 'depository', 'USD', '500.00', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+                            [sql.text(ws2.id.raw.clone())],
+                        )?
+                        let posted_json: str = std.json.encode<TxStatus>(TxStatus.Posted { replaces_pending_ext_id: Option<str>.None })
+                        let _ = sql.exec(
+                            "INSERT INTO source_transaction (workspace_id, id, source_account_id, connection_id, provider, external_id, status_json, amount, currency, date, authorized_date, merchant_name_raw, merchant_name, merchant_id, category_primary, category_detailed, created_at, updated_at) VALUES (?, 'stx_g1', 'sacc_g', 'conn_g', 'plaid', 'ext_g1', ?, '-120.00', 'USD', '2026-04-10', NULL, 'ACME #1', NULL, 'm_acme_g', 'GENERAL_SERVICES', 'GENERAL_SERVICES_INSURANCE', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
+                            [sql.text(ws2.id.raw.clone()), sql.text(posted_json)],
+                        )?
+                        let _ = sync_source_to_ledger(ws2.id.clone())?
+                        let low_resp: http.Response = dispatch(
+                            cfg.clone(),
+                            api_request(http.Method.Post, "${base2}/transactions/categorize", cookie.clone(), r#"{"dry_run":true}"#),
+                        )
+                        assert low_resp.status == 200u16
+                        let low_text: str = rb_body_text(low_resp)
+                        assert low_text.contains("\"skipped_low_confidence_count\":1")
+                        let low_res: CategorizeResult = std.json.decode<CategorizeResult>(low_text)?
+                        assert low_res.categorized_count == 0u64
+                        assert low_res.skipped_low_confidence_count == 1u64
+
+                        let guess_resp: http.Response = dispatch(
+                            cfg,
+                            api_request(http.Method.Post, "${base2}/transactions/categorize", cookie, r#"{"guess":true}"#),
+                        )
+                        assert guess_resp.status == 200u16
+                        let guess_res: CategorizeResult = std.json.decode<CategorizeResult>(rb_body_text(guess_resp))?
+                        assert guess_res.categorized_count == 1u64
+                        assert guess_res.skipped_low_confidence_count == 0u64
+                        assert guess_res.batch_id is Option.Some
                     }
                 }
             }

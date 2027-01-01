@@ -89,6 +89,18 @@ pub struct ImportTransactionsResult {
     pub updated_count: u64,
     pub skipped_existing_count: u64,
     pub skipped_deleted_count: u64,
+    pub categorized_count: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CategorizeResult {
+    pub batch_id: Option<Id<BatchTag>>,
+    pub categorized_count: u64,
+    pub skipped_transfer_count: u64,
+    pub skipped_ambiguous_count: u64,
+    pub skipped_split_count: u64,
+    pub skipped_low_confidence_count: u64 = 0u64,
+    pub unmatched_count: u64,
 }
 
 @derive(Eq, Show, std.Json)
@@ -1010,6 +1022,7 @@ priv fn lg_format_batch_summary(source: BatchSource, acc_count: u64, tx_count: u
     let verb: str = match source {
         BatchSource.User => "Updated",
         BatchSource.Undo => "Undid",
+        BatchSource.Pipeline => "Categorized",
     }
     lg_format_batch_summary_verb(verb, acc_count, tx_count)
 }
@@ -4229,7 +4242,7 @@ priv fn lg_import_manual_in_tx(
     uncat_id: Id<LedgerAccountTag>,
     batch_id: Id<BatchTag>,
     now: str,
-) -> ImportTransactionsResult needs { sql.Db } fails { AppError } {
+) -> (ImportTransactionsResult, Vec<str>) needs { sql.Db } fails { AppError } {
     let acc_opt: Option<LgAccountCheckRow> = lg_opt<LgAccountCheckRow>(
         "SELECT kind, commodity, system_kind, closed FROM account WHERE workspace_id = ? AND id = ? AND deleted_at IS NULL LIMIT 1",
         [sql.text(ws_raw.clone()), sql.text(account_id.raw.clone())],
@@ -4246,13 +4259,13 @@ priv fn lg_import_manual_in_tx(
         fail .BadRequest { message: "account must be a non-system asset or liability account" }
     }
     if items.len() == 0u64 {
-        return ImportTransactionsResult {
+        return (ImportTransactionsResult {
             batch_id: Option<Id<BatchTag>>.None,
             added_count: 0u64,
             updated_count: 0u64,
             skipped_existing_count: 0u64,
             skipped_deleted_count: 0u64,
-        }
+        }, [])
     }
     let active_acc_rows: Vec<LgTextRow> = lg_query_as<LgTextRow>(
         "SELECT id AS val FROM account WHERE workspace_id = ? AND deleted_at IS NULL",
@@ -4306,6 +4319,7 @@ priv fn lg_import_manual_in_tx(
     }
     let to_insert_changes: Vec<(Id<TransactionTag>, TransactionOp)> = []
     let to_project: Vec<ReducedTransaction> = []
+    let added_uncat_tx_ids: Vec<str> = []
     let added_count: u64 = 0u64
     let updated_count: u64 = 0u64
     let skipped_existing_count: u64 = 0u64
@@ -4357,6 +4371,9 @@ priv fn lg_import_manual_in_tx(
                     to_insert_changes.push((it.tx_id.clone(), ops[k].clone()))
                 }
                 to_project.push(reduced)
+                if it.category_id is Option.None {
+                    added_uncat_tx_ids.push(it.tx_id.raw.clone())
+                }
                 added_count += 1u64
             }
             Option.Some(existing_tx_raw) => {
@@ -4416,21 +4433,21 @@ priv fn lg_import_manual_in_tx(
         } catch {
             e => fail lg_map_sql(e)
         }
-        ImportTransactionsResult {
+        (ImportTransactionsResult {
             batch_id: Option.Some(batch_id.clone()),
             added_count: added_count,
             updated_count: updated_count,
             skipped_existing_count: skipped_existing_count,
             skipped_deleted_count: skipped_deleted_count,
-        }
+        }, added_uncat_tx_ids)
     } else {
-        ImportTransactionsResult {
+        (ImportTransactionsResult {
             batch_id: Option<Id<BatchTag>>.None,
             added_count: 0u64,
             updated_count: 0u64,
             skipped_existing_count: skipped_existing_count,
             skipped_deleted_count: skipped_deleted_count,
-        }
+        }, [])
     }
 }
 
@@ -4466,14 +4483,14 @@ pub fn ledger_import_manual_transactions(
     let now_in: str = now.clone()
     let abort_err: std.sync.Shared<std.sync.Mutex<Option<AppError>>> =
         std.sync.Shared.new_mutex<Option<AppError>>(Option<AppError>.None)
-    let tx_res: Result<ImportTransactionsResult, sql.Error> = try {
-        Result<ImportTransactionsResult, sql.Error>.Ok {
-            value: sql.tx_write(|mut tx: sql.Tx| -> ImportTransactionsResult {
+    let tx_res: Result<(ImportTransactionsResult, Vec<str>), sql.Error> = try {
+        Result<(ImportTransactionsResult, Vec<str>), sql.Error>.Ok {
+            value: sql.tx_write(|mut tx: sql.Tx| -> (ImportTransactionsResult, Vec<str>) {
                 let _ = provide { sql.InTx(tx.id()) } {
                     lg_sql_lock_workspace(ws_in.clone())?
                 }
-                let inner: Result<ImportTransactionsResult, AppError> = try {
-                    Result<ImportTransactionsResult, AppError>.Ok {
+                let inner: Result<(ImportTransactionsResult, Vec<str>), AppError> = try {
+                    Result<(ImportTransactionsResult, Vec<str>), AppError>.Ok {
                         value: provide { sql.InTx(tx.id()) } {
                             lg_import_manual_in_tx(
                                 ws_in.clone(), acc_in.clone(), prepared.clone(),
@@ -4482,7 +4499,7 @@ pub fn ledger_import_manual_transactions(
                         }
                     }
                 } catch {
-                    e => Result<ImportTransactionsResult, AppError>.Err { error: e }
+                    e => Result<(ImportTransactionsResult, Vec<str>), AppError>.Err { error: e }
                 }
                 match inner {
                     Result.Ok { value } => value,
@@ -4497,7 +4514,494 @@ pub fn ledger_import_manual_transactions(
             })?
         }
     } catch {
-        e => Result<ImportTransactionsResult, sql.Error>.Err { error: e }
+        e => Result<(ImportTransactionsResult, Vec<str>), sql.Error>.Err { error: e }
+    }
+    let saved_err: Option<AppError> = std.sync.Shared.with_mutex<Option<AppError>, Option<AppError>>(
+        abort_err,
+        |mut slot: Option<AppError>| -> Option<AppError> { slot.clone() },
+    )
+    std.sync.Shared.release_mutex(move abort_err)
+    let pair: (ImportTransactionsResult, Vec<str>) = match tx_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => match saved_err {
+            Option.Some(app_err) => fail app_err,
+            Option.None => fail lg_map_sql(error),
+        },
+    }
+    let res: ImportTransactionsResult = pair.0
+    if pair.1.len() > 0u64 {
+        let cat_res: CategorizeResult = ledger_auto_categorize(ws_id, Option.Some(pair.1), false, false)?
+        res.categorized_count = cat_res.categorized_count
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic auto-categorization (pipeline batch)
+// ---------------------------------------------------------------------------
+
+@derive(sql.Row)
+priv struct LgCatAccountRow {
+    id: str,
+    parent_id: Option<str>,
+    name: str,
+    kind: str,
+    system_kind: Option<str>,
+    closed: i64,
+    description: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LgCatTxRow {
+    id: str,
+    source_transaction_id: Option<str>,
+    date: str,
+    payee: Option<str>,
+    pending: i64,
+    merchant_id: Option<str>,
+    merchant_name: Option<str>,
+    merchant_name_raw: Option<str>,
+    category_primary: Option<str>,
+    category_detailed: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LgCatPostingRow {
+    transaction_id: str,
+    id: str,
+    account_id: str,
+    amount: str,
+    transfer_id: Option<str>,
+    primary: bool,
+}
+
+priv struct LgCatInput {
+    targets: Vec<CatTarget>,
+    history: Vec<CatHistoryRow>,
+    options: Vec<CatOption>,
+    target_uncat_postings: Vec<(str, str)>,
+    target_has_source: Vec<(str, bool)>,
+    all_changes: Vec<LedgerChange>,
+}
+
+priv fn lg_cat_empty_result() -> CategorizeResult {
+    CategorizeResult {
+        batch_id: Option<Id<BatchTag>>.None,
+        categorized_count: 0u64,
+        skipped_transfer_count: 0u64,
+        skipped_ambiguous_count: 0u64,
+        skipped_split_count: 0u64,
+        skipped_low_confidence_count: 0u64,
+        unmatched_count: 0u64,
+    }
+}
+
+priv fn lg_cat_raw_key_text(t: LgCatTxRow) -> str {
+    match t.merchant_name.clone() {
+        Option.Some(s) => {
+            if s.len() > 0u64 { return s }
+        }
+        Option.None => (),
+    }
+    match t.merchant_name_raw.clone() {
+        Option.Some(s) => {
+            if s.len() > 0u64 { return s }
+        }
+        Option.None => (),
+    }
+    match t.payee.clone() {
+        Option.Some(s) => {
+            if s.len() > 0u64 { return s }
+        }
+        Option.None => (),
+    }
+    "".clone()
+}
+
+priv fn lg_cat_change_flags(all_changes: [LedgerChange], tx_id: str, uncat_id: str) -> (bool, bool) {
+    let has_any_posting_edit: bool = false
+    let user_owned: bool = false
+    for i in 0u64..all_changes.len() {
+        if all_changes[i].transaction_id.raw != tx_id {
+            continue
+        }
+        let ch: LedgerChange = all_changes[i].clone()
+        let touches_posting: bool = false
+        match ch.op.clone() {
+            TransactionOp.UpdatePosting { account_id, .. } => {
+                if account_id is Option.Some {
+                    has_any_posting_edit = true
+                    touches_posting = true
+                }
+            }
+            TransactionOp.AddPosting { .. } => {
+                has_any_posting_edit = true
+                touches_posting = true
+            }
+            TransactionOp.RemovePosting { .. } => {
+                has_any_posting_edit = true
+                touches_posting = true
+            }
+            TransactionOp.Create { postings, .. } => {
+                for j in 0u64..postings.len() {
+                    if !postings[j].primary && postings[j].account_id.raw != uncat_id {
+                        touches_posting = true
+                        break
+                    }
+                }
+            }
+            _ => (),
+        }
+        if ch.active && touches_posting {
+            user_owned = ch.batch_source == BatchSource.User
+        }
+    }
+    (has_any_posting_edit, user_owned)
+}
+
+priv fn lg_build_categorize_input(
+    ws_raw: str,
+    uncat_id: str,
+    transit_id: str,
+    only_tx_ids: Option<Vec<str>>,
+) -> LgCatInput needs { sql.Db } fails { AppError } {
+    let acc_rows: Vec<LgCatAccountRow> = lg_query_as<LgCatAccountRow>(
+        "SELECT id, parent_id, name, kind, system_kind, closed, description FROM account WHERE workspace_id = ? AND deleted_at IS NULL",
+        [sql.text(ws_raw.clone())],
+    )?
+    let options: Vec<CatOption> = []
+    let cat_kind_ids: Vec<str> = []
+    for i in 0u64..acc_rows.len() {
+        let a: LgCatAccountRow = acc_rows[i].clone()
+        let inc_or_exp: bool = a.kind == "income" || a.kind == "expense"
+        if inc_or_exp && a.id != uncat_id {
+            cat_kind_ids.push(a.id.clone())
+        }
+        if a.closed == 0i64 && (a.system_kind is Option.None) && inc_or_exp {
+            let parent_name: Option<str> = match a.parent_id.clone() {
+                Option.Some(pid) => {
+                    let found: Option<str> = Option<str>.None
+                    for j in 0u64..acc_rows.len() {
+                        if acc_rows[j].id == pid {
+                            found = Option.Some(acc_rows[j].name.clone())
+                            break
+                        }
+                    }
+                    found
+                }
+                Option.None => Option<str>.None,
+            }
+            let label: str = match parent_name.clone() {
+                Option.Some(pname) => "${pname} > ${a.name.clone()}",
+                Option.None => a.name.clone(),
+            }
+            let kind: AccountKind = lg_parse_account_kind(a.kind)?
+            options.push(CatOption {
+                id: a.id,
+                label: label,
+                kind: kind,
+                name: a.name,
+                parent_id: a.parent_id,
+                parent_name: parent_name,
+                description: a.description,
+            })
+        }
+    }
+    let tx_rows: Vec<LgCatTxRow> = lg_query_as<LgCatTxRow>(
+        "SELECT t.id, t.source_transaction_id, t.date, t.payee, t.pending, st.merchant_id, st.merchant_name, st.merchant_name_raw, st.category_primary, st.category_detailed FROM \"transaction\" t LEFT JOIN source_transaction st ON st.workspace_id = t.workspace_id AND st.id = t.source_transaction_id WHERE t.workspace_id = ? AND t.deleted_at IS NULL ORDER BY t.date ASC, t.id ASC",
+        [sql.text(ws_raw.clone())],
+    )?
+    let posting_rows: Vec<LgCatPostingRow> = lg_query_as<LgCatPostingRow>(
+        "SELECT transaction_id, id, account_id, amount, transfer_id, \"primary\" FROM posting WHERE workspace_id = ?",
+        [sql.text(ws_raw.clone())],
+    )?
+    let all_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_raw)?
+
+    let targets: Vec<CatTarget> = []
+    let history: Vec<CatHistoryRow> = []
+    let target_uncat_postings: Vec<(str, str)> = []
+    let target_has_source: Vec<(str, bool)> = []
+
+    for i in 0u64..tx_rows.len() {
+        let t: LgCatTxRow = tx_rows[i].clone()
+        let primary_opt: Option<LgCatPostingRow> = Option<LgCatPostingRow>.None
+        let non_primary: Vec<LgCatPostingRow> = []
+        let has_transfer: bool = false
+        for j in 0u64..posting_rows.len() {
+            if posting_rows[j].transaction_id != t.id {
+                continue
+            }
+            let p: LgCatPostingRow = posting_rows[j].clone()
+            if (p.transfer_id is Option.Some) || p.account_id == transit_id {
+                has_transfer = true
+                break
+            }
+            if p.primary {
+                primary_opt = Option.Some(p)
+            } else {
+                non_primary.push(p)
+            }
+        }
+        if has_transfer {
+            continue
+        }
+        let prim: LgCatPostingRow = match primary_opt {
+            Option.Some(p) => p,
+            Option.None => continue,
+        }
+        let amt: decimal.Decimal = lg_parse_dec(prim.amount)?
+        let direction: TxDirection = if amt.is_negative() {
+            TxDirection.Outflow
+        } else if amt.is_positive() {
+            TxDirection.Inflow
+        } else {
+            continue
+        }
+        let dkey: str = descriptor_key(lg_cat_raw_key_text(t.clone()))
+        let pending: bool = t.pending != 0i64
+        let flags: (bool, bool) = lg_cat_change_flags(all_changes.view_of(), t.id.clone(), uncat_id.clone())
+        if non_primary.len() == 1u64 && non_primary[0u64].account_id == uncat_id {
+            let in_scope: bool = match only_tx_ids.clone() {
+                Option.None => true,
+                Option.Some(ids) => lg_vec_contains(ids, t.id.clone()),
+            }
+            if in_scope && !flags.0 {
+                targets.push(CatTarget {
+                    tx_id: t.id.clone(),
+                    date: t.date.clone(),
+                    pending: pending,
+                    direction: direction,
+                    merchant_id: t.merchant_id.clone(),
+                    descriptor_key: dkey,
+                    category_primary: t.category_primary.clone(),
+                    category_detailed: t.category_detailed.clone(),
+                })
+                target_uncat_postings.push((t.id.clone(), non_primary[0u64].id.clone()))
+                target_has_source.push((t.id.clone(), t.source_transaction_id is Option.Some))
+            }
+        } else if !pending {
+            let cat_cnt: u64 = 0u64
+            for j in 0u64..non_primary.len() {
+                if lg_vec_contains(cat_kind_ids.clone(), non_primary[j].account_id.clone()) {
+                    cat_cnt += 1u64
+                }
+            }
+            if cat_cnt == 1u64 && non_primary.len() == 1u64 {
+                history.push(CatHistoryRow {
+                    tx_id: t.id.clone(),
+                    date: t.date.clone(),
+                    direction: direction,
+                    merchant_id: t.merchant_id.clone(),
+                    descriptor_key: dkey,
+                    vote: CatVote.Category { account_id: non_primary[0u64].account_id.clone() },
+                    user_owned: flags.1,
+                })
+            } else if cat_cnt >= 2u64 {
+                history.push(CatHistoryRow {
+                    tx_id: t.id.clone(),
+                    date: t.date.clone(),
+                    direction: direction,
+                    merchant_id: t.merchant_id.clone(),
+                    descriptor_key: dkey,
+                    vote: CatVote.Split,
+                    user_owned: flags.1,
+                })
+            }
+        }
+    }
+    LgCatInput {
+        targets: targets,
+        history: history,
+        options: options,
+        target_uncat_postings: target_uncat_postings,
+        target_has_source: target_has_source,
+        all_changes: all_changes,
+    }
+}
+
+priv fn lg_apply_categorize_plan(
+    ws_raw: str,
+    uncat_id: Id<LedgerAccountTag>,
+    batch_id: Id<BatchTag>,
+    now: str,
+    input: LgCatInput,
+    plan: CatPlan,
+) -> () needs { sql.Db } fails { AppError } {
+    let any_source: bool = false
+    for i in 0u64..plan.decisions.len() {
+        let tid: str = plan.decisions[i].tx_id.clone()
+        for j in 0u64..input.target_has_source.len() {
+            if input.target_has_source[j].0 == tid && input.target_has_source[j].1 {
+                any_source = true
+                break
+            }
+        }
+        if any_source { break }
+    }
+    let winners: Vec<(str, LgSourceTxRow, TxStatus)> = if any_source {
+        let src_rows: Vec<LgSourceTxRow> = lg_load_source_tx_rows(ws_raw.clone())?
+        lg_pick_winning_source_txs(src_rows)?
+    } else {
+        []
+    }
+    let to_insert_changes: Vec<(Id<TransactionTag>, TransactionOp)> = []
+    let to_project: Vec<ReducedTransaction> = []
+    for i in 0u64..plan.decisions.len() {
+        let d: CatDecision = plan.decisions[i].clone()
+        let p2_opt: Option<str> = Option<str>.None
+        for j in 0u64..input.target_uncat_postings.len() {
+            if input.target_uncat_postings[j].0 == d.tx_id {
+                p2_opt = Option.Some(input.target_uncat_postings[j].1.clone())
+                break
+            }
+        }
+        let p2_id: str = match p2_opt {
+            Option.Some(pid) => pid,
+            Option.None => fail .Internal { message: "missing uncategorized posting for auto-categorize target" },
+        }
+        let has_src: bool = false
+        for j in 0u64..input.target_has_source.len() {
+            if input.target_has_source[j].0 == d.tx_id {
+                has_src = input.target_has_source[j].1
+                break
+            }
+        }
+        let src_base: Option<SourceTxBase> = if has_src {
+            let found: Option<SourceTxBase> = Option<SourceTxBase>.None
+            for j in 0u64..winners.len() {
+                if winners[j].0 == d.tx_id {
+                    found = Option.Some(lg_source_tx_base(ws_raw.clone(), winners[j].1.clone(), winners[j].2.clone(), uncat_id.clone())?)
+                    break
+                }
+            }
+            found
+        } else {
+            Option<SourceTxBase>.None
+        }
+        let ops: Vec<TransactionOp> = [
+            TransactionOp.UpdatePosting {
+                posting_id: Id.new<PostingTag>(p2_id),
+                account_id: Option.Some(Id.new<LedgerAccountTag>(d.category_id.clone())),
+            },
+            TransactionOp.Log { message: d.log_message.clone() },
+        ]
+        let tx_id: Id<TransactionTag> = Id.new<TransactionTag>(d.tx_id.clone())
+        let existing: Vec<LedgerChange> = lg_filter_tx_changes(input.all_changes.view_of(), d.tx_id)
+        let prov: Vec<LedgerChange> = lg_append_tx_ops(existing, tx_id.clone(), batch_id.clone(), BatchSource.Pipeline, ops.clone())
+        let reduced: ReducedTransaction = lg_reduce(ws_raw.clone(), tx_id.clone(), src_base, prov)?
+        to_insert_changes.push((tx_id.clone(), ops[0u64].clone()))
+        to_insert_changes.push((tx_id, ops[1u64].clone()))
+        to_project.push(reduced)
+    }
+    let n: u64 = plan.decisions.len()
+    let total_ops: u64 = to_insert_changes.len()
+    let summary: str = if n == 1u64 {
+        "Categorized 1 transaction".clone()
+    } else {
+        "Categorized ${n} transactions"
+    }
+    try {
+        lg_sql_insert_tx_changes_batch(ws_raw.clone(), batch_id.clone(), BatchSource.Pipeline, to_insert_changes, now.clone())?
+        lg_sql_project_reduced_batch(ws_raw.clone(), to_project)?
+        lg_sql_record_batch_with_summary(
+            ws_raw, batch_id, BatchSource.Pipeline, Option<Id<BatchTag>>.None,
+            0u64, n, total_ops, summary, now,
+        )?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+}
+
+pub fn ledger_auto_categorize(
+    ws_id: Id<WorkspaceTag>,
+    only_tx_ids: Option<Vec<str>>,
+    dry_run: bool,
+    guess: bool,
+) -> CategorizeResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    match only_tx_ids.clone() {
+        Option.Some(ids) => {
+            if ids.len() == 0u64 {
+                return lg_cat_empty_result()
+            }
+        }
+        Option.None => (),
+    }
+    let sys: SystemAccounts = ensure_system_accounts(ws_id.clone())?
+    if dry_run {
+        let input: LgCatInput = lg_build_categorize_input(
+            ws_id.raw.clone(), sys.uncategorized.raw.clone(), sys.in_transit.raw.clone(), only_tx_ids,
+        )?
+        let plan: CatPlan = plan_categorize(input.targets, input.history, input.options, guess)
+        return CategorizeResult {
+            batch_id: Option<Id<BatchTag>>.None,
+            categorized_count: plan.decisions.len(),
+            skipped_transfer_count: plan.skipped_transfer_count,
+            skipped_ambiguous_count: plan.skipped_ambiguous_count,
+            skipped_split_count: plan.skipped_split_count,
+            skipped_low_confidence_count: plan.skipped_low_confidence_count,
+            unmatched_count: plan.unmatched_count,
+        }
+    }
+    let batch_id: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("bat")?)
+    let now: str = lg_now()
+    let ws_in: str = ws_id.raw.clone()
+    let uncat_in: Id<LedgerAccountTag> = sys.uncategorized.clone()
+    let transit_in: str = sys.in_transit.raw.clone()
+    let only_in: Option<Vec<str>> = only_tx_ids.clone()
+    let batch_in: Id<BatchTag> = batch_id.clone()
+    let now_in: str = now.clone()
+    let abort_err: std.sync.Shared<std.sync.Mutex<Option<AppError>>> =
+        std.sync.Shared.new_mutex<Option<AppError>>(Option<AppError>.None)
+    let tx_res: Result<CategorizeResult, sql.Error> = try {
+        Result<CategorizeResult, sql.Error>.Ok {
+            value: sql.tx_write(|mut tx: sql.Tx| -> CategorizeResult {
+                let _ = provide { sql.InTx(tx.id()) } {
+                    lg_sql_lock_workspace(ws_in.clone())?
+                }
+                let inner: Result<CategorizeResult, AppError> = try {
+                    Result<CategorizeResult, AppError>.Ok {
+                        value: provide { sql.InTx(tx.id()) } {
+                            let input: LgCatInput = lg_build_categorize_input(
+                                ws_in.clone(), uncat_in.raw.clone(), transit_in.clone(), only_in.clone(),
+                            )?
+                            let plan: CatPlan = plan_categorize(input.targets.clone(), input.history.clone(), input.options.clone(), guess)
+                            let applied_batch: Option<Id<BatchTag>> = if plan.decisions.len() > 0u64 {
+                                lg_apply_categorize_plan(
+                                    ws_in.clone(), uncat_in.clone(), batch_in.clone(), now_in.clone(),
+                                    input, plan.clone(),
+                                )?
+                                Option.Some(batch_in.clone())
+                            } else {
+                                Option<Id<BatchTag>>.None
+                            }
+                            CategorizeResult {
+                                batch_id: applied_batch,
+                                categorized_count: plan.decisions.len(),
+                                skipped_transfer_count: plan.skipped_transfer_count,
+                                skipped_ambiguous_count: plan.skipped_ambiguous_count,
+                                skipped_split_count: plan.skipped_split_count,
+                                skipped_low_confidence_count: plan.skipped_low_confidence_count,
+                                unmatched_count: plan.unmatched_count,
+                            }
+                        }
+                    }
+                } catch {
+                    e => Result<CategorizeResult, AppError>.Err { error: e }
+                }
+                match inner {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => {
+                        let _ = std.sync.Shared.with_mutex<Option<AppError>, ()>(
+                            abort_err,
+                            |mut slot: Option<AppError>| -> () { slot = Option.Some(error.clone()) },
+                        )
+                        fail sql.Error.Internal
+                    }
+                }
+            })?
+        }
+    } catch {
+        e => Result<CategorizeResult, sql.Error>.Err { error: e }
     }
     let saved_err: Option<AppError> = std.sync.Shared.with_mutex<Option<AppError>, Option<AppError>>(
         abort_err,

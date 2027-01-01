@@ -29,3 +29,8 @@ Items deliberately postponed so the core bank-syncing server stays small and cle
 
 ## 7. Statement reconciliation
 - **Status:** Deferred — statement reconciliation (e.g. balance assertions or per-posting `reconciled` on balance-sheet legs) is deferred; transactions currently track only `pending` (and `deleted_at`).
+
+## 8. Auto-categorization & ledger automation
+- **Status:** Deterministic 3-tier history auto-categorizer (no AI) is **done** (`src/categorize.blood`, running after bank sync and batch manual import, plus on demand via `POST /api/v1/workspaces/{ws}/transactions/categorize` and MCP `transactions_categorize`; see [docs/architecture.md](architecture.md)).
+- **Not planned:** AI categorization (none planned).
+- **Still deferred:** manual payee cleanup endpoint, transfer matcher, rules, recurring, and inbox/proposals.
