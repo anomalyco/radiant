@@ -44,7 +44,7 @@ export function Inbox(props: Props) {
   const viewer = () => props.workspace.role === "viewer"
 
   const [inbox, { refetch }] = createResource(ws, (id) => wsRead<InboxResult>(id, "/inbox"))
-  const [categories] = createResource(ws, (id) => wsRead<ReadonlyArray<Account>>(id, "/categories"))
+  const [categories] = createResource(ws, (id) => wsRead<ReadonlyArray<Account>>(id, "/categories?include_balances=false"))
   const [accounts] = createResource(ws, (id) => wsRead<ReadonlyArray<Account>>(id, "/accounts?include_closed=true"))
 
   const [busy, setBusy] = createSignal<string | null>(null)

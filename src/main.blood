@@ -1,7 +1,62 @@
 /// Native entrypoint for the radiant-blood HTTP and MCP server.
 namespace radiant.blood
 
-priv fn run_http_serve(port: u16) -> bool needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+priv fn run_exchange_loop(port: u16) -> bool needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    try {
+        http.serve_exchange(port)?
+        true
+    } catch {
+        _e => {
+            std.sys.Stdio.eprintln("error: failed to serve HTTP on port ${port}")
+            false
+        }
+    }
+}
+
+priv fn run_worker_pool(pool: http.WorkerPool) -> bool needs { http.WorkerHandler, http.SseHub, std.tasks.Tasks } {
+    http.WorkerPool.run(pool)
+    true
+}
+
+priv fn run_http_serve_pooled(port: u16) -> bool needs { http.Exchange, http.WorkerHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let max_w: u64 = http.WorkerPool.max_workers()
+    let workers: u64 = if max_w > 8u64 {
+        8u64
+    } else if max_w > 1u64 {
+        max_w - 1u64
+    } else {
+        1u64
+    }
+    let pool_cfg: http.WorkerConfig = http.WorkerConfig {
+        workers: workers,
+        max_response_bytes: 33_554_432u64,
+    }
+    let pool_res: Result<http.WorkerPool, http.WorkerLimitExceeded> = try {
+        Result<http.WorkerPool, http.WorkerLimitExceeded>.Ok { value: http.WorkerPool.new(pool_cfg)? }
+    } catch {
+        e => Result<http.WorkerPool, http.WorkerLimitExceeded>.Err { error: e }
+    }
+    let pool: http.WorkerPool = match pool_res {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => {
+            std.sys.Stdio.eprintln("error: failed to allocate HTTP worker pool")
+            return false
+        }
+    }
+    defer pool.release()
+    provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+        let ok: bool = provide { http.WorkerLane.FromPool(pool) } {
+            race {
+                run_exchange_loop(port),
+                run_worker_pool(pool),
+            }
+        }
+        pool.close()
+        ok
+    }
+}
+
+priv fn run_http_serve_single(port: u16) -> bool needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     try {
         http.serve(port)?
         true
@@ -45,7 +100,10 @@ priv fn run_webhook_drainer(
     true
 }
 
-priv fn serve_with_db(config: ServerConfig) -> u8 needs { sql.Db, http.Client, Embedder, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn serve_with_db(
+    config: ServerConfig,
+    ps_cfg_opt: Option<PlanetScaleConfig>,
+) -> u8 needs { sql.Db, http.Client, Embedder, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     provide { PlaidClientLive(config.plaid.clone()) } {
         let schema_ok: bool = try {
             init_schema_v2()?
@@ -59,25 +117,42 @@ priv fn serve_with_db(config: ServerConfig) -> u8 needs { sql.Db, http.Client, E
         if schema_ok {
             provide { OidcClientLive, FxClientLive } {
                 provide { PlaidWebhookCacheLive() } {
-                    provide { RbHttpApp(config.clone()) } {
-                        let _ = try {
-                            std.sys.Stdio.write_out("radiant-blood listening on http://127.0.0.1:${config.port}\n")?
-                        } catch {
-                            _e => ()
-                        }
-                        let port: u16 = config.port
-                        let drain_secs: u64 = config.webhook_drain_interval_secs
-                        let serve_ok: bool = if drain_secs > 0u64 {
-                            let keys: CryptoKeys = config.crypto.clone()
-                            race {
-                                run_http_serve(port),
-                                run_webhook_drainer(drain_secs, keys),
-                            }
-                        } else {
-                            run_http_serve(port)
-                        }
-                        if serve_ok { 0 } else { 1 }
+                    let _ = try {
+                        std.sys.Stdio.write_out("radiant-blood listening on http://127.0.0.1:${config.port}\n")?
+                    } catch {
+                        _e => ()
                     }
+                    let port: u16 = config.port
+                    let drain_secs: u64 = config.webhook_drain_interval_secs
+                    let serve_ok: bool = match ps_cfg_opt {
+                        Option.Some(ps_cfg) => {
+                            provide { RbHttpExchange(config.clone()), RbPlanetScaleWorkerHandler(config.clone(), ps_cfg) } {
+                                if drain_secs > 0u64 {
+                                    let keys: CryptoKeys = config.crypto.clone()
+                                    race {
+                                        run_http_serve_pooled(port),
+                                        run_webhook_drainer(drain_secs, keys),
+                                    }
+                                } else {
+                                    run_http_serve_pooled(port)
+                                }
+                            }
+                        },
+                        Option.None => {
+                            provide { RbHttpApp(config.clone()) } {
+                                if drain_secs > 0u64 {
+                                    let keys: CryptoKeys = config.crypto.clone()
+                                    race {
+                                        run_http_serve_single(port),
+                                        run_webhook_drainer(drain_secs, keys),
+                                    }
+                                } else {
+                                    run_http_serve_single(port)
+                                }
+                            }
+                        },
+                    }
+                    if serve_ok { 0 } else { 1 }
                 }
             }
         } else {
@@ -126,8 +201,8 @@ priv fn open_db_and_serve(config: ServerConfig) -> u8 needs { http.Client, Embed
                 }
                 match ps_cfg_res {
                     Result.Ok { value: ps_cfg } => {
-                        provide { PlanetScaleMySql(ps_cfg) } {
-                            serve_with_db(config.clone())
+                        provide { PlanetScaleMySql(ps_cfg.clone()) } {
+                            serve_with_db(config.clone(), Option.Some(ps_cfg))
                         }
                     }
                     Result.Err { error: _ } => {
@@ -142,9 +217,43 @@ priv fn open_db_and_serve(config: ServerConfig) -> u8 needs { http.Client, Embed
         }
         Option.None => {
             provide { sql.sqlite.Open(config.db_path.clone(), sql.sqlite.OpenOptions { readers: 4u64 }) } {
-                serve_with_db(config.clone())
+                serve_with_db(config.clone(), Option<PlanetScaleConfig>.None)
             }
         }
+    }
+}
+
+priv fn run_with_http_client(
+    config: ServerConfig,
+    move loaded_emb: Option<EmbeddingModel>,
+) -> Result<u8, sql.Error> needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    try {
+        let code: u8 = match move loaded_emb {
+            Option.Some(model) => {
+                let emb_store: std.sync.Shared<std.sync.Mutex<EmbeddingModel>> =
+                    std.sync.Shared.new_mutex<EmbeddingModel>(move model)
+                let inner: Result<u8, sql.Error> = try {
+                    Result<u8, sql.Error>.Ok {
+                        value: provide { EmbedderLive(emb_store) } {
+                            open_db_and_serve(config)?
+                        }
+                    }
+                } catch {
+                    e => Result<u8, sql.Error>.Err { error: e }
+                }
+                std.sync.Shared.release_mutex(move emb_store)
+                match inner {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => fail error,
+                }
+            },
+            Option.None => provide { EmbedderNone } {
+                open_db_and_serve(config)?
+            },
+        }
+        Result<u8, sql.Error>.Ok { value: code }
+    } catch {
+        _e => Result<u8, sql.Error>.Err { error: sql.Error.Internal }
     }
 }
 
@@ -162,36 +271,30 @@ pub fn main() -> u8 {
                 return 1
             }
         }
+        let allow_local_http: bool = match config.database_url.clone() {
+            Option.Some(url) => url.starts_with("http://"),
+            Option.None => false,
+        }
+        let client_cfg: http.ClientReactorConfig = http.ClientReactorConfig {
+            allow_http: allow_local_http,
+            allow_private_ips: allow_local_http,
+            max_idle_per_host: 16u64,
+            idle_pool_timeout_ms: 45_000u64,
+        }
         let loaded_emb: Option<EmbeddingModel> = load_embedding_model(config.embedding_model_path.clone())
         let result: Result<u8, sql.Error> = try {
-            let code: u8 = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
-                match loaded_emb {
-                    Option.Some(model) => {
-                        let emb_store: std.sync.Shared<std.sync.Mutex<EmbeddingModel>> =
-                            std.sync.Shared.new_mutex<EmbeddingModel>(move model)
-                        let inner: Result<u8, sql.Error> = try {
-                            Result<u8, sql.Error>.Ok {
-                                value: provide { EmbedderLive(emb_store) } {
-                                    open_db_and_serve(config)?
-                                }
-                            }
-                        } catch {
-                            e => Result<u8, sql.Error>.Err { error: e }
-                        }
-                        std.sync.Shared.release_mutex(move emb_store)
-                        match inner {
-                            Result.Ok { value } => value,
-                            Result.Err { error } => fail error,
-                        }
-                    },
-                    Option.None => provide { EmbedderNone } {
-                        open_db_and_serve(config)?
-                    },
+            provide { http.DnsLookup } {
+                provide { http.HostLookup.Cached(60_000_000_000u64) } {
+                    provide { http.Client.Reactor(client_cfg) } {
+                        run_with_http_client(config, move loaded_emb)
+                    }
                 }
             }
-            Result<u8, sql.Error>.Ok { value: code }
         } catch {
-            _e => Result<u8, sql.Error>.Err { error: sql.Error.Internal }
+            _io => {
+                std.sys.Stdio.eprintln("error: failed to initialize DNS cache")
+                return 1
+            }
         }
         match result {
             Result.Ok { value } => value,
