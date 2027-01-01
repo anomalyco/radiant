@@ -1,0 +1,384 @@
+/// Pattern-planting orchestration, existing recurring-truth extraction, overlay
+/// feed rendering, and JSON serialization, ported from `gen/patterns/plant.ts`
+/// and `datasets/eval/score/recurring-truth.ts`.
+namespace radiant.synth
+
+pub struct PlantResult {
+    pub household: str,
+    pub truth_json: str,
+    pub manifest_json: str,
+    pub files: Map<str, str>,
+    pub patterns_total: u64,
+    pub planted_count: u64,
+    pub existing_count: u64,
+    pub distractor_count: u64,
+    pub overlay_txns: u64,
+}
+
+priv fn norm_cadence(c: str) -> str {
+    if c == "annual" { "yearly".clone() } else { c.clone() }
+}
+
+priv fn cadence_days(c: str) -> i64 {
+    if c == "weekly" { 7i64 }
+    else if c == "biweekly" { 14i64 }
+    else if c == "semimonthly" { 15i64 }
+    else if c == "quarterly" { 91i64 }
+    else if c == "yearly" { 365i64 }
+    else { 30i64 }
+}
+
+priv fn build_existing_patterns(mut ctx: PlantCtx, by_txn: Map<str, Vec<ByTxnEntry>>) {
+    let ext_map: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let bkeys = sorted_keys(by_txn)
+    for i in 0u64..bkeys.len() {
+        let tid = bkeys[i].clone()
+        let vs = by_txn.lookup(tid.clone()) ?? []
+        let s: Set<str> = Set.new<str>(); let ids: Vec<str> = []
+        for j in 0u64..vs.len() { if s.insert(vs[j].external_id.clone()) { ids.push(vs[j].external_id.clone()) } }
+        ids.sort()
+        ext_map.insert(tid, ids)
+    }
+    let plans: Map<str, (str, str)> = Map.new<str, (str, str)>()
+    for i in 0u64..ctx.persona.recurring.len() {
+        plans.insert(ctx.persona.recurring[i].id.clone(), (norm_cadence(ctx.persona.recurring[i].cadence), "outflow".clone()))
+    }
+    for i in 0u64..ctx.persona.income.len() {
+        plans.insert(ctx.persona.income[i].id.clone(), (norm_cadence(ctx.persona.income[i].cadence), "inflow".clone()))
+    }
+    let by_series: Map<str, Vec<TrueTxn>> = Map.new<str, Vec<TrueTxn>>()
+    let by_id: Map<str, TrueTxn> = Map.new<str, TrueTxn>()
+    for i in 0u64..ctx.ledger.txns.len() {
+        let t = ctx.ledger.txns[i].clone()
+        by_id.insert(t.id.clone(), t.clone())
+        let .Some(sid) = t.series.clone() else { continue }
+        if !plans.contains(sid) || t.date > ctx.end { continue }
+        if t.kind == "transfer" || t.kind == "loan_payment" || t.transfer.is_some() || t.payee.is_none() { continue }
+        let list = by_series.lookup(sid.clone()) ?? []
+        list.push(t)
+        by_series.insert(sid, list)
+    }
+    let rec_ids: Map<str, str> = Map.new<str, str>()
+    let skeys = sorted_keys(by_series)
+    for i in 0u64..skeys.len() {
+        let sid = skeys[i].clone()
+        let .Some(pl) = plans.lookup(sid.clone()) else { continue }
+        let txns = by_series.lookup(sid.clone()) ?? []
+        let min_occ: u64 = if pl.0 == "yearly" { 2u64 } else { 3u64 }
+        if txns.len() < min_occ { continue }
+        txns.sort_by { (a: TrueTxn, b: TrueTxn) -> Ordering =>
+            let cd = cmp_str(a.date, b.date)
+            if cd is .Equal { cmp_str(a.id, b.id) } else { cd }
+        }
+        let members: Vec<str> = []; let me: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+        for j in 0u64..txns.len() {
+            members.push(txns[j].id.clone())
+            me.insert(txns[j].id.clone(), ext_map.lookup(txns[j].id.clone()) ?? [])
+        }
+        let first_d = txns[0].date.clone()
+        let last_d = txns[txns.len() - 1u64].date.clone()
+        let next_d = add_days(last_d, cadence_days(pl.0))
+        let payee = txns[0].payee.clone() ?? "".clone()
+        let pid = plant_pid(ctx, "existing", "recurring:${sid}")
+        rec_ids.insert(sid.clone(), pid.clone())
+        let w = Jw.new(); w.obj_start()
+        w.f_str("account", txns[0].account); w.f_str("cadence", pl.0); w.f_str("direction", pl.1)
+        w.f_str("first_date", first_d); w.f_str("last_date", last_d); w.f_str("next_expected", next_d)
+        w.f_u64("occurrences", members.len()); w.f_str("payee", payee); w.f_str("plan_id", sid)
+        w.obj_end()
+        ctx.patterns.push(DraftPattern {
+            id: pid, source: "existing".clone(), kind: "recurring_series".clone(), members,
+            params_json: w.finish(), difficulty: "existing".clone(),
+            visible_from: .Some(txns[std.num.min(min_occ - 1u64, txns.len() - 1u64)].date.clone()),
+            active_until: .None, member_ext: me,
+        })
+    }
+    // Existing price changes on recurring plans
+    for i in 0u64..ctx.persona.recurring.len() {
+        let plan = ctx.persona.recurring[i].clone()
+        if plan.price_changes.len() == 0u64 { continue }
+        let .Some(parent) = rec_ids.lookup(plan.id.clone()) else { continue }
+        let txns = by_series.lookup(plan.id.clone()) ?? []
+        for ci in 0u64..plan.price_changes.len() {
+            let ch = plan.price_changes[ci].clone()
+            let pre: u64 = 0u64; let post_d: Vec<str> = []; let members: Vec<str> = []
+            let me: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+            for j in 0u64..txns.len() {
+                members.push(txns[j].id.clone())
+                me.insert(txns[j].id.clone(), ext_map.lookup(txns[j].id.clone()) ?? [])
+                if txns[j].date < ch.from_date { pre = pre + 1u64 } else { post_d.push(txns[j].date.clone()) }
+            }
+            if pre < 3u64 || post_d.len() < 2u64 { continue }
+            post_d.sort()
+            let w = Jw.new(); w.obj_start()
+            w.f_str("account", plan.account); w.f_str("break_date", ch.from_date)
+            w.f_money("new_amount", ch.amount); w.f_money("old_amount", plan.amount)
+            w.f_str("parent_id", parent); w.f_str("plan_id", plan.id)
+            w.f_u64("post_count", post_d.len()); w.f_u64("pre_count", pre); w.obj_end()
+            ctx.patterns.push(DraftPattern {
+                id: plant_pid(ctx, "existing", "price_step:${plan.id}:${ch.from_date}"),
+                source: "existing".clone(), kind: "price_step".clone(), members,
+                params_json: w.finish(), difficulty: "existing".clone(),
+                visible_from: .Some(post_d[1].clone()), active_until: .None,
+                parent: .Some(parent.clone()), member_ext: me,
+            })
+        }
+    }
+    // Existing loan payments
+    for i in 0u64..ctx.persona.accounts.len() {
+        let loan = ctx.persona.accounts[i].clone()
+        if !loan.tracked || !(loan_kind(loan.kind) || loan.mortgage.is_some()) { continue }
+        let pays: Vec<TrueTxn> = []
+        for j in 0u64..ctx.ledger.txns.len() {
+            let t = ctx.ledger.txns[j].clone()
+            if t.kind != "loan_payment" || t.account == loan.id { continue }
+            if t.transfer is .Some(tr) {
+                if by_id.lookup(tr.counterpart.clone()) is .Some(cp) && cp.account == loan.id {
+                    pays.push(t)
+                }
+            }
+        }
+        if pays.len() < 3u64 { continue }
+        let members: Vec<str> = []; let me: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+        for j in 0u64..pays.len() {
+            members.push(pays[j].id.clone())
+            me.insert(pays[j].id.clone(), ext_map.lookup(pays[j].id.clone()) ?? [])
+        }
+        let w = Jw.new(); w.obj_start()
+        w.f_str("cadence", "monthly"); w.f_bool("excluded_by_detector_spec", true)
+        w.f_str("loan_account", loan.id); w.f_str("loan_kind", loan.kind)
+        w.f_u64("occurrences", members.len()); w.f_str("payment_account", pays[0].account)
+        w.f_str("subtype", "loan_payment"); w.f_money("total_amount", money_neg(pays[0].amount))
+        w.obj_end()
+        ctx.patterns.push(DraftPattern {
+            id: plant_pid(ctx, "existing", "loan:${loan.id}"),
+            source: "existing".clone(), kind: "recurring_series".clone(), members,
+            params_json: w.finish(), difficulty: "existing".clone(),
+            visible_from: .Some(pays[2].date.clone()), active_until: .None,
+            subkind: .Some("loan_payment".clone()), member_ext: me,
+        })
+    }
+}
+
+@overflow(wrap)
+priv fn overlay_seed(seed: u64, index: u64) -> u64 {
+    ((seed & 0xffffffffu64) * 7919u64 + index * 101u64) & 0xffffffffu64
+}
+
+priv fn build_overlay_feed(
+    mut ctx: PlantCtx, targets: Map<str, TargetSpec>, normal_sync_files: Vec<str>,
+) -> (Map<str, str>, str) {
+    let files: Map<str, str> = Map.new<str, str>()
+    let ov_entries: Vec<(str, str, str, str)> = [] // (date, kind, file, importer)
+    if ctx.txns.len() > 0u64 {
+        let ot: Map<str, TargetSpec> = targets.clone()
+        let zero_keys: Vec<str> = ["duplicate_row", "id_change", "dropped_hold", "pending_amount_change", "pending_unlinked"]
+        for i in 0u64..zero_keys.len() {
+            if ot.lookup(zero_keys[i].clone()) is .Some(sp0) {
+                let sp = sp0; sp.rate = 0.0; sp.render_rate = .Some(0.0)
+                ot.insert(zero_keys[i].clone(), sp)
+            }
+        }
+        let used_accts: Set<str> = Set.new<str>()
+        for i in 0u64..ctx.txns.len() { let _ = used_accts.insert(ctx.txns[i].account.clone()) }
+        let accts: Vec<Account> = []
+        for i in 0u64..ctx.ledger.accounts.len() {
+            if used_accts.contains(ctx.ledger.accounts[i].id) { accts.push(ctx.ledger.accounts[i].clone()) }
+        }
+        let all_m: Vec<Merchant> = ctx.ledger.merchants.clone()
+        for i in 0u64..ctx.merchants.len() { all_m.push(ctx.merchants[i].clone()) }
+        let txns = ctx.txns.clone()
+        txns.sort_by { (a: TrueTxn, b: TrueTxn) -> Ordering =>
+            let cd = cmp_str(a.date, b.date)
+            if cd is .Equal { cmp_str(a.id, b.id) } else { cd }
+        }
+        let ov_ledger = Ledger {
+            household_id: ctx.id.clone(), start: ctx.start.clone(), end: ctx.end.clone(),
+            categories: ctx.ledger.categories.clone(), accounts: accts, merchants: all_m,
+            people: ctx.ledger.people.clone(), txns, balances: ctx.ledger.balances.clone(), warnings: [],
+        }
+        let out = render(ov_ledger, RenderOpts { seed: overlay_seed(ctx.seed, ctx.index), sync_end: ctx.sync_end.clone(), targets: ot })
+        let posted_by: Map<str, str> = Map.new<str, str>()
+        let wanted: Set<str> = Set.new<str>()
+        for i in 0u64..out.labels.len() {
+            let l = out.labels[i].clone()
+            if l.status == "posted" && !l.row.pending {
+                if l.truth.txn is .Some(tid) {
+                    if !posted_by.contains(tid) {
+                        posted_by.insert(tid.clone(), l.external_id.clone())
+                        let _ = wanted.insert("${l.sync}|${l.importer}|${l.external_id}")
+                    }
+                }
+            }
+        }
+        for i in 0u64..ctx.txns.len() {
+            let tid = ctx.txns[i].id.clone()
+            if posted_by.lookup(tid.clone()) is .Some(ext) { ctx.ext_by_member.insert(tid, [ext]) }
+        }
+        let seq: u64 = 0u64
+        for i in 0u64..out.syncs.len() {
+            let s = out.syncs[i].clone()
+            let kept: Vec<ImportedTxn> = []; let used_ext: Set<str> = Set.new<str>()
+            for j in 0u64..s.batch.transactions.len() {
+                let tx = s.batch.transactions[j].clone()
+                if wanted.contains("${s.date}|${s.importer}|${tx.external_id}") {
+                    tx.replaces_pending = .None; tx.pending = false
+                    let _ = used_ext.insert(tx.account.clone())
+                    kept.push(tx)
+                }
+            }
+            if kept.len() == 0u64 { continue }
+            let accts_in: Vec<ImportedAccount> = []
+            for j in 0u64..s.batch.accounts.len() {
+                let a = s.batch.accounts[j].clone()
+                if used_ext.contains(a.external_id) { a.pending_ids = .None; accts_in.push(a) }
+            }
+            seq = seq + 1u64
+            let ns = pad_left("${seq}", 4u64, '0')
+            let fname = "p${ns}-${s.date}-${s.importer}.json"
+            let body = encode_batch(ImportBatch { accounts: accts_in, transactions: kept }, 1u64)
+            files.insert(fname.clone(), "${body}\n")
+            ov_entries.push((s.date, "overlay".clone(), "feed/syncs-patterns/${fname}", s.importer))
+        }
+    }
+    for i in 0u64..normal_sync_files.len() {
+        let f = normal_sync_files[i].clone()
+        if parse_sync_name(f) is .Some(di) {
+            ov_entries.push((di.0, "normal".clone(), "feed/syncs/${f}", di.1))
+        }
+    }
+    ov_entries.sort_by { (a: (str, str, str, str), b: (str, str, str, str)) -> Ordering =>
+        let cd = cmp_str(a.0, b.0)
+        if !(cd is .Equal) { return cd }
+        if a.1 != b.1 { return if a.1 == "normal" { .Less } else { .Greater } }
+        cmp_str(a.2, b.2)
+    }
+    let mw = Jw.new(); mw.obj_start()
+    mw.key("entries"); mw.arr_start()
+    for i in 0u64..ov_entries.len() {
+        mw.elem(); mw.obj_start()
+        mw.f_str("date", ov_entries[i].0); mw.f_str("file", ov_entries[i].2)
+        mw.f_str("importer", ov_entries[i].3); mw.f_str("kind", ov_entries[i].1)
+        mw.obj_end()
+    }
+    mw.arr_end()
+    mw.f_str("household", ctx.id); mw.f_str("sync_end", ctx.sync_end)
+    mw.obj_end()
+    (files, "${mw.finish_pretty(1u64)}\n")
+}
+
+priv fn enc_member_ext(mut w: Jw, me: Map<str, Vec<str>>) {
+    w.key("member_external_ids"); w.obj_start()
+    let ks = sorted_keys(me)
+    for i in 0u64..ks.len() {
+        w.f_str_vec(ks[i], me.lookup(ks[i].clone()) ?? [])
+    }
+    w.obj_end()
+}
+
+priv fn encode_patterns_truth(ctx: PlantCtx) -> str {
+    let w = Jw.new(); w.obj_start()
+    w.key("date_range"); w.obj_start()
+    w.f_str("end", ctx.end); w.f_str("start", ctx.start); w.f_str("sync_end", ctx.sync_end)
+    w.obj_end()
+    w.key("distractors"); w.arr_start()
+    for i in 0u64..ctx.distractors.len() {
+        let d = ctx.distractors[i].clone()
+        w.elem(); w.obj_start()
+        w.f_str("family", d.family); w.f_str_vec("forbidden_kinds", d.forbidden_kinds)
+        w.f_str("id", d.id); enc_member_ext(mut w, d.member_ext)
+        w.f_str_vec("members", d.members); w.f_str("note", d.note); w.f_raw("params", d.params_json)
+        w.obj_end()
+    }
+    w.arr_end()
+    w.f_str("household", ctx.id); w.f_str("household_id", ctx.ledger.household_id)
+    w.key("overlay"); w.obj_start()
+    w.f_str("feed_dir", "feed/syncs-patterns")
+    w.f_str("manifest", "feed/syncs-patterns/manifest.json")
+    w.f_u64("merchant_count", ctx.merchants.len())
+    w.f_u64("transaction_count", ctx.txns.len())
+    w.obj_end()
+    w.key("patterns"); w.arr_start()
+    for i in 0u64..ctx.patterns.len() {
+        let p = ctx.patterns[i].clone()
+        w.elem(); w.obj_start()
+        w.f_opt_str_null("active_until", p.active_until)
+        w.f_str("difficulty", p.difficulty); w.f_str("id", p.id); w.f_str("kind", p.kind)
+        enc_member_ext(mut w, p.member_ext); w.f_str_vec("members", p.members)
+        w.f_raw("params", p.params_json); w.f_opt_str_omit("parent", p.parent)
+        w.f_str("source", p.source); w.f_opt_str_omit("subkind", p.subkind)
+        w.f_opt_str_null("visible_from", p.visible_from)
+        w.obj_end()
+    }
+    w.arr_end()
+    w.f_str("schema_version", "radiant.patterns.truth/1")
+    w.f_u64("seed", ctx.seed)
+    w.obj_end()
+    "${w.finish_pretty(1u64)}\n"
+}
+
+pub fn plant_in_memory(
+    id: str, index: u64, seed: u64, ledger: Ledger, persona: PersonaDoc,
+    labels: Vec<Label>, by_txn: Map<str, Vec<ByTxnEntry>>,
+    normal_sync_files: Vec<str>, sync_end: str, targets: Map<str, TargetSpec>,
+) -> PlantResult fails { SynthError } {
+    let tracked: Vec<Account> = []
+    for i in 0u64..ledger.accounts.len() { if ledger.accounts[i].tracked { tracked.push(ledger.accounts[i].clone()) } }
+    if tracked.len() == 0u64 { fail synth_err("${id}: no tracked accounts") }
+    let checking: Account = tracked[0].clone()
+    for i in 0u64..tracked.len() { if tracked[i].kind == "checking" { checking = tracked[i].clone(); break } }
+    let card: Account = checking.clone()
+    let found_card: bool = false
+    for i in 0u64..tracked.len() {
+        if tracked[i].kind == "credit_card" {
+            if !found_card { card = tracked[i].clone(); found_card = true }
+            if style_of(tracked[i].bank_style).card_row_date == "transaction" { card = tracked[i].clone(); break }
+        }
+    }
+    let cats: Set<str> = Set.new<str>()
+    for i in 0u64..ledger.categories.len() { let _ = cats.insert(ledger.categories[i].id.clone()) }
+    let num: str = if id.starts_with("hh-") { str_slice(id, 3u64, id.len()) } else { id.clone() }
+    let city: str = if persona.city.len() > 0u64 { str_upper(persona.city) } else { "SAN FRANCISCO".clone() }
+    let state: str = if persona.state.len() > 0u64 { str_slice(str_upper(persona.state), 0u64, 2u64) } else { "CA".clone() }
+    let ctx = PlantCtx {
+        index, id: id.clone(), num, seed, ledger: ledger.clone(), persona: persona.clone(),
+        labels: labels.clone(), start: ledger.start.clone(), end: ledger.end.clone(),
+        sync_end: sync_end.clone(), city, state, categories: cats, checking, card,
+        txns: [], merchants: [], seq: 1u64, patterns: [], distractors: [],
+        ext_by_member: Map.new<str, Vec<str>>(),
+    }
+    run_all_planters(mut ctx)
+    build_existing_patterns(mut ctx, by_txn)
+    let feed = build_overlay_feed(mut ctx, targets, normal_sync_files)
+    let planted_n: u64 = 0u64; let existing_n: u64 = 0u64
+    for i in 0u64..ctx.patterns.len() {
+        if ctx.patterns[i].source == "planted" {
+            planted_n = planted_n + 1u64
+            let me: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+            for j in 0u64..ctx.patterns[i].members.len() {
+                let mid = ctx.patterns[i].members[j].clone()
+                me.insert(mid.clone(), ctx.ext_by_member.lookup(mid.clone()) ?? [mid])
+            }
+            ctx.patterns[i].member_ext = me
+        } else {
+            existing_n = existing_n + 1u64
+        }
+    }
+    for i in 0u64..ctx.distractors.len() {
+        let me: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+        for j in 0u64..ctx.distractors[i].members.len() {
+            let mid = ctx.distractors[i].members[j].clone()
+            me.insert(mid.clone(), ctx.ext_by_member.lookup(mid.clone()) ?? [mid])
+        }
+        ctx.distractors[i].member_ext = me
+    }
+    ctx.patterns.sort_by { (a: DraftPattern, b: DraftPattern) -> Ordering => cmp_str(a.id, b.id) }
+    ctx.distractors.sort_by { (a: DraftDistractor, b: DraftDistractor) -> Ordering => cmp_str(a.id, b.id) }
+    let truth_json = encode_patterns_truth(ctx)
+    PlantResult {
+        household: id.clone(), truth_json, manifest_json: feed.1, files: feed.0,
+        patterns_total: ctx.patterns.len(), planted_count: planted_n,
+        existing_count: existing_n, distractor_count: ctx.distractors.len(),
+        overlay_txns: ctx.txns.len(),
+    }
+}

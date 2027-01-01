@@ -1,0 +1,153 @@
+/// Unit tests for pack-potion: IEEE-754 f32 decode, JS rounding, UTF-8 byte sorting, and RBEM v1 encoding.
+namespace pack.potion
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v % 256u32).to_u8())
+    out.push(((v / 256u32) % 256u32).to_u8())
+    out.push(((v / 65536u32) % 256u32).to_u8())
+    out.push(((v / 16777216u32) % 256u32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v % 4294967296u64).to_u32())
+    push_u32_le(mut out, (v / 4294967296u64).to_u32())
+}
+
+priv fn make_safetensors(rows: u64, dims: u64, f32_bits: [u32]) -> Vec<u8> {
+    let data_len: u64 = rows * dims * 4u64
+    let hdr: str = "{\"embeddings\":{\"dtype\":\"F32\",\"shape\":[${rows},${dims}],\"data_offsets\":[0,${data_len}]}}"
+    let hdr_bytes: Vec<u8> = std.bytes.of_str(hdr)
+    let out: Vec<u8> = []
+    push_u64_le(mut out, hdr_bytes.len())
+    for i in 0u64..hdr_bytes.len() {
+        out.push(hdr_bytes[i])
+    }
+    for i in 0u64..f32_bits.len() {
+        push_u32_le(mut out, f32_bits[i])
+    }
+    out
+}
+
+test "decode_f32_le decodes exact IEEE-754 binary32 values" {
+    let buf: Vec<u8> = []
+    push_u32_le(mut buf, 0x00000000u32) // +0.0
+    push_u32_le(mut buf, 0x3f800000u32) // +1.0
+    push_u32_le(mut buf, 0xbf000000u32) // -0.5
+    push_u32_le(mut buf, 0x42fe0000u32) // 127.0
+    push_u32_le(mut buf, 0x3dcccccdu32) // f32(0.1) = 0.10000000149011612
+    assert decode_f32_le(buf, 0u64) == 0.0
+    assert decode_f32_le(buf, 4u64) == 1.0
+    assert decode_f32_le(buf, 8u64) == -0.5
+    assert decode_f32_le(buf, 12u64) == 127.0
+    let diff: f64 = std.f64.abs(decode_f32_le(buf, 16u64) - 0.10000000149011612)
+    assert diff < 1e-16
+}
+
+test "js_round_i64 matches ECMAScript Math.round ties toward +infinity" {
+    assert js_round_i64(0.0) == 0i64
+    assert js_round_i64(0.49999999999999994) == 0i64
+    assert js_round_i64(0.5) == 1i64
+    assert js_round_i64(1.5) == 2i64
+    assert js_round_i64(-0.5) == 0i64
+    assert js_round_i64(-0.5000001) == -1i64
+    assert js_round_i64(-1.5) == -1i64
+    assert js_round_i64(-2.5) == -2i64
+    assert js_round_i64(-127.0) == -127i64
+    assert js_round_i64(127.0) == 127i64
+}
+
+test "parse_and_sort_vocab skips special tokens, out-of-range ids, and sorts by unsigned UTF-8 bytes" {
+    let tok_json: str = "{\"model\":{\"vocab\":{\"[PAD]\":0,\"[UNK]\":1,\"[CLS]\":2,\"[SEP]\":3,\"[MASK]\":4,\"é\":5,\"a\":6,\"##s\":7,\"Z\":8,\"oob\":99,\"neg\":-1}}}"
+    let res: Result<Vec<VocabEntry>, str> = parse_and_sort_vocab(tok_json, 10u64)
+    let entries: Vec<VocabEntry> = match res {
+        .Ok { value } => value,
+        .Err { error: _ } => {
+            assert false
+            return
+        }
+    }
+    // Unsigned UTF-8 order: '#' (0x23) < 'Z' (0x5A) < 'a' (0x61) < 'é' (0xC3 0xA9)
+    assert entries.len() == 4u64
+    assert entries[0u64].tok == "##s"
+    assert entries[0u64].id == 7u64
+    assert entries[1u64].tok == "Z"
+    assert entries[2u64].tok == "a"
+    assert entries[3u64].tok == "é"
+    assert entries[3u64].bytes.len() == 2u64
+}
+
+test "sort_and_verify_vocab rejects duplicate tokens" {
+    let dup: Vec<VocabEntry> = [
+        VocabEntry { tok: "cat".clone(), bytes: std.bytes.of_str("cat"), id: 0u64 },
+        VocabEntry { tok: "cat".clone(), bytes: std.bytes.of_str("cat"), id: 1u64 },
+    ]
+    assert sort_and_verify_vocab(mut dup) is Result.Err
+}
+
+test "pack_rbem writes exact RBEM v1 header, offsets, blob, scales_e9, and int8 weights" {
+    // 3 rows, 2 dims:
+    //   row 0 ([PAD], skipped): [1.0, 1.0]
+    //   row 1 ("b"):            [127.0, -0.5]  -> sc = 1.0, sc_e9 = 1_000_000_000, q = [127, 0] (since Math.round(-0.5) == 0)
+    //   row 2 ("a"):            [0.0, 0.0]     -> sc = 0.0, sc_e9 = 0, q = [0, 0]
+    let bits: Vec<u32> = [
+        0x3f800000u32, 0x3f800000u32,
+        0x42fe0000u32, 0xbf000000u32,
+        0x00000000u32, 0x00000000u32,
+    ]
+    let st: Vec<u8> = make_safetensors(3u64, 2u64, bits)
+    let tok: str = "{\"model\":{\"vocab\":{\"[PAD]\":0,\"b\":1,\"a\":2}}}"
+    let packed: PackOutput = match pack_rbem(st, tok, "out.bin") {
+        .Ok { value } => value,
+        .Err { error: _ } => {
+            assert false
+            return
+        }
+    }
+    // V=2, D=2, B=2 ("ab"), total = 20 + 12 + 2 + 8 + 4 = 46
+    assert packed.summary.vocab_size == 2u64
+    assert packed.summary.dims == 2u64
+    assert packed.summary.blob_len == 2u64
+    assert packed.summary.total_bytes == 46u64
+    let b: Vec<u8> = packed.bytes
+    assert b.len() == 46u64
+    assert b[0u64] == 0x52u8 && b[1u64] == 0x42u8 && b[2u64] == 0x45u8 && b[3u64] == 0x4Du8
+    assert read_u32_le(b, 4u64) == 1u32
+    assert read_u32_le(b, 8u64) == 2u32
+    assert read_u32_le(b, 12u64) == 2u32
+    assert read_u32_le(b, 16u64) == 2u32
+    // offsets: 0, 1, 2
+    assert read_u32_le(b, 20u64) == 0u32
+    assert read_u32_le(b, 24u64) == 1u32
+    assert read_u32_le(b, 28u64) == 2u32
+    // blob: "a", "b"
+    assert b[32u64] == 0x61u8
+    assert b[33u64] == 0x62u8
+    // scales_e9: row "a" = 0, row "b" = 1_000_000_000
+    assert read_u32_le(b, 34u64) == 0u32
+    assert read_u32_le(b, 38u64) == 1000000000u32
+    // weights: "a" -> [0, 0], "b" -> [127, 0]
+    assert b[42u64] == 0u8
+    assert b[43u64] == 0u8
+    assert b[44u64] == 127u8
+    assert b[45u64] == 0u8
+}
+
+test "parse_args handles defaults, flags, and errors" {
+    let def: PackOptions = match parse_args([]) {
+        .Ok { value } => value,
+        .Err { error: _ } => { assert false; return }
+    }
+    assert def.src_dir == DEFAULT_SRC_DIR
+    assert def.out_path == DEFAULT_OUT_PATH
+    assert !def.show_help
+
+    let custom: PackOptions = match parse_args(["--src-dir", "/tmp/in", "--out", "/tmp/out.bin"]) {
+        .Ok { value } => value,
+        .Err { error: _ } => { assert false; return }
+    }
+    assert custom.src_dir == "/tmp/in"
+    assert custom.out_path == "/tmp/out.bin"
+
+    assert parse_args(["--src-dir"]) is Result.Err
+    assert parse_args(["--bogus"]) is Result.Err
+}

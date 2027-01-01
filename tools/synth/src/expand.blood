@@ -1,0 +1,824 @@
+/// Deterministic expansion: `PersonaDoc` + `Vec<MonthDoc>` -> `Ledger`.
+/// Faithful port of Cost's `gen/src/expand.ts`.
+namespace radiant.synth
+
+pub const REFUND_GRACE_DAYS: i64 = 7i64
+pub const CARD_DUE_DAYS: i64 = 25i64
+priv const EXPAND_SEED: u64 = 0u64
+
+pub fn opening_ledger(a: Account) -> decimal.Decimal {
+    if liability_kind(a.kind) { money_neg(a.opening_balance) } else { a.opening_balance }
+}
+
+/// Second leg's date for a transfer pair whose first leg is `first_id` on `first_date`.
+/// Measured distribution: 73.2% same day, 25.6% +1 business day, 1.2% +3 days (rolled forward).
+pub fn leg_date(household: str, first_id: str, first_date: str) -> str {
+    let r: Rng = Rng.k3(EXPAND_SEED, household, "leg-gap", first_id)
+    let gap: i64 = r.weighted_i64([(0i64, 73.2), (1i64, 25.6), (3i64, 1.2)])
+    if gap == 0i64 {
+        first_date.clone()
+    } else if gap == 1i64 {
+        add_business_days(first_date, 1i64)
+    } else {
+        roll_forward(add_days(first_date, 3i64))
+    }
+}
+
+pub fn transfer_amount(t: TrueTxn) -> decimal.Decimal {
+    let .Some(tr) = t.transfer else { return money_zero() }
+    match t.splits {
+        .Some(sp) => {
+            let sum: decimal.Decimal = money_zero()
+            for i in 0u64..sp.len() {
+                if sp[i].transfer is .Some(sid) && sid == tr.id {
+                    sum = money_add(sum, sp[i].amount)
+                }
+            }
+            sum
+        }
+        .None => t.amount,
+    }
+}
+
+/// Refund-month rule: same calendar month -> original category; later month -> `refunds`.
+pub fn refund_category(purchase: TrueTxn, refund_date: str) -> str {
+    if month_of(purchase.date) != month_of(refund_date) { return "refunds".clone() }
+    if purchase.category is .Some(c) { return c.clone() }
+    if purchase.splits is .Some(sp) {
+        let best_cat: Option<str> = Option<str>.None
+        let best_amt: decimal.Decimal = money_zero()
+        let have: bool = false
+        for i in 0u64..sp.len() {
+            if sp[i].category is .Some(sc) {
+                if !have || sp[i].amount.lt(best_amt) {
+                    best_amt = sp[i].amount
+                    best_cat = Option.Some(sc.clone())
+                    have = true
+                }
+            }
+        }
+        if best_cat is .Some(bc) { return bc }
+    }
+    "misc".clone()
+}
+
+/// Monthly interest on a natural-sign balance, rounded to 0.01.
+pub fn monthly_interest(balance: decimal.Decimal, rate_bps: i64) -> decimal.Decimal {
+    let bh: f64 = money_to_hundredths(balance).to_f64()
+    let ih: i64 = js_round((bh * rate_bps.to_f64()) / 10000.0 / 12.0)
+    money_from_hundredths(ih)
+}
+
+priv struct ExpBuilder {
+    household_id: str,
+    start: str,
+    end: str,
+    txns: Vec<TrueTxn>,
+    warnings: Vec<str>,
+    counters: Map<str, u64>,
+    accounts: Map<str, Account>,
+    merchants: Map<str, Merchant>,
+    merchant_order: Vec<str>,
+    categories: Map<str, Category>,
+    category_order: Vec<str>,
+}
+
+priv fn ExpBuilder.new(persona: PersonaDoc, months: Vec<MonthDoc>, opts: ExpandOpts) -> ExpBuilder {
+    let accounts: Map<str, Account> = Map.new<str, Account>()
+    for i in 0u64..persona.accounts.len() {
+        accounts.insert(persona.accounts[i].id.clone(), persona.accounts[i].clone())
+    }
+    let merchants: Map<str, Merchant> = Map.new<str, Merchant>()
+    let merchant_order: Vec<str> = []
+    for i in 0u64..persona.merchants.len() {
+        let m: Merchant = persona.merchants[i].clone()
+        if !merchants.contains(m.id) { merchant_order.push(m.id.clone()) }
+        merchants.insert(m.id.clone(), m)
+    }
+    for mi in 0u64..months.len() {
+        for i in 0u64..months[mi].new_merchants.len() {
+            let m: Merchant = months[mi].new_merchants[i].clone()
+            if !merchants.contains(m.id) {
+                merchant_order.push(m.id.clone())
+                merchants.insert(m.id.clone(), m)
+            }
+        }
+    }
+    let categories: Map<str, Category> = Map.new<str, Category>()
+    let category_order: Vec<str> = []
+    let defs: Vec<Category> = cost_default_categories()
+    for i in 0u64..defs.len() {
+        let c: Category = defs[i].clone()
+        if !categories.contains(c.id) { category_order.push(c.id.clone()); categories.insert(c.id.clone(), c) }
+    }
+    for i in 0u64..persona.categories_extra.len() {
+        let c: Category = persona.categories_extra[i].clone()
+        if !categories.contains(c.id) { category_order.push(c.id.clone()); categories.insert(c.id.clone(), c) }
+    }
+    ExpBuilder {
+        household_id: persona.household_id.clone(),
+        start: opts.start.clone(),
+        end: opts.end.clone(),
+        txns: [],
+        warnings: [],
+        counters: Map.new<str, u64>(),
+        accounts, merchants, merchant_order, categories, category_order,
+    }
+}
+
+priv fn ExpBuilder.next_id(mut b: ExpBuilder, prefix: str) -> str {
+    let n: u64 = (b.counters.lookup(prefix.clone()) ?? 0u64) + 1u64
+    b.counters.insert(prefix.clone(), n)
+    let ns: str = pad_left("${n}", 4u64, '0')
+    "x-${prefix}-${ns}"
+}
+
+priv fn ExpBuilder.in_range(b: ExpBuilder, d: str) -> bool {
+    d >= b.start && d <= b.end
+}
+
+priv fn ExpBuilder.refund_limit(b: ExpBuilder) -> str {
+    add_days(b.end, REFUND_GRACE_DAYS)
+}
+
+priv fn ExpBuilder.tracked(mut b: ExpBuilder, id: str, what: str) -> Option<Account> {
+    match b.accounts.lookup(id.clone()) {
+        .None => { b.warnings.push("${what}: unknown account ${id}"); Option<Account>.None }
+        .Some(a) => if !a.tracked {
+            b.warnings.push("${what}: account ${id} is untracked")
+            Option<Account>.None
+        } else {
+            Option.Some(a)
+        },
+    }
+}
+
+priv fn ExpBuilder.merchant(mut b: ExpBuilder, id: str, what: str) -> Option<Merchant> {
+    match b.merchants.lookup(id.clone()) {
+        .Some(m) => Option.Some(m),
+        .None => { b.warnings.push("${what}: unknown merchant ${id}"); Option<Merchant>.None }
+    }
+}
+
+priv fn ExpBuilder.category(mut b: ExpBuilder, id_opt: Option<str>, fb: str, what: str) -> str {
+    let .Some(id) = id_opt else { return fb.clone() }
+    if b.categories.contains(id) { return id.clone() }
+    b.warnings.push("${what}: unknown category ${id}, using ${fb}")
+    fb.clone()
+}
+
+priv fn ExpBuilder.balance_on(b: ExpBuilder, acct_id: str, date: str) -> decimal.Decimal {
+    let bal: decimal.Decimal = match b.accounts.lookup(acct_id.clone()) {
+        .Some(a) => opening_ledger(a),
+        .None => money_zero(),
+    }
+    for i in 0u64..b.txns.len() {
+        if b.txns[i].account == acct_id && b.txns[i].date <= date {
+            bal = money_add(bal, b.txns[i].amount)
+        }
+    }
+    bal
+}
+
+priv fn ExpBuilder.add_pair(
+    mut b: ExpBuilder, out_acct: Account, out_date: str, in_acct: Account,
+    amount: decimal.Decimal, kind: str, rail: str, id0: str, id1: str,
+    memo: Option<str>, series: Option<str>, source: str, plan_ref: Option<str>,
+) {
+    let xid: str = "tr-${id0}"
+    let in_date: str = leg_date(b.household_id, id0, out_date)
+    b.txns.push(TrueTxn {
+        id: id0.clone(), account: out_acct.id.clone(), date: out_date.clone(),
+        amount: money_neg(amount), kind: kind.clone(), rail: rail.clone(),
+        transfer: Option.Some(TransferRef { id: xid.clone(), counterpart: id1.clone() }),
+        series: series.clone(), memo: memo.clone(),
+        pending_behavior: "none".clone(), source: source.clone(), plan_ref: plan_ref.clone(),
+    })
+    b.txns.push(TrueTxn {
+        id: id1.clone(), account: in_acct.id.clone(), date: in_date,
+        amount, kind: kind.clone(), rail: rail.clone(),
+        transfer: Option.Some(TransferRef { id: xid, counterpart: id0.clone() }),
+        series: series.clone(), memo: memo.clone(),
+        pending_behavior: "none".clone(), source: source.clone(), plan_ref: plan_ref.clone(),
+    })
+}
+
+priv fn ExpBuilder.add_transfer(
+    mut b: ExpBuilder, src_id: str, dst_id: str, date: str, amount: decimal.Decimal,
+    what: str, memo: Option<str>, series: Option<str>, cat_opt: Option<str>,
+    ids_opt: Option<(str, str)>, source: str, plan_ref: Option<str>,
+) {
+    let .Some(fa) = b.accounts.lookup(src_id.clone()) else {
+        b.warnings.push("${what}: unknown account ${src_id}"); return
+    }
+    let .Some(ta) = b.accounts.lookup(dst_id.clone()) else {
+        b.warnings.push("${what}: unknown account ${dst_id}"); return
+    }
+    if src_id == dst_id { b.warnings.push("${what}: transfer from an account to itself"); return }
+    if fa.tracked && ta.tracked {
+        let rail: str = if fa.institution == ta.institution { "internal".clone() } else { "ach".clone() }
+        let ids: (str, str) = match ids_opt {
+            .Some(p) => p,
+            .None => (b.next_id("xfer"), b.next_id("xfer")),
+        }
+        let send_date: str = if rail == "ach" { roll_forward(date) } else { date.clone() }
+        let kind: str = if ta.kind == "credit_card" { "card_payment".clone() }
+            else if liability_kind(ta.kind) { "loan_payment".clone() }
+            else { "transfer".clone() }
+        b.add_pair(fa, send_date, ta, amount, kind, rail, ids.0, ids.1, memo, series, source, plan_ref)
+        return
+    }
+    if !fa.tracked && !ta.tracked {
+        b.warnings.push("${what}: neither ${src_id} nor ${dst_id} is tracked"); return
+    }
+    let outgoing: bool = fa.tracked
+    let tr_acct: Account = if outgoing { fa.clone() } else { ta.clone() }
+    let other: Account = if outgoing { ta } else { fa }
+    let tid: str = match ids_opt { .Some(p) => p.0, .None => b.next_id("xfer") }
+    let fb: str = if outgoing { "misc".clone() } else { "other-income".clone() }
+    let cat: str = b.category(cat_opt, fb, what)
+    b.txns.push(TrueTxn {
+        id: tid, account: tr_acct.id, date: date.clone(),
+        amount: if outgoing { money_neg(amount) } else { amount },
+        kind: if other.kind == "p2p" { "p2p".clone() } else { "adjustment".clone() },
+        rail: if other.kind == "p2p" { "p2p".clone() } else { "ach".clone() },
+        payee: Option.Some(other.institution), category: Option.Some(cat),
+        series: series.clone(), memo: memo.clone(), pending_behavior: "none".clone(), source: source.clone(), plan_ref: plan_ref.clone(),
+    })
+}
+
+priv fn schedule_dates(cadence: str, day: i64, anchor: str, lo: str, hi: str, month_opt: Option<i64>) -> Vec<str> {
+    let out: Vec<str> = []
+    if cadence == "weekly" || cadence == "biweekly" {
+        let step: i64 = if cadence == "weekly" { 7i64 } else { 14i64 }
+        let target_wd: i64 = ((day % 7i64) + 7i64) % 7i64
+        let d: str = anchor.clone()
+        let g: u64 = 0u64
+        while weekday(d) != target_wd && g < 7u64 { d = add_days(d, 1i64); g = g + 1u64 }
+        while d <= hi {
+            if d >= lo { out.push(d.clone()) }
+            d = add_days(d, step)
+        }
+        return out
+    }
+    let first: i64 = month_opt ?? parse_month(anchor)
+    let ms: Vec<(i64, i64)> = month_list(prev_month_start(lo), hi)
+    for i in 0u64..ms.len() {
+        let y: i64 = ms[i].0
+        let m: i64 = ms[i].1
+        if cadence == "quarterly" && (((m - first) % 3i64) + 3i64) % 3i64 != 0i64 { continue }
+        if cadence == "annual" && m != first { continue }
+        let dd: i64 = std.num.clamp(day, 1i64, 31i64)
+        let d: str = ymd(y, m, dd)
+        if d >= lo && d <= hi { out.push(d) }
+    }
+    out
+}
+
+priv fn price_on(base: decimal.Decimal, changes: Vec<AmountChange>, d: str) -> decimal.Decimal {
+    let sorted: Vec<AmountChange> = changes.clone()
+    sorted.sort_by { (x: AmountChange, y: AmountChange) -> Ordering => cmp_str(x.from_date, y.from_date) }
+    let a: decimal.Decimal = base
+    for i in 0u64..sorted.len() {
+        if sorted[i].from_date <= d { a = sorted[i].amount }
+    }
+    a
+}
+
+priv fn opt_nonempty(s: str) -> Option<str> {
+    if s.len() == 0u64 { Option<str>.None } else { Option.Some(s.clone()) }
+}
+
+priv fn expand_recurring(mut b: ExpBuilder, persona: PersonaDoc) {
+    for i in 0u64..persona.recurring.len() {
+        let s: RecurringSeries = persona.recurring[i].clone()
+        let what: str = "recurring ${s.id}"
+        let .Some(acct) = b.tracked(s.account, what) else { continue }
+        let .Some(m) = b.merchant(s.merchant, what) else { continue }
+        let anchor: str = s.start.clone() ?? b.start.clone()
+        let lo: str = max_date(anchor, b.start)
+        let hi: str = min_date(s.end.clone() ?? b.end.clone(), b.end)
+        let rail: str = if acct.kind == "credit_card" { "card".clone() } else { m.rail.clone() }
+        let bases: Vec<str> = schedule_dates(s.cadence, s.day, anchor, lo, hi, s.month)
+        for bi in 0u64..bases.len() {
+            let base: str = bases[bi].clone()
+            let dr: Rng = Rng.k4(EXPAND_SEED, b.household_id, "drift", s.id, base)
+            let drift: i64 = dr.weighted_i64([(0i64, 6.0), (1i64, 2.0), (2i64, 1.0), (-1i64, 1.0), (-2i64, 0.5)])
+            let date: str = add_days(base, drift)
+            if rail == "ach" { date = roll_forward(date) }
+            if !b.in_range(date) { continue }
+            let amt: decimal.Decimal = price_on(s.amount, s.price_changes, base)
+            if s.variable_pct is .Some(vp) && vp > 0.0 {
+                let sigma: f64 = std.f64.ln(1.0 + vp / 100.0)
+                let ar: Rng = Rng.k4(EXPAND_SEED, b.household_id, "amount", s.id, base)
+                let raw_f: f64 = std.f64.exp(ar.normal() * sigma)
+                let f: f64 = if raw_f < 0.5 { 0.5 } else if raw_f > 2.0 { 2.0 } else { raw_f }
+                let h: i64 = std.num.max(1i64, js_round(money_to_hundredths(amt).to_f64() * f))
+                amt = money_from_hundredths(h)
+            }
+            let cat: str = b.category(Option.Some(m.category.clone()), "misc", what)
+            let tid: str = b.next_id("rec")
+            b.txns.push(TrueTxn {
+                id: tid, account: acct.id.clone(), date, amount: money_neg(amt),
+                kind: "purchase".clone(), rail: rail.clone(),
+                merchant: Option.Some(m.id.clone()), payee: opt_nonempty(m.name),
+                category: Option.Some(cat), series: Option.Some(s.id.clone()),
+                pending_behavior: if rail == "card" { m.pending_behavior.clone() } else { "none".clone() },
+                source: "expand".clone(),
+            })
+        }
+    }
+}
+
+priv fn expand_income(mut b: ExpBuilder, persona: PersonaDoc) {
+    for i in 0u64..persona.income.len() {
+        let s: IncomeStream = persona.income[i].clone()
+        let what: str = "income ${s.id}"
+        let .Some(acct) = b.tracked(s.account, what) else { continue }
+        let .Some(m) = b.merchant(s.merchant, what) else { continue }
+        let bases: Vec<str> = []
+        if s.cadence == "biweekly" {
+            let d: str = s.first_date.clone()
+            let lo: str = add_days(b.start, -3i64)
+            let hi: str = add_days(b.end, 3i64)
+            while d < lo { d = add_days(d, 14i64) }
+            while d <= hi { bases.push(d.clone()); d = add_days(d, 14i64) }
+        } else {
+            let ms: Vec<(i64, i64)> = month_list(prev_month_start(b.start), b.end)
+            for mi in 0u64..ms.len() {
+                let y: i64 = ms[mi].0
+                let mo: i64 = ms[mi].1
+                if s.cadence == "semimonthly" {
+                    bases.push(ymd(y, mo, 15i64))
+                    bases.push(ymd(y, mo, days_in_month(y, mo)))
+                } else {
+                    bases.push(ymd(y, mo, parse_day(s.first_date)))
+                }
+            }
+        }
+        let cat: str = match b.categories.lookup(m.category.clone()) {
+            .Some(c) if c.kind == "income" => m.category.clone(),
+            _ => "salary".clone(),
+        }
+        for bi in 0u64..bases.len() {
+            let base: str = bases[bi].clone()
+            if base < s.first_date { continue }
+            let date: str = roll_back(base)
+            if !b.in_range(date) { continue }
+            let tid: str = b.next_id("pay")
+            b.txns.push(TrueTxn {
+                id: tid, account: acct.id.clone(), date,
+                amount: price_on(s.net_amount, s.changes, base),
+                kind: "income".clone(),
+                rail: if m.rail == "card" { "ach".clone() } else { m.rail.clone() },
+                merchant: Option.Some(m.id.clone()), payee: opt_nonempty(m.name),
+                category: Option.Some(cat.clone()), series: Option.Some(s.id.clone()),
+                person: opt_nonempty(s.person),
+                pending_behavior: "none".clone(), source: "expand".clone(),
+            })
+        }
+    }
+}
+
+priv fn expand_planned_transfers(mut b: ExpBuilder, persona: PersonaDoc) {
+    for i in 0u64..persona.transfers.len() {
+        let s: PlannedTransfer = persona.transfers[i].clone()
+        let anchor: str = s.start.clone() ?? b.start.clone()
+        let lo: str = max_date(anchor, b.start)
+        let hi: str = min_date(s.end.clone() ?? b.end.clone(), b.end)
+        let dates: Vec<str> = if s.cadence == "once" {
+            let d: str = s.start.clone() ?? ymd(parse_year(b.start), parse_month(b.start), std.num.clamp(s.day, 1i64, 31i64))
+            if b.in_range(d) { [d] } else { [] }
+        } else {
+            schedule_dates(s.cadence, s.day, anchor, lo, hi, Option<i64>.None)
+        }
+        for di in 0u64..dates.len() {
+            b.add_transfer(
+                s.source_account, s.dest_account, dates[di], s.amount,
+                "transfer ${s.id}", s.memo.clone(), Option.Some(s.id.clone()),
+                Option<str>.None, Option<(str, str)>.None, "expand", Option<str>.None,
+            )
+        }
+    }
+}
+
+priv fn expand_mortgages(mut b: ExpBuilder, persona: PersonaDoc) {
+    for i in 0u64..persona.accounts.len() {
+        let acct: Account = persona.accounts[i].clone()
+        let .Some(mg) = acct.mortgage.clone() else { continue }
+        let what: str = "mortgage ${acct.id}"
+        let .Some(src) = b.tracked(mg.payment_from, what) else { continue }
+        if !acct.tracked { b.warnings.push("${what}: mortgage account untracked, payments skipped"); continue }
+        let bal: decimal.Decimal = acct.opening_balance
+        let ms: Vec<(i64, i64)> = month_list(b.start, b.end)
+        for mi in 0u64..ms.len() {
+            let date: str = roll_forward(ymd(ms[mi].0, ms[mi].1, std.num.clamp(mg.day, 1i64, 31i64)))
+            if !b.in_range(date) || !bal.is_positive() { continue }
+            let interest: decimal.Decimal = monthly_interest(bal, mg.rate_bps)
+            let rem: decimal.Decimal = money_sub(mg.principal_interest, interest)
+            let pos_rem: decimal.Decimal = if rem.is_positive() { rem } else { money_zero() }
+            let principal: decimal.Decimal = decimal.Decimal.min(bal, pos_rem)
+            bal = money_sub(bal, principal)
+            let id0: str = b.next_id("mtg")
+            let id1: str = b.next_id("mtg")
+            let xid: str = "tr-${id0}"
+            let int_cat: str = if acct.kind == "mortgage" { "mortgage-interest".clone() } else { "interest-charges".clone() }
+            let splits: Vec<Split> = [
+                Split { transfer: Option.Some(xid.clone()), amount: money_neg(principal) },
+                Split { category: Option.Some(int_cat), amount: money_neg(interest) },
+            ]
+            if !mg.escrow.is_zero() {
+                splits.push(Split { category: Option.Some("escrow".clone()), amount: money_neg(mg.escrow) })
+            }
+            let total: decimal.Decimal = money_add(money_add(principal, interest), mg.escrow)
+            b.txns.push(TrueTxn {
+                id: id0.clone(), account: src.id.clone(), date: date.clone(), amount: money_neg(total),
+                kind: "loan_payment".clone(), rail: "ach".clone(),
+                payee: Option.Some(acct.institution.clone()),
+                splits: Option.Some(splits),
+                transfer: Option.Some(TransferRef { id: xid.clone(), counterpart: id1.clone() }),
+                pending_behavior: "none".clone(), source: "expand".clone(),
+            })
+            let in_date: str = leg_date(b.household_id, id0, date)
+            b.txns.push(TrueTxn {
+                id: id1, account: acct.id.clone(), date: in_date, amount: principal,
+                kind: "loan_payment".clone(), rail: "ach".clone(),
+                transfer: Option.Some(TransferRef { id: xid, counterpart: id0 }),
+                memo: Option.Some("Principal".clone()),
+                pending_behavior: "none".clone(), source: "expand".clone(),
+            })
+        }
+    }
+}
+
+priv fn expand_purchase(mut b: ExpBuilder, p: PlannedPurchase, id: str) {
+    let what: str = "purchase ${p.plan_ref}"
+    let .Some(acct) = b.tracked(p.account, what) else { return }
+    let .Some(m) = b.merchant(p.merchant, what) else { return }
+    if !b.in_range(p.date) { b.warnings.push("${what}: date ${p.date} outside the horizon"); return }
+    if !p.amount.is_positive() { b.warnings.push("${what}: bad amount ${money_str(p.amount)}"); return }
+    let rail: str = if acct.kind == "credit_card" { "card".clone() } else { m.rail.clone() }
+    let tip: Option<decimal.Decimal> = match p.tip {
+        .Some(tv) => if tv.is_positive() && tv.lt(p.amount) { Option.Some(tv) }
+            else { b.warnings.push("${what}: tip ${money_str(tv)} dropped"); Option<decimal.Decimal>.None },
+        .None => Option<decimal.Decimal>.None,
+    }
+    let cat: Option<str> = Option.Some(b.category(Option.Some(m.category.clone()), "misc", what))
+    let splits_opt: Option<Vec<Split>> = Option<Vec<Split>>.None
+    let neg_amt: decimal.Decimal = money_neg(p.amount)
+    if p.splits.len() > 0u64 {
+        let sp: Vec<Split> = []
+        let sum: decimal.Decimal = money_zero()
+        for i in 0u64..p.splits.len() {
+            let sa: decimal.Decimal = money_neg(money_abs(p.splits[i].amount))
+            let sc: str = b.category(Option.Some(p.splits[i].category.clone()), "misc", what)
+            sp.push(Split { category: Option.Some(sc), amount: sa })
+            sum = money_add(sum, sa)
+        }
+        let diff: decimal.Decimal = money_sub(neg_amt, sum)
+        if !diff.is_zero() {
+            b.warnings.push("${what}: splits off by ${money_str(diff)}, adjusted the largest")
+            let big: u64 = 0u64
+            for i in 1u64..sp.len() { if sp[i].amount.lt(sp[big].amount) { big = i } }
+            sp[big].amount = money_add(sp[big].amount, diff)
+        }
+        let kept: Vec<Split> = []
+        for i in 0u64..sp.len() { if !sp[i].amount.is_zero() { kept.push(sp[i].clone()) } }
+        if kept.len() > 1u64 { splits_opt = Option.Some(kept); cat = Option<str>.None }
+        else if kept.len() == 1u64 { cat = kept[0].category.clone() }
+    }
+    let t: TrueTxn = TrueTxn {
+        id: id.clone(), account: acct.id.clone(), date: p.date.clone(), amount: neg_amt,
+        kind: "purchase".clone(), rail: rail.clone(),
+        merchant: Option.Some(m.id.clone()), payee: opt_nonempty(m.name), category: cat,
+        splits: splits_opt, person: p.person.clone(), memo: p.memo.clone(),
+        foreign: p.foreign.clone(), tip,
+        pending_behavior: m.pending_behavior.clone(), source: "model".clone(),
+        plan_ref: Option.Some(p.plan_ref.clone()),
+    }
+    b.txns.push(t.clone())
+    expand_purchase_followups(mut b, p, t, acct, m, rail, what)
+}
+
+priv fn expand_purchase_followups(
+    mut b: ExpBuilder, p: PlannedPurchase, t: TrueTxn, acct: Account, m: Merchant, rail: str, what: str,
+) {
+    if p.foreign.is_some() {
+        let bps: i64 = acct.fx_fee_bps ?? 0i64
+        let fee_h: i64 = js_round((money_to_hundredths(p.amount).to_f64() * bps.to_f64()) / 10000.0)
+        if fee_h > 0i64 {
+            let fid: str = b.next_id("fx")
+            b.txns.push(TrueTxn {
+                id: fid, account: acct.id.clone(), date: p.date.clone(),
+                amount: money_from_hundredths(0i64 - fee_h), kind: "fee".clone(), rail: "fee".clone(),
+                payee: Option.Some(acct.institution.clone()), category: Option.Some("fees".clone()),
+                memo: Option.Some("Foreign transaction fee".clone()),
+                pending_behavior: "none".clone(), source: "expand".clone(),
+            })
+        }
+    }
+    let lim: str = b.refund_limit()
+    if p.refund is .Some(rf) {
+        let rdate: str = add_days(p.date, std.num.max(0i64, rf.days_after))
+        if rdate <= lim && rf.amount.is_positive() {
+            let rid: str = b.next_id("ref")
+            b.txns.push(TrueTxn {
+                id: rid, account: acct.id.clone(), date: rdate.clone(),
+                amount: decimal.Decimal.min(rf.amount, p.amount),
+                kind: "refund".clone(), rail: rail.clone(),
+                merchant: Option.Some(m.id.clone()), payee: opt_nonempty(m.name),
+                category: Option.Some(refund_category(t, rdate)),
+                refund_of: Option.Some(t.id.clone()), memo: opt_nonempty(rf.reason),
+                person: p.person.clone(), pending_behavior: "none".clone(), source: "expand".clone(),
+            })
+        }
+    }
+    if p.dispute is .Some(dp) {
+        if p.refund.is_some() { b.warnings.push("${what}: has both a refund and a dispute; dispute skipped"); return }
+        let ddate: str = add_days(p.date, std.num.max(0i64, dp.days_after))
+        if ddate > lim { return }
+        let rcat: str = refund_category(t, ddate)
+        let cid: str = b.next_id("dsp")
+        b.txns.push(TrueTxn {
+            id: cid.clone(), account: acct.id.clone(), date: ddate.clone(), amount: p.amount,
+            kind: "refund".clone(), rail: rail.clone(),
+            merchant: Option.Some(m.id.clone()), payee: opt_nonempty(m.name),
+            category: Option.Some(rcat.clone()), refund_of: Option.Some(t.id.clone()),
+            memo: Option.Some("Provisional credit: dispute".clone()),
+            pending_behavior: "none".clone(), source: "expand".clone(),
+        })
+        if dp.outcome == "lost" {
+            let dr: Rng = Rng.k3(EXPAND_SEED, b.household_id, "dispute", t.id)
+            let back: str = add_days(ddate, dr.int(25i64, 35i64))
+            if back <= lim {
+                let bid: str = b.next_id("dsp")
+                b.txns.push(TrueTxn {
+                    id: bid, account: acct.id.clone(), date: back, amount: money_neg(p.amount),
+                    kind: "adjustment".clone(), rail: rail.clone(),
+                    merchant: Option.Some(m.id.clone()), payee: opt_nonempty(m.name),
+                    category: Option.Some(rcat), refund_of: Option.Some(t.id.clone()),
+                    memo: Option.Some("Dispute lost: provisional credit ${cid} reversed"),
+                    pending_behavior: "none".clone(), source: "expand".clone(),
+                })
+            }
+        }
+    }
+}
+
+priv fn expand_one_off(mut b: ExpBuilder, o: PlannedOneOff, id: str) {
+    let what: str = "one-off ${o.plan_ref}"
+    if !b.in_range(o.date) { b.warnings.push("${what}: date ${o.date} outside the horizon"); return }
+    if !o.amount.is_positive() { b.warnings.push("${what}: bad amount ${money_str(o.amount)}"); return }
+    if o.kind == "transfer" {
+        let .Some(src) = o.source_account.clone() else { b.warnings.push("${what}: transfer needs from and to"); return }
+        let .Some(dst) = o.dest_account.clone() else { b.warnings.push("${what}: transfer needs from and to"); return }
+        b.add_transfer(src, dst, o.date, o.amount, what, o.memo.clone(), Option<str>.None,
+            o.category.clone(), Option.Some((id.clone(), "${id}b")), "model", Option.Some(o.plan_ref.clone()))
+        return
+    }
+    let outgoing: bool = o.source_account.is_some()
+    let aid: str = match o.source_account.clone() { .Some(s) => s, .None => o.dest_account.clone() ?? "".clone() }
+    let .Some(acct) = b.tracked(aid, what) else { return }
+    let m_opt: Option<Merchant> = match o.merchant.clone() {
+        .Some(mid) => {
+            let .Some(m) = b.merchant(mid, what) else { return }
+            Option.Some(m)
+        }
+        .None => Option<Merchant>.None,
+    }
+    let m_name: Option<str> = match m_opt.clone() { .Some(m) => opt_nonempty(m.name), .None => .None }
+    let m_rail: Option<str> = match m_opt.clone() { .Some(m) => .Some(m.rail), .None => .None }
+    let m_cat: Option<str> = match m_opt.clone() { .Some(m) => .Some(m.category), .None => .None }
+    let m_id: Option<str> = match m_opt { .Some(m) => .Some(m.id), .None => .None }
+    let rail: str = "ach".clone()
+    let payee: Option<str> = .None
+    let fb: str = "misc".clone()
+    if o.kind == "income" {
+        rail = match m_rail {
+            .Some(r) if r != "card" => r,
+            _ => if o.counterparty.is_some() { "zelle".clone() } else { "ach".clone() },
+        }
+        payee = if m_name.is_some() { m_name } else if o.counterparty.is_some() { o.counterparty.clone() } else { o.memo.clone() }
+        fb = "other-income".clone()
+    } else if o.kind == "p2p" {
+        rail = m_rail ?? "zelle".clone()
+        payee = if o.counterparty.is_some() { o.counterparty.clone() } else { m_name }
+        fb = if outgoing { "misc".clone() } else { "other-income".clone() }
+    } else if o.kind == "check" {
+        rail = "check".clone()
+        payee = if o.counterparty.is_some() { o.counterparty.clone() } else { m_name }
+        fb = if outgoing { "misc".clone() } else { "other-income".clone() }
+    } else if o.kind == "atm" {
+        rail = "atm".clone()
+        payee = if m_id.is_some() { m_name } else { Option.Some(acct.institution.clone()) }
+        fb = "cash".clone()
+    } else if o.kind == "tax" {
+        rail = "ach".clone()
+        payee = if m_id.is_some() { m_name } else { Option.Some("IRS".clone()) }
+        fb = if outgoing { "taxes".clone() } else { "tax-refund".clone() }
+    } else {
+        b.warnings.push("${what}: unknown kind ${o.kind}"); return
+    }
+    let cat_in: Option<str> = if o.category.is_some() { o.category.clone() } else if o.kind == "income" { m_cat } else { .None }
+    let cat: str = if o.kind == "atm" { "cash".clone() } else { b.category(cat_in, fb, what) }
+    b.txns.push(TrueTxn {
+        id: id.clone(), account: acct.id, date: o.date.clone(),
+        amount: if outgoing { money_neg(o.amount) } else { o.amount },
+        kind: o.kind.clone(), rail, merchant: m_id, payee, category: Option.Some(cat),
+        counterparty: o.counterparty.clone(), memo: o.memo.clone(),
+        pending_behavior: "none".clone(), source: "model".clone(),
+        plan_ref: Option.Some(o.plan_ref.clone()),
+    })
+}
+
+priv fn expand_cards(mut b: ExpBuilder, persona: PersonaDoc) {
+    for i in 0u64..persona.accounts.len() {
+        let card: Account = persona.accounts[i].clone()
+        if card.kind != "credit_card" || !card.tracked { continue }
+        let .Some(sday) = card.statement_day else { continue }
+        let orng: Rng = Rng.k3(EXPAND_SEED, b.household_id, "rewards-offset", card.id)
+        let offset: i64 = orng.int(0i64, 2i64)
+        let carried: decimal.Decimal = money_zero()
+        let cycle: i64 = 0i64
+        let rewards_from: str = add_days(b.start, -1i64)
+        let ms: Vec<(i64, i64)> = month_list(prev_month_start(b.start), b.end)
+        for mi in 0u64..ms.len() {
+            let close: str = ymd(ms[mi].0, ms[mi].1, std.num.clamp(sday, 1i64, 31i64))
+            if close > b.end { break }
+            let owed: decimal.Decimal = money_zero()
+            let interest: decimal.Decimal = money_zero()
+            if close < b.start {
+                owed = card.opening_balance
+            } else {
+                if carried.is_positive() && (card.apr_bps ?? 0i64) > 0i64 {
+                    interest = monthly_interest(carried, card.apr_bps ?? 0i64)
+                    if interest.is_positive() {
+                        let iid: str = b.next_id("int")
+                        b.txns.push(TrueTxn {
+                            id: iid, account: card.id.clone(), date: close.clone(), amount: money_neg(interest),
+                            kind: "interest".clone(), rail: "interest".clone(),
+                            payee: Option.Some(card.institution.clone()),
+                            category: Option.Some("interest-charges".clone()),
+                            memo: Option.Some("Interest charge on purchases".clone()),
+                            pending_behavior: "none".clone(), source: "expand".clone(),
+                        })
+                    }
+                }
+                let cb: i64 = card.cashback_bps ?? 0i64
+                if cb > 0i64 && cycle % 3i64 == offset {
+                    let spent: decimal.Decimal = money_zero()
+                    for ti in 0u64..b.txns.len() {
+                        let tx: TrueTxn = b.txns[ti].clone()
+                        if tx.account == card.id && tx.date > rewards_from && tx.date <= close
+                            && (tx.kind == "purchase" || tx.kind == "refund") {
+                            spent = money_sub(spent, tx.amount)
+                        }
+                    }
+                    let cr_h: i64 = js_round((money_to_hundredths(spent).to_f64() * cb.to_f64()) / 10000.0)
+                    if cr_h >= 100i64 {
+                        let rid: str = b.next_id("rwd")
+                        b.txns.push(TrueTxn {
+                            id: rid, account: card.id.clone(), date: close.clone(),
+                            amount: money_from_hundredths(cr_h), kind: "rewards".clone(), rail: "fee".clone(),
+                            payee: Option.Some(card.institution.clone()), category: Option.Some("rewards".clone()),
+                            memo: Option.Some("Cash back redeemed as statement credit".clone()),
+                            pending_behavior: "none".clone(), source: "expand".clone(),
+                        })
+                        rewards_from = close.clone()
+                    }
+                }
+                cycle = cycle + 1i64
+                owed = money_neg(b.balance_on(card.id, close))
+            }
+            let due: str = roll_forward(add_days(close, CARD_DUE_DAYS))
+            if due < b.start { carried = money_zero(); continue }
+            carried = if owed.is_positive() { owed } else { money_zero() }
+            let .Some(ap) = card.autopay.clone() else { continue }
+            if !owed.is_positive() || due > b.end { continue }
+            let amt: decimal.Decimal = if ap.mode == "full" {
+                owed
+            } else if ap.mode == "minimum" {
+                let pct1: i64 = js_round(money_to_hundredths(owed).to_f64() / 100.0) + money_to_hundredths(interest)
+                let floor_m: decimal.Decimal = money_from_hundredths(std.num.max(3500i64, pct1))
+                decimal.Decimal.min(owed, floor_m)
+            } else {
+                decimal.Decimal.min(owed, ap.amount ?? money_zero())
+            }
+            if !amt.is_positive() { continue }
+            let .Some(src) = b.tracked(ap.source_account, "autopay ${card.id}") else { continue }
+            let id0: str = b.next_id("cardpay")
+            let id1: str = b.next_id("cardpay")
+            let rail: str = if src.institution == card.institution { "internal".clone() } else { "ach".clone() }
+            b.add_pair(src, due, card, amt, "card_payment", rail, id0, id1,
+                Option.Some("Autopay (${ap.mode}) for statement closing ${close}"),
+                Option<str>.None, "expand", Option<str>.None)
+            carried = money_sub(owed, amt)
+        }
+    }
+}
+
+priv fn expand_savings_interest(mut b: ExpBuilder, persona: PersonaDoc) {
+    for i in 0u64..persona.accounts.len() {
+        let a: Account = persona.accounts[i].clone()
+        let apy: i64 = a.apy_bps ?? 0i64
+        if !a.tracked || liability_kind(a.kind) || apy <= 0i64 { continue }
+        let ms: Vec<(i64, i64)> = month_list(b.start, b.end)
+        for mi in 0u64..ms.len() {
+            let me: str = ymd(ms[mi].0, ms[mi].1, days_in_month(ms[mi].0, ms[mi].1))
+            if !b.in_range(me) { continue }
+            let bal: decimal.Decimal = b.balance_on(a.id, me)
+            if !bal.is_positive() { continue }
+            let amt: decimal.Decimal = monthly_interest(bal, apy)
+            if !amt.is_positive() { continue }
+            let iid: str = b.next_id("int")
+            b.txns.push(TrueTxn {
+                id: iid, account: a.id.clone(), date: me, amount: amt,
+                kind: "interest".clone(), rail: "interest".clone(),
+                payee: Option.Some(a.institution.clone()),
+                category: Option.Some("interest-income".clone()),
+                memo: Option.Some("Interest paid".clone()),
+                pending_behavior: "none".clone(), source: "expand".clone(),
+            })
+        }
+    }
+}
+
+pub fn expand(persona: PersonaDoc, month_docs: Vec<MonthDoc>, opts: ExpandOpts) -> Ledger {
+    let b: ExpBuilder = ExpBuilder.new(persona, month_docs, opts)
+    expand_recurring(mut b, persona)
+    expand_income(mut b, persona)
+    expand_planned_transfers(mut b, persona)
+    expand_mortgages(mut b, persona)
+    for mi in 0u64..month_docs.len() {
+        let md: MonthDoc = month_docs[mi].clone()
+        let n: u64 = 0u64
+        for pi in 0u64..md.purchases.len() {
+            n = n + 1u64
+            let ns: str = pad_left("${n}", 3u64, '0')
+            let id: str = "t-${md.month}-${ns}"
+            expand_purchase(mut b, md.purchases[pi], id)
+        }
+        for oi in 0u64..md.one_offs.len() {
+            n = n + 1u64
+            let ns: str = pad_left("${n}", 3u64, '0')
+            let id: str = "t-${md.month}-${ns}"
+            expand_one_off(mut b, md.one_offs[oi], id)
+        }
+    }
+    expand_cards(mut b, persona)
+    expand_savings_interest(mut b, persona)
+
+    let txns: Vec<TrueTxn> = b.txns
+    txns.sort_by { (x: TrueTxn, y: TrueTxn) -> Ordering =>
+        let cd: Ordering = cmp_str(x.date, y.date)
+        if cd is .Equal { cmp_str(x.id, y.id) } else { cd }
+    }
+    let balances: Map<str, Balance> = Map.new<str, Balance>()
+    for i in 0u64..persona.accounts.len() {
+        let op: decimal.Decimal = opening_ledger(persona.accounts[i])
+        balances.insert(persona.accounts[i].id.clone(), Balance { opening: op, closing: op })
+    }
+    for i in 0u64..txns.len() {
+        let aid: str = txns[i].account.clone()
+        if balances.lookup(aid.clone()) is .Some(cur) {
+            balances.insert(aid, Balance { opening: cur.opening, closing: money_add(cur.closing, txns[i].amount) })
+        }
+    }
+    let merchants: Vec<Merchant> = []
+    for i in 0u64..b.merchant_order.len() {
+        if b.merchants.lookup(b.merchant_order[i].clone()) is .Some(m) { merchants.push(m) }
+    }
+    let categories: Vec<Category> = []
+    for i in 0u64..b.category_order.len() {
+        if b.categories.lookup(b.category_order[i].clone()) is .Some(c) { categories.push(c) }
+    }
+    Ledger {
+        household_id: persona.household_id.clone(),
+        start: opts.start.clone(),
+        end: opts.end.clone(),
+        categories,
+        accounts: persona.accounts.clone(),
+        merchants,
+        people: persona.people.clone(),
+        txns,
+        balances,
+        warnings: b.warnings,
+    }
+}
+
+/// Lightweight sanity warnings for a persona document.
+pub fn check_persona(p: PersonaDoc) -> Vec<str> {
+    let w: Vec<str> = []
+    let seen_a: Set<str> = Set.new<str>()
+    for i in 0u64..p.accounts.len() {
+        if !seen_a.insert(p.accounts[i].id.clone()) { w.push("duplicate account id ${p.accounts[i].id}") }
+    }
+    let seen_m: Set<str> = Set.new<str>()
+    for i in 0u64..p.merchants.len() {
+        if !seen_m.insert(p.merchants[i].id.clone()) { w.push("duplicate merchant id ${p.merchants[i].id}") }
+    }
+    if p.categories_extra.len() > 3u64 {
+        w.push("persona has ${p.categories_extra.len()} extra categories (expected <= 3)")
+    }
+    w
+}

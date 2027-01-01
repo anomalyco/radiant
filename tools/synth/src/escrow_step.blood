@@ -1,0 +1,127 @@
+/// Mortgage escrow-step variant matching `gen/variants/escrow-step.ts`.
+/// Steps every mortgage's escrow up by `delta` from `effective_date`, updating
+/// matching checking `loan_payment` rows, their `escrow` split, the payment
+/// account's closing balance, and `mortgage.escrow_steps`.
+namespace radiant.synth
+
+pub fn apply_escrow_step(
+    mut ledger: Ledger, effective_date: str, delta: decimal.Decimal,
+) -> Vec<TrueTxn> fails { SynthError } {
+    if !delta.is_positive() {
+        fail synth_err("escrow step must be positive, got ${money_str(delta)}")
+    }
+    let changed: Vec<TrueTxn> = []
+    for ai in 0u64..ledger.accounts.len() {
+        let .Some(mg0) = ledger.accounts[ai].mortgage.clone() else { continue }
+        if !mg0.escrow.is_positive() { continue }
+        let aid: str = ledger.accounts[ai].id.clone()
+        if mg0.escrow_steps.len() > 0u64 {
+            fail synth_err("${aid} already has escrow steps")
+        }
+        let base: decimal.Decimal = mg0.escrow
+        let pay_from: str = mg0.payment_from.clone()
+        let count: i64 = 0i64
+        for ti in 0u64..ledger.txns.len() {
+            if ledger.txns[ti].kind != "loan_payment" { continue }
+            if ledger.txns[ti].account != pay_from { continue }
+            if ledger.txns[ti].date < effective_date { continue }
+            let .Some(sp0) = ledger.txns[ti].splits.clone() else {
+                fail synth_err("${ledger.txns[ti].id}: no escrow split")
+            }
+            let sp: Vec<Split> = sp0
+            let found: bool = false
+            for si in 0u64..sp.len() {
+                if sp[si].category is .Some(sc) && sc == "escrow" {
+                    if !money_eq(sp[si].amount, money_neg(base)) {
+                        fail synth_err("${ledger.txns[ti].id}: escrow split ${money_str(sp[si].amount)}, expected ${money_str(money_neg(base))}")
+                    }
+                    sp[si].amount = money_sub(sp[si].amount, delta)
+                    found = true
+                    break
+                }
+            }
+            if !found { fail synth_err("${ledger.txns[ti].id}: no escrow split") }
+            ledger.txns[ti].splits = .Some(sp)
+            ledger.txns[ti].amount = money_sub(ledger.txns[ti].amount, delta)
+            changed.push(ledger.txns[ti].clone())
+            count = count + 1i64
+        }
+        if count == 0i64 {
+            fail synth_err("${aid}: no payment on or after ${effective_date}")
+        }
+        let .Some(bal) = ledger.balances.lookup(pay_from.clone()) else {
+            fail synth_err("${pay_from}: no truth balance")
+        }
+        let total_delta: decimal.Decimal = money_from_hundredths(money_to_hundredths(delta) * count)
+        ledger.balances.insert(pay_from, Balance {
+            opening: bal.opening,
+            closing: money_sub(bal.closing, total_delta),
+        })
+        let mg: MortgageTerms = mg0
+        mg.escrow_steps = [
+            EscrowStep { effective_date: ledger.start.clone(), amount: base },
+            EscrowStep { effective_date: effective_date.clone(), amount: money_add(base, delta) },
+        ]
+        ledger.accounts[ai].mortgage = .Some(mg)
+    }
+    if changed.len() == 0u64 {
+        fail synth_err("no mortgage with escrow in the ledger")
+    }
+    changed
+}
+
+/// Checks that every rendered label, sync row, and one-shot account row for
+/// `changed` payments carries the updated truth amount.
+pub fn check_escrow_render(out: RenderOutput, changed: Vec<TrueTxn>) -> u64 fails { SynthError } {
+    let by_txn: Map<str, TrueTxn> = Map.new<str, TrueTxn>()
+    for i in 0u64..changed.len() { by_txn.insert(changed[i].id.clone(), changed[i].clone()) }
+    let want: Map<str, decimal.Decimal> = Map.new<str, decimal.Decimal>()
+    for i in 0u64..out.labels.len() {
+        let l: Label = out.labels[i].clone()
+        let .Some(tid) = l.truth.txn else { continue }
+        let .Some(t) = by_txn.lookup(tid) else { continue }
+        if !money_eq(l.row.amount, t.amount) {
+            fail synth_err("${l.importer}/${l.account}/${l.external_id}: label row ${money_str(l.row.amount)}, truth ${money_str(t.amount)}")
+        }
+        if !money_eq(l.truth.amount, t.amount) {
+            fail synth_err("${l.importer}/${l.account}/${l.external_id}: label truth ${money_str(l.truth.amount)}, truth ${money_str(t.amount)}")
+        }
+        want.insert("${l.account}\u{0}${l.external_id}", t.amount)
+    }
+    let seen: Set<str> = Set.new<str>()
+    let rows: u64 = 0u64
+    for i in 0u64..out.syncs.len() {
+        let s: SyncFile = out.syncs[i].clone()
+        for j in 0u64..s.batch.transactions.len() {
+            let tx: ImportedTxn = s.batch.transactions[j].clone()
+            let k: str = "${tx.account}\u{0}${tx.external_id}"
+            if want.lookup(k.clone()) is .Some(exp) {
+                if !money_eq(tx.amount, exp) {
+                    fail synth_err("feed/syncs/${s.file}: ${tx.account}/${tx.external_id} amount ${money_str(tx.amount)}, expected ${money_str(exp)}")
+                }
+                let _ = seen.insert(k)
+                rows = rows + 1u64
+            }
+        }
+    }
+    let akeys: Vec<str> = sorted_keys(out.accounts)
+    for i in 0u64..akeys.len() {
+        if out.accounts.lookup(akeys[i].clone()) is .Some(b) {
+            for j in 0u64..b.transactions.len() {
+                let tx: ImportedTxn = b.transactions[j].clone()
+                let k: str = "${tx.account}\u{0}${tx.external_id}"
+                if want.lookup(k.clone()) is .Some(exp) {
+                    if !money_eq(tx.amount, exp) {
+                        fail synth_err("feed/accounts/${akeys[i]}.json: amount ${money_str(tx.amount)}, expected ${money_str(exp)}")
+                    }
+                    let _ = seen.insert(k)
+                    rows = rows + 1u64
+                }
+            }
+        }
+    }
+    if seen.len() < want.len() {
+        fail synth_err("${want.len() - seen.len()} changed label rows missing from rendered feed")
+    }
+    rows
+}

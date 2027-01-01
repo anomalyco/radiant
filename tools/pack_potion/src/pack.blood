@@ -1,0 +1,357 @@
+/// Pure RBEM v1 int8 static-embedding packer (port of scripts/build-potion-i8.mjs).
+namespace pack.potion
+
+pub const DEFAULT_SRC_DIR: str = "/tmp/opencode/emb-bench"
+pub const DEFAULT_OUT_PATH: str = "data/potion-base-8m-i8.bin"
+pub const RBEM_VERSION: u32 = 1u32
+
+@derive(Eq, Show)
+pub struct PackOptions {
+    pub src_dir: str,
+    pub out_path: str,
+    pub show_help: bool,
+}
+
+@derive(Eq, Show)
+pub struct VocabEntry {
+    pub tok: str,
+    pub bytes: Vec<u8>,
+    pub id: u64,
+}
+
+@derive(Eq, Show)
+pub struct SafetensorsMeta {
+    pub orig_vocab: u64,
+    pub dims: u64,
+    pub data_start: u64,
+}
+
+@derive(std.Json, Show)
+pub struct PackSummary {
+    @std.Json(rename: "outPath") pub out_path: str,
+    @std.Json(rename: "V") pub vocab_size: u64,
+    @std.Json(rename: "D") pub dims: u64,
+    @std.Json(rename: "blobLen") pub blob_len: u64,
+    @std.Json(rename: "totalBytes") pub total_bytes: u64,
+    @std.Json(rename: "minScale") pub min_scale: f64,
+    @std.Json(rename: "maxScale") pub max_scale: f64,
+}
+
+pub struct PackOutput {
+    pub bytes: Vec<u8>,
+    pub summary: PackSummary,
+}
+
+pub fn usage_text() -> str {
+    "Usage: pack-potion [--src-dir <dir>] [--out <path>]\n\nOptions:\n  --src-dir <dir>   Directory with model.safetensors and tokenizer.json (default: /tmp/opencode/emb-bench)\n  --out <path>      Output RBEM v1 binary path (default: data/potion-base-8m-i8.bin)\n  --help, -h        Show this help\n".clone()
+}
+
+pub fn parse_args(args: [str]) -> Result<PackOptions, str> {
+    let src_dir: str = DEFAULT_SRC_DIR.clone()
+    let out_path: str = DEFAULT_OUT_PATH.clone()
+    let show_help: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--src-dir" {
+            if i + 1u64 >= args.len() {
+                return Result<PackOptions, str>.Err { error: "Missing value for --src-dir".clone() }
+            }
+            i += 1u64
+            src_dir = args[i].clone()
+        } else if arg == "--out" {
+            if i + 1u64 >= args.len() {
+                return Result<PackOptions, str>.Err { error: "Missing value for --out".clone() }
+            }
+            i += 1u64
+            out_path = args[i].clone()
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else {
+            return Result<PackOptions, str>.Err { error: "Unknown argument: ${arg}" }
+        }
+        i += 1u64
+    }
+    Result<PackOptions, str>.Ok {
+        value: PackOptions { src_dir, out_path, show_help },
+    }
+}
+
+pub fn read_u32_le(data: [u8], pos: u64) -> u32 {
+    let b0: u32 = data[pos].to_u32()
+    let b1: u32 = data[pos + 1u64].to_u32()
+    let b2: u32 = data[pos + 2u64].to_u32()
+    let b3: u32 = data[pos + 3u64].to_u32()
+    b0 + b1 * 256u32 + b2 * 65536u32 + b3 * 16777216u32
+}
+
+pub fn read_u64_le(data: [u8], pos: u64) -> u64 {
+    let lo: u64 = read_u32_le(data, pos).to_u64()
+    let hi: u64 = read_u32_le(data, pos + 4u64).to_u64()
+    lo + hi * 4294967296u64
+}
+
+/// Decode four little-endian IEEE-754 binary32 bytes into an exact f64.
+pub fn decode_f32_le(data: [u8], pos: u64) -> f64 {
+    let bits: u32 = read_u32_le(data, pos)
+    std.f32.from_bits(bits).to_f64()
+}
+
+/// Matches ECMAScript Math.round(x) for finite values in i64 range (ties toward +infinity).
+pub fn js_round_i64(x: f64) -> i64 {
+    if x >= 0.0 {
+        if x < 0.5 {
+            return 0i64
+        }
+        std.f64.floor(x + 0.5).to_i64()
+    } else {
+        if x >= -0.5 {
+            return 0i64
+        }
+        std.f64.floor(x + 0.5).to_i64()
+    }
+}
+
+/// Encode a signed int8 value in -128..=127 as a two's-complement byte.
+pub fn i8_to_byte(q: i64) -> u8 {
+    if q < 0i64 {
+        (q + 256i64).to_u8()
+    } else {
+        q.to_u8()
+    }
+}
+
+pub fn special_token(tok: str) -> bool {
+    tok == "[PAD]" || tok == "[UNK]" || tok == "[CLS]" || tok == "[SEP]" || tok == "[MASK]"
+}
+
+pub fn cmp_vocab_entry(a: VocabEntry, b: VocabEntry) -> Ordering {
+    std.bytes.cmp(a.bytes, b.bytes)
+}
+
+pub fn parse_safetensors_header(st_buf: [u8]) -> Result<SafetensorsMeta, str> {
+    if st_buf.len() < 8u64 {
+        return Result<SafetensorsMeta, str>.Err { error: "model.safetensors shorter than 8 bytes".clone() }
+    }
+    let hdr_len: u64 = read_u64_le(st_buf, 0u64)
+    if hdr_len > st_buf.len() - 8u64 {
+        return Result<SafetensorsMeta, str>.Err { error: "model.safetensors header exceeds file length".clone() }
+    }
+    let hdr_slice: Vec<u8> = Vec.with_capacity<u8>(hdr_len)
+    for i in 0u64..hdr_len {
+        hdr_slice.push(st_buf[8u64 + i])
+    }
+    let hdr: std.json.Value = match (try std.json.Value.parse_bytes(hdr_slice)) {
+        .Ok(v) => v,
+        .Err(_) => return Result<SafetensorsMeta, str>.Err { error: "invalid safetensors JSON header".clone() },
+    }
+    let emb: std.json.Value = match (try hdr.get("embeddings")) {
+        .Ok(v) => v,
+        .Err(_) => return Result<SafetensorsMeta, str>.Err { error: "safetensors missing embeddings tensor".clone() },
+    }
+    let shape: std.json.Value = match (try emb.get("shape")) {
+        .Ok(v) => v,
+        .Err(_) => return Result<SafetensorsMeta, str>.Err { error: "embeddings missing shape".clone() },
+    }
+    let offsets: std.json.Value = match (try emb.get("data_offsets")) {
+        .Ok(v) => v,
+        .Err(_) => return Result<SafetensorsMeta, str>.Err { error: "embeddings missing data_offsets".clone() },
+    }
+    if shape.len() < 2u64 || offsets.len() < 2u64 {
+        return Result<SafetensorsMeta, str>.Err { error: "embeddings shape/data_offsets must have 2 entries".clone() }
+    }
+    let orig_vocab: u64 = match (try shape.at(0u64)) {
+        .Ok(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return Result<SafetensorsMeta, str>.Err { error: "invalid embeddings shape[0]".clone() },
+        },
+        .Err(_) => return Result<SafetensorsMeta, str>.Err { error: "missing embeddings shape[0]".clone() },
+    }
+    let dims: u64 = match (try shape.at(1u64)) {
+        .Ok(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return Result<SafetensorsMeta, str>.Err { error: "invalid embeddings shape[1]".clone() },
+        },
+        .Err(_) => return Result<SafetensorsMeta, str>.Err { error: "missing embeddings shape[1]".clone() },
+    }
+    let off0: u64 = match (try offsets.at(0u64)) {
+        .Ok(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return Result<SafetensorsMeta, str>.Err { error: "invalid embeddings data_offsets[0]".clone() },
+        },
+        .Err(_) => return Result<SafetensorsMeta, str>.Err { error: "missing embeddings data_offsets[0]".clone() },
+    }
+    let data_start: u64 = 8u64 + hdr_len + off0
+    let needed: u64 = orig_vocab * dims * 4u64
+    if data_start > st_buf.len() || needed > st_buf.len() - data_start {
+        return Result<SafetensorsMeta, str>.Err { error: "model.safetensors tensor data truncated".clone() }
+    }
+    Result<SafetensorsMeta, str>.Ok {
+        value: SafetensorsMeta { orig_vocab, dims, data_start },
+    }
+}
+
+/// Extract, filter, and strictly sort tokenizer.json `model.vocab` by unsigned UTF-8 bytes.
+pub fn parse_and_sort_vocab(tok_text: str, orig_vocab: u64) -> Result<Vec<VocabEntry>, str> {
+    let root: std.json.Value = match (try std.json.Value.parse(tok_text)) {
+        .Ok(v) => v,
+        .Err(_) => return Result<Vec<VocabEntry>, str>.Err { error: "invalid tokenizer.json".clone() },
+    }
+    let model: std.json.Value = match (try root.get("model")) {
+        .Ok(v) => v,
+        .Err(_) => return Result<Vec<VocabEntry>, str>.Err { error: "tokenizer.json missing model".clone() },
+    }
+    let vocab: std.json.Value = match (try model.get("vocab")) {
+        .Ok(v) => v,
+        .Err(_) => return Result<Vec<VocabEntry>, str>.Err { error: "tokenizer.json missing model.vocab".clone() },
+    }
+    let entries: Vec<VocabEntry> = []
+    match vocab {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = keys.len()
+            for i in 0u64..n {
+                let tok: str = keys[i].clone()
+                if special_token(tok) {
+                    continue
+                }
+                let id_opt: Option<i64> = values[i].as_i64()
+                match id_opt {
+                    .Some(id_i) => {
+                        if id_i < 0i64 {
+                            continue
+                        }
+                        let id_u: u64 = id_i.to_u64()
+                        if id_u >= orig_vocab {
+                            continue
+                        }
+                        let bytes: Vec<u8> = std.bytes.of_str(tok)
+                        entries.push(VocabEntry { tok, bytes, id: id_u })
+                    }
+                    .None => {
+                        return Result<Vec<VocabEntry>, str>.Err { error: "non-integer token id for ${tok}" }
+                    }
+                }
+            }
+        }
+        _ => return Result<Vec<VocabEntry>, str>.Err { error: "tokenizer.json model.vocab is not an object".clone() },
+    }
+    sort_and_verify_vocab(mut entries)
+}
+
+pub fn sort_and_verify_vocab(mut entries: Vec<VocabEntry>) -> Result<Vec<VocabEntry>, str> {
+    entries.sort_by(cmp_vocab_entry)
+    for i in 1u64..entries.len() {
+        let c: Ordering = std.bytes.cmp(entries[i - 1u64].bytes, entries[i].bytes)
+        if c != Ordering.Less {
+            let bad: str = entries[i].tok.clone()
+            return Result<Vec<VocabEntry>, str>.Err { error: "Duplicate/unsorted token at ${i}: ${bad}" }
+        }
+    }
+    Result<Vec<VocabEntry>, str>.Ok { value: entries.clone() }
+}
+
+/// Build the RBEM v1 binary from raw safetensors bytes and tokenizer.json text.
+pub fn pack_rbem(st_buf: [u8], tok_text: str, out_path: str) -> Result<PackOutput, str> {
+    let meta: SafetensorsMeta = match parse_safetensors_header(st_buf) {
+        .Ok { value } => value,
+        .Err { error } => return Result<PackOutput, str>.Err { error },
+    }
+    let entries: Vec<VocabEntry> = match parse_and_sort_vocab(tok_text, meta.orig_vocab) {
+        .Ok { value } => value,
+        .Err { error } => return Result<PackOutput, str>.Err { error },
+    }
+    encode_rbem(st_buf, meta.data_start, meta.dims, entries, out_path)
+}
+
+/// Encode sorted vocab entries and raw LE f32 rows into RBEM v1 format.
+pub fn encode_rbem(
+    st_buf: [u8],
+    data_start: u64,
+    dims: u64,
+    entries: [VocabEntry],
+    out_path: str,
+) -> Result<PackOutput, str> {
+    let v: u64 = entries.len()
+    let blob_len: u64 = 0u64
+    for i in 0u64..v {
+        blob_len += entries[i].bytes.len()
+    }
+    let total_bytes: u64 = 20u64 + (v + 1u64) * 4u64 + blob_len + v * 4u64 + v * dims
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    out.push_byte(0x52u8) // 'R'
+    out.push_byte(0x42u8) // 'B'
+    out.push_byte(0x45u8) // 'E'
+    out.push_byte(0x4Du8) // 'M'
+    out.push_u32_le(RBEM_VERSION)
+    out.push_u32_le(v.to_u32())
+    out.push_u32_le(dims.to_u32())
+    out.push_u32_le(blob_len.to_u32())
+
+    let off: u64 = 0u64
+    for i in 0u64..v {
+        out.push_u32_le(off.to_u32())
+        off += entries[i].bytes.len()
+    }
+    out.push_u32_le(off.to_u32())
+
+    for i in 0u64..v {
+        out.push_bytes(entries[i].bytes)
+    }
+
+    let weights: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v * dims)
+    let min_scale: f64 = std.f64.INFINITY
+    let max_scale: f64 = 0.0
+    let row_vals: Vec<f64> = Vec.with_capacity<f64>(dims)
+    for _d in 0u64..dims {
+        row_vals.push(0.0)
+    }
+
+    for i in 0u64..v {
+        let src_byte_off: u64 = data_start + entries[i].id * dims * 4u64
+        let mx: f64 = 0.0
+        for d in 0u64..dims {
+            let val: f64 = decode_f32_le(st_buf, src_byte_off + d * 4u64)
+            row_vals[d] = val
+            let a: f64 = std.f64.abs(val)
+            if a > mx {
+                mx = a
+            }
+        }
+        let sc: f64 = if mx > 0.0 { mx / 127.0 } else { 0.0 }
+        if sc > 0.0 && sc < min_scale {
+            min_scale = sc
+        }
+        if sc > max_scale {
+            max_scale = sc
+        }
+        let sc_e9_f: f64 = std.f64.floor(sc * 1000000000.0 + 0.5)
+        if sc_e9_f > 4294967295.0 {
+            return Result<PackOutput, str>.Err { error: "Scale overflow at row ${i}: ${sc}" }
+        }
+        let sc_e9: u64 = if sc * 1000000000.0 < 0.5 { 0u64 } else { sc_e9_f.to_u64() }
+        out.push_u32_le(sc_e9.to_u32())
+
+        for d in 0u64..dims {
+            let q: i64 = if sc > 0.0 {
+                let r: i64 = js_round_i64(row_vals[d] / sc)
+                if r < -127i64 { -127i64 } else if r > 127i64 { 127i64 } else { r }
+            } else {
+                0i64
+            }
+            weights.push_byte(i8_to_byte(q))
+        }
+    }
+
+    out.push_bytes(weights)
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let summary: PackSummary = PackSummary {
+        out_path: out_path.clone(),
+        vocab_size: v,
+        dims,
+        blob_len,
+        total_bytes,
+        min_scale,
+        max_scale,
+    }
+    Result<PackOutput, str>.Ok { value: PackOutput { bytes, summary } }
+}
