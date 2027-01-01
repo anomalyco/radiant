@@ -38,7 +38,7 @@ export function Transactions(props: Props) {
     wsRead<ReadonlyArray<Account>>(id, "/accounts?include_closed=true&include_system=true"),
   )
   const [categories] = createResource(ws, (id) =>
-    wsRead<ReadonlyArray<Account>>(id, "/categories?include_closed=true&include_system=true"),
+    wsRead<ReadonlyArray<Account>>(id, "/categories?include_closed=true&include_system=true&include_balances=false"),
   )
   const [transactions] = createResource(
     () => ({ ws: ws(), accountId: accountId() }),

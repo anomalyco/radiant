@@ -602,12 +602,12 @@ priv fn ps_execute(
     }
 }
 
-priv struct PsState {
-    next_tx_id: u64,
-    sessions: Vec<(u64, str)>,
+pub struct PsState {
+    priv next_tx_id: u64,
+    priv sessions: Vec<(u64, str)>,
 }
 
-priv fn ps_store_new() -> std.sync.Shared<std.sync.Mutex<PsState>> {
+pub fn ps_store_new() -> std.sync.Shared<std.sync.Mutex<PsState>> {
     std.sync.Shared.new_mutex<PsState>(PsState { next_tx_id: 1u64, sessions: [] })
 }
 
@@ -659,6 +659,13 @@ priv fn ps_remove_session(store: std.sync.Shared<std.sync.Mutex<PsState>>, tx_id
     })
 }
 
+priv fn ps_is_select(query: str) -> bool {
+    let bs: [u8] = query
+    let lead: u64 = ps_skip_ws(bs, 0u64)
+    let Option.Some(end) = ps_match_word(bs, lead, "select") else { return false }
+    end < bs.len() && (ps_is_ws(bs[end]) || bs[end] == 40u8)
+}
+
 priv fn ps_run_one(
     store: std.sync.Shared<std.sync.Mutex<PsState>>,
     base_url: str,
@@ -674,7 +681,24 @@ priv fn ps_run_one(
     let formatted: str = ps_format_sql(translated, params)?
     match tx {
         sql.TxScope.Auto => {
-            let outcome: PsOutcome = ps_execute(base_url, username, password, formatted, Option.None)?
+            let can_retry: bool = (kind is sql.BatchKind.Query) && ps_is_select(formatted)
+            let first: Result<PsOutcome, sql.Error> = try {
+                Result<PsOutcome, sql.Error>.Ok {
+                    value: ps_execute(base_url.clone(), username.clone(), password.clone(), formatted.clone(), Option.None)?,
+                }
+            } catch {
+                e => Result<PsOutcome, sql.Error>.Err { error: e }
+            }
+            let outcome: PsOutcome = match first {
+                Result.Ok { value } => value,
+                Result.Err { error } => {
+                    if can_retry && (error is sql.Error.Connection) {
+                        ps_execute(base_url, username, password, formatted, Option.None)?
+                    } else {
+                        fail error
+                    }
+                },
+            }
             ps_kind_outcome(kind, outcome)?
         },
         sql.TxScope.In(tx_id) => {
@@ -831,6 +855,45 @@ priv fn ps_finish_tx(
 }
 
 /// Live PlanetScale MySQL `sql.Db` over PlanetScale's official HTTPS JSON Execute endpoint.
+/// Shared-store variant of `PlanetScaleMySql` so concurrent `http.WorkerHandler`
+/// requests reuse one transaction-session table without allocating a mutex per request.
+pub layer PlanetScaleMySqlShared(
+    config: PlanetScaleConfig,
+    store: std.sync.Shared<std.sync.Mutex<PsState>>,
+): sql.Db needs { http.Client } {
+    fn dialect() -> sql.Dialect { sql.Dialect.Mysql }
+
+    fn run(
+        tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        ps_run_one(store, config.base_url.clone(), config.username.clone(), config.password.clone(), tx, kind, s, params)?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        ps_run_batch(store, config.base_url.clone(), config.username.clone(), config.password.clone(), tx, ops)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        ps_exec_script(config.base_url.clone(), config.username.clone(), config.password.clone(), s)?
+    }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        ps_begin(store, config.base_url.clone(), config.username.clone(), config.password.clone())?
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        ps_finish_tx(store, config.base_url.clone(), config.username.clone(), config.password.clone(), tx_id, "COMMIT")?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        ps_finish_tx(store, config.base_url.clone(), config.username.clone(), config.password.clone(), tx_id, "ROLLBACK")?
+    }
+}
+
 pub layer PlanetScaleMySql(config: PlanetScaleConfig): sql.Db needs { http.Client } {
     let store: std.sync.Shared<std.sync.Mutex<PsState>> = ps_store_new()
 

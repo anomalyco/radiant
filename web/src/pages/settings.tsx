@@ -227,7 +227,7 @@ function Categorization(props: {
   onChanged: () => Promise<ReadonlyArray<BootWorkspace>>
 }) {
   const ws = () => props.workspace.id
-  const [categories] = createResource(ws, (id) => wsRead<ReadonlyArray<Account>>(id, "/categories"))
+  const [categories] = createResource(ws, (id) => wsRead<ReadonlyArray<Account>>(id, "/categories?include_balances=false"))
   const [mode, setMode] = createSignal<CategorizeMode>(props.workspace.categorize_mode ?? "balanced")
   const [expenseId, setExpenseId] = createSignal(props.workspace.default_expense_category_id ?? "")
   const [incomeId, setIncomeId] = createSignal(props.workspace.default_income_category_id ?? "")
