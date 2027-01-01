@@ -1,0 +1,889 @@
+/// Standalone dataset validator porting the hard checks from Cost's
+/// `validate/src/{report,dataset,truth,ledger,rows,transfers,payees}.rs`.
+/// Uses a pure in-memory sync-replay ledger (no SQLite / `cost-match` dep;
+/// transfer matching itself is validated by Radiant's `POST /transfers/match`).
+namespace radiant.synth
+
+pub const MAX_FAILURES: u64 = 20u64
+/// Asset end-of-day overdraft floor ($1,000.00).
+pub const FAR_BELOW_ZERO_DOLLARS: i64 = 1000i64
+
+@derive(Eq, Show)
+pub struct CheckResult {
+    pub name: str,
+    pub ok: bool,
+    pub failure_count: u64,
+    pub details_json: str,
+    pub failures: Vec<str>,
+}
+
+pub struct Collector {
+    pub name: str,
+    pub failures: Vec<str>,
+    pub count: u64,
+}
+
+pub fn Collector.new(name: str) -> Collector {
+    Collector { name: name.clone(), failures: [], count: 0u64 }
+}
+
+pub fn Collector.add_fail(mut c: Collector, msg: str) {
+    c.count = c.count + 1u64
+    if c.failures.len() < MAX_FAILURES { c.failures.push(msg.clone()) }
+}
+
+pub fn Collector.finish(c: Collector, extra_fields_json: str) -> CheckResult {
+    let details: str = if extra_fields_json.len() == 0u64 {
+        "{\"failure_count\":${c.count}}"
+    } else {
+        "{\"failure_count\":${c.count},${extra_fields_json}}"
+    }
+    CheckResult {
+        name: c.name.clone(), ok: c.count == 0u64, failure_count: c.count,
+        details_json: details, failures: c.failures.clone(),
+    }
+}
+
+pub struct Dataset {
+    pub ledger: Ledger,
+    pub labels: Vec<Label>,
+    pub by_txn: Option<Map<str, Vec<ByTxnEntry>>>,
+    pub syncs: Vec<SyncFile>,
+    pub stats_applied: Map<str, u64>,
+    pub stats_eligible: Map<str, u64>,
+    pub extra_aliases: Map<str, str>,
+}
+
+pub struct ValidationReport {
+    pub ok: bool,
+    pub checks: Vec<CheckResult>,
+    pub noise_json: str,
+    pub counts_json: str,
+}
+
+pub fn ValidationReport.summary(r: ValidationReport) -> str {
+    let out: str = if r.ok { "validation: OK\n".clone() } else { "validation: FAILED\n".clone() }
+    for i in 0u64..r.checks.len() {
+        let c: CheckResult = r.checks[i].clone()
+        let st: str = if c.ok { "ok".clone() } else { "FAIL".clone() }
+        let fc: str = if c.failure_count > 0u64 { " (${c.failure_count} failures)" } else { "".clone() }
+        out.push("  ${pad_right(c.name, 22u64, ' ')} ${st}${fc}\n")
+        let show_n: u64 = std.num.min(5u64, c.failures.len())
+        for j in 0u64..show_n {
+            out.push("      - ${c.failures[j]}\n")
+        }
+    }
+    out.push("  counts: ${r.counts_json}\n")
+    out
+}
+
+pub fn encode_validation_report(r: ValidationReport, indent: u64) -> str {
+    let w: Jw = Jw.new()
+    w.obj_start()
+    w.key("checks"); w.arr_start()
+    for i in 0u64..r.checks.len() {
+        let c: CheckResult = r.checks[i].clone()
+        w.elem(); w.obj_start()
+        w.f_raw("details", c.details_json)
+        w.f_str_vec("failures", c.failures)
+        w.f_str("name", c.name)
+        w.f_bool("ok", c.ok)
+        w.obj_end()
+    }
+    w.arr_end()
+    w.f_raw("counts", r.counts_json)
+    w.f_raw("noise", r.noise_json)
+    w.f_bool("ok", r.ok)
+    w.obj_end()
+    w.finish_pretty(indent)
+}
+
+/// Parses `0001-2026-06-02-chase.json` -> `("2026-06-02", "chase")`.
+pub fn parse_sync_name(file: str) -> Option<(str, str)> {
+    if !file.ends_with(".json") { return .None }
+    let stem: str = str_slice(file, 0u64, file.len() - 5u64)
+    let d1: u64 = try { stem.find("-")? } catch { _e => return .None }
+    if d1 == 0u64 { return .None }
+    let rest: str = str_slice(stem, d1 + 1u64, stem.len())
+    if rest.len() < 12u64 || rest.byte(10u64) != '-' { return .None }
+    let date: str = str_slice(rest, 0u64, 10u64)
+    if !valid_date(date) { return .None }
+    let imp: str = str_slice(rest, 11u64, rest.len())
+    if imp.len() == 0u64 { return .None }
+    Option.Some((date, imp))
+}
+
+priv fn row_key(imp: str, acct: str, ext: str) -> str {
+    "${imp}\u{0}${acct}\u{0}${ext}"
+}
+
+priv fn acct_key(imp: str, acct: str) -> str {
+    "${imp}\u{0}${acct}"
+}
+
+priv fn ver_key(imp: str, acct: str, ext: str, pending: bool, amt: decimal.Decimal, date: str, payee: str) -> str {
+    let pf: str = if pending { "1".clone() } else { "0".clone() }
+    "${imp}\u{0}${acct}\u{0}${ext}\u{0}${pf}\u{0}${money_str(amt)}\u{0}${date}\u{0}${payee}"
+}
+
+// ---------------------------------------------------------------------------
+// In-memory sync replay (checks 1 & 2: imports, idempotent, ledger_matches_truth)
+// ---------------------------------------------------------------------------
+
+priv struct ReplayTxn {
+    acct_k: str,
+    ext_id: str,
+    date: str,
+    payee: str,
+    amount: decimal.Decimal,
+    pending: bool,
+    voided: bool,
+}
+
+priv struct ReplayState {
+    accounts: Set<str>,
+    key_to_id: Map<str, u64>,
+    txns: Vec<ReplayTxn>,
+}
+
+priv fn ReplayState.new() -> ReplayState {
+    ReplayState { accounts: Set.new<str>(), key_to_id: Map.new<str, u64>(), txns: [] }
+}
+
+priv fn apply_sync_batch(mut st: ReplayState, s: SyncFile, mut col: Collector) -> u64 {
+    let writes: u64 = 0u64
+    let batch_accts: Set<str> = Set.new<str>()
+    for i in 0u64..s.batch.accounts.len() {
+        let a: ImportedAccount = s.batch.accounts[i].clone()
+        if a.external_id.len() == 0u64 {
+            col.add_fail("${s.file}: account with empty external_id")
+            continue
+        }
+        if !batch_accts.insert(a.external_id.clone()) {
+            col.add_fail("${s.file}: duplicate account ${a.external_id}")
+        }
+        let ak: str = acct_key(s.importer, a.external_id)
+        if st.accounts.insert(ak) { writes = writes + 1u64 }
+    }
+    let seen_in_batch: Set<str> = Set.new<str>()
+    for i in 0u64..s.batch.transactions.len() {
+        let t: ImportedTxn = s.batch.transactions[i].clone()
+        if t.external_id.len() == 0u64 {
+            col.add_fail("${s.file}: transaction with empty external_id"); continue
+        }
+        if !valid_date(t.date) {
+            col.add_fail("${s.file}: invalid date ${t.date} on ${t.account}/${t.external_id}"); continue
+        }
+        if !batch_accts.contains(t.account) {
+            col.add_fail("${s.file}: row ${t.account}/${t.external_id} references undeclared account")
+        }
+        let rk: str = row_key(s.importer, t.account, t.external_id)
+        if !seen_in_batch.insert(rk.clone()) {
+            col.add_fail("${s.file}: duplicate row ${t.account}/${t.external_id} in same sync")
+            continue
+        }
+        let ak: str = acct_key(s.importer, t.account)
+        let py: str = t.payee.clone() ?? "".clone()
+        if st.key_to_id.lookup(rk.clone()) is .Some(id) {
+            if st.txns[id].pending && !st.txns[id].voided && !t.pending {
+                st.txns[id].date = t.date; st.txns[id].payee = py
+                st.txns[id].amount = t.amount; st.txns[id].pending = false
+                writes = writes + 1u64
+            }
+            continue
+        }
+        let replaced: bool = false
+        if t.replaces_pending is .Some(pid) {
+            let pk: str = row_key(s.importer, t.account, pid)
+            if st.key_to_id.lookup(pk) is .Some(id) {
+                if st.txns[id].pending && !st.txns[id].voided {
+                    st.txns[id].ext_id = t.external_id.clone()
+                    st.txns[id].date = t.date.clone(); st.txns[id].payee = py.clone()
+                    st.txns[id].amount = t.amount; st.txns[id].pending = t.pending
+                    st.key_to_id.insert(rk.clone(), id)
+                    writes = writes + 1u64
+                    replaced = true
+                }
+            }
+        }
+        if !replaced {
+            let id: u64 = st.txns.len()
+            st.txns.push(ReplayTxn {
+                acct_k: ak, ext_id: t.external_id, date: t.date, payee: py,
+                amount: t.amount, pending: t.pending, voided: false,
+            })
+            st.key_to_id.insert(rk, id)
+            writes = writes + 1u64
+        }
+    }
+    for i in 0u64..s.batch.accounts.len() {
+        let a: ImportedAccount = s.batch.accounts[i].clone()
+        let .Some(pids) = a.pending_ids else { continue }
+        let keep: Set<str> = Set.new<str>()
+        for j in 0u64..pids.len() { let _ = keep.insert(pids[j].clone()) }
+        let ak: str = acct_key(s.importer, a.external_id)
+        for ti in 0u64..st.txns.len() {
+            if st.txns[ti].pending && !st.txns[ti].voided && st.txns[ti].acct_k == ak {
+                if !keep.contains(st.txns[ti].ext_id) {
+                    st.txns[ti].voided = true
+                    writes = writes + 1u64
+                }
+            }
+        }
+    }
+    writes
+}
+
+priv fn check_imports_and_replay(ds: Dataset) -> (CheckResult, CheckResult, ReplayState) {
+    let st: ReplayState = ReplayState.new()
+    let imp_col: Collector = Collector.new("imports")
+    let rows: u64 = 0u64
+    let writes: u64 = 0u64
+    for i in 0u64..ds.syncs.len() {
+        rows = rows + ds.syncs[i].batch.transactions.len()
+        writes = writes + apply_sync_batch(mut st, ds.syncs[i], mut imp_col)
+    }
+    let imp_res: CheckResult = imp_col.finish("\"rows\":${rows},\"syncs\":${ds.syncs.len()},\"writes\":${writes}")
+
+    let idem_col: Collector = Collector.new("idempotent")
+    let again: u64 = 0u64
+    for i in 0u64..ds.syncs.len() {
+        let w: u64 = apply_sync_batch(mut st, ds.syncs[i], mut idem_col)
+        if w > 0u64 {
+            again = again + w
+            idem_col.add_fail("${ds.syncs[i].file}: replay wrote ${w} writes")
+        }
+    }
+    let idem_res: CheckResult = idem_col.finish("\"replay_writes\":${again}")
+    (imp_res, idem_res, st)
+}
+
+priv fn check_ledger_matches_truth(ds: Dataset, st: ReplayState) -> (CheckResult, str) {
+    let c: Collector = Collector.new("ledger_matches_truth")
+    let truth: Map<str, TrueTxn> = Map.new<str, TrueTxn>()
+    for i in 0u64..ds.ledger.txns.len() { truth.insert(ds.ledger.txns[i].id.clone(), ds.ledger.txns[i].clone()) }
+    let tracked: Set<str> = Set.new<str>()
+    for i in 0u64..ds.ledger.accounts.len() {
+        if ds.ledger.accounts[i].tracked { let _ = tracked.insert(ds.ledger.accounts[i].id.clone()) }
+    }
+    let groups: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+    for li in 0u64..ds.labels.len() {
+        let l: Label = ds.labels[li].clone()
+        match l.truth.txn.clone() {
+            .Some(tid) => match truth.lookup(tid.clone()) {
+                .None => c.add_fail("label ${l.importer}/${l.account}/${l.external_id}: truth txn ${tid} not in truth ledger"),
+                .Some(tt) => {
+                    if tt.account != l.truth.account {
+                        c.add_fail("label ${l.external_id}: truth.account ${l.truth.account} but ${tid} is on ${tt.account}")
+                    }
+                    if !money_eq(l.truth.amount, tt.amount) {
+                        c.add_fail("label ${l.external_id}: truth.amount differs from ${tid}")
+                    }
+                }
+            },
+            .None => if l.status != "dropped_hold" {
+                c.add_fail("label ${l.external_id}: truth.txn is null but status is ${l.status}")
+            },
+        }
+        let rk: str = row_key(l.importer, l.account, l.external_id)
+        match st.key_to_id.lookup(rk) {
+            .Some(id) => {
+                let g: Vec<u64> = groups.lookup(id) ?? []
+                g.push(li)
+                groups.insert(id, g)
+            }
+            .None => c.add_fail("label ${l.importer}/${l.account}/${l.external_id}: row not in replayed ledger"),
+        }
+    }
+
+    let primaries: Map<str, Set<u64>> = Map.new<str, Set<u64>>()
+    let extras: Map<str, decimal.Decimal> = Map.new<str, decimal.Decimal>()
+    let n_extras: u64 = 0u64
+    let n_voided: u64 = 0u64
+    let n_live: u64 = 0u64
+    let n_grouped: u64 = 0u64
+    for id in 0u64..st.txns.len() {
+        let r: ReplayTxn = st.txns[id].clone()
+        let .Some(lis) = groups.lookup(id) else {
+            if !r.voided { c.add_fail("ledger txn ${id} (${r.date} ${r.payee}) has no label") }
+            continue
+        }
+        n_grouped = n_grouped + 1u64
+        let live: bool = !r.voided && !r.pending
+        if r.voided { n_voided = n_voided + 1u64 }
+        if live { n_live = n_live + 1u64 }
+        let what: str = "${ds.labels[lis[0]].external_id} (${r.date} ${money_str(r.amount)})"
+        if r.pending && !r.voided { c.add_fail("${what}: still pending after the last sync") }
+        let any_prim: bool = false
+        let any_posted: bool = false
+        let all_drop: bool = true
+        let all_extra_or_drop: bool = true
+        let ts: Set<str> = Set.new<str>()
+        for k in 0u64..lis.len() {
+            let ls: str = ds.labels[lis[k]].status.clone()
+            if ls == "pending" || ls == "posted" {
+                any_prim = true
+                if ds.labels[lis[k]].truth.txn is .Some(tid) { let _ = ts.insert(tid.clone()) }
+            }
+            if ls == "posted" { any_posted = true }
+            if ls != "dropped_hold" { all_drop = false }
+            if ls != "duplicate" && ls != "id_changed" && ls != "dropped_hold" { all_extra_or_drop = false }
+        }
+        if any_prim {
+            if ts.len() > 1u64 { c.add_fail("${what}: one ledger txn holds several truth txns") }
+            if r.voided && any_posted { c.add_fail("${what}: a posted row ended voided") }
+            if live {
+                let tv: [str] = ts.items_view()
+                for k in 0u64..tv.len() {
+                    let tid: str = tv[k].clone()
+                    let ps: Set<u64> = primaries.lookup(tid.clone()) ?? Set.new<u64>()
+                    let _ = ps.insert(id)
+                    primaries.insert(tid, ps)
+                }
+            }
+        } else if all_drop {
+            if !r.voided { c.add_fail("${what}: dropped hold is not voided") }
+        } else if all_extra_or_drop {
+            if live {
+                n_extras = n_extras + 1u64
+                let best_li: u64 = lis[0]
+                let best_sync: str = "".clone()
+                for k in 0u64..lis.len() {
+                    let ls: str = ds.labels[lis[k]].status.clone()
+                    if (ls == "duplicate" || ls == "id_changed") && ds.labels[lis[k]].sync >= best_sync {
+                        best_sync = ds.labels[lis[k]].sync.clone(); best_li = lis[k]
+                    }
+                }
+                let bl: Label = ds.labels[best_li].clone()
+                let ak: str = acct_key(bl.importer, bl.account)
+                extras.insert(ak.clone(), money_add(extras.lookup(ak) ?? money_zero(), bl.row.amount))
+            }
+        } else {
+            c.add_fail("${what}: unknown label status")
+        }
+    }
+
+    let tracked_txns: u64 = 0u64
+    let matched_txns: u64 = 0u64
+    for i in 0u64..ds.ledger.txns.len() {
+        let t: TrueTxn = ds.ledger.txns[i].clone()
+        if !tracked.contains(t.account) { continue }
+        tracked_txns = tracked_txns + 1u64
+        let cnt: u64 = match primaries.lookup(t.id.clone()) { .Some(ps) => ps.len(), .None => 0u64 }
+        if cnt == 1u64 { matched_txns = matched_txns + 1u64 }
+        else if cnt == 0u64 { c.add_fail("truth txn ${t.id} (${t.date} ${money_str(t.amount)} ${t.kind} on ${t.account}) has no live ledger txn") }
+        else { c.add_fail("truth txn ${t.id} appears as ${cnt} live ledger txns") }
+    }
+
+    let feed_n: u64 = check_feed_balances(ds, st, extras, mut c)
+    let counts_j: str = "{\"extras\":${n_extras},\"feed_accounts\":${feed_n},\"labelled_ledger_txns\":${n_grouped},\"ledger_txns\":${st.txns.len()},\"live\":${n_live},\"matched_truth_txns\":${matched_txns},\"tracked_truth_txns\":${tracked_txns},\"voided\":${n_voided}}"
+    (c.finish("\"counts\":${counts_j}"), counts_j)
+}
+
+priv fn check_feed_balances(ds: Dataset, st: ReplayState, extras: Map<str, decimal.Decimal>, mut c: Collector) -> u64 {
+    let feed_map: Map<str, Set<str>> = Map.new<str, Set<str>>()
+    for i in 0u64..ds.labels.len() {
+        let ak: str = acct_key(ds.labels[i].importer, ds.labels[i].account)
+        let s: Set<str> = feed_map.lookup(ak.clone()) ?? Set.new<str>()
+        let _ = s.insert(ds.labels[i].truth.account.clone())
+        feed_map.insert(ak, s)
+    }
+    for i in 0u64..ds.syncs.len() {
+        for j in 0u64..ds.syncs[i].batch.accounts.len() {
+            let ak: str = acct_key(ds.syncs[i].importer, ds.syncs[i].batch.accounts[j].external_id)
+            if !feed_map.contains(ak) { feed_map.insert(ak, Set.new<str>()) }
+        }
+    }
+    let books: Map<str, decimal.Decimal> = Map.new<str, decimal.Decimal>()
+    for i in 0u64..st.txns.len() {
+        if !st.txns[i].voided && !st.txns[i].pending {
+            let ak: str = st.txns[i].acct_k.clone()
+            books.insert(ak.clone(), money_add(books.lookup(ak) ?? money_zero(), st.txns[i].amount))
+        }
+    }
+    let keys: Vec<str> = sorted_keys(feed_map)
+    for i in 0u64..keys.len() {
+        let ak: str = keys[i].clone()
+        let disp: str = ak.replace("\u{0}", "/")
+        let ts: Set<str> = feed_map.lookup(ak.clone()) ?? Set.new<str>()
+        if ts.len() != 1u64 {
+            c.add_fail("feed account ${disp} maps to ${ts.len()} truth accounts, expected 1")
+            continue
+        }
+        let ta: str = ts.items_view()[0].clone()
+        let .Some(bal) = ds.ledger.balances.lookup(ta.clone()) else {
+            c.add_fail("feed account ${disp}: no truth balance for ${ta}"); continue
+        }
+        let extra: decimal.Decimal = extras.lookup(ak.clone()) ?? money_zero()
+        let expected: decimal.Decimal = money_add(money_sub(bal.closing, bal.opening), extra)
+        let actual: decimal.Decimal = books.lookup(ak) ?? money_zero()
+        if !money_eq(actual, expected) {
+            c.add_fail("feed account ${disp}: book ${money_str(actual)} != expected ${money_str(expected)} (extras ${money_str(extra)})")
+        }
+    }
+    keys.len()
+}
+
+// ---------------------------------------------------------------------------
+// Check 3: truth_consistent & truth_balances & transfer_amounts & payee_plain
+// ---------------------------------------------------------------------------
+
+pub fn transfer_groups(txns: Vec<TrueTxn>) -> Map<str, Vec<(str, str, decimal.Decimal)>> {
+    let groups: Map<str, Vec<(str, str, decimal.Decimal)>> = Map.new<str, Vec<(str, str, decimal.Decimal)>>()
+    for i in 0u64..txns.len() {
+        let t: TrueTxn = txns[i].clone()
+        let had_split: bool = false
+        if t.splits is .Some(sp) {
+            for j in 0u64..sp.len() {
+                if sp[j].transfer is .Some(xid) {
+                    had_split = true
+                    let list = groups.lookup(xid.clone()) ?? []
+                    list.push((t.id.clone(), t.account.clone(), sp[j].amount))
+                    groups.insert(xid.clone(), list)
+                }
+            }
+        }
+        if !had_split {
+            if t.transfer is .Some(tr) {
+                let list = groups.lookup(tr.id.clone()) ?? []
+                list.push((t.id.clone(), t.account.clone(), t.amount))
+                groups.insert(tr.id.clone(), list)
+            }
+        }
+    }
+    groups
+}
+
+pub fn check_truth_consistent(ds: Dataset) -> CheckResult {
+    let c: Collector = Collector.new("truth_consistent")
+    let by_id: Map<str, TrueTxn> = Map.new<str, TrueTxn>()
+    for i in 0u64..ds.ledger.txns.len() {
+        let id: str = ds.ledger.txns[i].id.clone()
+        if by_id.contains(id) { c.add_fail("duplicate truth txn id ${id}") }
+        by_id.insert(id, ds.ledger.txns[i].clone())
+    }
+    let tracked: Set<str> = Set.new<str>()
+    let accounts: Set<str> = Set.new<str>()
+    for i in 0u64..ds.ledger.accounts.len() {
+        let a: Account = ds.ledger.accounts[i].clone()
+        if !accounts.insert(a.id.clone()) { c.add_fail("duplicate account id ${a.id}") }
+        if a.tracked { let _ = tracked.insert(a.id) }
+    }
+    let cats: Set<str> = Set.new<str>()
+    for i in 0u64..ds.ledger.categories.len() { let _ = cats.insert(ds.ledger.categories[i].id.clone()) }
+
+    let groups = transfer_groups(ds.ledger.txns)
+    let gkeys: Vec<str> = sorted_keys(groups)
+    for i in 0u64..gkeys.len() {
+        let gid: str = gkeys[i].clone()
+        let legs = groups.lookup(gid.clone()) ?? []
+        let sum: decimal.Decimal = money_zero()
+        let tset: Set<str> = Set.new<str>()
+        for j in 0u64..legs.len() {
+            sum = money_add(sum, legs[j].2)
+            let _ = tset.insert(legs[j].0.clone())
+            if !tracked.contains(legs[j].1) { c.add_fail("transfer ${gid}: leg ${legs[j].0} on untracked account ${legs[j].1}") }
+        }
+        if !sum.is_zero() { c.add_fail("transfer ${gid}: legs sum to ${money_str(sum)}, not 0") }
+        if legs.len() < 2u64 || tset.len() < 2u64 { c.add_fail("transfer ${gid}: needs two legs on two txns") }
+    }
+
+    let refunds: u64 = 0u64
+    for i in 0u64..ds.ledger.txns.len() {
+        let t: TrueTxn = ds.ledger.txns[i].clone()
+        if !valid_date(t.date) { c.add_fail("${t.id}: invalid date ${t.date}") }
+        if !accounts.contains(t.account) { c.add_fail("${t.id}: unknown account ${t.account}") }
+        if t.transfer is .Some(tr) {
+            match by_id.lookup(tr.counterpart.clone()) {
+                .None => c.add_fail("${t.id}: transfer counterpart ${tr.counterpart} does not exist"),
+                .Some(cp) => {
+                    let back: bool = match cp.transfer {
+                        .Some(ctr) => ctr.id == tr.id && ctr.counterpart == t.id,
+                        .None => {
+                            let hit: bool = false
+                            if cp.splits is .Some(sp) {
+                                for j in 0u64..sp.len() {
+                                    if sp[j].transfer is .Some(sid) && sid == tr.id { hit = true }
+                                }
+                            }
+                            hit
+                        }
+                    }
+                    if !back { c.add_fail("${t.id}: counterpart ${cp.id} does not point back (transfer ${tr.id})") }
+                }
+            }
+        }
+        if t.refund_of is .Some(of_id) {
+            refunds = refunds + 1u64
+            match by_id.lookup(of_id.clone()) {
+                .None => c.add_fail("${t.id}: refund_of ${of_id} does not exist"),
+                .Some(p) => {
+                    if p.kind != "purchase" { c.add_fail("${t.id}: refund_of ${of_id} is a ${p.kind}, not a purchase") }
+                    if p.date > t.date || p.id == t.id { c.add_fail("${t.id}: refund (${t.date}) is not after purchase ${of_id} (${p.date})") }
+                    if p.merchant.is_none() || p.merchant != t.merchant { c.add_fail("${t.id}: refund merchant != purchase merchant") }
+                    if money_abs(t.amount).gt(money_abs(p.amount)) { c.add_fail("${t.id}: |refund| > |purchase|") }
+                    if t.kind == "refund" && t.amount.signum() == p.amount.signum() { c.add_fail("${t.id}: refund has the purchase's sign") }
+                }
+            }
+        }
+        if t.splits is .Some(sp) {
+            let sum: decimal.Decimal = money_zero()
+            for j in 0u64..sp.len() {
+                sum = money_add(sum, sp[j].amount)
+                if sp[j].category.is_none() && sp[j].transfer.is_none() {
+                    c.add_fail("${t.id}: split with neither category nor transfer")
+                }
+                if sp[j].category is .Some(sc) && !cats.contains(sc) { c.add_fail("${t.id}: unknown category ${sc}") }
+            }
+            if !money_eq(sum, t.amount) { c.add_fail("${t.id}: splits sum to ${money_str(sum)}, amount is ${money_str(t.amount)}") }
+        }
+        if t.category is .Some(cat) && !cats.contains(cat) { c.add_fail("${t.id}: unknown category ${cat}") }
+    }
+    c.finish("\"refunds\":${refunds},\"transfers\":${gkeys.len()},\"txns\":${ds.ledger.txns.len()}")
+}
+
+pub fn check_truth_balances(ds: Dataset) -> CheckResult {
+    let c: Collector = Collector.new("truth_balances")
+    let floor_amt: decimal.Decimal = money_from_dollars(0i64 - FAR_BELOW_ZERO_DOLLARS)
+    for ai in 0u64..ds.ledger.accounts.len() {
+        let a: Account = ds.ledger.accounts[ai].clone()
+        if !a.tracked { continue }
+        let .Some(bal) = ds.ledger.balances.lookup(a.id.clone()) else {
+            c.add_fail("${a.id}: no truth balance"); continue
+        }
+        let txns: Vec<TrueTxn> = []
+        for ti in 0u64..ds.ledger.txns.len() {
+            if ds.ledger.txns[ti].account == a.id { txns.push(ds.ledger.txns[ti].clone()) }
+        }
+        txns.sort_by { (x: TrueTxn, y: TrueTxn) -> Ordering =>
+            let cd = cmp_str(x.date, y.date)
+            if cd is .Equal { cmp_str(x.id, y.id) } else { cd }
+        }
+        let running: decimal.Decimal = bal.opening
+        let worst: Option<(str, decimal.Decimal)> = .None
+        let i: u64 = 0u64
+        let liab: bool = liability_kind(a.kind)
+        while i < txns.len() {
+            let day: str = txns[i].date.clone()
+            while i < txns.len() && txns[i].date == day {
+                running = money_add(running, txns[i].amount)
+                i = i + 1u64
+            }
+            let bad: bool = if liab {
+                match a.credit_limit { .Some(lim) => money_neg(running).gt(lim), .None => false }
+            } else {
+                running.lt(floor_amt)
+            }
+            if bad {
+                let worse: bool = match worst.clone() { .Some(w) => running.lt(w.1), .None => true }
+                if worse { worst = .Some((day, running)) }
+            }
+        }
+        if !money_eq(running, bal.closing) {
+            c.add_fail("${a.id}: opening ${money_str(bal.opening)} + txns = ${money_str(running)}, closing says ${money_str(bal.closing)}")
+        }
+        if worst is .Some(w) {
+            if liab { c.add_fail("${a.id}: owes ${money_str(money_neg(w.1))} on ${w.0}, over credit limit") }
+            else { c.add_fail("${a.id}: balance ${money_str(w.1)} on ${w.0}, far below zero") }
+        }
+    }
+    c.finish("\"far_below_zero\":\"${money_str(money_from_dollars(FAR_BELOW_ZERO_DOLLARS))}\"")
+}
+
+priv fn transfer_part(t: TrueTxn, id: str, row_amt: decimal.Decimal) -> decimal.Decimal {
+    if t.splits is .Some(sp) {
+        let any_tr: bool = false
+        let sum: decimal.Decimal = money_zero()
+        for i in 0u64..sp.len() {
+            if sp[i].transfer is .Some(sid) {
+                any_tr = true
+                if sid == id { sum = money_add(sum, sp[i].amount) }
+            }
+        }
+        if any_tr { return money_add(sum, money_sub(row_amt, t.amount)) }
+    }
+    row_amt
+}
+
+pub fn check_transfer_amounts(ds: Dataset) -> CheckResult {
+    let c: Collector = Collector.new("transfer_amounts")
+    let tracked: Set<str> = Set.new<str>()
+    for i in 0u64..ds.ledger.accounts.len() {
+        if ds.ledger.accounts[i].tracked { let _ = tracked.insert(ds.ledger.accounts[i].id.clone()) }
+    }
+    let by_id: Map<str, TrueTxn> = Map.new<str, TrueTxn>()
+    for i in 0u64..ds.ledger.txns.len() { by_id.insert(ds.ledger.txns[i].id.clone(), ds.ledger.txns[i].clone()) }
+    let posted: Map<str, Label> = Map.new<str, Label>()
+    for i in 0u64..ds.labels.len() {
+        if ds.labels[i].status != "posted" { continue }
+        let .Some(tid) = ds.labels[i].truth.txn.clone() else { continue }
+        let take: bool = match posted.lookup(tid.clone()) { .Some(prev) => prev.sync <= ds.labels[i].sync, .None => true }
+        if take { posted.insert(tid, ds.labels[i].clone()) }
+    }
+    let groups = transfer_groups(ds.ledger.txns)
+    let gkeys: Vec<str> = sorted_keys(groups)
+    let legs_of: Set<str> = Set.new<str>()
+    for i in 0u64..gkeys.len() {
+        let legs = groups.lookup(gkeys[i].clone()) ?? []
+        for j in 0u64..legs.len() { let _ = legs_of.insert(legs[j].0.clone()) }
+    }
+    for i in 0u64..ds.labels.len() {
+        let l: Label = ds.labels[i].clone()
+        let .Some(tid) = l.truth.txn else { continue }
+        if !legs_of.contains(tid) || l.status == "dropped_hold" { continue }
+        if by_id.lookup(tid.clone()) is .Some(t) {
+            if !money_eq(l.row.amount, t.amount) {
+                c.add_fail("${tid}: rendered row ${l.importer}/${l.account}/${l.external_id} shows ${money_str(l.row.amount)}, truth is ${money_str(t.amount)}")
+            }
+        }
+    }
+    let pairs: u64 = 0u64
+    let checked: u64 = 0u64
+    let unposted: u64 = 0u64
+    for i in 0u64..gkeys.len() {
+        let gid: str = gkeys[i].clone()
+        let legs = groups.lookup(gid.clone()) ?? []
+        if legs.len() != 2u64 || !tracked.contains(legs[0].1) || !tracked.contains(legs[1].1) { continue }
+        pairs = pairs + 1u64
+        let .Some(t0) = by_id.lookup(legs[0].0.clone()) else { unposted = unposted + 1u64; continue }
+        let .Some(t1) = by_id.lookup(legs[1].0.clone()) else { unposted = unposted + 1u64; continue }
+        let .Some(l0) = posted.lookup(legs[0].0.clone()) else { unposted = unposted + 1u64; continue }
+        let .Some(l1) = posted.lookup(legs[1].0.clone()) else { unposted = unposted + 1u64; continue }
+        checked = checked + 1u64
+        let p0: decimal.Decimal = transfer_part(t0, gid, l0.row.amount)
+        let p1: decimal.Decimal = transfer_part(t1, gid, l1.row.amount)
+        if !money_add(p0, p1).is_zero() {
+            c.add_fail("transfer ${gid}: posted legs ${t0.id} (${money_str(p0)}) and ${t1.id} (${money_str(p1)}) are not opposites")
+        }
+    }
+    c.finish("\"checked\":${checked},\"legs_unposted\":${unposted},\"pairs\":${pairs}")
+}
+
+pub fn check_payee_plain(ds: Dataset) -> CheckResult {
+    let c: Collector = Collector.new("payee_plain")
+    let parens: u64 = 0u64
+    let tails: u64 = 0u64
+    for i in 0u64..ds.ledger.txns.len() {
+        if ds.ledger.txns[i].payee is .Some(p) {
+            if has_parens(p) { parens = parens + 1u64; c.add_fail("${ds.ledger.txns[i].id}: true payee has parentheses: ${p}") }
+            if descriptive_tail(p).is_some() { tails = tails + 1u64 }
+        }
+    }
+    let missing_gp: u64 = 0u64
+    let unreach: u64 = 0u64
+    for i in 0u64..ds.labels.len() {
+        let l: Label = ds.labels[i].clone()
+        if !l.golden_present {
+            missing_gp = missing_gp + 1u64
+            c.add_fail("label ${l.external_id}: missing golden_payee field")
+            continue
+        }
+        if l.golden_payee is .Some(gp) {
+            if has_parens(gp) { c.add_fail("label ${l.external_id}: golden_payee has parentheses: ${gp}") }
+            let bad: Vec<str> = unreachable_tokens_with(gp, l.row.payee, ds.extra_aliases)
+            if bad.len() > 0u64 {
+                unreach = unreach + 1u64
+                c.add_fail("label ${l.external_id}: golden_payee '${gp}' unreachable from '${l.row.payee}' (${std.text.join(bad, ", ")})")
+            }
+        }
+    }
+    c.finish("\"descriptive_tails\":${tails},\"missing_golden\":${missing_gp},\"parens\":${parens},\"unreachable\":${unreach}")
+}
+
+// ---------------------------------------------------------------------------
+// Check 4: rows_labels & noise_rates
+// ---------------------------------------------------------------------------
+
+pub fn check_rows_labels(ds: Dataset) -> CheckResult {
+    let c: Collector = Collector.new("rows_labels")
+    let labelled: Set<str> = Set.new<str>()
+    for i in 0u64..ds.labels.len() {
+        let l: Label = ds.labels[i].clone()
+        let _ = labelled.insert(ver_key(l.importer, l.account, l.external_id, l.row.pending, l.row.amount, l.row.date, l.row.payee))
+    }
+    let seen_sync: Set<str> = Set.new<str>()
+    let rows: u64 = 0u64
+    for i in 0u64..ds.syncs.len() {
+        let s: SyncFile = ds.syncs[i].clone()
+        for j in 0u64..s.batch.transactions.len() {
+            rows = rows + 1u64
+            let t: ImportedTxn = s.batch.transactions[j].clone()
+            let py: str = t.payee ?? "".clone()
+            let vk: str = ver_key(s.importer, t.account, t.external_id, t.pending, t.amount, t.date, py)
+            if !labelled.contains(vk) {
+                c.add_fail("${s.file}: row ${t.account}/${t.external_id} (${t.date} ${money_str(t.amount)}) has no label")
+            }
+            let _ = seen_sync.insert("${s.importer}\u{0}${s.date}\u{0}${vk}")
+        }
+    }
+    for i in 0u64..ds.labels.len() {
+        let l: Label = ds.labels[i].clone()
+        let vk: str = ver_key(l.importer, l.account, l.external_id, l.row.pending, l.row.amount, l.row.date, l.row.payee)
+        if !seen_sync.contains("${l.importer}\u{0}${l.sync}\u{0}${vk}") {
+            c.add_fail("label ${l.importer}/${l.account}/${l.external_id} (sync ${l.sync}) has no matching row in that sync")
+        }
+    }
+    match ds.by_txn {
+        .None => c.add_fail("labels/by-txn.json is missing"),
+        .Some(bt) => {
+            let entries: Set<str> = Set.new<str>()
+            let bkeys: Vec<str> = sorted_keys(bt)
+            for i in 0u64..bkeys.len() {
+                let tid: str = bkeys[i].clone()
+                let xs = bt.lookup(tid.clone()) ?? []
+                for j in 0u64..xs.len() {
+                    let _ = entries.insert("${tid}\u{0}${xs[j].importer}\u{0}${xs[j].account}\u{0}${xs[j].external_id}\u{0}${xs[j].status}")
+                }
+            }
+            let from_labels: Set<str> = Set.new<str>()
+            for i in 0u64..ds.labels.len() {
+                let l: Label = ds.labels[i].clone()
+                if l.truth.txn is .Some(tid) {
+                    let k: str = "${tid}\u{0}${l.importer}\u{0}${l.account}\u{0}${l.external_id}\u{0}${l.status}"
+                    let _ = from_labels.insert(k.clone())
+                    if !entries.contains(k) { c.add_fail("label ${tid}/${l.external_id} missing from by-txn.json") }
+                }
+            }
+            let ev: [str] = entries.items_view()
+            for i in 0u64..ev.len() {
+                if !from_labels.contains(ev[i]) { c.add_fail("by-txn.json entry has no label: ${ev[i].replace("\u{0}", "/")}") }
+            }
+        }
+    }
+    c.finish("\"label_versions\":${labelled.len()},\"labels\":${ds.labels.len()},\"rows\":${rows}")
+}
+
+pub fn check_noise_rates(ds: Dataset, targets_opt: Option<Map<str, TargetSpec>>) -> (CheckResult, str) {
+    let c: Collector = Collector.new("noise_rates")
+    let ver_seen: Set<str> = Set.new<str>()
+    let ver_posted: Set<str> = Set.new<str>()
+    let ver_noise: Set<str> = Set.new<str>()
+    let applied: Map<str, u64> = Map.new<str, u64>()
+    let applied_settled: Map<str, u64> = Map.new<str, u64>()
+    let all_types: Set<str> = Set.new<str>()
+    for i in 0u64..ds.labels.len() {
+        let l: Label = ds.labels[i].clone()
+        let vk: str = ver_key(l.importer, l.account, l.external_id, l.row.pending, l.row.amount, l.row.date, l.row.payee)
+        let _ = ver_seen.insert(vk.clone())
+        if l.status == "posted" { let _ = ver_posted.insert(vk.clone()) }
+        for j in 0u64..l.noise.len() {
+            let nk: str = l.noise[j].kind.clone()
+            let _ = all_types.insert(nk.clone())
+            if ver_noise.insert("${vk}\u{0}${nk}") {
+                applied.insert(nk.clone(), (applied.lookup(nk.clone()) ?? 0u64) + 1u64)
+                if !l.row.pending {
+                    applied_settled.insert(nk.clone(), (applied_settled.lookup(nk.clone()) ?? 0u64) + 1u64)
+                }
+            }
+        }
+    }
+    let has_tg: bool = targets_opt.is_some()
+    let tmap: Map<str, TargetSpec> = match targets_opt { .Some(m) => m.clone(), .None => Map.new<str, TargetSpec>() }
+    let tkeys: Vec<str> = sorted_keys(tmap)
+    for i in 0u64..tkeys.len() { let _ = all_types.insert(tkeys[i].clone()) }
+    let types: Vec<str> = []
+    let tv: [str] = all_types.items_view()
+    for i in 0u64..tv.len() { types.push(tv[i].clone()) }
+    types.sort()
+
+    let off: Vec<str> = []
+    let nw: Jw = Jw.new()
+    nw.obj_start()
+    nw.f_u64("posted_rows", ver_posted.len())
+    nw.f_u64("rows", ver_seen.len())
+    nw.f_bool("targets", has_tg)
+    nw.key("types"); nw.obj_start()
+    for i in 0u64..types.len() {
+        let ty: str = types[i].clone()
+        let all_n: u64 = applied.lookup(ty.clone()) ?? 0u64
+        let tg: Option<TargetSpec> = tmap.lookup(ty.clone())
+        let per_el: bool = match tg.clone() { .Some(s) => s.per == "eligible", .None => false }
+        let counted: u64 = all_n
+        let elig_opt: Option<u64> = .None
+        if per_el {
+            match ds.stats_applied.lookup(ty.clone()) {
+                .Some(a) => {
+                    if all_n < a { c.add_fail("${ty}: render-stats says ${a} rows got it but only ${all_n} label versions record it") }
+                    counted = a
+                }
+                .None => { counted = all_n }
+            }
+            elig_opt = ds.stats_eligible.lookup(ty.clone())
+        } else {
+            counted = applied_settled.lookup(ty.clone()) ?? 0u64
+            elig_opt = .Some(ver_posted.len())
+        }
+        let rate_opt: Option<f64> = match elig_opt {
+            .Some(e) if e > 0u64 => .Some(counted.to_f64() / e.to_f64()),
+            _ => .None,
+        }
+        let tg_judged: bool = match tg.clone() { .Some(s) => s.judged, .None => false }
+        let judged: bool = tg_judged && (elig_opt ?? 0u64) >= 20u64
+        let ok: bool = match (judged, tg.clone(), rate_opt) {
+            (true, .Some(s), .Some(r)) => std.f64.abs(r - s.rate) <= s.tolerance + 0.000000001,
+            _ => true,
+        }
+        if !ok {
+            if tg.clone() is .Some(s) {
+                off.push("${ty}: rate ${f64_fixed(rate_opt ?? 0.0, 4u64)} (${counted}/${elig_opt ?? 0u64}) outside ${s.rate} +- ${s.tolerance}")
+            }
+        }
+        nw.key(ty); nw.obj_start()
+        nw.f_u64("applied", all_n); nw.f_u64("counted", counted)
+        match elig_opt { .Some(e) => nw.f_u64("eligible", e), .None => nw.f_null("eligible") }
+        nw.f_bool("judged", judged); nw.f_bool("ok", ok)
+        match rate_opt { .Some(r) => nw.f_f64("rate", r), .None => nw.f_null("rate") }
+        match tg {
+            .Some(s) => { nw.f_str("per", s.per); nw.f_f64("target", s.rate); nw.f_bool("target_judged", s.judged); nw.f_f64("tolerance", s.tolerance) }
+            .None => { nw.f_null("per"); nw.f_null("target"); nw.f_null("target_judged"); nw.f_null("tolerance") }
+        }
+        nw.obj_end()
+    }
+    nw.obj_end(); nw.obj_end()
+    let ow: Jw = Jw.new()
+    ow.arr_start()
+    for i in 0u64..off.len() { ow.elem(); ow.v_str(off[i]) }
+    ow.arr_end()
+    let extra: str = "\"off_in_this_household\":${ow.finish()},\"rows\":${ver_seen.len()},\"targets_loaded\":${if has_tg { "true" } else { "false" }}"
+    (c.finish(extra), nw.finish())
+}
+
+pub fn validate_dataset(ds: Dataset, targets_opt: Option<Map<str, TargetSpec>>) -> ValidationReport {
+    let ir = check_imports_and_replay(ds)
+    let lr = check_ledger_matches_truth(ds, ir.2)
+    let tc = check_truth_consistent(ds)
+    let tb = check_truth_balances(ds)
+    let ta = check_transfer_amounts(ds)
+    let pp = check_payee_plain(ds)
+    let rl = check_rows_labels(ds)
+    let nr = check_noise_rates(ds, targets_opt)
+    let sync_rows: u64 = 0u64
+    for i in 0u64..ds.syncs.len() { sync_rows = sync_rows + ds.syncs[i].batch.transactions.len() }
+    let counts_json: str = "{\"labels\":${ds.labels.len()},\"ledger\":${lr.1},\"sync_rows\":${sync_rows},\"syncs\":${ds.syncs.len()},\"truth_txns\":${ds.ledger.txns.len()}}"
+    let checks: Vec<CheckResult> = [ir.0, ir.1, lr.0, tc, tb, ta, pp, rl, nr.0]
+    let ok: bool = true
+    for i in 0u64..checks.len() { if !checks[i].ok { ok = false } }
+    ValidationReport { ok, checks, noise_json: nr.1, counts_json }
+}
+
+pub fn dataset_from_render(ledger: Ledger, out: RenderOutput) -> Dataset {
+    let sa: Map<str, u64> = Map.new<str, u64>()
+    let se: Map<str, u64> = Map.new<str, u64>()
+    let sk: Vec<str> = sorted_keys(out.stats)
+    for i in 0u64..sk.len() {
+        let k: str = sk[i].clone()
+        if out.stats.lookup(k.clone()) is .Some(s) {
+            sa.insert(k.clone(), s.applied)
+            se.insert(k, s.eligible)
+        }
+    }
+    Dataset {
+        ledger: ledger.clone(),
+        labels: out.labels.clone(),
+        by_txn: .Some(out.by_txn.clone()),
+        syncs: out.syncs.clone(),
+        stats_applied: sa,
+        stats_eligible: se,
+        extra_aliases: Map.new<str, str>(),
+    }
+}

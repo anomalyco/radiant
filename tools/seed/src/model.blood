@@ -1,0 +1,529 @@
+/// Pure CLI options, exact amount formatting, date math, account/category mapping, and chunking.
+namespace seed.synthetic
+
+pub const DEFAULT_BASE_URL: str = "http://127.0.0.1:5180/radiant-blood"
+pub const DEFAULT_DATA_DIR: str = "datasets/synthetic"
+pub const DEFAULT_HOUSEHOLDS: str = "hh-0001,hh-0002,hh-0003"
+pub const DEFAULT_SLUG_PREFIX: str = "demo-"
+pub const DEFAULT_CHUNK_SIZE: u64 = 200u64
+
+@derive(Eq, Show)
+pub struct SeedOptions {
+    pub base_url: str,
+    pub data_dir: str,
+    pub households: Vec<str>,
+    pub cookie: str,
+    pub origin: str,
+    pub mode: str,
+    pub slug_prefix: str,
+    pub chunk_size: u64,
+    pub keep_noise_dups: bool,
+    pub dry_run: bool,
+    pub show_help: bool,
+}
+
+@derive(Eq, Show)
+pub struct CategoryTarget {
+    pub parent: Option<str>,
+    pub name: str,
+}
+
+@derive(Eq, Show)
+pub struct ChunkRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn usage_text() -> str {
+    let s: str = "Usage: seed-synthetic [options]\n\nOptions:\n".clone()
+    s.push("  --base-url <url>        Server base URL (default: http://127.0.0.1:5180/radiant-blood)\n")
+    s.push("  --data-dir <dir>        Synthetic dataset directory (default: datasets/synthetic)\n")
+    s.push("  --households <csv>      Comma-separated household IDs (default: hh-0001,hh-0002,hh-0003)\n")
+    s.push("  --cookie <name=val>     Session cookie (e.g. radiant_session=rds1_...)\n")
+    s.push("  --origin <url>          Optional Origin header for CSRF check\n")
+    s.push("  --mode <mode>           raw | partial | categorized (default: partial)\n")
+    s.push("  --slug-prefix <prefix>  Workspace slug prefix (default: demo-)\n")
+    s.push("  --chunk-size <n>        Import batch size, 1..500 (default: 200)\n")
+    s.push("  --keep-noise-dups       Keep feed rows tagged with noise type \"duplicate_row\"\n")
+    s.push("  --dry-run               Print planned accounts & tx counts without calling the API\n")
+    s.push("  --help, -h              Show this help\n")
+    s
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 0x2Fu8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    let parts: Vec<str> = raw.split(",")
+    let out: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let t: str = parts[i].trim()
+        if t.len() > 0u64 {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn parse_chunk_size(raw: str) -> Result<u64, str> {
+    let n: u64 = try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        _e => return Result<u64, str>.Err { error: "Invalid --chunk-size (expected integer 1..500)".clone() }
+    }
+    if n < 1u64 || n > 500u64 {
+        return Result<u64, str>.Err { error: "Invalid --chunk-size (expected integer 1..500)".clone() }
+    }
+    Result<u64, str>.Ok { value: n }
+}
+
+pub fn parse_args(args: [str]) -> Result<SeedOptions, str> {
+    let base_url: str = DEFAULT_BASE_URL.clone()
+    let data_dir: str = DEFAULT_DATA_DIR.clone()
+    let households: Vec<str> = split_csv(DEFAULT_HOUSEHOLDS)
+    let cookie: str = "".clone()
+    let origin: str = "".clone()
+    let mode: str = "partial".clone()
+    let slug_prefix: str = DEFAULT_SLUG_PREFIX.clone()
+    let chunk_size: u64 = DEFAULT_CHUNK_SIZE
+    let keep_noise_dups: bool = false
+    let dry_run: bool = false
+    let show_help: bool = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--keep-noise-dups" {
+            keep_noise_dups = true
+        } else if arg == "--dry-run" {
+            dry_run = true
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else if arg == "--base-url" || arg == "--data-dir" || arg == "--households"
+            || arg == "--cookie" || arg == "--origin" || arg == "--mode"
+            || arg == "--slug-prefix" || arg == "--chunk-size"
+        {
+            if i + 1u64 >= args.len() {
+                return Result<SeedOptions, str>.Err { error: "Missing value for ${arg}" }
+            }
+            i += 1u64
+            let val: str = args[i].clone()
+            if arg == "--base-url" {
+                base_url = strip_trailing_slashes(val)
+            } else if arg == "--data-dir" {
+                data_dir = val
+            } else if arg == "--households" {
+                households = split_csv(val)
+            } else if arg == "--cookie" {
+                cookie = val.trim()
+            } else if arg == "--origin" {
+                origin = val.trim()
+            } else if arg == "--mode" {
+                let m: str = val.trim()
+                if m != "raw" && m != "partial" && m != "categorized" {
+                    return Result<SeedOptions, str>.Err {
+                        error: "Invalid --mode \"${m}\" (expected raw, partial, or categorized)",
+                    }
+                }
+                mode = m
+            } else if arg == "--slug-prefix" {
+                slug_prefix = val
+            } else {
+                match parse_chunk_size(val) {
+                    .Ok { value } => { chunk_size = value }
+                    .Err { error } => return Result<SeedOptions, str>.Err { error },
+                }
+            }
+        } else {
+            return Result<SeedOptions, str>.Err { error: "Unknown argument: ${arg}" }
+        }
+        i += 1u64
+    }
+
+    if !show_help {
+        if households.len() == 0u64 {
+            return Result<SeedOptions, str>.Err { error: "At least one household ID is required".clone() }
+        }
+        if !dry_run && cookie.len() == 0u64 {
+            return Result<SeedOptions, str>.Err {
+                error: "--cookie <name=val> is required unless --dry-run is set".clone(),
+            }
+        }
+    }
+
+    Result<SeedOptions, str>.Ok {
+        value: SeedOptions {
+            base_url,
+            data_dir,
+            households,
+            cookie,
+            origin,
+            mode,
+            slug_prefix,
+            chunk_size,
+            keep_noise_dups,
+            dry_run,
+            show_help,
+        },
+    }
+}
+
+/// Convert exact scaled integer currency units (scale 2) to a major-unit decimal string without floats.
+pub fn units_to_decimal(n: i64) -> str {
+    let neg: bool = n < 0i64
+    let abs_u: u64 = if neg {
+        (0i64 - (n + 1i64)).to_u64() + 1u64
+    } else {
+        n.to_u64()
+    }
+    let whole: u64 = abs_u / 100u64
+    let frac: u64 = abs_u % 100u64
+    let frac_str: str = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${frac_str}" } else { "${whole}.${frac_str}" }
+}
+
+priv fn leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 1i64 || m == 3i64 || m == 5i64 || m == 7i64 || m == 8i64 || m == 10i64 || m == 12i64 {
+        31i64
+    } else if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 {
+        30i64
+    } else if leap_year(y) {
+        29i64
+    } else {
+        28i64
+    }
+}
+
+priv fn parse_iso_ymd(iso: str) -> Result<(i64, i64, i64), str> {
+    let parts: Vec<str> = iso.split("-")
+    if parts.len() != 3u64 {
+        return Result<(i64, i64, i64), str>.Err { error: "Invalid ISO date: ${iso}" }
+    }
+    let y: i64 = try { std.num.parse_i64(parts[0u64])? } catch { _e => return Result<(i64, i64, i64), str>.Err { error: "Invalid ISO date: ${iso}" } }
+    let m: i64 = try { std.num.parse_i64(parts[1u64])? } catch { _e => return Result<(i64, i64, i64), str>.Err { error: "Invalid ISO date: ${iso}" } }
+    let d: i64 = try { std.num.parse_i64(parts[2u64])? } catch { _e => return Result<(i64, i64, i64), str>.Err { error: "Invalid ISO date: ${iso}" } }
+    if m < 1i64 || m > 12i64 || d < 1i64 || d > days_in_month(y, m) {
+        return Result<(i64, i64, i64), str>.Err { error: "Invalid ISO date: ${iso}" }
+    }
+    Result<(i64, i64, i64), str>.Ok { value: (y, m, d) }
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+priv fn pad4(n: i64) -> str {
+    if n < 10i64 { "000${n}" }
+    else if n < 100i64 { "00${n}" }
+    else if n < 1000i64 { "0${n}" }
+    else { "${n}" }
+}
+
+/// ISO YYYY-MM-DD minus 1 calendar day.
+pub fn day_before(iso: str) -> Result<str, str> {
+    let (y0, m0, d0) = match parse_iso_ymd(iso) {
+        .Ok { value } => value,
+        .Err { error } => return Result<str, str>.Err { error },
+    }
+    let y: i64 = y0
+    let m: i64 = m0
+    let d: i64 = d0 - 1i64
+    if d < 1i64 {
+        m -= 1i64
+        if m < 1i64 {
+            m = 12i64
+            y -= 1i64
+        }
+        d = days_in_month(y, m)
+    }
+    Result<str, str>.Ok { value: "${pad4(y)}-${pad2(m)}-${pad2(d)}" }
+}
+
+/// ISO YYYY-MM-DD plus N months (day clamped to 1..28).
+pub fn add_months_iso(iso: str, months: i64) -> Result<str, str> {
+    let (y0, m0, d0) = match parse_iso_ymd(iso) {
+        .Ok { value } => value,
+        .Err { error } => return Result<str, str>.Err { error },
+    }
+    let total: i64 = y0 * 12i64 + (m0 - 1i64) + months
+    let y: i64 = std.i64.div_floor(total, 12i64)
+    let m: i64 = std.i64.rem_floor(total, 12i64) + 1i64
+    let d: i64 = if d0 > 28i64 { 28i64 } else { d0 }
+    Result<str, str>.Ok { value: "${pad4(y)}-${pad2(m)}-${pad2(d)}" }
+}
+
+pub fn map_account_kind(truth_kind: str, feed_account_type: str) -> Result<str, str> {
+    if truth_kind == "checking" || truth_kind == "savings" || truth_kind == "cash"
+        || truth_kind == "kid" || truth_kind == "kid_checking" || truth_kind == "investment"
+        || truth_kind == "brokerage" || truth_kind == "retirement"
+        || truth_kind == "money_market" || truth_kind == "hsa"
+    {
+        return Result<str, str>.Ok { value: "asset".clone() }
+    }
+    if truth_kind == "credit_card" || truth_kind == "loan" || truth_kind == "mortgage"
+        || truth_kind == "auto_loan" || truth_kind == "student_loan"
+        || truth_kind == "personal_loan" || truth_kind == "line_of_credit"
+        || truth_kind == "heloc"
+    {
+        return Result<str, str>.Ok { value: "liability".clone() }
+    }
+    if feed_account_type == "asset" || feed_account_type == "liability" {
+        return Result<str, str>.Ok { value: feed_account_type.clone() }
+    }
+    Result<str, str>.Err {
+        error: "Unsupported account kind: ${truth_kind} (feed: ${feed_account_type})",
+    }
+}
+
+/// Resolve signed opening balance in scaled integer units (assets positive, liabilities negative).
+pub fn resolve_opening_units(truth_opening: Option<i64>, ledger_opening: Option<i64>, kind: str) -> i64 {
+    match ledger_opening {
+        .Some(v) => v,
+        .None => {
+            let raw: i64 = truth_opening ?? 0i64
+            if kind == "liability" && raw > 0i64 {
+                0i64 - raw
+            } else {
+                raw
+            }
+        }
+    }
+}
+
+priv fn ct_top(name: str) -> Option<CategoryTarget> {
+    Option.Some(CategoryTarget { parent: Option.None, name: name.clone() })
+}
+
+priv fn ct_sub(parent: str, name: str) -> Option<CategoryTarget> {
+    Option.Some(CategoryTarget { parent: Option.Some(parent.clone()), name: name.clone() })
+}
+
+/// Map a Cost truth category ID to one of Radiant's 46 default categories.
+pub fn map_cost_category(cost_cat: str) -> Option<CategoryTarget> {
+    // Income
+    if cost_cat == "salary" { return ct_top("Salary") }
+    if cost_cat == "interest-income" { return ct_top("Interest & Dividends") }
+    if cost_cat == "refunds" || cost_cat == "reimbursements" { return ct_top("Refunds") }
+    if cost_cat == "rewards" || cost_cat == "gifts-received"
+        || cost_cat == "tax-refund" || cost_cat == "other-income"
+    {
+        return ct_top("Other Income")
+    }
+    // Home
+    if cost_cat == "rent" || cost_cat == "mortgage-interest" || cost_cat == "escrow" {
+        return ct_sub("Home", "Rent & Mortgage")
+    }
+    if cost_cat == "home" { return ct_sub("Home", "Home Maintenance") }
+    // Bills & Utilities
+    if cost_cat == "utilities" { return ct_top("Bills & Utilities") }
+    if cost_cat == "internet-phone" { return ct_sub("Bills & Utilities", "Internet") }
+    if cost_cat == "subscriptions" { return ct_sub("Bills & Utilities", "Subscriptions") }
+    // Food & Drink
+    if cost_cat == "groceries" { return ct_sub("Food & Drink", "Groceries") }
+    if cost_cat == "dining" || cost_cat == "coffee" || cost_cat == "food-delivery" {
+        return ct_sub("Food & Drink", "Restaurants")
+    }
+    // Transportation
+    if cost_cat == "gas" { return ct_sub("Transportation", "Gas") }
+    if cost_cat == "rideshare-transit" { return ct_top("Transportation") }
+    if cost_cat == "auto" { return ct_sub("Transportation", "Auto Maintenance") }
+    if cost_cat == "auto-insurance" { return ct_sub("Transportation", "Auto Insurance") }
+    // Shopping
+    if cost_cat == "shopping" || cost_cat == "household" { return ct_top("Shopping") }
+    if cost_cat == "clothing" { return ct_sub("Shopping", "Clothing") }
+    if cost_cat == "electronics" { return ct_sub("Shopping", "Electronics") }
+    // Health
+    if cost_cat == "health" || cost_cat == "pharmacy" { return ct_sub("Health", "Medical") }
+    if cost_cat == "fitness" { return ct_sub("Health", "Fitness") }
+    // Entertainment & Travel
+    if cost_cat == "entertainment" { return ct_top("Entertainment") }
+    if cost_cat == "travel" { return ct_top("Travel") }
+    // Personal
+    if cost_cat == "personal-care" || cost_cat == "education" || cost_cat == "cash" {
+        return ct_top("Personal")
+    }
+    if cost_cat == "kids" { return ct_sub("Personal", "Kids") }
+    if cost_cat == "pets" { return ct_sub("Personal", "Pets") }
+    // Gifts & Giving
+    if cost_cat == "gifts-donations" { return ct_top("Gifts & Giving") }
+    // Financial & Taxes
+    if cost_cat == "taxes" { return ct_sub("Financial & Taxes", "Taxes") }
+    if cost_cat == "fees" || cost_cat == "interest-charges" { return ct_sub("Financial & Taxes", "Fees") }
+    if cost_cat == "insurance" { return ct_top("Financial & Taxes") }
+    Option.None
+}
+
+priv fn ascii_word_byte(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+        || b == 0x5Fu8
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+priv fn contains_word_ci(hay: str, needle_lower: str) -> bool {
+    let hlen: u64 = hay.len()
+    let nlen: u64 = needle_lower.len()
+    if nlen == 0u64 || nlen > hlen {
+        return false
+    }
+    let limit: u64 = hlen - nlen + 1u64
+    for i in 0u64..limit {
+        let matched: bool = true
+        for j in 0u64..nlen {
+            if ascii_lower_byte(hay.byte(i + j)) != needle_lower.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let left_ok: bool = i == 0u64 || !ascii_word_byte(hay.byte(i - 1u64))
+            let right_ok: bool = (i + nlen == hlen) || !ascii_word_byte(hay.byte(i + nlen))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn refine_category_target(cost_cat: str, payee: str) -> Option<CategoryTarget> {
+    if cost_cat.len() == 0u64 {
+        return Option.None
+    }
+    if cost_cat == "internet-phone" && payee.len() > 0u64 {
+        if contains_word_ci(payee, "verizon")
+            || contains_word_ci(payee, "t-mobile")
+            || contains_word_ci(payee, "tmobile")
+            || contains_word_ci(payee, "at&t wireless")
+            || contains_word_ci(payee, "mint mobile")
+            || contains_word_ci(payee, "visible")
+            || contains_word_ci(payee, "cricket")
+            || contains_word_ci(payee, "wireless")
+        {
+            return ct_sub("Bills & Utilities", "Phone")
+        }
+    }
+    if cost_cat == "insurance" && payee.len() > 0u64 {
+        if contains_word_ci(payee, "lemonade")
+            || contains_word_ci(payee, "renters")
+            || contains_word_ci(payee, "homeowners")
+        {
+            return ct_sub("Home", "Home Insurance")
+        }
+    }
+    map_cost_category(cost_cat)
+}
+
+priv fn name_word_byte(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8) || b == 0x27u8 || b == 0x2Du8
+}
+
+pub fn derive_household_label(id: str, summary: str) -> str {
+    if id == "hh-0001" { return "Lindqvists".clone() }
+    if id == "hh-0002" { return "Jordan Alvarez".clone() }
+    if id == "hh-0003" { return "Hallorans".clone() }
+    if id == "hh-0004" { return "Okafor & Kessler".clone() }
+    if summary.starts_with("The ") {
+        let pos: u64 = 4u64
+        while pos < summary.len() && summary.byte(pos) == 0x20u8 {
+            pos += 1u64
+        }
+        let start: u64 = pos
+        if pos < summary.len() && summary.byte(pos) >= 0x41u8 && summary.byte(pos) <= 0x5Au8 {
+            while pos < summary.len() && name_word_byte(summary.byte(pos)) {
+                pos += 1u64
+            }
+            if pos > start + 1u64 && pos < summary.len() && summary.byte(pos) == 0x20u8 {
+                return summary[start..pos].clone()
+            }
+        }
+    }
+    if summary.len() > 0u64 && summary.byte(0u64) >= 0x41u8 && summary.byte(0u64) <= 0x5Au8 {
+        let pos: u64 = 0u64
+        while pos < summary.len() && name_word_byte(summary.byte(pos)) {
+            pos += 1u64
+        }
+        if pos > 1u64 {
+            let p2: u64 = pos
+            while p2 < summary.len() && summary.byte(p2) == 0x20u8 {
+                p2 += 1u64
+            }
+            if p2 > pos && p2 < summary.len() && summary.byte(p2) >= 0x41u8 && summary.byte(p2) <= 0x5Au8 {
+                let p3: u64 = p2
+                while p3 < summary.len() && name_word_byte(summary.byte(p3)) {
+                    p3 += 1u64
+                }
+                if p3 > p2 + 1u64 {
+                    pos = p3
+                }
+            }
+            let tail: u64 = pos
+            while tail < summary.len() && summary.byte(tail) == 0x20u8 {
+                tail += 1u64
+            }
+            if tail < summary.len() && (summary.byte(tail) == 0x2Cu8 || summary.byte(tail) == 0x28u8) {
+                return summary[0u64..pos].clone()
+            }
+        }
+    }
+    id.clone()
+}
+
+pub fn chunk_ranges(total: u64, chunk_size: u64) -> Vec<ChunkRange> {
+    let out: Vec<ChunkRange> = []
+    if chunk_size == 0u64 || total == 0u64 {
+        return out
+    }
+    let off: u64 = 0u64
+    while off < total {
+        let rem: u64 = total - off
+        let step: u64 = if rem < chunk_size { rem } else { chunk_size }
+        out.push(ChunkRange { start: off, end: off + step })
+        off += step
+    }
+    out
+}
+
+pub fn category_lookup_key(parent: Option<str>, name: str) -> str {
+    match parent {
+        .Some(p) => "${p}\n${name}",
+        .None => "\n${name}",
+    }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 0x30u8 + n } else { 0x41u8 + (n - 10u8) }
+}
+
+/// RFC 3986 percent-encoding for URL path segments and query values.
+pub fn percent_encode(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        let unreserved: bool = (b >= 0x41u8 && b <= 0x5Au8)
+            || (b >= 0x61u8 && b <= 0x7Au8)
+            || (b >= 0x30u8 && b <= 0x39u8)
+            || b == 0x2Du8 || b == 0x5Fu8 || b == 0x2Eu8 || b == 0x7Eu8
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x25u8)
+            out.push_byte(hex_digit(b / 16u8))
+            out.push_byte(hex_digit(b % 16u8))
+        }
+    }
+    out.to_str() ?? s.clone()
+}

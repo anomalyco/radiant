@@ -1,0 +1,589 @@
+/// Deterministic bank-feed renderer matching `gen/src/render/index.ts`.
+/// Produces simulated sync batches, one-shot account batches, bank CSVs,
+/// `labels.jsonl`, `by-txn` index, and per-noise-type stats.
+namespace radiant.synth
+
+priv struct RowVersion {
+    seq: u64,
+    role: str,
+    feed: FeedAccount,
+    style: StyleSpec,
+    t: TrueTxn,
+    null_txn: bool,
+    key: str,
+    status: str,
+    external_id: str,
+    replaces_pending: Option<str>,
+    date: str,
+    payee: str,
+    amount: decimal.Decimal,
+    pending: bool,
+    notes: Option<str>,
+    raw: RawMeta,
+    vis_from: str,
+    vis_until: Option<str>,
+    post_date: str,
+    tally: Tally,
+    pending_idx: Option<u64>,
+    pred_idx: Option<u64>,
+    first_sync: Option<str>,
+}
+
+priv fn kind_abbr(kind: str) -> str {
+    if kind == "checking" { "chk".clone() }
+    else if kind == "savings" { "sav".clone() }
+    else if kind == "credit_card" { "card".clone() }
+    else if kind == "kid_checking" { "kid".clone() }
+    else if kind == "mortgage" { "mtg".clone() }
+    else if kind == "auto_loan" { "auto".clone() }
+    else if kind == "student_loan" { "loan".clone() }
+    else if kind == "brokerage" { "brk".clone() }
+    else if kind == "hsa" { "hsa".clone() }
+    else { "p2p".clone() }
+}
+
+pub fn feed_accounts_of(ledger: Ledger) -> Vec<FeedAccount> {
+    let used: Set<str> = Set.new<str>()
+    let out: Vec<FeedAccount> = []
+    for i in 0u64..ledger.accounts.len() {
+        let a: Account = ledger.accounts[i].clone()
+        if !a.tracked { continue }
+        let imp: str = slug_institution(a.institution)
+        let abbr: str = kind_abbr(a.kind)
+        let id: str = "${imp}-${abbr}-${a.last4}"
+        let n: u64 = 2u64
+        while used.contains(id) {
+            id = "${imp}-${abbr}-${a.last4}-${n}"
+            n = n + 1u64
+        }
+        let _ = used.insert(id.clone())
+        out.push(FeedAccount {
+            truth: a.id, importer: imp, external_id: id, name: a.name,
+            account_type: if liability_kind(a.kind) { "liability".clone() } else { "asset".clone() },
+            style: a.bank_style,
+        })
+    }
+    out
+}
+
+priv fn build_env(ledger: Ledger, opts: RenderOpts) -> RenderEnv {
+    let accounts: Map<str, Account> = Map.new<str, Account>()
+    for i in 0u64..ledger.accounts.len() { accounts.insert(ledger.accounts[i].id.clone(), ledger.accounts[i].clone()) }
+    let feeds: Map<str, FeedAccount> = Map.new<str, FeedAccount>()
+    let fa: Vec<FeedAccount> = feed_accounts_of(ledger)
+    for i in 0u64..fa.len() { feeds.insert(fa[i].truth.clone(), fa[i].clone()) }
+    let merchants: Map<str, Merchant> = Map.new<str, Merchant>()
+    let cities: Map<str, u64> = Map.new<str, u64>()
+    for i in 0u64..ledger.merchants.len() {
+        let m: Merchant = ledger.merchants[i].clone()
+        let d: Descriptor = m.descriptor.clone()
+        let us: bool = match d.country { .Some(co) => str_upper(co) == "US", .None => true }
+        if us {
+            match (d.city, d.state) {
+                (.Some(ci), .Some(st)) => {
+                    let k: str = "${ci}|${st}"
+                    cities.insert(k.clone(), (cities.lookup(k) ?? 0u64) + 1u64)
+                }
+                _ => {}
+            }
+        }
+        merchants.insert(m.id.clone(), m)
+    }
+    let best: str = "SAN FRANCISCO|CA".clone()
+    let best_n: u64 = 0u64
+    let ckeys: [str] = cities.keys_view()
+    for i in 0u64..ckeys.len() {
+        let k: str = ckeys[i].clone()
+        let n: u64 = cities.lookup(k.clone()) ?? 0u64
+        if n > best_n { best = k; best_n = n }
+    }
+    let cp: Vec<str> = best.split("|")
+    let home_city: str = if cp.len() > 0u64 { cp[0].clone() } else { "SAN FRANCISCO".clone() }
+    let home_state: str = if cp.len() > 1u64 { cp[1].clone() } else { "CA".clone() }
+    let people: Map<str, Person> = Map.new<str, Person>()
+    for i in 0u64..ledger.people.len() { people.insert(ledger.people[i].id.clone(), ledger.people[i].clone()) }
+    let txns: Map<str, TrueTxn> = Map.new<str, TrueTxn>()
+    let check_no: Map<str, i64> = Map.new<str, i64>()
+    let deposit_no: Map<str, i64> = Map.new<str, i64>()
+    let next_ck: Map<str, i64> = Map.new<str, i64>()
+    let next_dp: Map<str, i64> = Map.new<str, i64>()
+    for i in 0u64..ledger.txns.len() {
+        let t: TrueTxn = ledger.txns[i].clone()
+        if t.kind == "check" || t.rail == "check" {
+            if t.amount.is_negative() {
+                let n: i64 = match next_ck.lookup(t.account.clone()) {
+                    .Some(v) => v,
+                    .None => { let r = Rng.k2(opts.seed, "checkno", t.account); r.int(1001i64, 4800i64) }
+                }
+                check_no.insert(t.id.clone(), n)
+                next_ck.insert(t.account.clone(), n + 1i64)
+            } else {
+                let n: i64 = next_dp.lookup(t.account.clone()) ?? 1i64
+                deposit_no.insert(t.id.clone(), n)
+                next_dp.insert(t.account.clone(), n + 1i64)
+            }
+        }
+        txns.insert(t.id.clone(), t)
+    }
+    RenderEnv {
+        seed: opts.seed, rates: rates_of(opts.targets), sync_end: opts.sync_end.clone(),
+        accounts, merchants, people, txns, feeds, check_no, deposit_no, home_city, home_state,
+    }
+}
+
+priv fn raw_type(key: str) -> str {
+    if key == "card_purchase" || key == "card_refund" { return "POS".clone() }
+    if key == "ach_debit" { return "DIRECTDEBIT".clone() }
+    if key == "ach_credit" || key == "rewards" { return "CREDIT".clone() }
+    if key == "payroll" { return "DIRECTDEP".clone() }
+    if key == "zelle_out" || key == "zelle_in" || key == "p2p_out" || key == "p2p_in" { return "P2P".clone() }
+    if key == "xfer_out" || key == "xfer_in" || key == "wire_in" || key == "wire_out" { return "XFER".clone() }
+    if key == "card_payment_out" || key == "card_payment_in" || key == "loan_payment_out" || key == "loan_payment_in" { return "PAYMENT".clone() }
+    if key == "check" { return "CHECK".clone() }
+    if key == "check_deposit" { return "DEP".clone() }
+    if key == "atm" { return "ATM".clone() }
+    if key == "fee" { return "FEE".clone() }
+    "INT".clone()
+}
+
+priv fn make_pending_ver(
+    seq: u64, role: str, status: str, feed: FeedAccount, style: StyleSpec, t: TrueTxn,
+    key: str, text: str, raw_t: str, post_date: str, base_tally: Tally,
+    mut c: RenderCtx, mut prng: Rng, pt_rate: f64,
+) -> RowVersion {
+    let pt: Tally = base_tally.clone()
+    pt.consider("dropped_hold")
+    pt.consider("pending_text_change")
+    let ptext: str = if prng.chance(pt_rate) {
+        let pv: PendingVariant = style_pending_text(mut c, text)
+        apply_pending_text(mut pt, text, pv)
+    } else {
+        text.clone()
+    }
+    if ptext != text { pt.drop_kind("case_spacing"); case_spacing(mut pt, ptext) }
+    RowVersion {
+        seq, role: role.clone(), feed: feed.clone(), style: style.clone(), t: t.clone(),
+        null_txn: false, key: key.clone(), status: status.clone(), external_id: "".clone(),
+        replaces_pending: .None, date: t.date.clone(), payee: ptext, amount: t.amount, pending: true,
+        notes: .None, raw: RawMeta { txn_type: raw_t.clone(), status: .Some("pending".clone()) },
+        vis_from: t.date.clone(), vis_until: .None, post_date: post_date.clone(),
+        tally: pt, pending_idx: .None, pred_idx: .None, first_sync: .None,
+    }
+}
+
+priv fn render_txn(env: RenderEnv, t: TrueTxn, acct: Account, mut out: Vec<RowVersion>) {
+    let style: StyleSpec = style_of(acct.bank_style)
+    let .Some(feed) = env.feeds.lookup(acct.id.clone()) else { return }
+    let c: RenderCtx = RenderCtx.new(env, t, acct, style)
+    let res: (str, str, str) = render_posted(mut c)
+    let text: str = res.0
+    let key: str = res.1
+    let lag_rail: str = res.2
+    let is_xfer: bool = t.kind == "transfer" || t.kind == "card_payment" || t.kind == "loan_payment"
+    let lr: Rng = Rng.k2(env.seed, "lag", t.id)
+    let post_date: str = if is_xfer { t.date.clone() } else { post_lag(t, style_lag(style.id, lag_rail), mut lr, env.sync_end) }
+    let is_card: bool = key == "card_purchase" || key == "card_refund"
+    let row_date: str = if is_card && style.card_row_date == "transaction" { t.date.clone() } else { post_date.clone() }
+    let rt_key: str = if c.ach.is_some() && key.starts_with("x") { "ach_debit".clone() } else { key.clone() }
+    let rt: str = raw_type(rt_key)
+    let raw: RawMeta = RawMeta {
+        txn_type: rt.clone(),
+        authorized_date: if is_card && style.aggregator { .Some(t.date.clone()) } else { .None },
+        posted_date: if row_date != post_date { .Some(post_date.clone()) } else { .None },
+        check_number: c.check_number_raw.clone(),
+    }
+    let tally: Tally = c.tally.clone()
+    tally.consider("truncation")
+    if style.id_style == "derived" { tally.consider("id_missing") }
+    let posted_tally: Tally = tally.clone()
+    post_lag_noise(mut posted_tally, t.date, row_date)
+
+    let pending_idx: Option<u64> = .None
+    let pending_amt: decimal.Decimal = t.amount
+    if style.has_pendings && key == "card_purchase" && t.amount.is_negative() {
+        let prng: Rng = Rng.k2(env.seed, "pending", t.id)
+        let pt_rate: f64 = rate_of(env.rates, "pending_text_change")
+        if t.pending_behavior == "drop" {
+            let hold: RowVersion = make_pending_ver(out.len(), "hold", "dropped_hold", feed, style, t, key, text, rt, post_date, tally, mut c, mut prng, pt_rate)
+            hold.vis_until = .Some(dropped_hold(mut hold.tally, t.date, mut prng, "released hold"))
+            out.push(hold)
+        } else if post_date > t.date {
+            let pv: RowVersion = make_pending_ver(out.len(), "pending", "pending", feed, style, t, key, text, rt, post_date, tally, mut c, mut prng, pt_rate)
+            pv.amount = pending_amount_change(mut pv.tally, t, rate_of(env.rates, "pending_amount_change"), mut prng)
+            pv.vis_until = .Some(post_date.clone())
+            pending_amt = pv.amount
+            pending_idx = .Some(out.len())
+            out.push(pv)
+        }
+        if prng.chance(rate_of(env.rates, "dropped_hold")) {
+            let dv: RowVersion = make_pending_ver(out.len(), "dupauth", "dropped_hold", feed, style, t, key, text, rt, post_date, tally, mut c, mut prng, pt_rate)
+            dv.null_txn = true
+            dv.amount = pending_amt
+            dv.vis_until = .Some(dropped_hold(mut dv.tally, t.date, mut prng, "duplicate auth"))
+            out.push(dv)
+        }
+    }
+
+    let posted_idx: u64 = out.len()
+    posted_tally.consider("duplicate_row")
+    let posted: RowVersion = RowVersion {
+        seq: posted_idx, role: "posted".clone(), feed: feed.clone(), style: style.clone(),
+        t: t.clone(), null_txn: false, key, status: "posted".clone(), external_id: "".clone(),
+        replaces_pending: .None, date: row_date, payee: text, amount: t.amount, pending: false,
+        notes: c.notes, raw, vis_from: post_date.clone(), vis_until: .None, post_date: post_date.clone(),
+        tally: posted_tally, pending_idx, pred_idx: .None, first_sync: .None,
+    }
+    out.push(posted)
+
+    let dr: Rng = Rng.k2(env.seed, "dup", t.id)
+    if duplicate_row(rate_of(env.rates, "duplicate_row"), mut dr) is .Some(dup_in) {
+        let dv: RowVersion = out[posted_idx].clone()
+        dv.seq = out.len(); dv.role = "dup".clone(); dv.status = "duplicate".clone()
+        dv.pending_idx = .None; dv.vis_from = add_days(post_date, dup_in)
+        dv.tally.apply_s("duplicate_row", "${dup_in}d later")
+        out.push(dv)
+    }
+    if style.id_style == "fitid_unstable" {
+        out[posted_idx].tally.consider("id_change")
+        let ir: Rng = Rng.k2(env.seed, "idchg", t.id)
+        if id_change(rate_of(env.rates, "id_change"), mut ir) is .Some(k) {
+            let iv: RowVersion = out[posted_idx].clone()
+            let chg_date: str = add_days(post_date, k)
+            iv.seq = out.len(); iv.role = "idchg".clone(); iv.status = "id_changed".clone()
+            iv.pending_idx = .None; iv.pred_idx = .Some(posted_idx); iv.vis_from = chg_date.clone()
+            iv.tally.apply_s("id_change", "${k}d after posting")
+            out[posted_idx].vis_until = .Some(chg_date)
+            out.push(iv)
+        }
+    }
+}
+
+priv fn assign_ids(seed: u64, mut versions: Vec<RowVersion>) {
+    let used: Set<str> = Set.new<str>()
+    let derived: Map<str, u64> = Map.new<str, u64>()
+    for i in 0u64..versions.len() {
+        let fid: str = versions[i].feed.external_id.clone()
+        let id: str = if versions[i].style.id_style == "derived" {
+            let pflag: str = if versions[i].pending { "P".clone() } else { "".clone() }
+            let key: str = "${fid}|${versions[i].date}|${money_to_hundredths(versions[i].amount)}|${versions[i].payee}|${pflag}"
+            let n: u64 = (derived.lookup(key.clone()) ?? 0u64) + 1u64
+            derived.insert(key.clone(), n)
+            id_missing(mut versions[i].tally, n)
+            let h: str = fnv64_hex(key)
+            if n > 1u64 { "${h}-${n}" } else { h }
+        } else {
+            let r: Rng = Rng.k3(seed, "id", versions[i].t.id, versions[i].role)
+            style_new_id(versions[i].style.id, mut r)
+        }
+        while used.contains("${fid}\u{0}${id}") { id.push("x") }
+        let _ = used.insert("${fid}\u{0}${id}")
+        versions[i].external_id = id
+    }
+}
+
+priv fn build_schedules(env: RenderEnv, ledger: Ledger, versions: Vec<RowVersion>) -> Map<str, Vec<str>> {
+    let imp_style: Map<str, str> = Map.new<str, str>()
+    let fkeys: Vec<str> = sorted_keys(env.feeds)
+    let all_feeds: Vec<FeedAccount> = []
+    for i in 0u64..fkeys.len() {
+        if env.feeds.lookup(fkeys[i].clone()) is .Some(f) { all_feeds.push(f) }
+    }
+    all_feeds.sort_by { (a: FeedAccount, b: FeedAccount) -> Ordering => cmp_str(a.external_id, b.external_id) }
+    for i in 0u64..all_feeds.len() {
+        if !imp_style.contains(all_feeds[i].importer) {
+            imp_style.insert(all_feeds[i].importer.clone(), all_feeds[i].style.clone())
+        }
+    }
+    let first: Map<str, str> = Map.new<str, str>()
+    for i in 0u64..versions.len() {
+        let imp: str = versions[i].feed.importer.clone()
+        let d: str = versions[i].t.date.clone()
+        match first.lookup(imp.clone()) {
+            .Some(prev) => if d < prev { first.insert(imp, d) },
+            .None => first.insert(imp, d),
+        }
+    }
+    let out: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let imps: Vec<str> = sorted_keys(imp_style)
+    for i in 0u64..imps.len() {
+        let imp: str = imps[i].clone()
+        let st: StyleSpec = style_of(imp_style.lookup(imp.clone()) ?? "credit_union".clone())
+        let start: str = first.lookup(imp.clone()) ?? ledger.start.clone()
+        if start > env.sync_end { start = env.sync_end.clone() }
+        let r: Rng = Rng.k2(env.seed, "sync", imp)
+        let dates: Vec<str> = []
+        if st.aggregator {
+            let d: str = start
+            while d <= env.sync_end { dates.push(d.clone()); d = add_days(d, 1i64) }
+        } else {
+            let d: str = add_days(start, r.int(0i64, std.num.max(0i64, st.sync_max - 1i64)))
+            while d < env.sync_end {
+                dates.push(d.clone())
+                d = add_days(d, r.int(st.sync_min, st.sync_max))
+            }
+            dates.push(env.sync_end.clone())
+        }
+        out.insert(imp, dates)
+    }
+    out
+}
+
+priv fn visible_on(v: RowVersion, s: str) -> bool {
+    if v.vis_from > s { return false }
+    if v.vis_until is .Some(u) && s >= u { return false }
+    if v.pending { return true }
+    v.date > add_days(s, 0i64 - v.style.lookback_days)
+}
+
+priv fn mark_reported(mut versions: Vec<RowVersion>, schedules: Map<str, Vec<str>>) {
+    for i in 0u64..versions.len() {
+        let dates: Vec<str> = schedules.lookup(versions[i].feed.importer.clone()) ?? []
+        let lo: u64 = 0u64
+        let hi: u64 = dates.len()
+        while lo < hi {
+            let mid: u64 = (lo + hi) / 2u64
+            if dates[mid] < versions[i].vis_from { lo = mid + 1u64 } else { hi = mid }
+        }
+        for j in lo..dates.len() {
+            let s: str = dates[j].clone()
+            if versions[i].vis_until is .Some(u) && s >= u { break }
+            if visible_on(versions[i], s) { versions[i].first_sync = .Some(s); break }
+            if !versions[i].pending { break }
+        }
+    }
+}
+
+priv fn post_process(mut versions: Vec<RowVersion>, seed: u64, rates: Map<str, f64>) {
+    let posted_of: Map<str, u64> = Map.new<str, u64>()
+    let posted_idxs: Vec<u64> = []
+    for i in 0u64..versions.len() {
+        if versions[i].status == "posted" && versions[i].role == "posted" {
+            posted_of.insert(versions[i].t.id.clone(), i)
+            posted_idxs.push(i)
+        }
+    }
+    let unlink_rate: f64 = rate_of(rates, "pending_unlinked")
+    for k in 0u64..posted_idxs.len() {
+        let i: u64 = posted_idxs[k]
+        if versions[i].pending_idx is .Some(pi) {
+            if versions[pi].first_sync.is_none() { versions[i].pending_idx = .None }
+        }
+        let had_p: bool = versions[i].pending_idx.is_some()
+        if versions[i].key == "card_purchase" && versions[i].t.amount.is_negative() {
+            pending_never_listed(mut versions[i].tally, had_p)
+        }
+        if versions[i].pending_idx is .Some(pi) {
+            let style_links: bool = versions[i].style.links_pendings
+            let ur: Rng = Rng.k2(seed, "unlink", versions[i].t.id)
+            let linked: bool = style_links && !ur.chance(unlink_rate)
+            if linked { versions[i].replaces_pending = .Some(versions[pi].external_id.clone()) }
+            pending_unlinked(mut versions[i].tally, linked, style_links)
+        }
+    }
+    for k in 0u64..posted_idxs.len() {
+        let i: u64 = posted_idxs[k]
+        if versions[i].first_sync.is_none() { continue }
+        let .Some(tr) = versions[i].t.transfer.clone() else { continue }
+        let .Some(oi) = posted_of.lookup(tr.counterpart) else { continue }
+        if versions[oi].first_sync.is_some() && versions[i].t.id < versions[oi].t.id {
+            let d1: str = versions[i].date.clone()
+            let d2: str = versions[oi].date.clone()
+            transfer_date_gap(mut versions[i].tally, d1, d2)
+        }
+    }
+    for i in 0u64..versions.len() {
+        if versions[i].pending { continue }
+        if versions[i].status == "id_changed" {
+            let pred_seen: bool = match versions[i].pred_idx { .Some(pi) => versions[pi].first_sync.is_some(), .None => false }
+            if !pred_seen {
+                versions[i].status = "posted".clone()
+                let kept: Vec<Noise> = []
+                for ni in 0u64..versions[i].tally.noise.len() {
+                    if versions[i].tally.noise[ni].kind != "id_change" { kept.push(versions[i].tally.noise[ni].clone()) }
+                }
+                versions[i].tally.noise = kept
+            }
+        }
+    }
+}
+
+priv fn to_imported(v: RowVersion) -> ImportedTxn {
+    ImportedTxn {
+        account: v.feed.external_id.clone(),
+        external_id: v.external_id.clone(),
+        replaces_pending: v.replaces_pending.clone(),
+        date: v.date.clone(),
+        payee: .Some(v.payee.clone()),
+        amount: v.amount,
+        pending: v.pending,
+        notes: v.notes.clone(),
+        raw: v.raw.clone(),
+    }
+}
+
+priv fn order_idxs(versions: Vec<RowVersion>, idxs: Vec<u64>, newest_first: bool) -> Vec<u64> {
+    let s: Vec<u64> = idxs.clone()
+    s.sort_by { (a: u64, b: u64) -> Ordering =>
+        let cd: Ordering = cmp_str(versions[a].date, versions[b].date)
+        if cd is .Equal { cmp_i64(versions[a].seq.to_i64(), versions[b].seq.to_i64()) } else { cd }
+    }
+    if !newest_first { return s }
+    let rev: Vec<u64> = []
+    let i: u64 = s.len()
+    while i > 0u64 { i = i - 1u64; rev.push(s[i]) }
+    rev
+}
+
+priv fn account_entry(f: FeedAccount, style: StyleSpec, versions: Vec<RowVersion>, idxs: Vec<u64>) -> ImportedAccount {
+    let pids: Option<Vec<str>> = if style.has_pendings {
+        let ps: Vec<str> = []
+        for i in 0u64..idxs.len() {
+            if versions[idxs[i]].pending { ps.push(versions[idxs[i]].external_id.clone()) }
+        }
+        ps.sort()
+        .Some(ps)
+    } else {
+        .None
+    }
+    ImportedAccount {
+        external_id: f.external_id.clone(), name: f.name.clone(),
+        account_type: f.account_type.clone(), pending_ids: pids,
+    }
+}
+
+pub fn render(ledger: Ledger, opts: RenderOpts) -> RenderOutput {
+    let env: RenderEnv = build_env(ledger, opts)
+    let versions: Vec<RowVersion> = []
+    for i in 0u64..ledger.txns.len() {
+        let t: TrueTxn = ledger.txns[i].clone()
+        let .Some(acct) = env.accounts.lookup(t.account.clone()) else { continue }
+        if !acct.tracked || t.date > opts.sync_end { continue }
+        render_txn(env, t, acct, mut versions)
+    }
+    assign_ids(opts.seed, mut versions)
+    let schedules: Map<str, Vec<str>> = build_schedules(env, ledger, versions)
+    mark_reported(mut versions, schedules)
+    post_process(mut versions, opts.seed, env.rates)
+
+    let by_feed: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    for i in 0u64..versions.len() {
+        let fid: str = versions[i].feed.external_id.clone()
+        let list: Vec<u64> = by_feed.lookup(fid.clone()) ?? []
+        list.push(i)
+        by_feed.insert(fid, list)
+    }
+    let feed_accounts: Vec<FeedAccount> = feed_accounts_of(ledger)
+    feed_accounts.sort_by { (a: FeedAccount, b: FeedAccount) -> Ordering =>
+        let ci: Ordering = cmp_str(a.importer, b.importer)
+        if ci is .Equal { cmp_str(a.external_id, b.external_id) } else { ci }
+    }
+
+    let syncs: Vec<SyncFile> = build_sync_files(feed_accounts, schedules, by_feed, versions)
+    let rep_idxs: Vec<u64> = []
+    for i in 0u64..versions.len() { if versions[i].first_sync.is_some() { rep_idxs.push(i) } }
+    rep_idxs.sort_by { (a: u64, b: u64) -> Ordering =>
+        let sa: str = versions[a].first_sync.clone() ?? "".clone()
+        let sb: str = versions[b].first_sync.clone() ?? "".clone()
+        let cs: Ordering = cmp_str(sa, sb)
+        if !(cs is .Equal) { return cs }
+        let cf: Ordering = cmp_str(versions[a].feed.external_id, versions[b].feed.external_id)
+        if !(cf is .Equal) { return cf }
+        cmp_i64(versions[a].seq.to_i64(), versions[b].seq.to_i64())
+    }
+    let labels: Vec<Label> = []
+    let tallies: Vec<(Tally, str)> = []
+    for k in 0u64..rep_idxs.len() {
+        let v: RowVersion = versions[rep_idxs[k]].clone()
+        let m_opt: Option<Merchant> = match v.t.merchant.clone() { .Some(mid) => env.merchants.lookup(mid), .None => .None }
+        let gp: Option<str> = golden_payee(v.t, v.payee, m_opt)
+        labels.push(Label {
+            importer: v.feed.importer, account: v.feed.external_id, external_id: v.external_id,
+            sync: v.first_sync ?? "".clone(),
+            row: LabelRow { date: v.date, payee: v.payee, amount: v.amount, pending: v.pending },
+            truth: truth_of(v.t, v.null_txn),
+            golden_payee: gp, golden_present: true,
+            status: v.status.clone(), noise: v.tally.noise.clone(),
+        })
+        tallies.push((v.tally, v.status))
+    }
+
+    let accounts_out: Map<str, ImportBatch> = Map.new<str, ImportBatch>()
+    let csv_out: Map<str, str> = Map.new<str, str>()
+    for fi in 0u64..feed_accounts.len() {
+        let f: FeedAccount = feed_accounts[fi].clone()
+        let st: StyleSpec = style_of(f.style)
+        let .Some(acct) = env.accounts.lookup(f.truth.clone()) else { continue }
+        let all_i: Vec<u64> = by_feed.lookup(f.external_id.clone()) ?? []
+        let kept: Vec<u64> = []
+        for k in 0u64..all_i.len() {
+            let vi: u64 = all_i[k]
+            if versions[vi].first_sync.is_none() || versions[vi].vis_from > opts.sync_end { continue }
+            if versions[vi].vis_until is .Some(u) && opts.sync_end >= u { continue }
+            kept.push(vi)
+        }
+        let ord: Vec<u64> = order_idxs(versions, kept, st.newest_first)
+        let itxns: Vec<ImportedTxn> = []
+        let crows: Vec<CsvRow> = []
+        for k in 0u64..ord.len() {
+            let v: RowVersion = versions[ord[k]].clone()
+            itxns.push(to_imported(v))
+            crows.push(CsvRow {
+                id: v.external_id, date: v.date, txn_date: v.t.date, post_date: v.post_date,
+                payee: v.payee, notes: v.notes, amount: v.amount, pending: v.pending,
+                txn_type: v.raw.txn_type, check_no: v.raw.check_number,
+            })
+        }
+        accounts_out.insert(f.external_id.clone(), ImportBatch { accounts: [account_entry(f, st, versions, ord)], transactions: itxns })
+        let opening: decimal.Decimal = match ledger.balances.lookup(acct.id.clone()) { .Some(b) => b.opening, .None => money_zero() }
+        let owner: str = match env.people.lookup(acct.owner.clone()) { .Some(p) => p.name, .None => "".clone() }
+        let layout: str = if liability_kind(acct.kind) { st.csv_liability } else { st.csv_asset }
+        csv_out.insert(f.external_id.clone(), render_csv(layout, crows, acct, opening, owner, opts.seed))
+    }
+
+    let by_txn: Map<str, Vec<ByTxnEntry>> = by_txn_index(labels)
+    let stats: Map<str, NoiseStat> = compute_noise_stats(tallies, opts.targets)
+    RenderOutput { feed_accounts, syncs, accounts: accounts_out, csv: csv_out, labels, by_txn, stats }
+}
+
+priv fn build_sync_files(
+    feed_accounts: Vec<FeedAccount>, schedules: Map<str, Vec<str>>,
+    by_feed: Map<str, Vec<u64>>, versions: Vec<RowVersion>,
+) -> Vec<SyncFile> {
+    let raw: Vec<SyncFile> = []
+    let imps: Vec<str> = sorted_keys(schedules)
+    for ii in 0u64..imps.len() {
+        let imp: str = imps[ii].clone()
+        let dates: Vec<str> = schedules.lookup(imp.clone()) ?? []
+        for di in 0u64..dates.len() {
+            let s: str = dates[di].clone()
+            let accts: Vec<ImportedAccount> = []
+            let txns: Vec<ImportedTxn> = []
+            for fi in 0u64..feed_accounts.len() {
+                if feed_accounts[fi].importer != imp { continue }
+                let f: FeedAccount = feed_accounts[fi].clone()
+                let st: StyleSpec = style_of(f.style)
+                let all_i: Vec<u64> = by_feed.lookup(f.external_id.clone()) ?? []
+                let kept: Vec<u64> = []
+                for k in 0u64..all_i.len() {
+                    let vi: u64 = all_i[k]
+                    if versions[vi].first_sync.is_some() && visible_on(versions[vi], s) { kept.push(vi) }
+                }
+                let ord: Vec<u64> = order_idxs(versions, kept, st.newest_first)
+                accts.push(account_entry(f, st, versions, ord))
+                for k in 0u64..ord.len() { txns.push(to_imported(versions[ord[k]])) }
+            }
+            raw.push(SyncFile { file: "".clone(), importer: imp.clone(), date: s, batch: ImportBatch { accounts: accts, transactions: txns } })
+        }
+    }
+    raw.sort_by { (a: SyncFile, b: SyncFile) -> Ordering =>
+        let cd: Ordering = cmp_str(a.date, b.date)
+        if cd is .Equal { cmp_str(a.importer, b.importer) } else { cd }
+    }
+    let len_s: str = "${raw.len()}"
+    let width: u64 = if len_s.len() > 4u64 { len_s.len() } else { 4u64 }
+    for i in 0u64..raw.len() {
+        let num: str = pad_left("${i + 1u64}", width, '0')
+        raw[i].file = "${num}-${raw[i].date}-${raw[i].importer}.json"
+    }
+    raw
+}

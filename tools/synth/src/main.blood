@@ -1,0 +1,495 @@
+/// CLI entrypoint for `radiant-synth` using `std.sys.Host`.
+/// Subcommands: expand, render, build, validate, escrow-step, plant, prompt,
+/// aggregate, fix-balances, fix-payees.
+namespace radiant.synth
+
+priv fn fs_read(path: str) -> str needs { std.sys.Fs } fails { SynthError } {
+    try { std.sys.Fs.read_text(path)? } catch { _e => fail synth_err("cannot read ${path}") }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _e => false }
+}
+
+priv fn fs_mkdir(path: str) needs { std.sys.Fs } fails { SynthError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { _e => fail synth_err("cannot mkdir ${path}") }
+}
+
+priv fn fs_rm_tree(path: str) needs { std.sys.Fs } {
+    if fs_exists(path) {
+        let _ = try { std.sys.Fs.remove_tree(path)? } catch { _e => () }
+    }
+}
+
+priv fn fs_write(path: str, content: str) needs { std.sys.Fs } fails { SynthError } {
+    if (try { Option.Some(std.path.parent(path)?) } catch { _e => Option<str>.None }) is .Some(dir) {
+        if dir.len() > 0u64 { fs_mkdir(dir)? }
+    }
+    try { std.sys.Fs.write(path, std.bytes.of_str(content))? } catch { _e => fail synth_err("cannot write ${path}") }
+}
+
+priv fn fs_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { SynthError } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { _e => fail synth_err("cannot list ${dir}") }
+    let out: Vec<str> = []
+    for i in 0u64..entries.len() { out.push(entries[i].name.clone()) }
+    out.sort()
+    out
+}
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch { _e => () }
+}
+
+priv fn month_file_name(f: str) -> bool {
+    if f.len() != 18u64 || !f.starts_with("month-") || !f.ends_with(".json") { return false }
+    for i in 6u64..10u64 { if !ascii_digit(f.byte(i)) { return false } }
+    if f.byte(10u64) != '-' { return false }
+    ascii_digit(f.byte(11u64)) && ascii_digit(f.byte(12u64))
+}
+
+priv fn load_targets_for(dir: str, explicit: Option<str>) -> Map<str, TargetSpec> needs { std.sys.Fs } fails { SynthError } {
+    if explicit is .Some(p) { return decode_targets(fs_read(p)?)? }
+    let cands: Vec<str> = [
+        std.path.join(dir, "targets.json"),
+        std.path.join(dir, "../gen/targets.json"),
+        std.path.join(dir, "gen/targets.json"),
+        "datasets/synthetic/gen/targets.json".clone(),
+    ]
+    for i in 0u64..cands.len() {
+        if fs_exists(cands[i]) { return decode_targets(fs_read(cands[i])?)? }
+    }
+    default_targets()
+}
+
+priv fn read_model(dir: str) -> (PersonaDoc, Vec<MonthDoc>, str, str, Vec<str>) needs { std.sys.Fs } fails { SynthError } {
+    let mdir = std.path.join(dir, "truth/model")
+    let persona = decode_persona(fs_read(std.path.join(mdir, "persona.json"))?)?
+    let names = fs_list_names(mdir)?
+    let months: Vec<MonthDoc> = []
+    let seen: Set<str> = Set.new<str>()
+    for i in 0u64..names.len() {
+        if !month_file_name(names[i]) { continue }
+        let md = decode_month(fs_read(std.path.join(mdir, names[i]))?)?
+        if !seen.insert(md.month.clone()) { fail synth_err("duplicate month ${md.month} in ${mdir}") }
+        months.push(md)
+    }
+    if months.len() == 0u64 { fail synth_err("no month-YYYY-MM.json in ${mdir}") }
+    months.sort_by { (a: MonthDoc, b: MonthDoc) -> Ordering => cmp_str(a.month, b.month) }
+    let first = months[0].month.clone()
+    let last = months[months.len() - 1u64].month.clone()
+    let start = "${first}-01"
+    let dim = days_in_month(parse_year(last), parse_month(last))
+    let end = "${last}-${pad_left("${dim}", 2u64, '0')}"
+    let warnings = check_persona(persona)
+    (persona, months, start, end, warnings)
+}
+
+priv fn write_rendered(dir: str, out: RenderOutput) needs { std.sys.Fs } fails { SynthError } {
+    fs_rm_tree(std.path.join(dir, "feed"))
+    fs_rm_tree(std.path.join(dir, "labels"))
+    for i in 0u64..out.syncs.len() {
+        let s = out.syncs[i].clone()
+        let body = encode_batch(s.batch, 1u64)
+        fs_write(std.path.join(dir, "feed/syncs/${safe_name(s.file)}"), "${body}\n")?
+    }
+    let akeys = sorted_keys(out.accounts)
+    for i in 0u64..akeys.len() {
+        if out.accounts.lookup(akeys[i].clone()) is .Some(b) {
+            fs_write(std.path.join(dir, "feed/accounts/${safe_name(akeys[i])}.json"), "${encode_batch(b, 1u64)}\n")?
+        }
+    }
+    let ckeys = sorted_keys(out.csv)
+    for i in 0u64..ckeys.len() {
+        if out.csv.lookup(ckeys[i].clone()) is .Some(txt) {
+            fs_write(std.path.join(dir, "feed/csv/${safe_name(ckeys[i])}.csv"), txt)?
+        }
+    }
+    let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..out.labels.len() {
+        lb.push_str(encode_label(out.labels[i]))
+        lb.push_byte('\n')
+    }
+    let ltext: str = try { lb.to_str()? } catch { _e => "".clone() }
+    fs_write(std.path.join(dir, "labels.jsonl"), ltext)?
+    fs_write(std.path.join(dir, "labels/by-txn.json"), "${encode_by_txn(out.by_txn, 1u64)}\n")?
+    fs_write(std.path.join(dir, "render-stats.json"), "${encode_stats(out.stats, 1u64)}\n")?
+}
+
+priv fn load_dataset(dir: str) -> Dataset needs { std.sys.Fs } fails { SynthError } {
+    let ledger = decode_ledger(fs_read(std.path.join(dir, "truth/ledger.json"))?)?
+    let ltext = fs_read(std.path.join(dir, "labels.jsonl"))?
+    let lines = ltext.lines()
+    let labels: Vec<Label> = []
+    for i in 0u64..lines.len() {
+        if lines[i].trim().len() == 0u64 { continue }
+        labels.push(decode_label(lines[i])?)
+    }
+    let btp = std.path.join(dir, "labels/by-txn.json")
+    let by_txn: Option<Map<str, Vec<ByTxnEntry>>> = if fs_exists(btp) { .Some(decode_by_txn(fs_read(btp)?)?) } else { .None }
+    let sdir = std.path.join(dir, "feed/syncs")
+    let snames = fs_list_names(sdir)?
+    let syncs: Vec<SyncFile> = []
+    for i in 0u64..snames.len() {
+        if !snames[i].ends_with(".json") { continue }
+        let .Some(di) = parse_sync_name(snames[i]) else {
+            fail synth_err("feed/syncs/${snames[i]}: not NNNN-YYYY-MM-DD-<importer>.json")
+        }
+        let batch = decode_batch(fs_read(std.path.join(sdir, snames[i]))?)?
+        syncs.push(SyncFile { file: snames[i].clone(), importer: di.1, date: di.0, batch })
+    }
+    let sa: Map<str, u64> = Map.new<str, u64>()
+    let se: Map<str, u64> = Map.new<str, u64>()
+    let sp = std.path.join(dir, "render-stats.json")
+    if fs_exists(sp) {
+        let rs = decode_render_stats(fs_read(sp)?)?
+        let ks = sorted_keys(rs)
+        for i in 0u64..ks.len() {
+            if rs.lookup(ks[i].clone()) is .Some(p) {
+                sa.insert(ks[i].clone(), p.0); se.insert(ks[i].clone(), p.1)
+            }
+        }
+    }
+    let aliases: Map<str, str> = Map.new<str, str>()
+    let acands: Vec<str> = [std.path.join(dir, "brand-aliases.json"), std.path.join(dir, "../gen/brand-aliases.json")]
+    for i in 0u64..acands.len() {
+        if fs_exists(acands[i]) { aliases = decode_str_map(fs_read(acands[i])?)?; break }
+    }
+    Dataset { ledger, labels, by_txn, syncs, stats_applied: sa, stats_eligible: se, extra_aliases: aliases }
+}
+
+priv fn flag_val(args: Vec<str>, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == name { return .Some(args[i + 1u64].clone()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    for i in 0u64..args.len() { if args[i] == name { return true } }
+    false
+}
+
+priv fn parse_u64_flag(args: Vec<str>, name: str, fb: u64) -> u64 fails { SynthError } {
+    match flag_val(args, name) {
+        .Some(s) => try { std.num.parse_u64(s)? } catch { _e => fail synth_err("bad ${name} ${s}") },
+        .None => fb,
+    }
+}
+
+priv fn first_pos(args: Vec<str>, start: u64) -> Option<str> {
+    let i: u64 = start
+    while i < args.len() {
+        if args[i].starts_with("--") {
+            if args[i] == "--radiant-categories" { i = i + 1u64 } else { i = i + 2u64 }
+        } else {
+            return .Some(args[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn cmd_expand_or_build(args: Vec<str>, do_render: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SynthError } {
+    let .Some(dir) = first_pos(args, 1u64) else { fail synth_err("usage: radiant-synth ${args[0]} <datasetDir> [--seed N] [--start D] [--end D] [--sync-end D] [--targets P]") }
+    let model = read_model(dir)?
+    for i in 0u64..model.4.len() { std.sys.Stdio.eprintln("warning: ${model.4[i]}") }
+    let start = flag_val(args, "--start") ?? model.2
+    let end = flag_val(args, "--end") ?? model.3
+    let ledger = expand(model.0, model.1, ExpandOpts { start, end: end.clone() })
+    fs_write(std.path.join(dir, "truth/ledger.json"), "${encode_ledger(ledger, 1u64)}\n")?
+    if !do_render {
+        std.sys.Stdio.eprintln("expanded ${dir}: ${ledger.txns.len()} txns, ${ledger.warnings.len()} warnings")
+        return 0u8
+    }
+    let seed = parse_u64_flag(args, "--seed", 1u64)?
+    let sync_end = flag_val(args, "--sync-end") ?? add_days(end, 7i64)
+    let targets = load_targets_for(dir, flag_val(args, "--targets"))?
+    let out = render(ledger, RenderOpts { seed, sync_end, targets })
+    write_rendered(dir, out)?
+    std.sys.Stdio.eprintln("built ${dir}: ${ledger.txns.len()} txns, ${out.labels.len()} labels, ${out.syncs.len()} syncs")
+    0u8
+}
+
+priv fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SynthError } {
+    let .Some(dir) = first_pos(args, 1u64) else { fail synth_err("usage: radiant-synth render <datasetDir> [--out <dir>] [--seed N] [--sync-end D] [--targets P]") }
+    let out_dir = flag_val(args, "--out") ?? dir.clone()
+    let ledger = decode_ledger(fs_read(std.path.join(dir, "truth/ledger.json"))?)?
+    let seed = parse_u64_flag(args, "--seed", 1u64)?
+    let sync_end = flag_val(args, "--sync-end") ?? add_days(ledger.end, 7i64)
+    let targets = load_targets_for(dir, flag_val(args, "--targets"))?
+    let out = render(ledger, RenderOpts { seed, sync_end, targets })
+    if out_dir != dir {
+        fs_write(std.path.join(out_dir, "truth/ledger.json"), "${encode_ledger(ledger, 1u64)}\n")?
+    }
+    write_rendered(out_dir, out)?
+    std.sys.Stdio.eprintln("rendered ${out_dir}: ${ledger.txns.len()} txns, ${out.labels.len()} labels, ${out.syncs.len()} syncs")
+    0u8
+}
+
+priv fn cmd_validate(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SynthError } {
+    let .Some(dir) = first_pos(args, 1u64) else { fail synth_err("usage: radiant-synth validate <datasetDir> [--targets <targets.json>]") }
+    let ds = load_dataset(dir)?
+    let targets = load_targets_for(dir, flag_val(args, "--targets"))?
+    let rep = validate_dataset(ds, .Some(targets))
+    fs_write(std.path.join(dir, "validate.json"), "${encode_validation_report(rep, 2u64)}\n")?
+    print_out(rep.summary())
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_escrow_step(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SynthError } {
+    let .Some(src) = flag_val(args, "--source") else { fail synth_err("usage: radiant-synth escrow-step --source <dir> --out <dir> [--seed N] [--from YYYY-MM-DD] [--delta 87.40]") }
+    let .Some(out_dir) = flag_val(args, "--out") else { fail synth_err("--out is required") }
+    if src == out_dir { fail synth_err("--out must differ from --source") }
+    let seed = parse_u64_flag(args, "--seed", 1u64)?
+    let eff = flag_val(args, "--from") ?? "2026-09-01".clone()
+    let delta = match flag_val(args, "--delta") { .Some(s) => money_parse(s)?, .None => money_from_hundredths(8740i64) }
+    let model = read_model(src)?
+    let ledger = expand(model.0, model.1, ExpandOpts { start: model.2, end: model.3.clone() })
+    let changed = apply_escrow_step(mut ledger, eff, delta)?
+    let targets = load_targets_for(src, flag_val(args, "--targets"))?
+    let rendered = render(ledger, RenderOpts { seed, sync_end: add_days(model.3, 7i64), targets })
+    let rows_checked = check_escrow_render(rendered, changed)?
+    let mdir = std.path.join(src, "truth/model")
+    let mfiles = fs_list_names(mdir)?
+    for i in 0u64..mfiles.len() {
+        let p = std.path.join(mdir, mfiles[i])
+        if mfiles[i].ends_with(".json") || mfiles[i].ends_with(".md") {
+            fs_write(std.path.join(out_dir, "truth/model/${mfiles[i]}"), fs_read(p)?)?
+        }
+    }
+    if fs_exists(std.path.join(src, "brief.txt")) {
+        fs_write(std.path.join(out_dir, "brief.txt"), fs_read(std.path.join(src, "brief.txt"))?)?
+    }
+    fs_write(std.path.join(out_dir, "truth/ledger.json"), "${encode_ledger(ledger, 1u64)}\n")?
+    write_rendered(out_dir, rendered)?
+    print_out("{\"changed\":${changed.len()},\"feed_rows_checked\":${rows_checked},\"out\":\"${out_dir}\",\"txns\":${ledger.txns.len()}}\n")
+    0u8
+}
+
+priv fn plant_one_dir(dir: str, seed: u64, index: u64, targets: Map<str, TargetSpec>) needs { std.sys.Fs, std.sys.Stdio } fails { SynthError } {
+    let id = path_basename(dir)
+    let ledger = decode_ledger(fs_read(std.path.join(dir, "truth/ledger.json"))?)?
+    let persona = decode_persona(fs_read(std.path.join(dir, "truth/model/persona.json"))?)?
+    let labels: Vec<Label> = []
+    let lp = std.path.join(dir, "labels.jsonl")
+    if fs_exists(lp) {
+        let ls = fs_read(lp)?.lines()
+        for i in 0u64..ls.len() { if ls[i].trim().len() > 0u64 { labels.push(decode_label(ls[i])?) } }
+    }
+    let btp = std.path.join(dir, "labels/by-txn.json")
+    let by_txn = if fs_exists(btp) { decode_by_txn(fs_read(btp)?)? } else { Map.new<str, Vec<ByTxnEntry>>() }
+    let sdir = std.path.join(dir, "feed/syncs")
+    let sfiles: Vec<str> = if fs_exists(sdir) { fs_list_names(sdir)? } else { [] }
+    let sync_end = add_days(ledger.end, 7i64)
+    for i in 0u64..sfiles.len() {
+        if parse_sync_name(sfiles[i]) is .Some(di) && di.0 > sync_end { sync_end = di.0 }
+    }
+    let res = plant_in_memory(id, index, seed, ledger, persona, labels, by_txn, sfiles, sync_end, targets)?
+    fs_write(std.path.join(dir, "truth/patterns.json"), res.truth_json)?
+    let fdir = std.path.join(dir, "feed/syncs-patterns")
+    fs_rm_tree(fdir)
+    fs_mkdir(fdir)?
+    let fks = sorted_keys(res.files)
+    for i in 0u64..fks.len() {
+        if res.files.lookup(fks[i].clone()) is .Some(body) {
+            fs_write(std.path.join(fdir, fks[i]), body)?
+        }
+    }
+    fs_write(std.path.join(fdir, "manifest.json"), res.manifest_json)?
+    std.sys.Stdio.eprintln("{\"household\":\"${res.household}\",\"patterns\":${res.patterns_total},\"planted\":${res.planted_count},\"existing\":${res.existing_count},\"distractors\":${res.distractor_count},\"overlay_txns\":${res.overlay_txns},\"overlay_syncs\":${fks.len()}}")
+}
+
+priv fn cmd_plant(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SynthError } {
+    let .Some(target) = first_pos(args, 1u64) else { fail synth_err("usage: radiant-synth plant all|<dir> [--root <dir>] [--seed N] [--targets P]") }
+    let root = flag_val(args, "--root") ?? "datasets/synthetic".clone()
+    let seed = parse_u64_flag(args, "--seed", 1u64)?
+    if target == "all" {
+        let names = fs_list_names(root)?
+        let targets = load_targets_for(root, flag_val(args, "--targets"))?
+        let idx: u64 = 0u64
+        for i in 0u64..names.len() {
+            if household_dir_name(names[i]) && names[i] <= "hh-0020" {
+                plant_one_dir(std.path.join(root, names[i]), seed, idx, targets)?
+                idx = idx + 1u64
+            }
+        }
+        return 0u8
+    }
+    let dir = if fs_exists(std.path.join(target, "truth/ledger.json")) { target } else { std.path.join(root, target) }
+    let id = path_basename(dir)
+    let idx: u64 = if household_dir_name(id) {
+        let n = try { std.num.parse_u64(str_slice(id, 3u64, 7u64))? } catch { _e => 1u64 }
+        if n > 0u64 { n - 1u64 } else { 0u64 }
+    } else { 0u64 }
+    let targets = load_targets_for(dir, flag_val(args, "--targets"))?
+    plant_one_dir(dir, seed, idx, targets)?
+    0u8
+}
+
+priv fn cmd_prompt(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SynthError } {
+    if args.len() < 2u64 { fail synth_err("usage: radiant-synth prompt brief|persona|month [...]") }
+    let sub = args[1].clone()
+    let pdir = flag_val(args, "--prompts-dir") ?? "datasets/synthetic/prompts".clone()
+    let rad = has_flag(args, "--radiant-categories")
+    if sub == "brief" {
+        let seed = parse_u64_flag(args, "--seed", 1u64)?
+        let count = parse_u64_flag(args, "--count", 1u64)?
+        let bs = generate_briefs(seed, count)
+        let w = Jw.new(); w.arr_start()
+        for i in 0u64..bs.len() { w.elem(); w.v_str(bs[i]) }
+        w.arr_end()
+        print_out("${w.finish_pretty(1u64)}\n")
+        return 0u8
+    }
+    if sub == "persona" {
+        let .Some(brief) = first_pos(args, 2u64) else { fail synth_err("usage: radiant-synth prompt persona <brief> [--start-month YYYY-MM] [--months N] [--prompts-dir D]") }
+        let sm = flag_val(args, "--start-month") ?? "2026-06".clone()
+        let ms = parse_u64_flag(args, "--months", 6u64)?
+        let tpl = fs_read(std.path.join(pdir, "persona.md"))?
+        let p = build_persona_prompt(tpl, brief, sm, ms, rad)?
+        print_out("${encode_prompt(p)}\n")
+        return 0u8
+    }
+    if sub == "month" {
+        if args.len() < 4u64 { fail synth_err("usage: radiant-synth prompt month <persona.json> <YYYY-MM> [--prompts-dir D]") }
+        let persona = decode_persona(fs_read(args[2])?)?
+        let tpl = fs_read(std.path.join(pdir, "month.md"))?
+        let p = build_month_prompt(tpl, persona, args[3], rad)?
+        print_out("${encode_prompt(p)}\n")
+        return 0u8
+    }
+    fail synth_err("unknown prompt subcommand: ${sub}")
+}
+
+priv fn cmd_aggregate(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SynthError } {
+    let root = first_pos(args, 1u64) ?? "datasets/synthetic".clone()
+    let targets = load_targets_for(root, flag_val(args, "--targets"))?
+    let names = fs_list_names(root)?
+    let totals: Map<str, (u64, u64)> = Map.new<str, (u64, u64)>()
+    let items: Vec<HouseholdSummary> = []
+    for i in 0u64..names.len() {
+        let id = names[i].clone()
+        if !household_dir_name(id) { continue }
+        let d = std.path.join(root, id)
+        let sp = std.path.join(d, "render-stats.json")
+        if !fs_exists(sp) { continue }
+        let rs = decode_render_stats(fs_read(sp)?)?
+        let rks = sorted_keys(rs)
+        for j in 0u64..rks.len() {
+            let k = rks[j].clone()
+            let cur = totals.lookup(k.clone()) ?? (0u64, 0u64)
+            let add = rs.lookup(k.clone()) ?? (0u64, 0u64)
+            totals.insert(k, (cur.0 + add.0, cur.1 + add.1))
+        }
+        let ledger = decode_ledger(fs_read(std.path.join(d, "truth/ledger.json"))?)?
+        let tracked_n: u64 = 0u64
+        for j in 0u64..ledger.accounts.len() { if ledger.accounts[j].tracked { tracked_n = tracked_n + 1u64 } }
+        let pp = std.path.join(d, "truth/model/persona.json")
+        let summary: Option<str> = if fs_exists(pp) { .Some(decode_persona(fs_read(pp)?)?.summary) } else { .None }
+        let bp = std.path.join(d, "brief.txt")
+        let brief: Option<str> = if fs_exists(bp) { .Some(fs_read(bp)?.trim()) } else { .None }
+        let vp = std.path.join(d, "validate.json")
+        let labels: Option<u64> = .None; let hok: Option<bool> = .None; let failed: Vec<str> = []
+        if fs_exists(vp) {
+            let vs = parse_validate_summary(fs_read(vp)?)
+            labels = vs.0; hok = .Some(vs.1); failed = vs.2
+        }
+        items.push(HouseholdSummary {
+            id, brief, summary, start: ledger.start, end: ledger.end,
+            accounts: ledger.accounts.len(), tracked_accounts: tracked_n,
+            truth_txns: ledger.txns.len(), labels, hard_checks_ok: hok,
+            failed_checks: failed, model_cost_usd_est: 0.0,
+        })
+    }
+    let out = build_aggregate_json(items, totals, targets)
+    fs_write(std.path.join(root, "dataset-report.json"), "${out.0}\n")?
+    fs_write(std.path.join(root, "manifest.json"), "${out.1}\n")?
+    print_out("${out.2}\n")
+    0u8
+}
+
+priv fn cmd_fix_balances(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SynthError } {
+    let .Some(dir) = first_pos(args, 1u64) else { fail synth_err("usage: radiant-synth fix-balances <datasetDir>") }
+    let ledger = decode_ledger(fs_read(std.path.join(dir, "truth/ledger.json"))?)?
+    let pf = std.path.join(dir, "truth/model/persona.json")
+    let orig = fs_read(pf)?
+    let persona = decode_persona(orig)?
+    let notes = fix_balances(mut persona, ledger)
+    if notes.len() > 0u64 {
+        let raw = std.path.join(dir, "truth/model/persona.raw.json")
+        if !fs_exists(raw) { fs_write(raw, orig)? }
+        fs_write(pf, "${encode_persona(persona, 1u64)}\n")?
+    }
+    let w = Jw.new(); w.obj_start(); w.f_str("id", path_basename(dir)); w.f_str_vec("notes", notes); w.obj_end()
+    print_out("${w.finish()}\n")
+    0u8
+}
+
+priv fn cmd_fix_payees(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SynthError } {
+    let .Some(dir) = first_pos(args, 1u64) else { fail synth_err("usage: radiant-synth fix-payees <datasetDir> [--fixes <payee-fixes.json>]") }
+    let id = path_basename(dir)
+    let fp = flag_val(args, "--fixes") ?? std.path.join(dir, "../payee-fixes.json")
+    let fixes = if fs_exists(fp) { decode_payee_fixes(fs_read(fp)?, id)? } else { Map.new<str, str>() }
+    let mdir = std.path.join(dir, "truth/model")
+    let pf = std.path.join(mdir, "persona.json")
+    let orig = fs_read(pf)?
+    let persona = decode_persona(orig)?
+    let changed = fix_merchant_payees(mut persona.merchants, fixes)
+    if changed.len() > 0u64 {
+        let raw = std.path.join(mdir, "persona.raw.json")
+        if !fs_exists(raw) { fs_write(raw, orig)? }
+        fs_write(pf, "${encode_persona(persona, 1u64)}\n")?
+    }
+    let names = fs_list_names(mdir)?
+    for i in 0u64..names.len() {
+        if !month_file_name(names[i]) { continue }
+        let mp = std.path.join(mdir, names[i])
+        let mo = fs_read(mp)?
+        let md = decode_month(mo)?
+        let mc = fix_merchant_payees(mut md.new_merchants, fixes)
+        if mc.len() > 0u64 {
+            let raw = mp.replace(".json", ".raw.json")
+            if !fs_exists(raw) { fs_write(raw, mo)? }
+            fs_write(mp, "${encode_month(md, 1u64)}\n")?
+            for j in 0u64..mc.len() { changed.push(mc[j].clone()) }
+        }
+    }
+    changed.sort()
+    let w = Jw.new(); w.obj_start(); w.f_str_vec("changed", changed); w.f_str("id", id); w.obj_end()
+    print_out("${w.finish_pretty(1u64)}\n")
+    0u8
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SynthError } {
+    if args.len() == 0u64 || args[0] == "--help" || args[0] == "-h" {
+        print_out("usage: radiant-synth <expand|render|build|validate|escrow-step|plant|prompt|aggregate|fix-balances|fix-payees> [args...]\n")
+        return if args.len() == 0u64 { 2u8 } else { 0u8 }
+    }
+    let cmd = args[0].clone()
+    if cmd == "expand" { return cmd_expand_or_build(args, false)? }
+    if cmd == "build" { return cmd_expand_or_build(args, true)? }
+    if cmd == "render" { return cmd_render(args)? }
+    if cmd == "validate" { return cmd_validate(args)? }
+    if cmd == "escrow-step" { return cmd_escrow_step(args)? }
+    if cmd == "plant" { return cmd_plant(args)? }
+    if cmd == "prompt" { return cmd_prompt(args)? }
+    if cmd == "aggregate" { return cmd_aggregate(args)? }
+    if cmd == "fix-balances" { return cmd_fix_balances(args)? }
+    if cmd == "fix-payees" { return cmd_fix_payees(args)? }
+    fail synth_err("unknown subcommand: ${cmd}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        try {
+            dispatch(args)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message()}")
+                1u8
+            }
+        }
+    }
+}

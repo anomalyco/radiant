@@ -1,0 +1,563 @@
+/// REST API client and household seeding workflow backed by http.Client.
+namespace seed.synthetic
+
+@derive(std.Json, Show)
+priv struct CreateWorkspaceBody {
+    name: str,
+    slug: str,
+    currency: str,
+}
+
+@derive(std.Json, Show)
+priv struct CreateAccountBody {
+    name: str,
+    kind: str,
+    commodity: str,
+    description: str,
+    opening_balance: str,
+    opening_date: str,
+}
+
+@derive(std.Json, Show)
+priv struct ImportTxnItem {
+    external_id: str,
+    date: str,
+    amount: str,
+    @std.Json(omit_empty: true) payee: Option<str> = Option.None,
+    @std.Json(omit_empty: true) category_id: Option<str> = Option.None,
+}
+
+@derive(std.Json, Show)
+priv struct ImportTxnsBody {
+    transactions: Vec<ImportTxnItem>,
+}
+
+@derive(std.Json, Show)
+priv struct MatchTransfersBody {
+    dry_run: bool,
+}
+
+@derive(std.Json, Show)
+pub struct ApiErrorRecord {
+    pub context: str,
+    pub endpoint: str,
+    pub status: u16,
+    pub body: str,
+}
+
+@derive(std.Json, Show)
+pub struct SeedSummary {
+    pub household: str,
+    pub slug: str,
+    pub name: str,
+    pub mode: str,
+    pub workspace_id: Option<str>,
+    pub workspace_reused: bool,
+    pub categories_count: u64,
+    pub accounts_created: u64,
+    pub accounts_reused: u64,
+    pub txns_planned: u64,
+    pub txns_categorized_sent: u64,
+    pub txns_transfer_rows_left_uncategorized: u64,
+    pub txns_skipped_pending: u64,
+    pub txns_skipped_dup_ext: u64,
+    pub txns_skipped_noise_dup: u64,
+    pub import_chunks: u64,
+    pub import_results: Vec<std.json.Value>,
+    pub txns_imported: u64,
+    pub txns_import_skipped: u64,
+    pub transfers_match: std.json.Value,
+    pub balances_summary: std.json.Value,
+    pub spending_count: std.json.Value,
+    pub patterns_summary: std.json.Value,
+    pub activity_count: std.json.Value,
+    pub errors: Vec<ApiErrorRecord>,
+}
+
+@derive(std.Json, Show)
+pub struct LiveReport {
+    pub dry_run: bool,
+    pub workspaces: Vec<SeedSummary>,
+}
+
+priv struct ApiReply {
+    ok: bool,
+    status: u16,
+    text: str,
+    json: Option<std.json.Value>,
+    method: str,
+    path: str,
+}
+
+priv fn truncate_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut: u64 = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
+}
+
+priv fn record_err(mut errors: Vec<ApiErrorRecord>, res: ApiReply, context: str) {
+    errors.push(ApiErrorRecord {
+        context: context.clone(),
+        endpoint: "${res.method} ${res.path}",
+        status: res.status,
+        body: truncate_str(res.text, 2000u64),
+    })
+}
+
+priv fn api_call(
+    opts: SeedOptions,
+    method: str,
+    req_path: str,
+    body_json: Option<str>,
+) -> ApiReply needs { http.Client } {
+    let url: str = "${opts.base_url}${req_path}"
+    let base_req: http.ClientRequest = match body_json {
+        .Some(payload) => http.ClientRequest.post(url).with_json_body(payload),
+        .None => http.ClientRequest.get(url),
+    }
+    let req_res: Result<http.ClientRequest, str> = try {
+        let r1: http.ClientRequest = base_req.with_header("Accept", "application/json")?
+        let r2: http.ClientRequest = r1.with_header("Cookie", opts.cookie)?
+        let r3: http.ClientRequest = if opts.origin.len() > 0u64 {
+            r2.with_header("Origin", opts.origin)?
+        } else {
+            r2
+        }
+        Result<http.ClientRequest, str>.Ok { value: r3 }
+    } catch {
+        _e => Result<http.ClientRequest, str>.Err { error: "invalid request header".clone() }
+    }
+    let req: http.ClientRequest = match req_res {
+        .Ok { value } => value,
+        .Err { error } => return ApiReply {
+            ok: false, status: 0u16, text: error, json: Option.None,
+            method: method.clone(), path: req_path.clone(),
+        },
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return ApiReply {
+            ok: false, status: 0u16, text: http.ClientError.describe(err), json: Option.None,
+            method: method.clone(), path: req_path.clone(),
+        }
+    }
+    let status: u16 = resp.status
+    let ok: bool = status >= 200u16 && status < 300u16
+    let text: str = try {
+        resp.text()?
+    } catch {
+        err => http.ClientError.describe(err)
+    }
+    let parsed: Option<std.json.Value> = if text.len() > 0u64 {
+        match (try std.json.Value.parse(text)) {
+            .Ok(v) => Option.Some(v),
+            .Err(_) => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    ApiReply { ok, status, text, json: parsed, method: method.clone(), path: req_path.clone() }
+}
+
+/// Build a lookup map from `category_lookup_key(parent_name, name)` -> category ID.
+pub fn build_category_lookup(cats: std.json.Value) -> Map<str, str> {
+    let names_by_id: Map<str, str> = Map.new<str, str>()
+    for i in 0u64..cats.len() {
+        let c: std.json.Value = match (try cats.at(i)) { .Ok(v) => v, .Err(_) => continue }
+        let id: str = json_str(c, "id") ?? ""
+        let name: str = json_str(c, "name") ?? ""
+        if id.len() > 0u64 {
+            names_by_id.insert(id, name)
+        }
+    }
+    let by_path: Map<str, str> = Map.new<str, str>()
+    for i in 0u64..cats.len() {
+        let c: std.json.Value = match (try cats.at(i)) { .Ok(v) => v, .Err(_) => continue }
+        let id: str = json_str(c, "id") ?? ""
+        let name: str = json_str(c, "name") ?? ""
+        if id.len() == 0u64 {
+            continue
+        }
+        let parent_name: Option<str> = match json_str(c, "parent_id") {
+            .Some(pid) => if pid.len() > 0u64 { names_by_id.lookup(pid) } else { Option.None },
+            .None => Option.None,
+        }
+        by_path.insert(category_lookup_key(parent_name, name), id)
+    }
+    by_path
+}
+
+priv fn compact_object_arrays(v: std.json.Value, wrap_count: bool) -> std.json.Value {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            for i in 0u64..keys.len() {
+                let k: str = keys[i].clone()
+                let val: std.json.Value = values[i].clone()
+                if val.is_array() {
+                    let cnt: std.json.Value = std.json.Value.from_u64(val.len())
+                    if wrap_count {
+                        let inner: std.json.ObjectBuilder = std.json.object()
+                        inner.push("count", cnt)
+                        ob.push(k, std.json.ObjectBuilder.finish(move inner))
+                    } else {
+                        ob.push(k, cnt)
+                    }
+                } else {
+                    ob.push(k, val)
+                }
+            }
+            std.json.ObjectBuilder.finish(move ob)
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn json_u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    match (try v.get(key)) {
+        .Ok(f) => f.as_u64(),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn extract_import_counts(r: std.json.Value) -> (u64, u64) {
+    let imported: u64 = match json_u64_field(r, "added_count") {
+        .Some(n) => n,
+        .None => match json_u64_field(r, "imported") {
+            .Some(n) => n,
+            .None => match json_u64_field(r, "imported_count") {
+                .Some(n) => n,
+                .None => match json_u64_field(r, "created") {
+                    .Some(n) => n,
+                    .None => match (try r.get("imported")) {
+                        .Ok(arr) => if arr.is_array() { arr.len() } else { 0u64 },
+                        .Err(_) => 0u64,
+                    },
+                },
+            },
+        },
+    }
+    let skipped: u64 = match json_u64_field(r, "skipped_existing_count") {
+        .Some(n) => n + (json_u64_field(r, "skipped_deleted_count") ?? 0u64),
+        .None => match json_u64_field(r, "skipped") {
+            .Some(n) => n,
+            .None => match json_u64_field(r, "skipped_count") {
+                .Some(n) => n,
+                .None => json_u64_field(r, "duplicates") ?? 0u64,
+            },
+        },
+    }
+    (imported, skipped)
+}
+
+priv fn ensure_workspace(
+    opts: SeedOptions,
+    plan: HouseholdPlan,
+    mut errors: Vec<ApiErrorRecord>,
+) -> Option<(str, bool)> needs { http.Client } {
+    let body: str = std.json.encode<CreateWorkspaceBody>(CreateWorkspaceBody {
+        name: plan.workspace_name.clone(),
+        slug: plan.workspace_slug.clone(),
+        currency: plan.currency.clone(),
+    })
+    let create_res: ApiReply = api_call(opts, "POST", "/api/v1/workspaces", Option.Some(body))
+    if create_res.ok {
+        match create_res.json.clone() {
+            .Some(j) => match json_str(j, "id") {
+                .Some(id) => return Option.Some((id, false)),
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    if create_res.status == 409u16 {
+        let list_res: ApiReply = api_call(opts, "GET", "/api/v1/workspaces", Option.None)
+        let arr_opt: Option<std.json.Value> = match list_res.json.clone() {
+            .Some(j) => if list_res.ok && j.is_array() { Option.Some(j) } else { Option.None },
+            .None => Option.None,
+        }
+        let arr: std.json.Value = match arr_opt {
+            .Some(a) => a,
+            .None => {
+                record_err(mut errors, list_res, "list workspaces after 409")
+                return Option.None
+            }
+        }
+        for i in 0u64..arr.len() {
+            let w: std.json.Value = match (try arr.at(i)) { .Ok(v) => v, .Err(_) => continue }
+            let slug: str = json_str(w, "slug") ?? ""
+            if slug == plan.workspace_slug {
+                match json_str(w, "id") {
+                    .Some(id) => return Option.Some((id, true)),
+                    .None => (),
+                }
+            }
+            match (try w.get("workspace")) {
+                .Ok(inner) => {
+                    if (json_str(inner, "slug") ?? "") == plan.workspace_slug {
+                        match json_str(inner, "id") {
+                            .Some(id) => return Option.Some((id, true)),
+                            .None => (),
+                        }
+                    }
+                }
+                .Err(_) => (),
+            }
+        }
+        record_err(mut errors, create_res, "workspace slug ${plan.workspace_slug} 409 but not found in listing")
+        return Option.None
+    }
+    record_err(mut errors, create_res, "create workspace")
+    Option.None
+}
+
+priv fn import_account(
+    opts: SeedOptions,
+    ws_enc: str,
+    currency: str,
+    acct: PlannedAccount,
+    existing_by_name: Map<str, str>,
+    cat_lookup: Map<str, str>,
+    mut summary: SeedSummary,
+) needs { http.Client } {
+    let account_id: str = match existing_by_name.lookup(acct.name) {
+        .Some(id) => {
+            summary.accounts_reused += 1u64
+            id
+        }
+        .None => {
+            let desc: str = match acct.institution.clone() {
+                .Some(inst) => if inst.len() > 0u64 { "${inst} (${acct.truth_kind})" } else { acct.truth_kind.clone() },
+                .None => acct.truth_kind.clone(),
+            }
+            let body: str = std.json.encode<CreateAccountBody>(CreateAccountBody {
+                name: acct.name.clone(),
+                kind: acct.kind.clone(),
+                commodity: currency.clone(),
+                description: desc,
+                opening_balance: acct.opening_balance.clone(),
+                opening_date: acct.opening_date.clone(),
+            })
+            let res: ApiReply = api_call(opts, "POST", "/api/v1/workspaces/${ws_enc}/accounts", Option.Some(body))
+            let created_id: Option<str> = if res.ok {
+                match res.json.clone() { .Some(j) => json_str(j, "id"), .None => Option.None }
+            } else {
+                Option.None
+            }
+            match created_id {
+                .Some(id) => {
+                    summary.accounts_created += 1u64
+                    id
+                }
+                .None => {
+                    record_err(mut summary.errors, res, "create account ${acct.name}")
+                    return ()
+                }
+            }
+        }
+    }
+
+    let items: Vec<ImportTxnItem> = Vec.with_capacity<ImportTxnItem>(acct.txns.len())
+    for i in 0u64..acct.txns.len() {
+        let t: PlannedTxn = acct.txns[i].clone()
+        let cat_id: Option<str> = if !t.transfer {
+            match t.category_target {
+                .Some(ct) => cat_lookup.lookup(category_lookup_key(ct.parent, ct.name)),
+                .None => Option.None,
+            }
+        } else {
+            Option.None
+        }
+        if cat_id.is_some() {
+            summary.txns_categorized_sent += 1u64
+        }
+        items.push(ImportTxnItem {
+            external_id: t.external_id,
+            date: t.date,
+            amount: t.amount,
+            payee: t.payee,
+            category_id: cat_id,
+        })
+    }
+
+    let acc_enc: str = percent_encode(account_id)
+    let ranges: Vec<ChunkRange> = chunk_ranges(items.len(), opts.chunk_size)
+    for i in 0u64..ranges.len() {
+        let r: ChunkRange = ranges[i].clone()
+        let chunk: Vec<ImportTxnItem> = items.slice(r.start, r.end)
+        let clen: u64 = chunk.len()
+        summary.import_chunks += 1u64
+        let body: str = std.json.encode<ImportTxnsBody>(ImportTxnsBody { transactions: chunk })
+        let path: str = "/api/v1/workspaces/${ws_enc}/accounts/${acc_enc}/transactions/import"
+        let res: ApiReply = api_call(opts, "POST", path, Option.Some(body))
+        if !res.ok {
+            record_err(mut summary.errors, res, "import ${acct.name} chunk ${r.start}..${r.end}")
+            continue
+        }
+        let rv: std.json.Value = res.json ?? std.json.Value.Null
+        let (imp, skp) = extract_import_counts(rv)
+        summary.txns_imported += imp
+        summary.txns_import_skipped += skp
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("account", std.json.Value.Str { value: acct.name.clone() })
+        ob.push("chunk_size", std.json.Value.from_u64(clen))
+        match compact_object_arrays(rv, false) {
+            std.json.Value.Object { keys, values } => {
+                for k in 0u64..keys.len() {
+                    ob.push(keys[k].clone(), values[k].clone())
+                }
+            }
+            _ => (),
+        }
+        summary.import_results.push(std.json.ObjectBuilder.finish(move ob))
+    }
+}
+
+priv fn run_post_checks(
+    opts: SeedOptions,
+    ws_enc: str,
+    end_date: str,
+    mut summary: SeedSummary,
+) needs { http.Client } {
+    let match_body: str = std.json.encode<MatchTransfersBody>(MatchTransfersBody { dry_run: false })
+    let match_res: ApiReply = api_call(opts, "POST", "/api/v1/workspaces/${ws_enc}/transfers/match", Option.Some(match_body))
+    if match_res.ok {
+        summary.transfers_match = compact_object_arrays(match_res.json ?? std.json.Value.Null, true)
+    } else {
+        record_err(mut summary.errors, match_res, "transfers/match")
+    }
+
+    let bal_res: ApiReply = api_call(opts, "GET", "/api/v1/workspaces/${ws_enc}/balances/summary", Option.None)
+    if bal_res.ok {
+        summary.balances_summary = bal_res.json ?? std.json.Value.Null
+    } else {
+        record_err(mut summary.errors, bal_res, "balances/summary")
+    }
+
+    let spend_res: ApiReply = api_call(opts, "GET", "/api/v1/workspaces/${ws_enc}/spending", Option.None)
+    if spend_res.ok {
+        let sv: std.json.Value = spend_res.json ?? std.json.Value.Null
+        summary.spending_count = if sv.is_array() { std.json.Value.from_u64(sv.len()) } else { sv }
+    } else {
+        record_err(mut summary.errors, spend_res, "spending")
+    }
+
+    let end_enc: str = percent_encode(end_date)
+    let pat_res: ApiReply = api_call(opts, "GET", "/api/v1/workspaces/${ws_enc}/patterns?as_of=${end_enc}", Option.None)
+    if pat_res.ok {
+        let pv: std.json.Value = pat_res.json ?? std.json.Value.Null
+        if pv.is_array() {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("count", std.json.Value.from_u64(pv.len()))
+            summary.patterns_summary = std.json.ObjectBuilder.finish(move ob)
+        } else {
+            summary.patterns_summary = compact_object_arrays(pv, false)
+        }
+    } else {
+        record_err(mut summary.errors, pat_res, "patterns")
+    }
+
+    let act_res: ApiReply = api_call(opts, "GET", "/api/v1/workspaces/${ws_enc}/activity?limit=10", Option.None)
+    if act_res.ok {
+        let av: std.json.Value = act_res.json ?? std.json.Value.Null
+        if av.is_array() {
+            summary.activity_count = std.json.Value.from_u64(av.len())
+        } else {
+            summary.activity_count = match (try av.get("items")) {
+                .Ok(it) => if it.is_array() { std.json.Value.from_u64(it.len()) } else { av.clone() },
+                .Err(_) => match (try av.get("entries")) {
+                    .Ok(en) => if en.is_array() { std.json.Value.from_u64(en.len()) } else { av.clone() },
+                    .Err(_) => av,
+                },
+            }
+        }
+    } else {
+        record_err(mut summary.errors, act_res, "activity")
+    }
+}
+
+pub fn seed_household(opts: SeedOptions, plan: HouseholdPlan) -> SeedSummary needs { http.Client } {
+    let planned_total: u64 = 0u64
+    for i in 0u64..plan.accounts.len() {
+        planned_total += plan.accounts[i].txns.len()
+    }
+    let summary: SeedSummary = SeedSummary {
+        household: plan.id.clone(),
+        slug: plan.workspace_slug.clone(),
+        name: plan.workspace_name.clone(),
+        mode: plan.mode.clone(),
+        workspace_id: Option.None,
+        workspace_reused: false,
+        categories_count: 0u64,
+        accounts_created: 0u64,
+        accounts_reused: 0u64,
+        txns_planned: planned_total,
+        txns_categorized_sent: 0u64,
+        txns_transfer_rows_left_uncategorized: plan.transfer_rows,
+        txns_skipped_pending: plan.skipped_pending,
+        txns_skipped_dup_ext: plan.skipped_dup_ext,
+        txns_skipped_noise_dup: plan.skipped_noise_dup,
+        import_chunks: 0u64,
+        import_results: [],
+        txns_imported: 0u64,
+        txns_import_skipped: 0u64,
+        transfers_match: std.json.Value.Null,
+        balances_summary: std.json.Value.Null,
+        spending_count: std.json.Value.Null,
+        patterns_summary: std.json.Value.Null,
+        activity_count: std.json.Value.Null,
+        errors: [],
+    }
+
+    let (ws_id, reused) = match ensure_workspace(opts, plan, mut summary.errors) {
+        .Some(pair) => pair,
+        .None => return summary,
+    }
+    summary.workspace_id = Option.Some(ws_id.clone())
+    summary.workspace_reused = reused
+    let ws_enc: str = percent_encode(ws_id)
+
+    let cats_res: ApiReply = api_call(opts, "GET", "/api/v1/workspaces/${ws_enc}/categories", Option.None)
+    let cats_val: std.json.Value = match cats_res.json.clone() {
+        .Some(j) => if cats_res.ok && j.is_array() { j } else {
+            record_err(mut summary.errors, cats_res, "list categories")
+            return summary
+        },
+        .None => {
+            record_err(mut summary.errors, cats_res, "list categories")
+            return summary
+        }
+    }
+    summary.categories_count = cats_val.len()
+    let cat_lookup: Map<str, str> = build_category_lookup(cats_val)
+
+    let existing_by_name: Map<str, str> = Map.new<str, str>()
+    let accts_res: ApiReply = api_call(opts, "GET", "/api/v1/workspaces/${ws_enc}/accounts", Option.None)
+    match accts_res.json.clone() {
+        .Some(j) => {
+            if accts_res.ok && j.is_array() {
+                for i in 0u64..j.len() {
+                    let a: std.json.Value = match (try j.at(i)) { .Ok(v) => v, .Err(_) => continue }
+                    let nm: str = json_str(a, "name") ?? ""
+                    let id: str = json_str(a, "id") ?? ""
+                    if nm.len() > 0u64 && id.len() > 0u64 {
+                        existing_by_name.insert(nm, id)
+                    }
+                }
+            } else {
+                record_err(mut summary.errors, accts_res, "list accounts")
+            }
+        }
+        .None => record_err(mut summary.errors, accts_res, "list accounts"),
+    }
+
+    for i in 0u64..plan.accounts.len() {
+        import_account(opts, ws_enc, plan.currency, plan.accounts[i], existing_by_name, cat_lookup, mut summary)
+    }
+
+    run_post_checks(opts, ws_enc, plan.end, mut summary)
+    summary
+}

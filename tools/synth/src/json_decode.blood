@@ -1,0 +1,843 @@
+/// Lenient, zero-overhead `std.json.Cursor` decoders for synthetic datasets.
+/// Supports both Radiant's major-unit decimal strings (e.g. `"-12.34"`) and
+/// Cost's legacy integer-hundredths wire format (e.g. `-1234`) so all 21
+/// existing `hh-*` households load cleanly.
+namespace radiant.synth
+
+priv fn j_err(ctx: str, b: std.json.Bad) -> SynthError {
+    synth_err("${ctx}: ${b.format()}")
+}
+
+pub fn j_nonnull(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    match c.get_field(key)? {
+        .Some(v) => if v.kind()? is .Null { Option<std.json.Cursor>.None } else { Option.Some(v) },
+        .None => Option<std.json.Cursor>.None,
+    }
+}
+
+pub fn j_opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    match j_nonnull(c, key)? {
+        .Some(v) => if v.kind()? is .Str { Option.Some(v.as_str()?) } else { Option<str>.None },
+        .None => Option<str>.None,
+    }
+}
+
+pub fn j_str_or(c: std.json.Cursor, key: str, fb: str) -> str fails { std.json.Bad } {
+    match j_opt_str(c, key)? {
+        .Some(s) => s,
+        .None => fb.clone(),
+    }
+}
+
+pub fn j_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> fails { std.json.Bad } {
+    match j_nonnull(c, key)? {
+        .Some(v) => if v.kind()? is .Number {
+            let r: i64 = try { v.as_i64()? } catch { _e => std.f64.trunc(v.as_f64()?).to_i64() }
+            Option.Some(r)
+        } else {
+            Option<i64>.None
+        },
+        .None => Option<i64>.None,
+    }
+}
+
+pub fn j_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> fails { std.json.Bad } {
+    match j_nonnull(c, key)? {
+        .Some(v) => if v.kind()? is .Number { Option.Some(v.as_f64()?) } else { Option<f64>.None },
+        .None => Option<f64>.None,
+    }
+}
+
+pub fn j_bool_or(c: std.json.Cursor, key: str, fb: bool) -> bool fails { std.json.Bad } {
+    match j_nonnull(c, key)? {
+        .Some(v) => if v.kind()? is .Bool { v.as_bool()? } else { fb },
+        .None => fb,
+    }
+}
+
+pub fn j_str_vec(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    match j_nonnull(c, key)? {
+        .Some(arr) => {
+            let it: std.json.Cursor = arr
+            loop {
+                match it.next_elem()? {
+                    .Some(el) => if el.kind()? is .Str { out.push(el.as_str()?) },
+                    .None => break,
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Tiny wire-decode helper: string `"12.34"` -> 12.34; JSON decimal `12.34` -> 12.34;
+/// JSON integer `1234` (Cost's legacy scaled hundredths) -> 12.34.
+pub fn decode_wire_amount(c: std.json.Cursor) -> decimal.Decimal fails { std.json.Bad } {
+    let k: std.json.Kind = c.kind()?
+    if k is .Str {
+        let s: str = c.as_str()?
+        return try {
+            let d: decimal.Decimal = decimal.Decimal.parse_exact(s.trim())?
+            d.rescale(2u8, decimal.Rounding.HalfAwayFromZero)?
+        } catch {
+            _e => fail std.json.Bad { at: c.offset(), field: .None, expected: "decimal amount", found: std.json.Token.Str }
+        }
+    }
+    if k is .Number {
+        let raw_b: [u8] = c.raw()?
+        let has_dot: bool = false
+        for i in 0u64..raw_b.len() {
+            if raw_b[i] == '.' || raw_b[i] == 'e' || raw_b[i] == 'E' { has_dot = true; break }
+        }
+        if has_dot {
+            let raw_s: str = try { std.text.from_utf8_slice(raw_b)? } catch { _e => "0".clone() }
+            return try {
+                let d: decimal.Decimal = decimal.Decimal.parse(raw_s)?
+                d.rescale(2u8, decimal.Rounding.HalfAwayFromZero)?
+            } catch {
+                _e => fail std.json.Bad { at: c.offset(), field: .None, expected: "decimal number", found: std.json.Token.Str }
+            }
+        }
+        let n: i64 = c.as_i64()?
+        return money_from_hundredths(n)
+    }
+    fail std.json.Bad { at: c.offset(), field: .None, expected: "amount", found: std.json.Token.Missing }
+}
+
+pub fn j_amount(c: std.json.Cursor, key: str) -> decimal.Decimal fails { std.json.Bad } {
+    decode_wire_amount(c.field(key)?)?
+}
+
+pub fn j_opt_amount(c: std.json.Cursor, key: str) -> Option<decimal.Decimal> fails { std.json.Bad } {
+    match j_nonnull(c, key)? {
+        .Some(v) => Option.Some(decode_wire_amount(v)?),
+        .None => Option<decimal.Decimal>.None,
+    }
+}
+
+priv fn dec_category(c: std.json.Cursor) -> Category fails { std.json.Bad } {
+    Category {
+        id: c.field("id")?.as_str()?,
+        name: j_str_or(c, "name", "")?,
+        kind: j_str_or(c, "kind", "expense")?,
+        description: j_str_or(c, "description", "")?,
+        parent: j_opt_str(c, "parent")?,
+    }
+}
+
+priv fn dec_person(c: std.json.Cursor) -> Person fails { std.json.Bad } {
+    Person {
+        id: c.field("id")?.as_str()?,
+        name: j_str_or(c, "name", "")?,
+        role: j_str_or(c, "role", "adult")?,
+        age: j_opt_i64(c, "age")? ?? 30i64,
+        occupation: j_opt_str(c, "occupation")?,
+    }
+}
+
+priv fn dec_autopay(c: std.json.Cursor) -> Autopay fails { std.json.Bad } {
+    Autopay {
+        source_account: j_str_or(c, "from", "")?,
+        mode: j_str_or(c, "mode", "full")?,
+        amount: j_opt_amount(c, "amount")?,
+    }
+}
+
+priv fn dec_mortgage(c: std.json.Cursor) -> MortgageTerms fails { std.json.Bad } {
+    let steps: Vec<EscrowStep> = []
+    match j_nonnull(c, "escrow_steps")? {
+        .Some(arr) => {
+            let it: std.json.Cursor = arr
+            loop {
+                match it.next_elem()? {
+                    .Some(el) => steps.push(EscrowStep {
+                        effective_date: j_str_or(el, "from", "")?,
+                        amount: j_amount(el, "amount")?,
+                    }),
+                    .None => break,
+                }
+            }
+        }
+        .None => {}
+    }
+    MortgageTerms {
+        payment_from: j_str_or(c, "payment_from", "")?,
+        day: j_opt_i64(c, "day")? ?? 1i64,
+        principal_interest: j_amount(c, "principal_interest")?,
+        escrow: j_opt_amount(c, "escrow")? ?? money_zero(),
+        rate_bps: j_opt_i64(c, "rate_bps")? ?? 0i64,
+        escrow_steps: steps,
+    }
+}
+
+priv fn dec_account(c: std.json.Cursor) -> Account fails { std.json.Bad } {
+    let ap: Option<Autopay> = match j_nonnull(c, "autopay")? {
+        .Some(v) => Option.Some(dec_autopay(v)?),
+        .None => Option<Autopay>.None,
+    }
+    let mg: Option<MortgageTerms> = match j_nonnull(c, "mortgage")? {
+        .Some(v) => Option.Some(dec_mortgage(v)?),
+        .None => Option<MortgageTerms>.None,
+    }
+    Account {
+        id: c.field("id")?.as_str()?,
+        name: j_str_or(c, "name", "")?,
+        kind: j_str_or(c, "kind", "checking")?,
+        institution: j_str_or(c, "institution", "")?,
+        bank_style: j_str_or(c, "bank_style", "credit_union")?,
+        last4: j_str_or(c, "last4", "0000")?,
+        owner: j_str_or(c, "owner", "")?,
+        tracked: j_bool_or(c, "tracked", true)?,
+        opening_balance: j_opt_amount(c, "opening_balance")? ?? money_zero(),
+        credit_limit: j_opt_amount(c, "credit_limit")?,
+        apr_bps: j_opt_i64(c, "apr_bps")?,
+        apy_bps: j_opt_i64(c, "apy_bps")?,
+        fx_fee_bps: j_opt_i64(c, "fx_fee_bps")?,
+        statement_day: j_opt_i64(c, "statement_day")?,
+        autopay: ap,
+        cashback_bps: j_opt_i64(c, "cashback_bps")?,
+        mortgage: mg,
+    }
+}
+
+priv fn dec_descriptor(c: std.json.Cursor) -> Descriptor fails { std.json.Bad } {
+    Descriptor {
+        processor: j_str_or(c, "processor", "none")?,
+        dba: j_str_or(c, "dba", "")?,
+        store: j_opt_str(c, "store")?,
+        city: j_opt_str(c, "city")?,
+        state: j_opt_str(c, "state")?,
+        phone: j_opt_str(c, "phone")?,
+        url: j_opt_str(c, "url")?,
+        country: j_opt_str(c, "country")?,
+        aliases: j_str_vec(c, "aliases")?,
+    }
+}
+
+priv fn dec_merchant(c: std.json.Cursor) -> Merchant fails { std.json.Bad } {
+    let lo: decimal.Decimal = money_zero()
+    let hi: decimal.Decimal = money_zero()
+    match j_nonnull(c, "typical_amount")? {
+        .Some(arr) => {
+            let it: std.json.Cursor = arr
+            if it.next_elem()? is .Some(a) { lo = decode_wire_amount(a)? }
+            if it.next_elem()? is .Some(b) { hi = decode_wire_amount(b)? }
+        }
+        .None => {}
+    }
+    let desc: Descriptor = match j_nonnull(c, "descriptor")? {
+        .Some(d) => dec_descriptor(d)?,
+        .None => Descriptor { processor: "none".clone(), dba: j_str_or(c, "name", "")? },
+    }
+    Merchant {
+        id: c.field("id")?.as_str()?,
+        name: j_str_or(c, "name", "")?,
+        category: j_str_or(c, "category", "misc")?,
+        rail: j_str_or(c, "rail", "card")?,
+        descriptor: desc,
+        pending_behavior: j_str_or(c, "pending_behavior", "none")?,
+        typical_low: lo,
+        typical_high: hi,
+    }
+}
+
+priv fn dec_changes(c: std.json.Cursor, key: str, amt_key: str) -> Vec<AmountChange> fails { std.json.Bad } {
+    let out: Vec<AmountChange> = []
+    match j_nonnull(c, key)? {
+        .Some(arr) => {
+            let it: std.json.Cursor = arr
+            loop {
+                match it.next_elem()? {
+                    .Some(el) => {
+                        let a: decimal.Decimal = match j_opt_amount(el, amt_key)? {
+                            .Some(v) => v,
+                            .None => j_opt_amount(el, "amount")? ?? money_zero(),
+                        }
+                        out.push(AmountChange { from_date: j_str_or(el, "from_date", "")?, amount: a })
+                    }
+                    .None => break,
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn dec_foreign(c: std.json.Cursor) -> ForeignAmount fails { std.json.Bad } {
+    let amt: decimal.Decimal = match j_opt_amount(c, "amount")? {
+        .Some(v) => v,
+        .None => j_opt_amount(c, "amount_minor")? ?? money_zero(),
+    }
+    ForeignAmount { currency: j_str_or(c, "currency", "USD")?, amount: amt }
+}
+
+priv fn dec_splits(c: std.json.Cursor) -> Option<Vec<Split>> fails { std.json.Bad } {
+    match j_nonnull(c, "splits")? {
+        .Some(arr) => {
+            let out: Vec<Split> = []
+            let it: std.json.Cursor = arr
+            loop {
+                match it.next_elem()? {
+                    .Some(el) => out.push(Split {
+                        category: j_opt_str(el, "category")?,
+                        transfer: j_opt_str(el, "transfer")?,
+                        amount: j_amount(el, "amount")?,
+                    }),
+                    .None => break,
+                }
+            }
+            Option.Some(out)
+        }
+        .None => Option<Vec<Split>>.None,
+    }
+}
+
+priv fn dec_transfer_ref(c: std.json.Cursor) -> Option<TransferRef> fails { std.json.Bad } {
+    match j_nonnull(c, "transfer")? {
+        .Some(v) => Option.Some(TransferRef {
+            id: j_str_or(v, "id", "")?,
+            counterpart: j_str_or(v, "counterpart", "")?,
+        }),
+        .None => Option<TransferRef>.None,
+    }
+}
+
+priv fn dec_true_txn(c: std.json.Cursor) -> TrueTxn fails { std.json.Bad } {
+    let fx: Option<ForeignAmount> = match j_nonnull(c, "foreign")? {
+        .Some(v) => Option.Some(dec_foreign(v)?),
+        .None => Option<ForeignAmount>.None,
+    }
+    TrueTxn {
+        id: c.field("id")?.as_str()?,
+        account: c.field("account")?.as_str()?,
+        date: c.field("date")?.as_str()?,
+        amount: j_amount(c, "amount")?,
+        kind: j_str_or(c, "kind", "purchase")?,
+        rail: j_str_or(c, "rail", "card")?,
+        merchant: j_opt_str(c, "merchant")?,
+        payee: j_opt_str(c, "payee")?,
+        category: j_opt_str(c, "category")?,
+        splits: dec_splits(c)?,
+        transfer: dec_transfer_ref(c)?,
+        refund_of: j_opt_str(c, "refund_of")?,
+        series: j_opt_str(c, "series")?,
+        person: j_opt_str(c, "person")?,
+        memo: j_opt_str(c, "memo")?,
+        counterparty: j_opt_str(c, "counterparty")?,
+        foreign: fx,
+        tip: j_opt_amount(c, "tip")?,
+        pending_behavior: j_str_or(c, "pending_behavior", "none")?,
+        source: j_str_or(c, "source", "expand")?,
+        plan_ref: j_opt_str(c, "plan_ref")?,
+    }
+}
+
+priv fn unwrap_doc(root: std.json.Cursor) -> std.json.Cursor fails { std.json.Bad } {
+    if root.kind()? is .Object {
+        match j_nonnull(root, "doc")? {
+            .Some(d) => if d.kind()? is .Object { return d },
+            .None => {}
+        }
+    }
+    root
+}
+
+priv fn dec_persona_inner(root: std.json.Cursor) -> PersonaDoc fails { std.json.Bad } {
+    let c: std.json.Cursor = unwrap_doc(root)?
+    let people: Vec<Person> = []
+    if j_nonnull(c, "people")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop { match it.next_elem()? { .Some(el) => people.push(dec_person(el)?), .None => break } }
+    }
+    let accounts: Vec<Account> = []
+    if j_nonnull(c, "accounts")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop { match it.next_elem()? { .Some(el) => accounts.push(dec_account(el)?), .None => break } }
+    }
+    let extra: Vec<Category> = []
+    if j_nonnull(c, "categories_extra")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop { match it.next_elem()? { .Some(el) => extra.push(dec_category(el)?), .None => break } }
+    }
+    let merchants: Vec<Merchant> = []
+    if j_nonnull(c, "merchants")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop { match it.next_elem()? { .Some(el) => merchants.push(dec_merchant(el)?), .None => break } }
+    }
+    let income: Vec<IncomeStream> = dec_income_list(c)?
+    let recurring: Vec<RecurringSeries> = dec_recurring_list(c)?
+    let transfers: Vec<PlannedTransfer> = dec_transfer_list(c)?
+    let storyline: Vec<StoryMonth> = []
+    if j_nonnull(c, "storyline")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop {
+            match it.next_elem()? {
+                .Some(el) => storyline.push(StoryMonth { month: j_str_or(el, "month", "")?, events: j_str_vec(el, "events")? }),
+                .None => break,
+            }
+        }
+    }
+    PersonaDoc {
+        household_id: j_str_or(c, "household_id", "")?,
+        summary: j_str_or(c, "summary", "")?,
+        city: j_str_or(c, "city", "")?,
+        state: j_str_or(c, "state", "")?,
+        people, accounts, categories_extra: extra, merchants, income, recurring, transfers, storyline,
+    }
+}
+
+priv fn dec_income_list(c: std.json.Cursor) -> Vec<IncomeStream> fails { std.json.Bad } {
+    let out: Vec<IncomeStream> = []
+    if j_nonnull(c, "income")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop {
+            match it.next_elem()? {
+                .Some(el) => out.push(IncomeStream {
+                    id: el.field("id")?.as_str()?,
+                    merchant: j_str_or(el, "merchant", "")?,
+                    account: j_str_or(el, "account", "")?,
+                    person: j_str_or(el, "person", "")?,
+                    cadence: j_str_or(el, "cadence", "monthly")?,
+                    first_date: j_str_or(el, "first_date", "")?,
+                    net_amount: j_amount(el, "net_amount")?,
+                    changes: dec_changes(el, "changes", "net_amount")?,
+                }),
+                .None => break,
+            }
+        }
+    }
+    out
+}
+
+priv fn dec_recurring_list(c: std.json.Cursor) -> Vec<RecurringSeries> fails { std.json.Bad } {
+    let out: Vec<RecurringSeries> = []
+    if j_nonnull(c, "recurring")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop {
+            match it.next_elem()? {
+                .Some(el) => out.push(RecurringSeries {
+                    id: el.field("id")?.as_str()?,
+                    merchant: j_str_or(el, "merchant", "")?,
+                    account: j_str_or(el, "account", "")?,
+                    cadence: j_str_or(el, "cadence", "monthly")?,
+                    day: j_opt_i64(el, "day")? ?? 1i64,
+                    month: j_opt_i64(el, "month")?,
+                    amount: j_amount(el, "amount")?,
+                    variable_pct: j_opt_f64(el, "variable_pct")?,
+                    price_changes: dec_changes(el, "price_changes", "amount")?,
+                    start: j_opt_str(el, "start")?,
+                    end: j_opt_str(el, "end")?,
+                }),
+                .None => break,
+            }
+        }
+    }
+    out
+}
+
+priv fn dec_transfer_list(c: std.json.Cursor) -> Vec<PlannedTransfer> fails { std.json.Bad } {
+    let out: Vec<PlannedTransfer> = []
+    if j_nonnull(c, "transfers")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop {
+            match it.next_elem()? {
+                .Some(el) => out.push(PlannedTransfer {
+                    id: el.field("id")?.as_str()?,
+                    source_account: j_str_or(el, "from", "")?,
+                    dest_account: j_str_or(el, "to", "")?,
+                    cadence: j_str_or(el, "cadence", "monthly")?,
+                    day: j_opt_i64(el, "day")? ?? 1i64,
+                    amount: j_amount(el, "amount")?,
+                    memo: j_opt_str(el, "memo")?,
+                    start: j_opt_str(el, "start")?,
+                    end: j_opt_str(el, "end")?,
+                }),
+                .None => break,
+            }
+        }
+    }
+    out
+}
+
+pub fn decode_persona(text: str) -> PersonaDoc fails { SynthError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try { dec_persona_inner(std.json.Cursor.new(bytes))? } catch { e => fail j_err("persona.json", e) }
+}
+
+priv fn dec_purchase(el: std.json.Cursor) -> PlannedPurchase fails { std.json.Bad } {
+    let splits: Vec<PlannedSplit> = []
+    if j_nonnull(el, "splits")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop {
+            match it.next_elem()? {
+                .Some(s) => splits.push(PlannedSplit { category: j_str_or(s, "category", "misc")?, amount: j_amount(s, "amount")? }),
+                .None => break,
+            }
+        }
+    }
+    let fx: Option<ForeignAmount> = match j_nonnull(el, "foreign")? {
+        .Some(v) => Option.Some(dec_foreign(v)?),
+        .None => Option<ForeignAmount>.None,
+    }
+    let refp: Option<RefundPlan> = match j_nonnull(el, "refund")? {
+        .Some(v) => Option.Some(RefundPlan {
+            days_after: j_opt_i64(v, "days_after")? ?? 0i64,
+            amount: j_amount(v, "amount")?,
+            reason: j_str_or(v, "reason", "")?,
+        }),
+        .None => Option<RefundPlan>.None,
+    }
+    let disp: Option<DisputePlan> = match j_nonnull(el, "dispute")? {
+        .Some(v) => Option.Some(DisputePlan {
+            days_after: j_opt_i64(v, "days_after")? ?? 0i64,
+            outcome: j_str_or(v, "outcome", "won")?,
+        }),
+        .None => Option<DisputePlan>.None,
+    }
+    PlannedPurchase {
+        plan_ref: j_str_or(el, "ref", "")?,
+        date: j_str_or(el, "date", "")?,
+        merchant: j_str_or(el, "merchant", "")?,
+        account: j_str_or(el, "account", "")?,
+        person: j_opt_str(el, "person")?,
+        amount: j_amount(el, "amount")?,
+        tip: j_opt_amount(el, "tip")?,
+        memo: j_opt_str(el, "memo")?,
+        splits, foreign: fx, refund: refp, dispute: disp,
+    }
+}
+
+priv fn dec_month_inner(root: std.json.Cursor) -> MonthDoc fails { std.json.Bad } {
+    let c: std.json.Cursor = unwrap_doc(root)?
+    let new_merchants: Vec<Merchant> = []
+    if j_nonnull(c, "new_merchants")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop { match it.next_elem()? { .Some(el) => new_merchants.push(dec_merchant(el)?), .None => break } }
+    }
+    let purchases: Vec<PlannedPurchase> = []
+    if j_nonnull(c, "purchases")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop { match it.next_elem()? { .Some(el) => purchases.push(dec_purchase(el)?), .None => break } }
+    }
+    let one_offs: Vec<PlannedOneOff> = []
+    if j_nonnull(c, "one_offs")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop {
+            match it.next_elem()? {
+                .Some(el) => one_offs.push(PlannedOneOff {
+                    plan_ref: j_str_or(el, "ref", "")?,
+                    date: j_str_or(el, "date", "")?,
+                    kind: j_str_or(el, "kind", "")?,
+                    source_account: j_opt_str(el, "from")?,
+                    dest_account: j_opt_str(el, "to")?,
+                    merchant: j_opt_str(el, "merchant")?,
+                    counterparty: j_opt_str(el, "counterparty")?,
+                    amount: j_amount(el, "amount")?,
+                    category: j_opt_str(el, "category")?,
+                    memo: j_opt_str(el, "memo")?,
+                }),
+                .None => break,
+            }
+        }
+    }
+    MonthDoc { month: j_str_or(c, "month", "")?, new_merchants, purchases, one_offs }
+}
+
+pub fn decode_month(text: str) -> MonthDoc fails { SynthError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try { dec_month_inner(std.json.Cursor.new(bytes))? } catch { e => fail j_err("month.json", e) }
+}
+
+priv fn dec_ledger_inner(c: std.json.Cursor) -> Ledger fails { std.json.Bad } {
+    let categories: Vec<Category> = []
+    if j_nonnull(c, "categories")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop { match it.next_elem()? { .Some(el) => categories.push(dec_category(el)?), .None => break } }
+    }
+    let accounts: Vec<Account> = []
+    if j_nonnull(c, "accounts")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop { match it.next_elem()? { .Some(el) => accounts.push(dec_account(el)?), .None => break } }
+    }
+    let merchants: Vec<Merchant> = []
+    if j_nonnull(c, "merchants")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop { match it.next_elem()? { .Some(el) => merchants.push(dec_merchant(el)?), .None => break } }
+    }
+    let people: Vec<Person> = []
+    if j_nonnull(c, "people")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop { match it.next_elem()? { .Some(el) => people.push(dec_person(el)?), .None => break } }
+    }
+    let txns: Vec<TrueTxn> = []
+    if j_nonnull(c, "txns")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop { match it.next_elem()? { .Some(el) => txns.push(dec_true_txn(el)?), .None => break } }
+    }
+    let balances: Map<str, Balance> = Map.new<str, Balance>()
+    if j_nonnull(c, "balances")? is .Some(obj) {
+        let it: std.json.Cursor = obj
+        loop {
+            match it.next_field()? {
+                .Some(f) => {
+                    let k: str = f.key_str()?
+                    let op: decimal.Decimal = j_amount(f.value, "opening")?
+                    let cl: decimal.Decimal = j_amount(f.value, "closing")?
+                    balances.insert(k, Balance { opening: op, closing: cl })
+                }
+                .None => break,
+            }
+        }
+    }
+    Ledger {
+        household_id: j_str_or(c, "household_id", "")?,
+        start: j_str_or(c, "start", "")?,
+        end: j_str_or(c, "end", "")?,
+        categories, accounts, merchants, people, txns, balances,
+        warnings: j_str_vec(c, "warnings")?,
+    }
+}
+
+pub fn decode_ledger(text: str) -> Ledger fails { SynthError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try { dec_ledger_inner(std.json.Cursor.new(bytes))? } catch { e => fail j_err("ledger.json", e) }
+}
+
+priv fn dec_batch_inner(c: std.json.Cursor) -> ImportBatch fails { std.json.Bad } {
+    let accounts: Vec<ImportedAccount> = []
+    if j_nonnull(c, "accounts")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop {
+            match it.next_elem()? {
+                .Some(el) => {
+                    let pids: Option<Vec<str>> = match j_nonnull(el, "pending_ids")? {
+                        .Some(_) => Option.Some(j_str_vec(el, "pending_ids")?),
+                        .None => Option<Vec<str>>.None,
+                    }
+                    accounts.push(ImportedAccount {
+                        external_id: el.field("external_id")?.as_str()?,
+                        name: j_str_or(el, "name", "")?,
+                        account_type: j_str_or(el, "account_type", "asset")?,
+                        pending_ids: pids,
+                    })
+                }
+                .None => break,
+            }
+        }
+    }
+    let txns: Vec<ImportedTxn> = []
+    if j_nonnull(c, "transactions")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop {
+            match it.next_elem()? {
+                .Some(el) => {
+                    let raw: RawMeta = match j_nonnull(el, "raw")? {
+                        .Some(r) => if r.kind()? is .Object {
+                            RawMeta {
+                                txn_type: j_str_or(r, "type", "")?,
+                                status: j_opt_str(r, "status")?,
+                                authorized_date: j_opt_str(r, "authorized_date")?,
+                                posted_date: j_opt_str(r, "posted_date")?,
+                                check_number: j_opt_str(r, "check_number")?,
+                            }
+                        } else {
+                            RawMeta { txn_type: "".clone() }
+                        },
+                        .None => RawMeta { txn_type: "".clone() },
+                    }
+                    txns.push(ImportedTxn {
+                        account: el.field("account")?.as_str()?,
+                        external_id: el.field("external_id")?.as_str()?,
+                        replaces_pending: j_opt_str(el, "replaces_pending")?,
+                        date: el.field("date")?.as_str()?,
+                        payee: j_opt_str(el, "payee")?,
+                        amount: j_amount(el, "amount")?,
+                        pending: j_bool_or(el, "pending", false)?,
+                        notes: j_opt_str(el, "notes")?,
+                        raw,
+                    })
+                }
+                .None => break,
+            }
+        }
+    }
+    ImportBatch { accounts, transactions: txns }
+}
+
+pub fn decode_batch(text: str) -> ImportBatch fails { SynthError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try { dec_batch_inner(std.json.Cursor.new(bytes))? } catch { e => fail j_err("batch.json", e) }
+}
+
+priv fn dec_label_inner(c: std.json.Cursor) -> Label fails { std.json.Bad } {
+    let rc: std.json.Cursor = c.field("row")?
+    let tc: std.json.Cursor = c.field("truth")?
+    let noise: Vec<Noise> = []
+    if j_nonnull(c, "noise")? is .Some(a) {
+        let it: std.json.Cursor = a
+        loop {
+            match it.next_elem()? {
+                .Some(el) => noise.push(Noise {
+                    kind: j_str_or(el, "type", "")?,
+                    detail: j_opt_str(el, "detail")?,
+                }),
+                .None => break,
+            }
+        }
+    }
+    let gp_field: Option<std.json.Cursor> = c.get_field("golden_payee")?
+    let golden_present: bool = gp_field.is_some()
+    let golden_payee: Option<str> = match gp_field {
+        .Some(v) => if v.kind()? is .Str { Option.Some(v.as_str()?) } else { Option<str>.None },
+        .None => Option<str>.None,
+    }
+    Label {
+        importer: c.field("importer")?.as_str()?,
+        account: c.field("account")?.as_str()?,
+        external_id: c.field("external_id")?.as_str()?,
+        sync: c.field("sync")?.as_str()?,
+        row: LabelRow {
+            date: rc.field("date")?.as_str()?,
+            payee: j_str_or(rc, "payee", "")?,
+            amount: j_amount(rc, "amount")?,
+            pending: j_bool_or(rc, "pending", false)?,
+        },
+        truth: LabelTruth {
+            txn: j_opt_str(tc, "txn")?,
+            account: tc.field("account")?.as_str()?,
+            date: j_str_or(tc, "date", "")?,
+            amount: j_opt_amount(tc, "amount")? ?? money_zero(),
+            kind: j_str_or(tc, "kind", "")?,
+            payee: j_opt_str(tc, "payee")?,
+            category: j_opt_str(tc, "category")?,
+            splits: dec_splits(tc)?,
+            transfer: dec_transfer_ref(tc)?,
+            refund_of: j_opt_str(tc, "refund_of")?,
+            series: j_opt_str(tc, "series")?,
+        },
+        golden_payee,
+        golden_present,
+        status: c.field("status")?.as_str()?,
+        noise,
+    }
+}
+
+pub fn decode_label(text: str) -> Label fails { SynthError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try { dec_label_inner(std.json.Cursor.new(bytes))? } catch { e => fail j_err("label", e) }
+}
+
+pub fn decode_by_txn(text: str) -> Map<str, Vec<ByTxnEntry>> fails { SynthError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        let out: Map<str, Vec<ByTxnEntry>> = Map.new<str, Vec<ByTxnEntry>>()
+        let it: std.json.Cursor = std.json.Cursor.new(bytes)
+        loop {
+            match it.next_field()? {
+                .Some(f) => {
+                    let k: str = f.key_str()?
+                    let list: Vec<ByTxnEntry> = []
+                    let ai: std.json.Cursor = f.value
+                    loop {
+                        match ai.next_elem()? {
+                            .Some(el) => list.push(ByTxnEntry {
+                                importer: j_str_or(el, "importer", "")?,
+                                account: j_str_or(el, "account", "")?,
+                                external_id: j_str_or(el, "external_id", "")?,
+                                status: j_str_or(el, "status", "")?,
+                            }),
+                            .None => break,
+                        }
+                    }
+                    out.insert(k, list)
+                }
+                .None => break,
+            }
+        }
+        out
+    } catch {
+        e => fail j_err("by-txn.json", e)
+    }
+}
+
+pub fn decode_targets(text: str) -> Map<str, TargetSpec> fails { SynthError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        let out: Map<str, TargetSpec> = Map.new<str, TargetSpec>()
+        let it: std.json.Cursor = std.json.Cursor.new(bytes)
+        loop {
+            match it.next_field()? {
+                .Some(f) => {
+                    let k: str = f.key_str()?
+                    if f.value.kind()? is .Object {
+                        let v: std.json.Cursor = f.value
+                        out.insert(k, TargetSpec {
+                            rate: j_opt_f64(v, "rate")? ?? 0.0,
+                            tolerance: j_opt_f64(v, "tolerance")? ?? 1.0,
+                            per: j_str_or(v, "per", "row")?,
+                            judged: j_bool_or(v, "judged", true)?,
+                            render_rate: j_opt_f64(v, "render_rate")?,
+                            confidence: j_opt_str(v, "confidence")?,
+                            source: j_str_or(v, "source", "")?,
+                            eligible: j_opt_str(v, "eligible")?,
+                            reported_because: j_opt_str(v, "reported_because")?,
+                        })
+                    }
+                }
+                .None => break,
+            }
+        }
+        out
+    } catch {
+        e => fail j_err("targets.json", e)
+    }
+}
+
+pub fn decode_render_stats(text: str) -> Map<str, (u64, u64)> fails { SynthError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        let out: Map<str, (u64, u64)> = Map.new<str, (u64, u64)>()
+        let it: std.json.Cursor = std.json.Cursor.new(bytes)
+        loop {
+            match it.next_field()? {
+                .Some(f) => {
+                    let k: str = f.key_str()?
+                    if f.value.kind()? is .Object {
+                        let ap: u64 = std.num.max(j_opt_i64(f.value, "applied")? ?? 0i64, 0i64).to_u64()
+                        let el: u64 = std.num.max(j_opt_i64(f.value, "eligible")? ?? 0i64, 0i64).to_u64()
+                        out.insert(k, (ap, el))
+                    }
+                }
+                .None => break,
+            }
+        }
+        out
+    } catch {
+        e => fail j_err("render-stats.json", e)
+    }
+}
+
+pub fn decode_str_map(text: str) -> Map<str, str> fails { SynthError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        let out: Map<str, str> = Map.new<str, str>()
+        let it: std.json.Cursor = std.json.Cursor.new(bytes)
+        loop {
+            match it.next_field()? {
+                .Some(f) => {
+                    let k: str = f.key_str()?
+                    if k != "//" && f.value.kind()? is .Str {
+                        out.insert(k, f.value.as_str()?)
+                    }
+                }
+                .None => break,
+            }
+        }
+        out
+    } catch {
+        e => fail j_err("string map", e)
+    }
+}

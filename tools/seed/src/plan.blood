@@ -1,0 +1,743 @@
+/// Loads synthetic household datasets from disk and builds deterministic seed plans.
+namespace seed.synthetic
+
+@derive(Eq, Show)
+pub struct ManifestEntry {
+    pub id: str,
+    pub summary: str,
+    pub start: str,
+    pub end: str,
+}
+
+@derive(Eq, Show)
+pub struct LabelInfo {
+    pub duplicate_noise: bool,
+    pub transfer: bool,
+    pub cost_category: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct PlannedTxn {
+    pub external_id: str,
+    pub date: str,
+    pub amount: str,
+    pub payee: Option<str>,
+    pub category_target: Option<CategoryTarget>,
+    pub transfer: bool,
+}
+
+@derive(Eq, Show)
+pub struct PlannedAccount {
+    pub truth_id: str,
+    pub feed_external_id: str,
+    pub name: str,
+    pub institution: Option<str>,
+    pub truth_kind: str,
+    pub kind: str,
+    pub opening_balance: str,
+    pub opening_date: str,
+    pub computed_closing: str,
+    pub expected_closing: Option<str>,
+    pub txns: Vec<PlannedTxn>,
+}
+
+@derive(Eq, Show)
+pub struct HouseholdPlan {
+    pub id: str,
+    pub workspace_name: str,
+    pub workspace_slug: str,
+    pub currency: str,
+    pub start: str,
+    pub end: str,
+    pub opening_date: str,
+    pub partial_cutoff: str,
+    pub mode: str,
+    pub untracked_count: u64,
+    pub skipped_pending: u64,
+    pub skipped_dup_ext: u64,
+    pub skipped_noise_dup: u64,
+    pub transfer_rows: u64,
+    pub categorizable_rows: u64,
+    pub unmapped_cost_cats: Vec<str>,
+    pub accounts: Vec<PlannedAccount>,
+}
+
+@derive(Eq, Show)
+priv struct FeedTxn {
+    account: str,
+    external_id: str,
+    date: str,
+    amount_units: i64,
+    payee: str,
+    pending: bool,
+}
+
+@derive(Eq, Show)
+priv struct FeedAccount {
+    name: str,
+    external_id: str,
+    account_type: str,
+    txns: Vec<FeedTxn>,
+}
+
+@derive(std.Json, Show)
+pub struct DryRunAccountView {
+    pub name: str,
+    pub kind: str,
+    pub truth_kind: str,
+    pub opening_balance: str,
+    pub computed_closing: str,
+    pub expected_closing: Option<str>,
+    pub closing_matches: Option<bool>,
+    pub txns: u64,
+    pub chunks: u64,
+}
+
+@derive(std.Json, Show)
+pub struct DryRunWorkspaceView {
+    pub household: str,
+    pub workspace_name: str,
+    pub workspace_slug: str,
+    pub mode: str,
+    pub start: str,
+    pub end: str,
+    pub opening_date: str,
+    @std.Json(omit_empty: true) pub partial_cutoff: Option<str> = Option.None,
+    pub untracked_skipped: u64,
+    pub skipped_pending: u64,
+    pub skipped_dup_ext: u64,
+    pub skipped_noise_dup: u64,
+    pub transfer_rows: u64,
+    pub categorizable_rows: u64,
+    pub unmapped_cost_categories: Vec<str>,
+    pub total_txns: u64,
+    pub accounts: Vec<DryRunAccountView>,
+}
+
+@derive(std.Json, Show)
+pub struct DryRunReport {
+    pub dry_run: bool,
+    pub workspaces: Vec<DryRunWorkspaceView>,
+}
+
+pub fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    match (try v.get(key)) {
+        .Ok(field) => field.as_str(),
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn json_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match (try v.get(key)) {
+        .Ok(field) => match field.as_i64() {
+            .Some(n) => Option.Some(n),
+            .None => match field.as_str() {
+                .Some(s) => try { Option.Some(std.num.parse_i64(s)?) } catch { _e => Option.None },
+                .None => Option.None,
+            },
+        },
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn json_bool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match (try v.get(key)) {
+        .Ok(field) => field.as_bool() ?? fallback,
+        .Err(_) => fallback,
+    }
+}
+
+priv fn json_truthy(v: std.json.Value) -> bool {
+    if v.is_null() { return false }
+    match v.as_bool() {
+        .Some(b) => return b,
+        .None => (),
+    }
+    match v.as_str() {
+        .Some(s) => return s.len() > 0u64,
+        .None => (),
+    }
+    true
+}
+
+priv fn read_text_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        _e => return Result<str, str>.Err { error: "Failed to read ${path}" }
+    }
+    Result<str, str>.Ok { value: text }
+}
+
+pub fn load_manifest(data_dir: str) -> Result<Map<str, ManifestEntry>, str> needs { std.sys.Fs } {
+    let path: str = std.path.join(data_dir, "manifest.json")
+    let exists: bool = match (try std.sys.Fs.exists(path.clone())) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !exists {
+        return Result<Map<str, ManifestEntry>, str>.Err { error: "manifest.json not found at ${path}" }
+    }
+    let text: str = match read_text_file(path) {
+        .Ok { value } => value,
+        .Err { error } => return Result<Map<str, ManifestEntry>, str>.Err { error },
+    }
+    let root: std.json.Value = match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => return Result<Map<str, ManifestEntry>, str>.Err { error: "Invalid manifest.json".clone() },
+    }
+    if !root.is_array() {
+        return Result<Map<str, ManifestEntry>, str>.Err { error: "manifest.json must be an array".clone() }
+    }
+    let out: Map<str, ManifestEntry> = Map.new<str, ManifestEntry>()
+    for i in 0u64..root.len() {
+        let item: std.json.Value = match (try root.at(i)) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let id: str = json_str(item, "id") ?? ""
+        if id.len() == 0u64 {
+            continue
+        }
+        let entry: ManifestEntry = ManifestEntry {
+            id: id.clone(),
+            summary: json_str(item, "summary") ?? "",
+            start: json_str(item, "start") ?? "",
+            end: json_str(item, "end") ?? "",
+        }
+        out.insert(id, entry)
+    }
+    Result<Map<str, ManifestEntry>, str>.Ok { value: out }
+}
+
+/// Inspect a label's `truth` JSON object for transfer status and primary Cost category.
+pub fn analyze_truth(truth: std.json.Value) -> (bool, Option<str>) {
+    if !truth.is_object() {
+        return (false, Option.None)
+    }
+    match (try truth.get("transfer")) {
+        .Ok(tv) => {
+            if json_truthy(tv) {
+                return (true, Option.None)
+            }
+        }
+        .Err(_) => (),
+    }
+    let kind: str = json_str(truth, "kind") ?? ""
+    if kind == "transfer" || kind == "card_payment" || kind == "loan_payment" {
+        return (true, Option.None)
+    }
+    let splits_opt: Option<std.json.Value> = match (try truth.get("splits")) {
+        .Ok(sv) => if sv.is_array() && sv.len() > 0u64 { Option.Some(sv) } else { Option.None },
+        .Err(_) => Option.None,
+    }
+    match splits_opt.clone() {
+        .Some(splits) => {
+            for i in 0u64..splits.len() {
+                match (try splits.at(i)) {
+                    .Ok(sp) => match (try sp.get("transfer")) {
+                        .Ok(stv) => {
+                            if json_truthy(stv) {
+                                return (true, Option.None)
+                            }
+                        }
+                        .Err(_) => (),
+                    },
+                    .Err(_) => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    match json_str(truth, "category") {
+        .Some(cat) => {
+            if cat.len() > 0u64 {
+                return (false, Option.Some(cat))
+            }
+        }
+        .None => (),
+    }
+    match splits_opt {
+        .Some(splits) => {
+            let best: Option<str> = Option.None
+            let best_abs: i64 = -1i64
+            for i in 0u64..splits.len() {
+                let sp: std.json.Value = match (try splits.at(i)) {
+                    .Ok(v) => v,
+                    .Err(_) => continue,
+                }
+                let cat: str = json_str(sp, "category") ?? ""
+                if cat.len() == 0u64 {
+                    continue
+                }
+                let amt: i64 = json_i64(sp, "amount") ?? 0i64
+                let abs_v: i64 = if amt < 0i64 { 0i64 - amt } else { amt }
+                if abs_v > best_abs {
+                    best_abs = abs_v
+                    best = Option.Some(cat)
+                }
+            }
+            (false, best)
+        }
+        .None => (false, Option.None),
+    }
+}
+
+priv fn load_labels(hh_dir: str) -> Result<Map<str, LabelInfo>, str> needs { std.sys.Fs } {
+    let path: str = std.path.join(hh_dir, "labels.jsonl")
+    let out: Map<str, LabelInfo> = Map.new<str, LabelInfo>()
+    let exists: bool = match (try std.sys.Fs.exists(path.clone())) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !exists {
+        return Result<Map<str, LabelInfo>, str>.Ok { value: out }
+    }
+    let text: str = match read_text_file(path) {
+        .Ok { value } => value,
+        .Err { error } => return Result<Map<str, LabelInfo>, str>.Err { error },
+    }
+    let lines: Vec<str> = text.split("\n")
+    for i in 0u64..lines.len() {
+        let trimmed: str = lines[i].trim()
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        let obj: std.json.Value = match (try std.json.Value.parse(trimmed)) {
+            .Ok(v) => v,
+            .Err(_) => return Result<Map<str, LabelInfo>, str>.Err { error: "Invalid JSON line in labels.jsonl at ${i}" },
+        }
+        let acct: str = json_str(obj, "account") ?? ""
+        let ext: str = json_str(obj, "external_id") ?? ""
+        let dup_noise: bool = false
+        match (try obj.get("noise")) {
+            .Ok(nv) => {
+                if nv.is_array() {
+                    for j in 0u64..nv.len() {
+                        match (try nv.at(j)) {
+                            .Ok(ne) => {
+                                if (json_str(ne, "type") ?? "") == "duplicate_row" {
+                                    dup_noise = true
+                                }
+                            }
+                            .Err(_) => (),
+                        }
+                    }
+                }
+            }
+            .Err(_) => (),
+        }
+        let (transfer, cost_category) = match (try obj.get("truth")) {
+            .Ok(tv) => analyze_truth(tv),
+            .Err(_) => (false, Option<str>.None),
+        }
+        out.insert("${acct}:${ext}", LabelInfo { duplicate_noise: dup_noise, transfer, cost_category })
+    }
+    Result<Map<str, LabelInfo>, str>.Ok { value: out }
+}
+
+priv fn cmp_feed_txn(a: FeedTxn, b: FeedTxn) -> Ordering {
+    let dc: Ordering = std.Ord.cmp(a.date, b.date)
+    if dc != Ordering.Equal {
+        return dc
+    }
+    std.Ord.cmp(a.external_id, b.external_id)
+}
+
+priv fn trailing_4_digits(s: str) -> Option<str> {
+    if s.len() < 4u64 {
+        return Option.None
+    }
+    let start: u64 = s.len() - 4u64
+    for i in start..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            return Option.None
+        }
+    }
+    Option.Some(s[start..s.len()].clone())
+}
+
+priv fn load_feed_accounts(hh_dir: str) -> Result<Vec<FeedAccount>, str> needs { std.sys.Fs } {
+    let feed_dir: str = std.path.join(std.path.join(hh_dir, "feed"), "accounts")
+    let dir_entries: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(feed_dir.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return Result<Vec<FeedAccount>, str>.Err { error: "Failed to list ${feed_dir}" },
+    }
+    let names: Vec<str> = []
+    for i in 0u64..dir_entries.len() {
+        let nm: str = dir_entries[i].name.clone()
+        if nm.ends_with(".json") {
+            names.push(nm)
+        }
+    }
+    names.sort()
+
+    let out: Vec<FeedAccount> = []
+    for i in 0u64..names.len() {
+        let fp: str = std.path.join(feed_dir, names[i])
+        let text: str = match read_text_file(fp.clone()) {
+            .Ok { value } => value,
+            .Err { error } => return Result<Vec<FeedAccount>, str>.Err { error },
+        }
+        let parsed: std.json.Value = match (try std.json.Value.parse(text)) {
+            .Ok(v) => v,
+            .Err(_) => return Result<Vec<FeedAccount>, str>.Err { error: "Invalid JSON in ${fp}" },
+        }
+        let meta: std.json.Value = match (try parsed.get("accounts")) {
+            .Ok(arr) => match (try arr.at(0u64)) {
+                .Ok(m) => m,
+                .Err(_) => continue,
+            },
+            .Err(_) => continue,
+        }
+        let txns: Vec<FeedTxn> = []
+        match (try parsed.get("transactions")) {
+            .Ok(tarr) => {
+                if tarr.is_array() {
+                    for j in 0u64..tarr.len() {
+                        let t: std.json.Value = match (try tarr.at(j)) {
+                            .Ok(v) => v,
+                            .Err(_) => continue,
+                        }
+                        txns.push(FeedTxn {
+                            account: json_str(t, "account") ?? "",
+                            external_id: (json_str(t, "external_id") ?? "").trim(),
+                            date: json_str(t, "date") ?? "",
+                            amount_units: json_i64(t, "amount") ?? 0i64,
+                            payee: json_str(t, "payee") ?? "",
+                            pending: json_bool_or(t, "pending", false),
+                        })
+                    }
+                }
+            }
+            .Err(_) => (),
+        }
+        txns.sort_by(cmp_feed_txn)
+        out.push(FeedAccount {
+            name: json_str(meta, "name") ?? "",
+            external_id: json_str(meta, "external_id") ?? "",
+            account_type: json_str(meta, "account_type") ?? "",
+            txns,
+        })
+    }
+    Result<Vec<FeedAccount>, str>.Ok { value: out }
+}
+
+priv fn find_feed_index(feeds: [FeedAccount], name: str, last4: str) -> Option<u64> {
+    for i in 0u64..feeds.len() {
+        if feeds[i].name == name {
+            return Option.Some(i)
+        }
+    }
+    if last4.len() > 0u64 {
+        let found: Option<u64> = Option.None
+        let count: u64 = 0u64
+        for i in 0u64..feeds.len() {
+            match trailing_4_digits(feeds[i].external_id) {
+                .Some(d4) => {
+                    if d4 == last4 {
+                        found = Option.Some(i)
+                        count += 1u64
+                    }
+                }
+                .None => (),
+            }
+        }
+        if count == 1u64 {
+            return found
+        }
+    }
+    Option.None
+}
+
+priv struct PlanCounters {
+    skipped_pending: u64,
+    skipped_dup_ext: u64,
+    skipped_noise_dup: u64,
+    transfer_rows: u64,
+    categorizable_rows: u64,
+    unmapped: Set<str>,
+}
+
+priv fn plan_account_txns(
+    feed: FeedAccount,
+    labels: Map<str, LabelInfo>,
+    opts: SeedOptions,
+    partial_cutoff: str,
+    mut counters: PlanCounters,
+) -> (Vec<PlannedTxn>, i64) {
+    let seen_ext: Set<str> = Set.new<str>()
+    let txns: Vec<PlannedTxn> = []
+    let sum_units: i64 = 0i64
+
+    for i in 0u64..feed.txns.len() {
+        let t: FeedTxn = feed.txns[i].clone()
+        if t.pending {
+            counters.skipped_pending += 1u64
+            continue
+        }
+        if t.external_id.len() == 0u64 {
+            continue
+        }
+        if seen_ext.contains(t.external_id) {
+            counters.skipped_dup_ext += 1u64
+            continue
+        }
+        let lb_opt: Option<LabelInfo> = labels.lookup("${t.account}:${t.external_id}")
+        let dup_noise: bool = match lb_opt.clone() {
+            .Some(lb) => lb.duplicate_noise,
+            .None => false,
+        }
+        if !opts.keep_noise_dups && dup_noise {
+            counters.skipped_noise_dup += 1u64
+            continue
+        }
+        let _ = seen_ext.insert(t.external_id.clone())
+        sum_units += t.amount_units
+
+        let transfer: bool = match lb_opt.clone() {
+            .Some(lb) => lb.transfer,
+            .None => false,
+        }
+        if transfer {
+            counters.transfer_rows += 1u64
+        }
+
+        let category_target: Option<CategoryTarget> = Option.None
+        let should_cat: bool = !transfer
+            && (opts.mode == "categorized" || (opts.mode == "partial" && t.date < partial_cutoff))
+        if should_cat {
+            let cost_cat_opt: Option<str> = match lb_opt {
+                .Some(lb) => lb.cost_category,
+                .None => Option.None,
+            }
+            match cost_cat_opt {
+                .Some(cost_cat) => {
+                    let target: Option<CategoryTarget> = refine_category_target(cost_cat, t.payee)
+                    if target.is_some() {
+                        counters.categorizable_rows += 1u64
+                        category_target = target
+                    } else if cost_cat != "misc" {
+                        let _ = counters.unmapped.insert(cost_cat)
+                    }
+                }
+                .None => (),
+            }
+        }
+
+        let payee_opt: Option<str> = if t.payee.len() > 0u64 { Option.Some(t.payee) } else { Option.None }
+        txns.push(PlannedTxn {
+            external_id: t.external_id,
+            date: t.date,
+            amount: units_to_decimal(t.amount_units),
+            payee: payee_opt,
+            category_target,
+            transfer,
+        })
+    }
+    (txns, sum_units)
+}
+
+pub fn prepare_household(
+    data_dir: str,
+    manifest: Map<str, ManifestEntry>,
+    hh_id: str,
+    opts: SeedOptions,
+) -> Result<HouseholdPlan, str> needs { std.sys.Fs } {
+    let hh_dir: str = std.path.join(data_dir, hh_id)
+    let exists: bool = match (try std.sys.Fs.exists(hh_dir.clone())) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !exists {
+        return Result<HouseholdPlan, str>.Err { error: "Household directory not found: ${hh_dir}" }
+    }
+    let m_entry: Option<ManifestEntry> = manifest.lookup(hh_id)
+    let ledger_path: str = std.path.join(std.path.join(hh_dir, "truth"), "ledger.json")
+    let ledger_text: str = match read_text_file(ledger_path) {
+        .Ok { value } => value,
+        .Err { error } => return Result<HouseholdPlan, str>.Err { error },
+    }
+    let ledger: std.json.Value = match (try std.json.Value.parse(ledger_text)) {
+        .Ok(v) => v,
+        .Err(_) => return Result<HouseholdPlan, str>.Err { error: "${hh_id}: invalid truth/ledger.json" },
+    }
+    let labels: Map<str, LabelInfo> = match load_labels(hh_dir) {
+        .Ok { value } => value,
+        .Err { error } => return Result<HouseholdPlan, str>.Err { error },
+    }
+    let feeds: Vec<FeedAccount> = match load_feed_accounts(hh_dir) {
+        .Ok { value } => value,
+        .Err { error } => return Result<HouseholdPlan, str>.Err { error },
+    }
+
+    let start: str = match json_str(ledger, "start") {
+        .Some(s) => s,
+        .None => match m_entry.clone() { .Some(m) => m.start, .None => "".clone() },
+    }
+    let end: str = match json_str(ledger, "end") {
+        .Some(s) => s,
+        .None => match m_entry.clone() { .Some(m) => m.end, .None => "".clone() },
+    }
+    let opening_date: str = match day_before(start) {
+        .Ok { value } => value,
+        .Err { error } => return Result<HouseholdPlan, str>.Err { error },
+    }
+    let partial_cutoff: str = match add_months_iso(start, 2i64) {
+        .Ok { value } => value,
+        .Err { error } => return Result<HouseholdPlan, str>.Err { error },
+    }
+
+    let balances_opt: Option<std.json.Value> = match (try ledger.get("balances")) {
+        .Ok(v) => if v.is_object() { Option.Some(v) } else { Option.None },
+        .Err(_) => Option.None,
+    }
+    let truth_accts: std.json.Value = match (try ledger.get("accounts")) {
+        .Ok(v) => v,
+        .Err(_) => std.json.Value.Null,
+    }
+
+    let counters: PlanCounters = PlanCounters {
+        skipped_pending: 0u64,
+        skipped_dup_ext: 0u64,
+        skipped_noise_dup: 0u64,
+        transfer_rows: 0u64,
+        categorizable_rows: 0u64,
+        unmapped: Set.new<str>(),
+    }
+    let untracked_count: u64 = 0u64
+    let accounts: Vec<PlannedAccount> = []
+
+    if truth_accts.is_array() {
+        for i in 0u64..truth_accts.len() {
+            let ta: std.json.Value = match (try truth_accts.at(i)) {
+                .Ok(v) => v,
+                .Err(_) => continue,
+            }
+            if !json_bool_or(ta, "tracked", true) {
+                untracked_count += 1u64
+                continue
+            }
+            let ta_id: str = json_str(ta, "id") ?? ""
+            let ta_name: str = json_str(ta, "name") ?? ""
+            let ta_kind: str = json_str(ta, "kind") ?? ""
+            let ta_last4: str = json_str(ta, "last4") ?? ""
+            let ta_inst: Option<str> = json_str(ta, "institution")
+            let fi: u64 = match find_feed_index(feeds, ta_name, ta_last4) {
+                .Some(idx) => idx,
+                .None => return Result<HouseholdPlan, str>.Err {
+                    error: "${hh_id}: could not match tracked account \"${ta_name}\" (${ta_id}) to feed/accounts/*.json",
+                },
+            }
+            let feed: FeedAccount = feeds[fi].clone()
+            let kind: str = match map_account_kind(ta_kind, feed.account_type) {
+                .Ok { value } => value,
+                .Err { error } => return Result<HouseholdPlan, str>.Err { error },
+            }
+            let (bal_open, bal_close) = match balances_opt.clone() {
+                .Some(bm) => match (try bm.get(ta_id)) {
+                    .Ok(be) => (json_i64(be, "opening"), json_i64(be, "closing")),
+                    .Err(_) => (Option<i64>.None, Option<i64>.None),
+                },
+                .None => (Option<i64>.None, Option<i64>.None),
+            }
+            let opening_units: i64 = resolve_opening_units(json_i64(ta, "opening_balance"), bal_open, kind)
+            let (txns, sum_units) = plan_account_txns(feed, labels, opts, partial_cutoff, mut counters)
+            let expected_closing: Option<str> = match bal_close {
+                .Some(c) => Option.Some(units_to_decimal(c)),
+                .None => Option.None,
+            }
+            accounts.push(PlannedAccount {
+                truth_id: ta_id,
+                feed_external_id: feed.external_id,
+                name: ta_name,
+                institution: ta_inst,
+                truth_kind: ta_kind,
+                kind,
+                opening_balance: units_to_decimal(opening_units),
+                opening_date: opening_date.clone(),
+                computed_closing: units_to_decimal(opening_units + sum_units),
+                expected_closing,
+                txns,
+            })
+        }
+    }
+
+    let unmapped_list: Vec<str> = counters.unmapped.items()
+    unmapped_list.sort()
+    let summary_text: str = match m_entry { .Some(m) => m.summary, .None => "".clone() }
+    let label: str = derive_household_label(hh_id, summary_text)
+
+    Result<HouseholdPlan, str>.Ok {
+        value: HouseholdPlan {
+            id: hh_id.clone(),
+            workspace_name: "Demo · ${label} (${hh_id})",
+            workspace_slug: "${opts.slug_prefix}${hh_id}",
+            currency: "USD".clone(),
+            start,
+            end,
+            opening_date,
+            partial_cutoff,
+            mode: opts.mode.clone(),
+            untracked_count,
+            skipped_pending: counters.skipped_pending,
+            skipped_dup_ext: counters.skipped_dup_ext,
+            skipped_noise_dup: counters.skipped_noise_dup,
+            transfer_rows: counters.transfer_rows,
+            categorizable_rows: counters.categorizable_rows,
+            unmapped_cost_cats: unmapped_list,
+            accounts,
+        },
+    }
+}
+
+pub fn build_dry_run_report(plans: [HouseholdPlan], chunk_size: u64) -> DryRunReport {
+    let workspaces: Vec<DryRunWorkspaceView> = []
+    for i in 0u64..plans.len() {
+        let p: HouseholdPlan = plans[i].clone()
+        let total_txns: u64 = 0u64
+        let acct_views: Vec<DryRunAccountView> = []
+        for j in 0u64..p.accounts.len() {
+            let a: PlannedAccount = p.accounts[j].clone()
+            let n: u64 = a.txns.len()
+            total_txns += n
+            let closing_matches: Option<bool> = match a.expected_closing.clone() {
+                .Some(exp) => Option.Some(a.computed_closing == exp),
+                .None => Option.None,
+            }
+            acct_views.push(DryRunAccountView {
+                name: a.name,
+                kind: a.kind,
+                truth_kind: a.truth_kind,
+                opening_balance: a.opening_balance,
+                computed_closing: a.computed_closing,
+                expected_closing: a.expected_closing,
+                closing_matches,
+                txns: n,
+                chunks: chunk_ranges(n, chunk_size).len(),
+            })
+        }
+        let cutoff: Option<str> = if p.mode == "partial" { Option.Some(p.partial_cutoff) } else { Option.None }
+        workspaces.push(DryRunWorkspaceView {
+            household: p.id,
+            workspace_name: p.workspace_name,
+            workspace_slug: p.workspace_slug,
+            mode: p.mode,
+            start: p.start,
+            end: p.end,
+            opening_date: p.opening_date,
+            partial_cutoff: cutoff,
+            untracked_skipped: p.untracked_count,
+            skipped_pending: p.skipped_pending,
+            skipped_dup_ext: p.skipped_dup_ext,
+            skipped_noise_dup: p.skipped_noise_dup,
+            transfer_rows: p.transfer_rows,
+            categorizable_rows: p.categorizable_rows,
+            unmapped_cost_categories: p.unmapped_cost_cats,
+            total_txns,
+            accounts: acct_views,
+        })
+    }
+    DryRunReport { dry_run: true, workspaces }
+}

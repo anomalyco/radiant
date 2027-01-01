@@ -1,0 +1,144 @@
+/// Dataset-level aggregation across `hh-NNNN` households, matching `gen/src/aggregate.ts`.
+/// Computes the judged dataset-level noise table (`dataset-report.json`) and `manifest.json`.
+namespace radiant.synth
+
+pub struct HouseholdSummary {
+    pub id: str,
+    pub brief: Option<str>,
+    pub summary: Option<str>,
+    pub start: str,
+    pub end: str,
+    pub accounts: u64,
+    pub tracked_accounts: u64,
+    pub truth_txns: u64,
+    pub labels: Option<u64>,
+    pub hard_checks_ok: Option<bool>,
+    pub failed_checks: Vec<str>,
+    pub model_cost_usd_est: f64,
+}
+
+pub fn household_dir_name(name: str) -> bool {
+    if name.len() != 7u64 || !name.starts_with("hh-") { return false }
+    for i in 3u64..7u64 {
+        if !ascii_digit(name.byte(i)) { return false }
+    }
+    true
+}
+
+/// Parses `validate.json` for `(labels_count, hard_checks_ok, failed_check_names)`.
+pub fn parse_validate_summary(text: str) -> (Option<u64>, bool, Vec<str>) {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(bytes)
+        let labels: Option<u64> = match j_nonnull(root, "counts")? {
+            .Some(cc) => match j_opt_i64(cc, "labels")? {
+                .Some(n) => .Some(std.num.max(n, 0i64).to_u64()),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let failed: Vec<str> = []
+        let ok: bool = true
+        if j_nonnull(root, "checks")? is .Some(arr) {
+            let it: std.json.Cursor = arr
+            loop {
+                match it.next_elem()? {
+                    .Some(el) => {
+                        let nm: str = j_str_or(el, "name", "")?
+                        let cok: bool = j_bool_or(el, "ok", true)?
+                        if nm != "noise_rates" && !cok {
+                            ok = false
+                            failed.push(nm)
+                        }
+                    }
+                    .None => break,
+                }
+            }
+        }
+        (labels, ok, failed)
+    } catch {
+        _e => (.None, false, ["parse_error".clone()])
+    }
+}
+
+/// Encodes `(dataset_report_json, manifest_json, summary_line_json)`.
+pub fn build_aggregate_json(
+    items: Vec<HouseholdSummary>,
+    noise_totals: Map<str, (u64, u64)>,
+    targets: Map<str, TargetSpec>,
+) -> (str, str, str) {
+    let mw: Jw = Jw.new()
+    mw.arr_start()
+    let hard_ok_n: u64 = 0u64
+    let total_cost: f64 = 0.0
+    for i in 0u64..items.len() {
+        let h: HouseholdSummary = items[i].clone()
+        if h.hard_checks_ok is .Some(true) { hard_ok_n = hard_ok_n + 1u64 }
+        total_cost = total_cost + h.model_cost_usd_est
+        mw.elem(); mw.obj_start()
+        mw.f_u64("accounts", h.accounts)
+        mw.f_opt_str_null("brief", h.brief)
+        mw.f_str("end", h.end)
+        mw.f_str_vec("failed_checks", h.failed_checks)
+        match h.hard_checks_ok { .Some(b) => mw.f_bool("hard_checks_ok", b), .None => mw.f_null("hard_checks_ok") }
+        mw.f_str("id", h.id)
+        match h.labels { .Some(n) => mw.f_u64("labels", n), .None => mw.f_null("labels") }
+        mw.f_f64("model_cost_usd_est", h.model_cost_usd_est)
+        mw.f_str("start", h.start)
+        mw.f_opt_str_null("summary", h.summary)
+        mw.f_u64("tracked_accounts", h.tracked_accounts)
+        mw.f_u64("truth_txns", h.truth_txns)
+        mw.obj_end()
+    }
+    mw.arr_end()
+
+    let tkeys: Vec<str> = sorted_keys(targets)
+    let off: Vec<str> = []
+    let rw: Jw = Jw.new()
+    rw.obj_start()
+    rw.f_u64("hard_checks_ok", hard_ok_n)
+    rw.f_u64("households", items.len())
+    rw.f_f64("model_cost_usd_est", total_cost)
+    rw.key("noise"); rw.obj_start()
+    for i in 0u64..tkeys.len() {
+        let k: str = tkeys[i].clone()
+        let .Some(tg) = targets.lookup(k.clone()) else { continue }
+        let pair: (u64, u64) = noise_totals.lookup(k.clone()) ?? (0u64, 0u64)
+        let ap: u64 = pair.0
+        let el: u64 = pair.1
+        let rate_opt: Option<f64> = if el > 0u64 { .Some(ap.to_f64() / el.to_f64()) } else { .None }
+        let ok_opt: Option<bool> = if !tg.judged || el < 20u64 {
+            .None
+        } else {
+            match rate_opt {
+                .Some(r) => .Some(std.f64.abs(r - tg.rate) <= tg.tolerance + 0.000000001),
+                .None => .None,
+            }
+        }
+        if ok_opt is .Some(false) { off.push(k.clone()) }
+        rw.key(k); rw.obj_start()
+        rw.f_u64("applied", ap)
+        rw.f_opt_str_null("confidence", tg.confidence)
+        rw.f_u64("eligible", el)
+        rw.f_bool("judged", tg.judged)
+        match ok_opt { .Some(b) => rw.f_bool("ok", b), .None => rw.f_null("ok") }
+        match rate_opt { .Some(r) => rw.f_f64("rate", r), .None => rw.f_null("rate") }
+        rw.f_f64("target", tg.rate)
+        rw.f_f64("tolerance", tg.tolerance)
+        rw.f_opt_str_null("why", if tg.judged { tg.eligible } else { tg.reported_because })
+        rw.obj_end()
+    }
+    rw.obj_end()
+    rw.f_str_vec("noise_off", off)
+    rw.f_bool("noise_ok", off.len() == 0u64)
+    rw.obj_end()
+
+    let sw: Jw = Jw.new()
+    sw.obj_start()
+    sw.f_f64("cost", total_cost)
+    sw.f_u64("hard_ok", hard_ok_n)
+    sw.f_u64("households", items.len())
+    sw.f_str_vec("noise_off", off)
+    sw.obj_end()
+    (rw.finish_pretty(1u64), mw.finish_pretty(1u64), sw.finish_pretty(1u64))
+}
