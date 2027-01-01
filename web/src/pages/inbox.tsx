@@ -16,6 +16,7 @@ const REASON_LABELS: Record<string, string> = {
   cross_currency_transfer: "cross-currency transfer",
   loan_payment: "loan payment",
   loan_payment_changed: "payment changed",
+  wait_for_link_expired: "wait expired",
   ask_rule: "ask rule",
   split: "split",
   proposal: "proposal",
@@ -206,6 +207,13 @@ export function Inbox(props: Props) {
                         {(text) => (
                           <div class="faint" style={{ "font-size": "12px" }}>
                             {text()}
+                          </div>
+                        )}
+                      </Show>
+                      <Show when={item.latest_log}>
+                        {(log) => (
+                          <div class="muted" style={{ "font-size": "12px" }}>
+                            {log()}
                           </div>
                         )}
                       </Show>

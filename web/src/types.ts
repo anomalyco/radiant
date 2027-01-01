@@ -77,6 +77,7 @@ export interface Transaction {
   readonly category_id: string | null
   readonly splits: ReadonlyArray<TransactionSplit> | null
   readonly transfer: TransactionTransfer | null
+  readonly latest_log?: string | null
 }
 
 export interface ActivityItem {
@@ -194,6 +195,7 @@ export interface InboxItem {
   readonly pending: boolean
   readonly reasons: ReadonlyArray<string>
   readonly proposals: ReadonlyArray<Proposal>
+  readonly latest_log?: string | null
 }
 
 export interface InboxResult {

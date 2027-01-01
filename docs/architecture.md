@@ -298,8 +298,11 @@ Inbox & proposals (`src/inbox.blood` + `src/inbox_store.blood`, stored beside th
   `wait_for_link`), and the auto-categorizer (below-threshold `SetCategory` and `SplitNeeded`).
 - **Inbox visibility & auto-withdrawal:** `build_inbox_items` includes only `open` proposals,
   sorted by `date DESC, transaction_id ASC` (proposals by `score DESC, id ASC`). Rows matched by
-  `wait_for_link` are hidden from the inbox (except unlinked loan credits, and secondary credits
-  covered by an open `ExplainLoanChange` proposal are folded under the primary credit). Open
+  `wait_for_link` are hidden from the inbox for up to 14 days (`WAIT_FOR_LINK_MAX_DAYS`); once
+  `today - tx.date > 14` days they surface with reason `"wait_for_link_expired"` (unlinked loan
+  credits are never hidden, and secondary credits covered by an open `ExplainLoanChange` proposal
+  are folded under the primary credit). Each `InboxItem` also carries `latest_log` (omitted when
+  empty). Open
   proposals touching a transaction are automatically withdrawn when a user edits, categorizes,
   splits, deletes, or links that transaction.
 - **Web UI:** exposed in the `Inbox` tab (`web/src/pages/inbox.tsx`) with reason badges, proposal
@@ -315,7 +318,9 @@ stored beside the ledger in `rule`, untouched by `rebuild_workspace_ledger`, cle
   (`Exact` or inclusive `Range` on `|amount|`), and `text_contains`.
 - **Exact 3 structural actions** (no `set_category`, `rename`, or `split`):
   - `wait_for_link` and `ask` — leave the transaction `Uncategorized` even in `hands_off` mode
-    (counted in `skipped_rule_count`).
+    (counted in `skipped_rule_count`) and append a deduped `TransactionOp.Log` (skipped when it
+    matches the transaction's latest active `Log` message; written under `bat_rlog_*` with no
+    `batch` row when only rule logs are emitted so Activity stays uncluttered).
   - `transfer { account_id }` — holds the counter-posting on `Transfers in transit` with
     `TransactionOp.Log` in the undoable `pipeline` batch (counted in `held_transfer_count`).
 
@@ -661,7 +666,11 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `DELETE /api/v1/workspaces/{ws}/transactions/{id}` and
   `POST /api/v1/workspaces/{ws}/transactions/{id}/restore`). REST and MCP transaction endpoints
   track only `pending` and `deleted_at` (no `reconciled`/`cleared`/`uncleared` status), and accept
-  optional `?include=postings`. `GET /transactions` (and MCP `transactions_list`) accepts
+  optional `?include=postings` and `?include=logs` (combinable as `?include=postings,logs`; MCP
+  `transactions_list` accepts `include_logs`). `LedgerTransactionView` always includes
+  `latest_log` (most recent active `TransactionOp.Log.message`, loaded in one batched `IN (...)`
+  query per page, omitted when empty); `GET /transactions/{id}` and MCP `transaction_get` always
+  include full `logs`. `GET /transactions` (and MCP `transactions_list`) accepts
   `?include_deleted` and `?expand_splits=true` (default `false`) to expand split transactions
   into one flat row per matching non-primary posting, setting `split_id` on expanded split slices
   and `splits: null`.

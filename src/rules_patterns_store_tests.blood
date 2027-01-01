@@ -326,6 +326,114 @@ test "rules in ledger_auto_categorize: Ask, WaitForLink, Transfer hold, priority
     }
 }
 
+test "rules: wait_for_link and ask log once without extra batch row, latest_log and logs returned" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                rpt_init()
+                let owner: V2User = v2_upsert_user("iss", "rpt_rlog", "rpt_rlog@example.com", Option<str>.None)?
+                let ws_row: V2Workspace = v2_create_workspace(owner.id, "Rules Log", "rules-log", Currency.parse("USD")?)?
+                let ws: Id<WorkspaceTag> = ws_row.id.clone()
+                let _sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let chk: LedgerAccountRow = rpt_create_acct(ws.clone(), "Checking", AccountKind.Asset)?
+
+                let _ = ledger_create_rule(ws.clone(), "Zelle Wait", RuleMatch { payee: Option.Some("Zelle") }, RuleAction.WaitForLink, 10i64, true)?
+                let _ = ledger_create_rule(ws.clone(), "Venmo Ask", RuleMatch { payee: Option.Some("Venmo") }, RuleAction.Ask, 10i64, true)?
+
+                let tx_wait: Id<TransactionTag> = rpt_create_tx(ws.clone(), chk.id.clone(), "rl1", "2026-03-01", "-50.00", "Zelle", Option<Id<LedgerAccountTag>>.None)?
+                let tx_ask: Id<TransactionTag> = rpt_create_tx(ws.clone(), chk.id.clone(), "rl2", "2026-03-02", "-30.00", "Venmo", Option<Id<LedgerAccountTag>>.None)?
+
+                let batches_before: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM batch WHERE workspace_id = ?",
+                    [sql.text(ws.raw.clone())],
+                )?
+
+                // Dry run writes no Log rows.
+                let dry: CategorizeResult = ledger_auto_categorize(ws.clone(), Option<Vec<str>>.None, true, Option<CategorizeMode>.None, false)?
+                assert dry.skipped_rule_count == 2u64
+                assert dry.batch_id is Option.None
+                let logs_dry: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ? AND entity_type = 'transaction' AND op_json LIKE '%\"Log\"%'",
+                    [sql.text(ws.raw.clone())],
+                )?
+                assert logs_dry == 0i64
+
+                // First run writes one Log row per matched rule, and 0 extra batch rows.
+                let res1: CategorizeResult = ledger_auto_categorize(ws.clone(), Option<Vec<str>>.None, false, Option<CategorizeMode>.None, false)?
+                assert res1.skipped_rule_count == 2u64
+                assert res1.categorized_count == 0u64
+                assert res1.batch_id is Option.None
+                let batches_after1: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM batch WHERE workspace_id = ?",
+                    [sql.text(ws.raw.clone())],
+                )?
+                assert batches_after1 == batches_before
+                let logs_after1: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ? AND entity_type = 'transaction' AND op_json LIKE '%\"Log\"%'",
+                    [sql.text(ws.raw.clone())],
+                )?
+                assert logs_after1 == 2i64
+
+                // Re-running does NOT add duplicate Log rows or extra batch rows.
+                let res2: CategorizeResult = ledger_auto_categorize(ws.clone(), Option<Vec<str>>.None, false, Option<CategorizeMode>.None, false)?
+                assert res2.skipped_rule_count == 2u64
+                assert res2.batch_id is Option.None
+                let batches_after2: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM batch WHERE workspace_id = ?",
+                    [sql.text(ws.raw.clone())],
+                )?
+                assert batches_after2 == batches_before
+                let logs_after2: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ? AND entity_type = 'transaction' AND op_json LIKE '%\"Log\"%'",
+                    [sql.text(ws.raw.clone())],
+                )?
+                assert logs_after2 == 2i64
+
+                // ledger_list_transactions returns latest_log (and logs only when include_logs = true).
+                let listed: Vec<LedgerTransactionView> = ledger_list_transactions(
+                    ws.clone(), LedgerTransactionFilter { uncategorized: true },
+                )?
+                assert listed.len() == 2u64
+                for i in 0u64..listed.len() {
+                    assert listed[i].logs is Option.None
+                    if listed[i].id == tx_wait {
+                        assert listed[i].latest_log == Option.Some("Rule 'Zelle Wait': wait for link".clone())
+                    } else if listed[i].id == tx_ask {
+                        assert listed[i].latest_log == Option.Some("Rule 'Venmo Ask': ask".clone())
+                    } else {
+                        assert false
+                    }
+                }
+
+                let listed_with_logs: Vec<LedgerTransactionView> = ledger_list_transactions(
+                    ws.clone(), LedgerTransactionFilter { uncategorized: true, include_logs: true, expand_splits: true },
+                )?
+                assert listed_with_logs.len() == 2u64
+                for i in 0u64..listed_with_logs.len() {
+                    let ls: Vec<TxLogEntry> = listed_with_logs[i].logs.clone() ?? []
+                    assert ls.len() == 1u64
+                    if listed_with_logs[i].id == tx_wait {
+                        assert ls[0u64].message == "Rule 'Zelle Wait': wait for link"
+                    }
+                }
+
+                // ledger_get_transaction always returns full logs + latest_log.
+                let got_wait: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_wait.clone(), false)?
+                assert got_wait.latest_log == Option.Some("Rule 'Zelle Wait': wait for link".clone())
+                let got_logs: Vec<TxLogEntry> = got_wait.logs ?? []
+                assert got_logs.len() == 1u64
+                assert got_logs[0u64].message == "Rule 'Zelle Wait': wait for link"
+                assert got_logs[0u64].batch_id.contains("bat_rlog_")
+
+                // rebuild_workspace_ledger preserves rule logs cleanly.
+                let _ = rebuild_workspace_ledger(ws.clone())?
+                let got_after: LedgerTransactionView = ledger_get_transaction(ws, tx_wait, false)?
+                assert got_after.latest_log == Option.Some("Rule 'Zelle Wait': wait for link".clone())
+            }
+        }
+    }
+}
+
 test "ledger_scan_patterns and ledger_get_pattern detect monthly Netflix and ignore pending/transfers" {
     provide { std.sys.MemFs } {
         provide { RbTestEnv } {
