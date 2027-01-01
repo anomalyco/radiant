@@ -14,11 +14,11 @@ Deferred work (downstream incremental feeds, additional providers, native TCP `s
 driver, multi-user workspace invites, Plaid Investments, and tax-lot/crypto projections)
 lives in [docs/deferred.md](deferred.md).
 
-## Database: 24 provider-neutral tables
+## Database: 26 provider-neutral tables
 
 All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
-and creates exactly these 24 tables (259 fields, +1 MySQL virtual column: `posting.primary_flag`) and 42 indexes
-(7 ledger — 6 ledger/FX + `rule` beside the ledger — 7 sync, 5 tenant, 5 OAuth).
+and creates exactly these 26 tables (278 fields, +1 MySQL virtual column: `posting.primary_flag`) and 43 indexes
+(9 ledger — 6 ledger/FX + `rule`, `proposal`, `loan` beside the ledger — 7 sync, 5 tenant, 5 OAuth).
 Monetary amounts are stored in major units as MySQL `DECIMAL(28, 10)` (Blood `pkg/decimal`,
 serialized as strict JSON decimal strings on REST/MCP, e.g. `"-50.00"`); FX rates
 are `DECIMAL(28, 12)`; currency/commodity codes are `VARCHAR(64)`.
@@ -91,18 +91,18 @@ Only entities customized by the user carry the `source_` prefix: `source_account
   on active accounts that matched a locally-deleted transaction, not counted in `added`/`modified`),
   cursor range, error, and timestamps.
 
-### Double-entry ledger (7)
+### Double-entry ledger (9)
 
-Six ledger/FX tables plus `rule` stored beside the ledger. Both transactions and accounts follow
+Six ledger/FX tables plus `rule`, `proposal`, and `loan` stored beside the ledger. Both transactions and accounts follow
 a unified `change` log + `reduce(source?, changes)`:
 - **Synced entities** have `source = Some(row)` and `0..N` edit ops in `change` (never
   `Create`); untouched synced rows have **0** rows in `change`.
 - **User-created entities** (manual transactions, manual `asset`/`liability` accounts, and
   categories) have `source = None` and `changes[0] = Create*`. The 5 system accounts are seeded
-  directly. (`rule` lives beside the ledger in its own table, outside `change`.)
+  directly. (`rule`, `proposal`, and `loan` live beside the ledger in their own tables, outside `change`.)
 
 **Bank syncs are NOT undoable** and never write to `batch` or `change` (sync history lives in
-`sync_run`; post-sync auto opening balances, transfer matching, and auto-categorization each write a separate undoable `pipeline` batch). User,
+`sync_run`; post-sync auto opening balances, transfer matching, loan matching, and auto-categorization each write a separate undoable `pipeline` batch). User,
 agent, and pipeline mutations write to `batch` and `change`. Undo/redo toggles
 `change.active` (`0` on undo, `1` on redo) on the root `user` or `pipeline` batch and re-projects — **zero**
 inverse `change` rows and **zero** side-effect `change` rows; every undo/redo still inserts a
@@ -174,6 +174,17 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   `workspace_id`, `id`, `name`, `matcher_json`, `action_json`, `priority`, `enabled`,
   `origin_json`, `created_at`, and `updated_at`, with primary key `(workspace_id, id)` and index
   `idx_rule_ws_priority (workspace_id, enabled, priority DESC, id)`.
+- `proposal` — workspace-scoped review proposals stored beside the ledger (11 columns; not in
+  `change`, untouched by `rebuild_workspace_ledger`, cleared on `dev/reset`): `workspace_id`,
+  `id` (deterministic `prop_<24 hex>`), `kind` (`transfer | category | split | loan | loan_change`),
+  `status` (`open | applied | accepted | rejected | withdrawn`), `tx_ids_json`, `payload_json`,
+  `evidence_json`, `score`, `batch_id` (nullable), `created_at`, and `updated_at`, with primary key
+  `(workspace_id, id)` and index `idx_proposal_ws_status (workspace_id, status, kind, id)`.
+- `loan` — workspace-scoped tracked loan metadata and escrow schedules stored beside the ledger
+  (8 columns; not in `change`, untouched by `rebuild_workspace_ledger`, cleared on `dev/reset`):
+  `workspace_id`, `account_id`, `interest_category_id`, `escrow_category_id` (nullable),
+  `escrow_json` (dated `EscrowStep`s), `changes_json` (recorded `LoanChange` explanations),
+  `created_at`, and `updated_at`, with primary key `(workspace_id, account_id)`.
 
 `rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` (plus the 5
 system accounts) in 2 passes: all `source_*` winners first, then `change` entity IDs not in
@@ -221,7 +232,7 @@ Webhook drainer (`drain_dirty_connections_with_emb` /
 - Configured via `WEBHOOK_DRAIN_INTERVAL_SECS` (default `15`; `0` disables the background drainer).
 
 Post-import pipeline order:
-`import / sync → match_transfers → rules → refund month rule → auto_categorize (Tiers 1–3)`
+`import / sync → opening_balances → match_transfers → match_loans → rules → refunds → auto_categorize (Tiers 1–3)`
 (runs in `run_sync_with_emb` and `ledger_import_manual_transactions`). Transfer matching is also
 available on demand via `POST /api/v1/workspaces/{ws}/transfers/match` (optional `{ dry_run?: bool }`)
 and MCP `transfers_match`.
@@ -250,11 +261,56 @@ Transfer matching (`src/transfer_match.blood`, pure, rules-only, zero-AI, ported
   another tracked account's `mask`/issuer + transfer wording (in all 3 modes) while waiting for
   the other leg.
 
+Loans & escrow (`src/loans.blood` + `src/loans_store.blood`, stored beside the ledger in `loan`,
+untouched by `rebuild_workspace_ledger`, cleared on `dev/reset`):
+- **Model & escrow schedule:** each tracked liability account stores `interest_category_id`,
+  optional `escrow_category_id`, dated `EscrowStep`s (`{ from, amount, batch_id? }`, resolved via
+  `loan_escrow_on` and updated via `loan_set_escrow_step`), and recorded `LoanChange` explanations
+  (`escrow_changed | rate_changed | recast | one_time | other`, with optional `batch_id`).
+- **Linking (`decide_link_loan_payment`):** links a settled loan-account credit (principal) to a
+  settled outflow payment on another account, splitting the payment into principal (routed through
+  `Transfers in transit` with a shared `transfer_id`), optional escrow (from the active
+  `EscrowStep` on the payment date), and the interest remainder.
+- **Matching (`plan_loans` / `match_loans`):** runs after `match_transfers` and before `rules`.
+  Uses a link-one → link-all fixpoint so linking one payment establishes the recurring pattern and
+  links matching remaining payments in the same run; also emits extra-principal suggestions
+  (`LinkLoanPayment { extra_principal: true }`) and handles exact-amount-pairs and the one-sided
+  transfer hold fix so loan payments are not swallowed or mis-held before loan matching.
+- **Payment-change detection & undo stripping:** when a tracked loan's payment total shifts, emits
+  a `loan_change` (`ExplainLoanChange`) proposal covering the affected credits (with optional
+  `suggested_reason` and `suggested_escrow`); accepting records the `LoanChange` (and new
+  `EscrowStep` when `escrow_changed`) tagged with `batch_id`, and undoing that batch strips the
+  matching `EscrowStep` / `LoanChange` entries.
+- **Auto `wait_for_link` rule:** tracking a loan automatically maintains a `wait_for_link` rule
+  with `RuleOrigin.Loan { account_id }` (deterministic ID via `loan_rule_id`) so incoming loan
+  payments wait to be linked instead of being auto-categorized.
+
+Inbox & proposals (`src/inbox.blood` + `src/inbox_store.blood`, stored beside the ledger in
+`proposal`, untouched by `rebuild_workspace_ledger`, cleared on `dev/reset`):
+- **5 kinds (`ProposalKind`):** `transfer` (`LinkTransfer`), `category` (`SetCategory`), `split`
+  (`SplitNeeded`), `loan` (`LinkLoanPayment`), and `loan_change` (`ExplainLoanChange`).
+- **5 statuses (`ProposalStatus`):** `open`, `applied`, `accepted`, `rejected`, and `withdrawn`.
+- **Deterministic IDs:** `derive_proposal_id` hashes `"{kind}|{canonical_key}"` with SHA-256 to
+  produce `prop_<24 hex>` (canonical sorted pair for transfers, preventing duplicate proposals
+  across re-runs).
+- **Wiring:** populated by transfer matching (including cross-currency and ambiguous transfer
+  suggestions), loan matching (`loan` and `loan_change`), structural rules (`ask` prompts and
+  `wait_for_link`), and the auto-categorizer (below-threshold `SetCategory` and `SplitNeeded`).
+- **Inbox visibility & auto-withdrawal:** `build_inbox_items` includes only `open` proposals,
+  sorted by `date DESC, transaction_id ASC` (proposals by `score DESC, id ASC`). Rows matched by
+  `wait_for_link` are hidden from the inbox (except unlinked loan credits, and secondary credits
+  covered by an open `ExplainLoanChange` proposal are folded under the primary credit). Open
+  proposals touching a transaction are automatically withdrawn when a user edits, categorizes,
+  splits, deletes, or links that transaction.
+- **Web UI:** exposed in the `Inbox` tab (`web/src/pages/inbox.tsx`) with reason badges, proposal
+  evidence, Accept/Reject actions (with inline category or loan-change reason `<select>` when
+  required), and inline `"Parent > Child"` categorization for uncategorized items.
+
 Rules (`src/rules.blood` + `src/rules_patterns_store.blood`, ported from Cost's `docs/rules.md`,
 stored beside the ledger in `rule`, untouched by `rebuild_workspace_ledger`, cleared on
 `dev/reset`):
 - **Evaluation:** enabled rules only, ordered by `priority DESC, id ASC`, first match wins,
-  applied to undecided rows only (between `match_transfers` and `auto_categorize`).
+  applied to undecided rows only (between `match_loans` and `refunds` / `auto_categorize`).
 - **Matchers** (at least one required): `payee`, `account_id`, `direction`, `commodity`, `amount`
   (`Exact` or inclusive `Range` on `|amount|`), and `text_contains`.
 - **Exact 3 structural actions** (no `set_category`, `rename`, or `split`):
@@ -426,7 +482,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `data/potion-base-8m-i8.bin` — ~7.7 MB MIT `minishlab/potion-base-8M` static-embedding model
   (`29,523 × 256` `int8`), loaded once at startup via `EMBEDDING_MODEL_PATH` (default
   `data/potion-base-8m-i8.bin`).
-- `scripts/build-potion-i8.mjs` — builds `data/potion-base-8m-i8.bin` (`RBEM` v1 `int8`) from
+- `tools/pack_potion/` — builds `data/potion-base-8m-i8.bin` (`RBEM` v1 `int8`) from
   `minishlab/potion-base-8M`.
 - `src/transfer_match.blood` — pure, rules-only, zero-AI transfer matcher + one-sided transfer
   hold check (`tm_looks_like_transfer_hold`), ported from Cost's `cost-match`.
@@ -440,6 +496,17 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   reserved `PatternKind` variants, ported from Cost's `patterns.rs`.
 - `src/rules_patterns_store.blood` — `sql.Db` persistence for `rule` (CRUD, evaluation loading,
   `dev/reset` cleanup) and read-only ledger loading for on-the-fly pattern queries.
+- `src/inbox.blood` — pure Inbox & Proposals core (`ProposalKind`, `ProposalStatus`,
+  `ProposalPayload`, `Proposal`, deterministic `prop_<24 hex>` SHA-256 IDs, and
+  `build_inbox_items`).
+- `src/inbox_store.blood` — `sql.Db` persistence for `proposal` (upsert, list, accept/reject,
+  auto-withdrawal on user edits/links, `dev/reset` cleanup) and workspace review-inbox loading.
+- `src/loans.blood` — pure Loans & Escrow core (`Loan`, `EscrowStep`, `LoanChange`,
+  `LoanChangeReason`, `loan_rule_id`, `decide_link_loan_payment`, and `plan_loans` fixpoint +
+  `loan_change` planner).
+- `src/loans_store.blood` — `sql.Db` persistence for `loan` (CRUD, escrow schedule, payment
+  linking, `match_loans`, auto `RuleOrigin.Loan` `wait_for_link` rule, undo stripping, and
+  `dev/reset` cleanup).
 - `src/payee_clean.blood` — pure, on-demand payee display-name cleaner (Cost's full `clean_payee`
   / `chosen_payee`; never runs on import).
 - `src/refund.blood` — pure classify-time refund matcher and calendar-month rule (120-day window,
@@ -449,7 +516,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/categorize.blood` — pure, deterministic 3-tier auto-categorizer (history + hybrid
   `potion-base-8M` `int8` embedding and IDF-weighted word & synonym Tier 3, with `hands_off`,
   `balanced`, and `hands_on` modes).
-- `src/schema_v2.blood` — 24-table idempotent SQLite DDL (`init_schema_v2`) and MySQL/Vitess
+- `src/schema_v2.blood` — 26-table idempotent SQLite DDL (`init_schema_v2`) and MySQL/Vitess
   DDL (`SCHEMA_V2_MYSQL_SQL`).
 - `src/planetscale_mysql.blood` — `PlanetScaleMySql` `sql.Db` adapter for PlanetScale
   MySQL/Vitess over HTTPS JSON, configured via `DATABASE_URL`.
@@ -477,9 +544,10 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/web_shell.blood` — static assets from `web/dist`, HTML shell boot injection
   (`radiant-boot`), `/__RADIANT_BASE__` rewriting, Markdown negotiation/agent quickstart
   (`/index.md`), and security headers.
-- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 34 clean, unprefixed tools
+- `src/mcp.blood` — MCP JSON-RPC over `POST /mcp` exposing 44 clean, unprefixed tools
   (no `ledger_` prefix, no source mirror reads): sync (5), accounts (5), categories (4),
-  transactions (9), transfers/undo/reports (5), rules (4), and patterns (2).
+  transactions (9), transfers/undo/reports (5), rules (4), patterns (2), inbox/proposals (4),
+  and loans (6).
 - `src/main.blood` — native entrypoint wiring `PlanetScaleMySql` (when `DATABASE_URL` is set)
   or local `SqlitePool`, `ClientFetch`, `PlaidClientLive`, `FxClientLive`, OIDC client, `PlaidWebhookCacheLive`,
   `Embedder` (`EmbedderLive` / `EmbedderNone`), schema init, one-time startup loading of
@@ -490,7 +558,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 
 ## HTTP surface
 
-81 REST routes (`0..80`):
+91 REST routes (`0..90`):
 
 - `GET /health` — `{"ok":true,"service":"radiant-blood"}`.
 - `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
@@ -523,6 +591,14 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   `PATCH/DELETE /api/v1/workspaces/{ws}/rules/{id}`,
   `GET /api/v1/workspaces/{ws}/patterns?as_of=&detector=&kind=&include_ended=`,
   `GET /api/v1/workspaces/{ws}/patterns/{id}?as_of=`,
+  `GET /api/v1/workspaces/{ws}/inbox`,
+  `GET /api/v1/workspaces/{ws}/proposals`,
+  `POST /api/v1/workspaces/{ws}/proposals/{id}/accept`,
+  `POST /api/v1/workspaces/{ws}/proposals/{id}/reject`,
+  `GET /api/v1/workspaces/{ws}/loans, PUT /api/v1/workspaces/{ws}/loans/{id}`,
+  `POST /api/v1/workspaces/{ws}/loans/{id}/escrow, DELETE /api/v1/workspaces/{ws}/loans/{id}`,
+  `POST /api/v1/workspaces/{ws}/loans/{id}/link`,
+  `POST /api/v1/workspaces/{ws}/loans/match`,
   `GET /api/v1/workspaces/{ws}/activity` (merges `batch` and `sync_run` tables, which remain
   separate in the DB; supports `?kind=all|edit|sync`, `?connection_id=`,
   `?include_empty=true|false`, `?limit=`; returns `undoable`, `undo_blocked_reason`, and
@@ -606,7 +682,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   - Static assets (`scheme.js`, `favicon.svg`, `/assets/*`), one-click Plaid connect at
     `/connect/{token}`, and agent quickstart Markdown at `/index.md` (also returned when
     `Accept` prefers `text/markdown`).
-- `POST /mcp` — exposes 34 clean, unprefixed tools:
+- `POST /mcp` — exposes 44 clean, unprefixed tools:
   - Sync (5): `workspaces_list`, `connections_list`, `connection_create_handoff`,
     `connection_sync`, `activity_list`.
   - Accounts (5): `accounts_list` (with `include_deleted`), `account_create`, `account_update`,
@@ -621,6 +697,8 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
     `balances_summary`, `spending` (with `group_by`).
   - Rules (4): `rules_list`, `rule_create`, `rule_update`, `rule_delete`.
   - Patterns (2): `patterns_list`, `pattern_get`.
+  - Inbox & Proposals (4): `inbox_list`, `proposals_list`, `proposal_accept`, `proposal_reject`.
+  - Loans & Escrow (6): `loans_list`, `loan_set`, `loan_set_escrow`, `loan_delete`, `loan_link_payment`, `loans_match`.
 
 ## Web SPA (monorepo `web/`)
 
@@ -631,7 +709,7 @@ injects `<script id="radiant-boot" type="application/json">` with the page/user/
 boot payload before `</head>`, serves hashed assets with immutable caching, and sets
 hardened HTML headers (CSP, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy`).
 
-Pages cover the landing page, workspace app (Accounts, Activity, Settings, plus a dev-mode Transactions tab), one-click
+Pages cover the landing page, workspace app (Accounts, Inbox, Activity, Settings, plus a dev-mode Transactions tab), one-click
 `/connect/{token}` handoff, OAuth consent (`/oauth/authorize`), Device Flow approval
 (`/device`), and notices. `/index.md` serves the agent Markdown quickstart.
 

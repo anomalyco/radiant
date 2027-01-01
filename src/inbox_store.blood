@@ -1,0 +1,746 @@
+/// Store functions for proposals and the derived review inbox.
+/// Proposals live beside the ledger (never inside `change`).
+namespace radiant.blood
+
+@derive(sql.Row)
+priv struct IbProposalRow {
+    id: str,
+    kind: str,
+    status: str,
+    tx_ids_json: str,
+    payload_json: str,
+    evidence_json: str,
+    score: i64,
+    batch_id: Option<str>,
+    created_at: str,
+    updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct IbProposalStatusRow {
+    id: str,
+    kind: str,
+    status: str,
+}
+
+@derive(sql.Row)
+priv struct IbProposalOpenTxRow {
+    id: str,
+    kind: str,
+    tx_ids_json: str,
+}
+
+@derive(sql.Row)
+priv struct IbStatusOnlyRow {
+    status: str,
+}
+
+@derive(sql.Row)
+priv struct IbSysAccountRow {
+    id: str,
+    system_kind: str,
+}
+
+@derive(sql.Row)
+priv struct IbTxRow {
+    id: str,
+    account_id: str,
+    date: str,
+    payee: Option<str>,
+    pending: i64,
+    merchant_name: Option<str>,
+    merchant_name_raw: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct IbPostingRow {
+    transaction_id: str,
+    account_id: str,
+    commodity: str,
+    amount: str,
+    transfer_id: Option<str>,
+    primary_col: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProposalActionResult {
+    pub proposal: Proposal,
+    @std.Json(omit_empty: true) pub batch_id: Option<str> = Option.None,
+    @std.Json(omit_empty: true) pub auto_linked_loans: Option<u64> = Option.None,
+}
+
+priv fn ib_decode_proposal_row(r: IbProposalRow) -> Proposal fails { AppError } {
+    let kind: ProposalKind = match ProposalKind.parse(r.kind) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => fail .Internal { message: "invalid proposal kind in database" },
+    }
+    let status: ProposalStatus = match ProposalStatus.parse(r.status) {
+        Result.Ok { value } => value,
+        Result.Err { error: _ } => fail .Internal { message: "invalid proposal status in database" },
+    }
+    let tx_ids: Vec<str> = try {
+        std.json.decode<Vec<str>>(r.tx_ids_json)?
+    } catch {
+        _e => fail .Internal { message: "invalid proposal tx_ids_json in database" }
+    }
+    let payload: ProposalPayload = try {
+        std.json.decode<ProposalPayload>(r.payload_json)?
+    } catch {
+        _e => fail .Internal { message: "invalid proposal payload_json in database" }
+    }
+    let evidence: Vec<str> = try {
+        std.json.decode<Vec<str>>(r.evidence_json)?
+    } catch {
+        _e => fail .Internal { message: "invalid proposal evidence_json in database" }
+    }
+    Proposal {
+        id: r.id.clone(),
+        kind: kind,
+        status: status,
+        tx_ids: tx_ids,
+        payload: payload,
+        evidence: evidence,
+        score: r.score,
+        batch_id: r.batch_id.clone(),
+        created_at: r.created_at.clone(),
+        updated_at: r.updated_at.clone(),
+    }
+}
+
+pub fn ib_load_proposals(
+    ws_raw: str,
+    status: Option<ProposalStatus>,
+    kind: Option<ProposalKind>,
+) -> Vec<Proposal> needs { sql.Db } fails { AppError } {
+    let q: str = "SELECT id, kind, status, tx_ids_json, payload_json, evidence_json, score, batch_id, created_at, updated_at FROM proposal WHERE workspace_id = ?".clone()
+    let params: Vec<sql.Val> = [sql.text(ws_raw)]
+    match status {
+        Option.Some(st) => {
+            std.text.push(mut q, " AND status = ?")
+            params.push(sql.text(st.as_str()))
+        }
+        Option.None => (),
+    }
+    match kind {
+        Option.Some(k) => {
+            std.text.push(mut q, " AND kind = ?")
+            params.push(sql.text(k.as_str()))
+        }
+        Option.None => (),
+    }
+    std.text.push(mut q, " ORDER BY score DESC, id ASC")
+    let rows: Vec<IbProposalRow> = lg_query_as<IbProposalRow>(q, params.view_of())?
+    let out: Vec<Proposal> = []
+    for i in 0u64..rows.len() {
+        out.push(ib_decode_proposal_row(rows[i].clone())?)
+    }
+    out
+}
+
+priv fn ib_load_one_proposal(ws_raw: str, proposal_id: str) -> Proposal needs { sql.Db } fails { AppError } {
+    let row_opt: Option<IbProposalRow> = lg_opt<IbProposalRow>(
+        "SELECT id, kind, status, tx_ids_json, payload_json, evidence_json, score, batch_id, created_at, updated_at FROM proposal WHERE workspace_id = ? AND id = ? LIMIT 1",
+        [sql.text(ws_raw), sql.text(proposal_id)],
+    )?
+    match row_opt {
+        Option.Some(r) => ib_decode_proposal_row(r)?,
+        Option.None => fail .NotFound { resource: "proposal" },
+    }
+}
+
+priv fn ib_sql_insert_proposal(
+    ws_raw: str,
+    p: Proposal,
+    status_str: str,
+    batch_id: Option<str>,
+    now: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let tx_ids_json: str = std.json.encode<Vec<str>>(p.tx_ids)
+    let payload_json: str = std.json.encode<ProposalPayload>(p.payload)
+    let evidence_json: str = std.json.encode<Vec<str>>(p.evidence)
+    let _ = sql.exec(
+        "INSERT INTO proposal (workspace_id, id, kind, status, tx_ids_json, payload_json, evidence_json, score, batch_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(ws_raw),
+            sql.text(p.id),
+            sql.text(p.kind.as_str()),
+            sql.text(status_str),
+            sql.text(tx_ids_json),
+            sql.text(payload_json),
+            sql.text(evidence_json),
+            sql.int(p.score),
+            rb_opt_text(batch_id),
+            sql.text(now.clone()),
+            sql.text(now),
+        ],
+    )?
+    ()
+}
+
+priv fn ib_sql_update_open_proposal(
+    ws_raw: str,
+    p: Proposal,
+    now: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let tx_ids_json: str = std.json.encode<Vec<str>>(p.tx_ids)
+    let payload_json: str = std.json.encode<ProposalPayload>(p.payload)
+    let evidence_json: str = std.json.encode<Vec<str>>(p.evidence)
+    let _ = sql.exec(
+        "UPDATE proposal SET tx_ids_json = ?, payload_json = ?, evidence_json = ?, score = ?, updated_at = ? WHERE workspace_id = ? AND id = ? AND status = 'open'",
+        [
+            sql.text(tx_ids_json),
+            sql.text(payload_json),
+            sql.text(evidence_json),
+            sql.int(p.score),
+            sql.text(now),
+            sql.text(ws_raw),
+            sql.text(p.id),
+        ],
+    )?
+    ()
+}
+
+/// Insert an open proposal if missing, or refresh its fields only when currently `open`.
+/// Never reopens a `rejected`, `accepted`, `applied`, or `withdrawn` proposal.
+pub fn ib_sql_put_open_proposal(
+    ws_raw: str,
+    p: Proposal,
+    now: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let existing: Option<IbStatusOnlyRow> = sql.query_opt<IbStatusOnlyRow>(
+        "SELECT status FROM proposal WHERE workspace_id = ? AND id = ? LIMIT 1",
+        [sql.text(ws_raw.clone()), sql.text(p.id.clone())],
+    )?
+    match existing {
+        Option.None => ib_sql_insert_proposal(ws_raw, p, "open".clone(), Option<str>.None, now)?,
+        Option.Some(row) => {
+            if row.status == "open" {
+                ib_sql_update_open_proposal(ws_raw, p, now)?
+            }
+        }
+    }
+    ()
+}
+
+/// Bulk-sync open proposals with a single status read (zero N+1), never reopening
+/// non-open rows. When `prune_kinds` is non-empty, withdraws any previously-open
+/// proposal in `prune_kinds` whose id is absent from `incoming` and `keep_ids`.
+pub fn ib_sql_sync_proposals(
+    ws_raw: str,
+    incoming: Vec<Proposal>,
+    prune_kinds: Vec<str>,
+    keep_ids: Vec<str>,
+    now: str,
+) -> u64 needs { sql.Db } fails { sql.Error } {
+    if incoming.len() == 0u64 && prune_kinds.len() == 0u64 {
+        return 0u64
+    }
+    let existing: Vec<IbProposalStatusRow> = sql.query_as<IbProposalStatusRow>(
+        "SELECT id, kind, status FROM proposal WHERE workspace_id = ?",
+        [sql.text(ws_raw.clone())],
+    )?
+    let seen_ids: Vec<str> = []
+    for i in 0u64..incoming.len() {
+        let p: Proposal = incoming[i].clone()
+        seen_ids.push(p.id.clone())
+        let found_status: Option<str> = Option<str>.None
+        for j in 0u64..existing.len() {
+            if existing[j].id == p.id {
+                found_status = Option.Some(existing[j].status.clone())
+                break
+            }
+        }
+        match found_status {
+            Option.None => {
+                ib_sql_insert_proposal(ws_raw.clone(), p.clone(), "open".clone(), Option<str>.None, now.clone())?
+                existing.push(IbProposalStatusRow { id: p.id, kind: p.kind.as_str(), status: "open".clone() })
+            }
+            Option.Some(st) => {
+                if st == "open" {
+                    ib_sql_update_open_proposal(ws_raw.clone(), p, now.clone())?
+                }
+            }
+        }
+    }
+    if prune_kinds.len() == 0u64 {
+        return 0u64
+    }
+    let stale: Vec<str> = []
+    for i in 0u64..existing.len() {
+        let row: IbProposalStatusRow = existing[i].clone()
+        if row.status != "open" {
+            continue
+        }
+        if !lg_vec_contains(prune_kinds.clone(), row.kind) {
+            continue
+        }
+        if !lg_vec_contains(seen_ids.clone(), row.id.clone())
+            && !lg_vec_contains(keep_ids.clone(), row.id.clone())
+        {
+            stale.push(row.id)
+        }
+    }
+    let cnt: u64 = stale.len()
+    ib_sql_withdraw_ids(ws_raw, stale, now)?
+    cnt
+}
+
+pub fn ib_sql_record_proposal_with_status(
+    ws_raw: str,
+    p: Proposal,
+    status: ProposalStatus,
+    batch_id: str,
+    now: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let st_str: str = status.as_str()
+    let existing: Option<IbStatusOnlyRow> = sql.query_opt<IbStatusOnlyRow>(
+        "SELECT status FROM proposal WHERE workspace_id = ? AND id = ? LIMIT 1",
+        [sql.text(ws_raw.clone()), sql.text(p.id.clone())],
+    )?
+    match existing {
+        Option.None => ib_sql_insert_proposal(ws_raw, p, st_str, Option.Some(batch_id.clone()), now)?,
+        Option.Some(_) => {
+            let tx_ids_json: str = std.json.encode<Vec<str>>(p.tx_ids)
+            let payload_json: str = std.json.encode<ProposalPayload>(p.payload)
+            let evidence_json: str = std.json.encode<Vec<str>>(p.evidence)
+            let _ = sql.exec(
+                "UPDATE proposal SET kind = ?, status = ?, tx_ids_json = ?, payload_json = ?, evidence_json = ?, score = ?, batch_id = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                [
+                    sql.text(p.kind.as_str()),
+                    sql.text(st_str),
+                    sql.text(tx_ids_json),
+                    sql.text(payload_json),
+                    sql.text(evidence_json),
+                    sql.int(p.score),
+                    sql.text(batch_id),
+                    sql.text(now),
+                    sql.text(ws_raw),
+                    sql.text(p.id),
+                ],
+            )?
+        }
+    }
+    ()
+}
+
+pub fn ib_sql_record_applied_proposal(
+    ws_raw: str,
+    p: Proposal,
+    batch_id: str,
+    now: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    ib_sql_record_proposal_with_status(ws_raw, p, ProposalStatus.Applied, batch_id, now)?
+}
+
+pub fn ib_sql_withdraw_ids(
+    ws_raw: str,
+    ids: Vec<str>,
+    now: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    if ids.len() == 0u64 {
+        return ()
+    }
+    let chunk_size: u64 = 100u64
+    let start: u64 = 0u64
+    while start < ids.len() {
+        let end: u64 = if start + chunk_size < ids.len() { start + chunk_size } else { ids.len() }
+        let q: str = "UPDATE proposal SET status = 'withdrawn', updated_at = ? WHERE workspace_id = ? AND status = 'open' AND id IN (".clone()
+        let params: Vec<sql.Val> = [sql.text(now.clone()), sql.text(ws_raw.clone())]
+        for i in start..end {
+            if i > start {
+                std.text.push(mut q, ", ")
+            }
+            std.text.push(mut q, "?")
+            params.push(sql.text(ids[i].clone()))
+        }
+        std.text.push(mut q, ")")
+        let _ = sql.exec(q, params.view_of())?
+        start = end
+    }
+    ()
+}
+
+pub fn ib_sql_withdraw_for_txs(
+    ws_raw: str,
+    tx_ids: Vec<str>,
+    kinds: Vec<str>,
+    now: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    if tx_ids.len() == 0u64 || kinds.len() == 0u64 {
+        return ()
+    }
+    let rows: Vec<IbProposalOpenTxRow> = sql.query_as<IbProposalOpenTxRow>(
+        "SELECT id, kind, tx_ids_json FROM proposal WHERE workspace_id = ? AND status = 'open'",
+        [sql.text(ws_raw.clone())],
+    )?
+    let to_withdraw: Vec<str> = []
+    for i in 0u64..rows.len() {
+        let r: IbProposalOpenTxRow = rows[i].clone()
+        if !lg_vec_contains(kinds.clone(), r.kind) {
+            continue
+        }
+        let p_txs: Vec<str> = try {
+            std.json.decode<Vec<str>>(r.tx_ids_json)?
+        } catch {
+            _e => []
+        }
+        let hit: bool = false
+        for j in 0u64..p_txs.len() {
+            if lg_vec_contains(tx_ids.clone(), p_txs[j].clone()) {
+                hit = true
+                break
+            }
+        }
+        if hit {
+            to_withdraw.push(r.id)
+        }
+    }
+    ib_sql_withdraw_ids(ws_raw, to_withdraw, now)?
+}
+
+pub fn ledger_list_proposals(
+    ws_id: Id<WorkspaceTag>,
+    status: Option<ProposalStatus>,
+    kind: Option<ProposalKind>,
+) -> Vec<Proposal> needs { sql.Db } fails { AppError } {
+    ib_load_proposals(ws_id.raw.clone(), status, kind)?
+}
+
+priv fn ib_nonempty(v: Option<str>) -> Option<str> {
+    match v {
+        Option.Some(s) => if s.len() > 0u64 { Option.Some(s.clone()) } else { Option<str>.None },
+        Option.None => Option<str>.None,
+    }
+}
+
+priv fn ib_first_nonempty2(a: Option<str>, b: Option<str>) -> Option<str> {
+    match ib_nonempty(a) {
+        Option.Some(s) => Option.Some(s),
+        Option.None => ib_nonempty(b),
+    }
+}
+
+priv fn ib_first_nonempty3(a: Option<str>, b: Option<str>, c: Option<str>) -> Option<str> {
+    match ib_nonempty(a) {
+        Option.Some(s) => Option.Some(s),
+        Option.None => ib_first_nonempty2(b, c),
+    }
+}
+
+pub fn ledger_get_inbox(ws_id: Id<WorkspaceTag>) -> InboxResult needs { sql.Db } fails { AppError } {
+    let ws_raw: str = ws_id.raw.clone()
+    let sys_rows: Vec<IbSysAccountRow> = lg_query_as<IbSysAccountRow>(
+        "SELECT id, system_kind FROM account WHERE workspace_id = ? AND system_kind IS NOT NULL AND deleted_at IS NULL",
+        [sql.text(ws_raw.clone())],
+    )?
+    let uncat_id: str = "".clone()
+    let transit_id: str = "".clone()
+    for i in 0u64..sys_rows.len() {
+        let r: IbSysAccountRow = sys_rows[i].clone()
+        if r.system_kind == "uncategorized" {
+            uncat_id = r.id
+        } else if r.system_kind == "transfers_in_transit" {
+            transit_id = r.id
+        }
+    }
+    let loan_ids: Vec<str> = ln_load_loan_ids(ws_raw.clone())?
+    let enabled_rules: Vec<Rule> = ledger_load_enabled_rules(ws_raw.clone())?
+    let open_proposals: Vec<Proposal> = ib_load_proposals(
+        ws_raw.clone(),
+        Option.Some(ProposalStatus.Open),
+        Option<ProposalKind>.None,
+    )?
+    let tx_rows: Vec<IbTxRow> = lg_query_as<IbTxRow>(
+        "SELECT t.id, t.account_id, t.date, t.payee, t.pending, st.merchant_name, st.merchant_name_raw FROM \"transaction\" t LEFT JOIN source_transaction st ON st.workspace_id = t.workspace_id AND st.id = t.source_transaction_id WHERE t.workspace_id = ? AND t.deleted_at IS NULL ORDER BY t.date DESC, t.id ASC",
+        [sql.text(ws_raw.clone())],
+    )?
+    let posting_rows: Vec<IbPostingRow> = lg_query_as<IbPostingRow>(
+        "SELECT transaction_id, account_id, commodity, amount, transfer_id, \"primary\" AS primary_col FROM posting WHERE workspace_id = ?",
+        [sql.text(ws_raw)],
+    )?
+
+    let inputs: Vec<InboxTxInput> = []
+    for i in 0u64..tx_rows.len() {
+        let t: IbTxRow = tx_rows[i].clone()
+        let prim_opt: Option<IbPostingRow> = Option<IbPostingRow>.None
+        let has_transfer_id: bool = false
+        let has_transit: bool = false
+        let has_uncat: bool = false
+        let non_prim_count: u64 = 0u64
+        for j in 0u64..posting_rows.len() {
+            if posting_rows[j].transaction_id != t.id {
+                continue
+            }
+            let p: IbPostingRow = posting_rows[j].clone()
+            if p.transfer_id is Option.Some {
+                has_transfer_id = true
+            }
+            if transit_id.len() > 0u64 && p.account_id == transit_id {
+                has_transit = true
+            }
+            if p.primary_col {
+                prim_opt = Option.Some(p)
+            } else {
+                non_prim_count += 1u64
+                if uncat_id.len() > 0u64 && p.account_id == uncat_id {
+                    has_uncat = true
+                }
+            }
+        }
+        let prim: IbPostingRow = match prim_opt {
+            Option.Some(p) => p,
+            Option.None => continue,
+        }
+        let amount: decimal.Decimal = lg_parse_dec(prim.amount)?
+        let pending: bool = t.pending != 0i64
+        let uncategorized: bool = !has_transfer_id && !has_transit && non_prim_count > 0u64 && has_uncat
+        let unlinked_loan_credit: bool = !pending
+            && amount.is_positive()
+            && lg_vec_contains(loan_ids.clone(), t.account_id.clone())
+            && !has_transfer_id
+        let bank_text_opt: Option<str> = ib_first_nonempty2(t.merchant_name_raw.clone(), t.merchant_name.clone())
+        let rule_bank_text: str = ib_first_nonempty3(t.merchant_name_raw, t.merchant_name, t.payee.clone()) ?? "".clone()
+        let wait_for_link: bool = false
+        let ask_rule_name: Option<str> = Option<str>.None
+        if uncategorized && enabled_rules.len() > 0u64 {
+            let rule_in: RuleInput = RuleInput {
+                payee: t.payee.clone(),
+                account_id: prim.account_id.clone(),
+                commodity: prim.commodity.clone(),
+                amount: amount,
+                bank_text: rule_bank_text,
+            }
+            match pick_rule(enabled_rules.clone(), rule_in) {
+                Option.Some(rule) => {
+                    match rule.action {
+                        RuleAction.WaitForLink => { wait_for_link = true }
+                        RuleAction.Ask => { ask_rule_name = Option.Some(rule.name) }
+                        RuleAction.Transfer { .. } => (),
+                    }
+                }
+                Option.None => (),
+            }
+        }
+        inputs.push(InboxTxInput {
+            tx_id: t.id,
+            account_id: t.account_id,
+            date: t.date,
+            payee: t.payee,
+            bank_text: bank_text_opt,
+            commodity: prim.commodity,
+            amount: amount,
+            pending: pending,
+            uncategorized: uncategorized,
+            unlinked_loan_credit: unlinked_loan_credit,
+            wait_for_link: wait_for_link,
+            ask_rule_name: ask_rule_name,
+        })
+    }
+    build_inbox_items(inputs, open_proposals)
+}
+
+pub fn ledger_reject_proposal(
+    ws_id: Id<WorkspaceTag>,
+    proposal_id: str,
+) -> Proposal needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let ws_in: str = ws_id.raw.clone()
+    let pid_in: str = proposal_id.clone()
+    let now_in: str = lg_now()
+    let outcome: Result<Proposal, AppError> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Result<Proposal, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let loaded: Result<Proposal, AppError> = try {
+                Result<Proposal, AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        ib_load_one_proposal(ws_in.clone(), pid_in.clone())?
+                    }
+                }
+            } catch {
+                e => Result<Proposal, AppError>.Err { error: e }
+            }
+            let p: Proposal = match loaded {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<Proposal, AppError>.Err { error: error },
+            }
+            if p.status != ProposalStatus.Open {
+                return Result<Proposal, AppError>.Err {
+                    error: AppError.Conflict { message: "proposal is not open" },
+                }
+            }
+            let _ = provide { sql.InTx(tx.id()) } {
+                sql.exec(
+                    "UPDATE proposal SET status = 'rejected', updated_at = ? WHERE workspace_id = ? AND id = ?",
+                    [sql.text(now_in.clone()), sql.text(ws_in.clone()), sql.text(pid_in.clone())],
+                )?
+            }
+            let updated: Proposal = p.clone()
+            updated.status = ProposalStatus.Rejected
+            updated.updated_at = now_in.clone()
+            Result<Proposal, AppError>.Ok { value: updated }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    match outcome {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail error,
+    }
+}
+
+priv fn ib_mark_accepted_and_withdraw(
+    ws_raw: str,
+    proposal_id: str,
+    batch_id: str,
+    withdraw_tx_ids: Vec<str>,
+    withdraw_kinds: Vec<str>,
+) -> Proposal needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let now_in: str = lg_now()
+    let ws_in: str = ws_raw.clone()
+    let pid_in: str = proposal_id.clone()
+    let bid_in: str = batch_id.clone()
+    let txs_in: Vec<str> = withdraw_tx_ids.clone()
+    let kinds_in: Vec<str> = withdraw_kinds.clone()
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+                let _ = sql.exec(
+                    "UPDATE proposal SET status = 'accepted', batch_id = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                    [sql.text(bid_in.clone()), sql.text(now_in.clone()), sql.text(ws_in.clone()), sql.text(pid_in.clone())],
+                )?
+                ib_sql_withdraw_for_txs(ws_in.clone(), txs_in.clone(), kinds_in.clone(), now_in.clone())?
+            }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    ib_load_one_proposal(ws_raw, proposal_id)?
+}
+
+pub fn ledger_accept_proposal(
+    ws_id: Id<WorkspaceTag>,
+    proposal_id: str,
+    category_id_override: Option<str>,
+    reason_override: Option<LoanChangeReason>,
+    escrow_override: Option<decimal.Decimal>,
+) -> ProposalActionResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let ws_raw: str = ws_id.raw.clone()
+    let p: Proposal = ib_load_one_proposal(ws_raw.clone(), proposal_id.clone())?
+    if p.status != ProposalStatus.Open {
+        fail .Conflict { message: "proposal is not open" }
+    }
+    match p.payload.clone() {
+        ProposalPayload.LinkTransfer { from_tx_id, to_tx_id, .. } => {
+            let res: TransferLinkResult = ledger_link_transfer(
+                ws_id,
+                Id.new<TransactionTag>(from_tx_id.clone()),
+                Id.new<TransactionTag>(to_tx_id.clone()),
+            )?
+            let bid: str = res.batch_id.raw.clone()
+            let updated: Proposal = ib_mark_accepted_and_withdraw(
+                ws_raw, proposal_id, bid.clone(),
+                [from_tx_id, to_tx_id],
+                ["category".clone(), "split".clone(), "transfer".clone(), "loan".clone(), "loan_change".clone()],
+            )?
+            ProposalActionResult { proposal: updated, batch_id: Option.Some(bid), auto_linked_loans: Option<u64>.None }
+        }
+        ProposalPayload.SetCategory { tx_id, category_id } => {
+            let cid_opt: Option<str> = match category_id_override {
+                Option.Some(v) => if v.len() > 0u64 { Option.Some(v.clone()) } else { Option<str>.None },
+                Option.None => category_id,
+            }
+            let cid: str = match cid_opt {
+                Option.Some(v) => v,
+                Option.None => fail .BadRequest { message: "category_id is required to accept this proposal" },
+            }
+            let res: LedgerWriteResult = ledger_patch_transaction(
+                ws_id,
+                Id.new<TransactionTag>(tx_id.clone()),
+                Option<IsoDate>.None,
+                false, Option<str>.None,
+                false, Option<str>.None,
+                Option.Some(Id.new<LedgerAccountTag>(cid)),
+                Option<bool>.None,
+            )?
+            let bid: str = res.batch_id.raw.clone()
+            let updated: Proposal = ib_mark_accepted_and_withdraw(
+                ws_raw, proposal_id, bid.clone(),
+                [tx_id],
+                ["category".clone(), "split".clone()],
+            )?
+            ProposalActionResult { proposal: updated, batch_id: Option.Some(bid), auto_linked_loans: Option<u64>.None }
+        }
+        ProposalPayload.SplitNeeded { .. } => {
+            fail .BadRequest { message: "use PUT /transactions/{id}/splits to split this transaction" }
+        }
+        ProposalPayload.LinkLoanPayment { loan_account_id, credit_tx_id, payment_tx_id, extra_principal } => {
+            if extra_principal {
+                let res: TransferLinkResult = ledger_link_transfer(
+                    ws_id,
+                    Id.new<TransactionTag>(payment_tx_id.clone()),
+                    Id.new<TransactionTag>(credit_tx_id.clone()),
+                )?
+                let bid: str = res.batch_id.raw.clone()
+                let updated: Proposal = ib_mark_accepted_and_withdraw(
+                    ws_raw, proposal_id, bid.clone(),
+                    [payment_tx_id, credit_tx_id],
+                    ["loan".clone(), "loan_change".clone(), "category".clone(), "split".clone(), "transfer".clone()],
+                )?
+                ProposalActionResult { proposal: updated, batch_id: Option.Some(bid), auto_linked_loans: Option<u64>.None }
+            } else {
+                let res: LoanLinkResult = ledger_link_loan_payment(
+                    ws_id, loan_account_id, credit_tx_id.clone(), payment_tx_id.clone(),
+                    Option<LoanChangeReason>.None, Option<decimal.Decimal>.None,
+                )?
+                let bid: str = res.batch_id.raw.clone()
+                let updated: Proposal = ib_mark_accepted_and_withdraw(
+                    ws_raw, proposal_id, bid.clone(),
+                    [credit_tx_id, payment_tx_id],
+                    ["loan".clone(), "loan_change".clone(), "category".clone(), "split".clone(), "transfer".clone()],
+                )?
+                ProposalActionResult {
+                    proposal: updated,
+                    batch_id: Option.Some(bid),
+                    auto_linked_loans: Option.Some(res.auto_linked_count),
+                }
+            }
+        }
+        ProposalPayload.ExplainLoanChange { loan_account_id, credit_tx_id, payment_tx_id, suggested_reason, suggested_escrow, .. } => {
+            let reason_opt: Option<LoanChangeReason> = match reason_override {
+                Option.Some(r) => Option.Some(r),
+                Option.None => match suggested_reason {
+                    Option.Some(rs) => match LoanChangeReason.parse(rs) {
+                        Result.Ok { value } => Option.Some(value),
+                        Result.Err { error } => fail .BadRequest { message: error },
+                    },
+                    Option.None => Option<LoanChangeReason>.None,
+                },
+            }
+            let reason: LoanChangeReason = match reason_opt {
+                Option.Some(r) => r,
+                Option.None => fail .BadRequest { message: "reason is required to accept this loan change proposal" },
+            }
+            let escrow: Option<decimal.Decimal> = match escrow_override {
+                Option.Some(e) => Option.Some(e),
+                Option.None => suggested_escrow,
+            }
+            let res: LoanLinkResult = ledger_link_loan_payment(
+                ws_id, loan_account_id, credit_tx_id.clone(), payment_tx_id.clone(),
+                Option.Some(reason), escrow,
+            )?
+            let bid: str = res.batch_id.raw.clone()
+            let updated: Proposal = ib_mark_accepted_and_withdraw(
+                ws_raw, proposal_id, bid.clone(),
+                [credit_tx_id, payment_tx_id],
+                ["loan".clone(), "loan_change".clone(), "category".clone(), "split".clone(), "transfer".clone()],
+            )?
+            ProposalActionResult {
+                proposal: updated,
+                batch_id: Option.Some(bid),
+                auto_linked_loans: Option.Some(res.auto_linked_count),
+            }
+        }
+    }
+}

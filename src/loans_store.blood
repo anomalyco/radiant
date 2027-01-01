@@ -1,0 +1,1476 @@
+/// Store functions for tracked loans, escrow schedules, loan-payment linking,
+/// automatic loan matching (link-one -> link-all), and synced loan rules.
+namespace radiant.blood
+
+@derive(sql.Row)
+priv struct LnLoanRow {
+    account_id: str,
+    interest_category_id: str,
+    escrow_category_id: Option<str>,
+    escrow_json: str,
+    changes_json: str,
+    created_at: str,
+    updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct LnIdRow {
+    id: str,
+}
+
+@derive(sql.Row)
+priv struct LnNameRow {
+    name: str,
+}
+
+@derive(sql.Row)
+priv struct LnPayeeRow {
+    payee: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LnAccountRow {
+    id: str,
+    name: str,
+    kind: str,
+    mask: Option<str>,
+    institution_name: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LnTxRow {
+    id: str,
+    source_transaction_id: Option<str>,
+    account_id: str,
+    date: str,
+    payee: Option<str>,
+    pending: i64,
+    merchant_name: Option<str>,
+    merchant_name_raw: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct LnPostingRow {
+    transaction_id: str,
+    account_id: str,
+    commodity: str,
+    amount: str,
+    transfer_id: Option<str>,
+    primary_col: bool,
+}
+
+@derive(sql.Row)
+priv struct LnOpenProposalPayloadRow {
+    id: str,
+    payload_json: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LoanLinkResult {
+    pub batch_id: Id<BatchTag>,
+    pub transfer_id: str,
+    pub principal: decimal.Decimal,
+    pub escrow: decimal.Decimal,
+    pub interest: decimal.Decimal,
+    pub auto_linked_count: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LoanMatchResult {
+    pub batch_id: Option<Id<BatchTag>>,
+    pub linked_count: u64,
+    pub proposed_count: u64,
+    pub change_proposed_count: u64,
+    pub withdrawn_count: u64,
+}
+
+priv struct LnMatchInput {
+    loans: Vec<Loan>,
+    accounts: Vec<LoanAccountInfo>,
+    credits: Vec<LoanCredit>,
+    payments: Vec<LoanPayment>,
+    linked: Vec<LinkedLoanPair>,
+    blocked_pairs: Vec<(str, str)>,
+    tx_has_source: Vec<(str, bool)>,
+    all_changes: Vec<LedgerChange>,
+}
+
+priv struct LnTxSummary {
+    id: str,
+    account_id: str,
+    date: str,
+    commodity: str,
+    amount: decimal.Decimal,
+    pending: bool,
+    bank_text: str,
+    transfer_ids: Vec<str>,
+    has_source: bool,
+}
+
+priv fn ln_decode_loan_row(r: LnLoanRow) -> Loan fails { AppError } {
+    let escrow: Vec<EscrowStep> = try {
+        std.json.decode<Vec<EscrowStep>>(r.escrow_json)?
+    } catch {
+        _e => fail .Internal { message: "invalid loan escrow_json in database" }
+    }
+    let changes: Vec<LoanChange> = try {
+        std.json.decode<Vec<LoanChange>>(r.changes_json)?
+    } catch {
+        _e => fail .Internal { message: "invalid loan changes_json in database" }
+    }
+    Loan {
+        account_id: r.account_id.clone(),
+        interest_category_id: r.interest_category_id.clone(),
+        escrow_category_id: r.escrow_category_id.clone(),
+        escrow: escrow,
+        changes: changes,
+        created_at: r.created_at.clone(),
+        updated_at: r.updated_at.clone(),
+    }
+}
+
+priv fn ln_load_loans_raw(ws_raw: str) -> Vec<Loan> needs { sql.Db } fails { AppError } {
+    let rows: Vec<LnLoanRow> = lg_query_as<LnLoanRow>(
+        "SELECT account_id, interest_category_id, escrow_category_id, escrow_json, changes_json, created_at, updated_at FROM loan WHERE workspace_id = ? ORDER BY account_id ASC",
+        [sql.text(ws_raw)],
+    )?
+    let out: Vec<Loan> = []
+    for i in 0u64..rows.len() {
+        out.push(ln_decode_loan_row(rows[i].clone())?)
+    }
+    out
+}
+
+priv fn ln_load_one_loan(ws_raw: str, account_id: str) -> Option<Loan> needs { sql.Db } fails { AppError } {
+    let row_opt: Option<LnLoanRow> = lg_opt<LnLoanRow>(
+        "SELECT account_id, interest_category_id, escrow_category_id, escrow_json, changes_json, created_at, updated_at FROM loan WHERE workspace_id = ? AND account_id = ? LIMIT 1",
+        [sql.text(ws_raw), sql.text(account_id)],
+    )?
+    match row_opt {
+        Option.Some(r) => Option.Some(ln_decode_loan_row(r)?),
+        Option.None => Option<Loan>.None,
+    }
+}
+
+pub fn ledger_list_loans(ws_id: Id<WorkspaceTag>) -> Vec<Loan> needs { sql.Db } fails { AppError } {
+    ln_load_loans_raw(ws_id.raw.clone())?
+}
+
+pub fn ln_load_loan_ids(ws_raw: str) -> Vec<str> needs { sql.Db } fails { AppError } {
+    let rows: Vec<LnIdRow> = lg_query_as<LnIdRow>(
+        "SELECT account_id AS id FROM loan WHERE workspace_id = ? ORDER BY account_id ASC",
+        [sql.text(ws_raw)],
+    )?
+    let out: Vec<str> = []
+    for i in 0u64..rows.len() {
+        out.push(rows[i].id.clone())
+    }
+    out
+}
+
+pub fn ln_guard_not_loan_category(ws_raw: str, account_id: str) -> () needs { sql.Db } fails { AppError } {
+    let found: Option<LnIdRow> = lg_opt<LnIdRow>(
+        "SELECT account_id AS id FROM loan WHERE workspace_id = ? AND (interest_category_id = ? OR escrow_category_id = ?) LIMIT 1",
+        [sql.text(ws_raw), sql.text(account_id.clone()), sql.text(account_id)],
+    )?
+    if found is Option.Some {
+        fail .Conflict { message: "category is used by a tracked loan; update or remove the loan first" }
+    }
+    ()
+}
+
+pub fn ln_sql_withdraw_for_loan(
+    ws_raw: str,
+    account_id: str,
+    now: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<LnOpenProposalPayloadRow> = sql.query_as<LnOpenProposalPayloadRow>(
+        "SELECT id, payload_json FROM proposal WHERE workspace_id = ? AND status = 'open' AND (kind = 'loan' OR kind = 'loan_change')",
+        [sql.text(ws_raw.clone())],
+    )?
+    let ids: Vec<str> = []
+    for i in 0u64..rows.len() {
+        let r: LnOpenProposalPayloadRow = rows[i].clone()
+        let p_opt: Option<ProposalPayload> = try {
+            Option.Some(std.json.decode<ProposalPayload>(r.payload_json)?)
+        } catch {
+            _e => Option<ProposalPayload>.None
+        }
+        match p_opt {
+            Option.Some(ProposalPayload.LinkLoanPayment { loan_account_id, .. }) => {
+                if loan_account_id == account_id {
+                    ids.push(r.id)
+                }
+            }
+            Option.Some(ProposalPayload.ExplainLoanChange { loan_account_id, .. }) => {
+                if loan_account_id == account_id {
+                    ids.push(r.id)
+                }
+            }
+            _ => (),
+        }
+    }
+    ib_sql_withdraw_ids(ws_raw, ids, now)?
+}
+
+priv fn ln_require_open_kind(
+    ws_raw: str,
+    account_id: str,
+    kind: str,
+    msg: str,
+) -> () needs { sql.Db } fails { AppError } {
+    let found: Option<LnIdRow> = lg_opt<LnIdRow>(
+        "SELECT id FROM account WHERE workspace_id = ? AND id = ? AND deleted_at IS NULL AND closed = 0 AND system_kind IS NULL AND kind = ? LIMIT 1",
+        [sql.text(ws_raw), sql.text(account_id), sql.text(kind)],
+    )?
+    if found is Option.None {
+        fail .BadRequest { message: msg.clone() }
+    }
+    ()
+}
+
+pub fn ledger_set_loan(
+    ws_id: Id<WorkspaceTag>,
+    account_id: str,
+    interest_category_id: str,
+    escrow_category_id: Option<str>,
+) -> Loan needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let ws_in: str = ws_id.raw.clone()
+    let acc_in: str = account_id.clone()
+    let int_in: str = interest_category_id.clone()
+    let esc_in: Option<str> = match escrow_category_id.clone() {
+        Option.Some(s) => if s.len() > 0u64 { Option.Some(s) } else { Option<str>.None },
+        Option.None => Option<str>.None,
+    }
+    let now_in: str = lg_now()
+    let outcome: Result<Loan, AppError> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Result<Loan, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let prep: Result<(Loan, bool, Vec<LinkedLoanPair>), AppError> = try {
+                Result<(Loan, bool, Vec<LinkedLoanPair>), AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        ln_require_open_kind(ws_in.clone(), acc_in.clone(), "liability".clone(), "loan account_id must be an open liability account".clone())?
+                        ln_require_open_kind(ws_in.clone(), int_in.clone(), "expense".clone(), "interest_category_id must be an open expense account".clone())?
+                        match esc_in.clone() {
+                            Option.Some(ec) => {
+                                ln_require_open_kind(ws_in.clone(), ec, "expense".clone(), "escrow_category_id must be an open expense account".clone())?
+                            }
+                            Option.None => (),
+                        }
+                        let existing: Option<Loan> = ln_load_one_loan(ws_in.clone(), acc_in.clone())?
+                        let pair: (Loan, bool) = match existing {
+                            Option.Some(ex) => {
+                                if loan_has_nonzero_escrow(ex.escrow.clone()) && (esc_in is Option.None) {
+                                    fail .BadRequest { message: "cannot clear escrow_category_id while loan has nonzero escrow steps" }
+                                }
+                                (Loan {
+                                    account_id: acc_in.clone(),
+                                    interest_category_id: int_in.clone(),
+                                    escrow_category_id: esc_in.clone(),
+                                    escrow: ex.escrow,
+                                    changes: ex.changes,
+                                    created_at: ex.created_at,
+                                    updated_at: now_in.clone(),
+                                }, true)
+                            }
+                            Option.None => {
+                                (Loan {
+                                    account_id: acc_in.clone(),
+                                    interest_category_id: int_in.clone(),
+                                    escrow_category_id: esc_in.clone(),
+                                    escrow: [],
+                                    changes: [],
+                                    created_at: now_in.clone(),
+                                    updated_at: now_in.clone(),
+                                }, false)
+                            }
+                        }
+                        let linked: Vec<LinkedLoanPair> = ln_load_linked_pairs(ws_in.clone(), [pair.0.clone()])?
+                        (pair.0, pair.1, linked)
+                    }
+                }
+            } catch {
+                e => Result<(Loan, bool, Vec<LinkedLoanPair>), AppError>.Err { error: e }
+            }
+            let tup: (Loan, bool, Vec<LinkedLoanPair>) = match prep {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<Loan, AppError>.Err { error: error },
+            }
+            let loan: Loan = tup.0
+            let exists: bool = tup.1
+            let linked: Vec<LinkedLoanPair> = tup.2
+            let esc_json: str = std.json.encode<Vec<EscrowStep>>(loan.escrow.clone())
+            let chg_json: str = std.json.encode<Vec<LoanChange>>(loan.changes.clone())
+            let _ = provide { sql.InTx(tx.id()) } {
+                if exists {
+                    let _ = sql.exec(
+                        "UPDATE loan SET interest_category_id = ?, escrow_category_id = ?, updated_at = ? WHERE workspace_id = ? AND account_id = ?",
+                        [sql.text(loan.interest_category_id.clone()), rb_opt_text(loan.escrow_category_id.clone()), sql.text(now_in.clone()), sql.text(ws_in.clone()), sql.text(loan.account_id.clone())],
+                    )?
+                } else {
+                    let _ = sql.exec(
+                        "INSERT INTO loan (workspace_id, account_id, interest_category_id, escrow_category_id, escrow_json, changes_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        [sql.text(ws_in.clone()), sql.text(loan.account_id.clone()), sql.text(loan.interest_category_id.clone()), rb_opt_text(loan.escrow_category_id.clone()), sql.text(esc_json), sql.text(chg_json), sql.text(now_in.clone()), sql.text(now_in.clone())],
+                    )?
+                }
+                ln_sync_loan_rules_in_tx(ws_in.clone(), [loan.clone()], linked, now_in.clone())?
+            }
+            Result<Loan, AppError>.Ok { value: loan }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    match outcome {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail error,
+    }
+}
+
+pub fn ledger_set_loan_escrow(
+    ws_id: Id<WorkspaceTag>,
+    account_id: str,
+    from_date: str,
+    amount: decimal.Decimal,
+) -> Loan needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let ws_in: str = ws_id.raw.clone()
+    let acc_in: str = account_id.clone()
+    let from_in: str = from_date.clone()
+    let now_in: str = lg_now()
+    let outcome: Result<Loan, AppError> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Result<Loan, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let prep: Result<Loan, AppError> = try {
+                Result<Loan, AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        let loan: Loan = match ln_load_one_loan(ws_in.clone(), acc_in.clone())? {
+                            Option.Some(l) => l,
+                            Option.None => fail .NotFound { resource: "loan" },
+                        }
+                        if amount.is_positive() && (loan.escrow_category_id is Option.None) {
+                            fail .BadRequest { message: "set escrow_category_id on the loan before adding a nonzero escrow step" }
+                        }
+                        let step: EscrowStep = EscrowStep { from: from_in.clone(), amount: amount, batch_id: Option<str>.None }
+                        let next_steps: Vec<EscrowStep> = match loan_set_escrow_step(loan.escrow.clone(), step) {
+                            Result.Ok { value } => value,
+                            Result.Err { error } => fail .BadRequest { message: error },
+                        }
+                        let updated: Loan = loan.clone()
+                        updated.escrow = next_steps
+                        updated.updated_at = now_in.clone()
+                        updated
+                    }
+                }
+            } catch {
+                e => Result<Loan, AppError>.Err { error: e }
+            }
+            let updated: Loan = match prep {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<Loan, AppError>.Err { error: error },
+            }
+            let esc_json: str = std.json.encode<Vec<EscrowStep>>(updated.escrow.clone())
+            let _ = provide { sql.InTx(tx.id()) } {
+                sql.exec(
+                    "UPDATE loan SET escrow_json = ?, updated_at = ? WHERE workspace_id = ? AND account_id = ?",
+                    [sql.text(esc_json), sql.text(now_in.clone()), sql.text(ws_in.clone()), sql.text(acc_in.clone())],
+                )?
+            }
+            Result<Loan, AppError>.Ok { value: updated }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    match outcome {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail error,
+    }
+}
+
+pub fn ledger_delete_loan(
+    ws_id: Id<WorkspaceTag>,
+    account_id: str,
+) -> () needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let ws_in: str = ws_id.raw.clone()
+    let acc_in: str = account_id.clone()
+    let rid_in: str = loan_rule_id(account_id)
+    let now_in: str = lg_now()
+    let outcome: Result<bool, AppError> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Result<bool, AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let cnt: i64 = provide { sql.InTx(tx.id()) } {
+                sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM loan WHERE workspace_id = ? AND account_id = ?",
+                    [sql.text(ws_in.clone()), sql.text(acc_in.clone())],
+                )?
+            }
+            if cnt == 0i64 {
+                return Result<bool, AppError>.Err { error: .NotFound { resource: "loan" } }
+            }
+            let _ = provide { sql.InTx(tx.id()) } {
+                let _ = sql.exec(
+                    "DELETE FROM loan WHERE workspace_id = ? AND account_id = ?",
+                    [sql.text(ws_in.clone()), sql.text(acc_in.clone())],
+                )?
+                let _ = sql.exec(
+                    "DELETE FROM rule WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws_in.clone()), sql.text(rid_in.clone())],
+                )?
+                ln_sql_withdraw_for_loan(ws_in.clone(), acc_in.clone(), now_in.clone())?
+            }
+            Result<bool, AppError>.Ok { value: true }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    match outcome {
+        Result.Ok { .. } => (),
+        Result.Err { error } => fail error,
+    }
+}
+
+pub fn ln_sync_loan_rules_in_tx(
+    ws_raw: str,
+    loans: Vec<Loan>,
+    linked: Vec<LinkedLoanPair>,
+    now: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    for i in 0u64..loans.len() {
+        let loan: Loan = loans[i].clone()
+        let rid: str = loan_rule_id(loan.account_id.clone())
+        let best_opt: Option<LinkedLoanPair> = Option<LinkedLoanPair>.None
+        for j in 0u64..linked.len() {
+            let p: LinkedLoanPair = linked[j].clone()
+            if p.loan_account_id != loan.account_id {
+                continue
+            }
+            if !p.by_person || p.one_time || !p.total.abs().gt(p.principal.abs()) {
+                continue
+            }
+            match best_opt.clone() {
+                Option.None => { best_opt = Option.Some(p) }
+                Option.Some(cur) => {
+                    let dc: i64 = lg_str_cmp(p.payment_date.clone(), cur.payment_date.clone())
+                    if dc < 0i64 || (dc == 0i64 && lg_str_cmp(p.payment_tx_id.clone(), cur.payment_tx_id.clone()) < 0i64) {
+                        best_opt = Option.Some(p)
+                    }
+                }
+            }
+        }
+        match best_opt {
+            Option.None => {
+                let _ = sql.exec(
+                    "DELETE FROM rule WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws_raw.clone()), sql.text(rid)],
+                )?
+            }
+            Option.Some(anchor) => {
+                let payee_row: Option<LnPayeeRow> = sql.query_opt<LnPayeeRow>(
+                    "SELECT payee FROM \"transaction\" WHERE workspace_id = ? AND id = ? LIMIT 1",
+                    [sql.text(ws_raw.clone()), sql.text(anchor.payment_tx_id.clone())],
+                )?
+                let p_payee: Option<str> = match payee_row {
+                    Option.Some(r) => match r.payee {
+                        Option.Some(s) => if s.len() > 0u64 { Option.Some(s) } else { Option<str>.None },
+                        Option.None => Option<str>.None,
+                    },
+                    Option.None => Option<str>.None,
+                }
+                let matcher: RuleMatch = RuleMatch {
+                    payee: p_payee,
+                    account_id: Option.Some(anchor.payment_account_id.clone()),
+                    direction: Option.Some(RuleDirection.Outflow),
+                }
+                let matcher_json: str = std.json.encode<RuleMatch>(matcher)
+                let exists: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM rule WHERE workspace_id = ? AND id = ?",
+                    [sql.text(ws_raw.clone()), sql.text(rid.clone())],
+                )?
+                if exists > 0i64 {
+                    let _ = sql.exec(
+                        "UPDATE rule SET matcher_json = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                        [sql.text(matcher_json), sql.text(now.clone()), sql.text(ws_raw.clone()), sql.text(rid)],
+                    )?
+                } else {
+                    let name_row: Option<LnNameRow> = sql.query_opt<LnNameRow>(
+                        "SELECT name FROM account WHERE workspace_id = ? AND id = ? LIMIT 1",
+                        [sql.text(ws_raw.clone()), sql.text(loan.account_id.clone())],
+                    )?
+                    let loan_name: str = match name_row {
+                        Option.Some(r) => r.name,
+                        Option.None => loan.account_id.clone(),
+                    }
+                    let rule_name: str = "Loan payment: ${loan_name}"
+                    let action_json: str = std.json.encode<RuleAction>(RuleAction.WaitForLink)
+                    let origin_json: str = std.json.encode<RuleOrigin>(RuleOrigin.Loan { account_id: loan.account_id.clone() })
+                    let _ = sql.exec(
+                        "INSERT INTO rule (workspace_id, id, name, matcher_json, action_json, priority, enabled, origin_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [
+                            sql.text(ws_raw.clone()),
+                            sql.text(rid),
+                            sql.text(rule_name),
+                            sql.text(matcher_json),
+                            sql.text(action_json),
+                            sql.int(0i64),
+                            sql.int(1i64),
+                            sql.text(origin_json),
+                            sql.text(now.clone()),
+                            sql.text(now.clone()),
+                        ],
+                    )?
+                }
+            }
+        }
+    }
+    ()
+}
+
+priv fn ln_join_text(t: LnTxRow) -> str {
+    let parts: Vec<str> = []
+    match t.merchant_name_raw.clone() {
+        Option.Some(s) => if s.len() > 0u64 { parts.push(s) },
+        Option.None => (),
+    }
+    match t.merchant_name.clone() {
+        Option.Some(s) => if s.len() > 0u64 && !lg_vec_contains(parts.clone(), s.clone()) { parts.push(s) },
+        Option.None => (),
+    }
+    match t.payee.clone() {
+        Option.Some(s) => if s.len() > 0u64 && !lg_vec_contains(parts.clone(), s.clone()) { parts.push(s) },
+        Option.None => (),
+    }
+    let out: str = "".clone()
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            std.text.push(mut out, " ")
+        }
+        std.text.push(mut out, parts[i].clone())
+    }
+    out
+}
+
+priv fn ln_transfer_by_person(all_changes: [LedgerChange], transfer_id: str) -> bool {
+    let by_person: bool = false
+    for i in 0u64..all_changes.len() {
+        let ch: LedgerChange = all_changes[i].clone()
+        if !ch.active {
+            continue
+        }
+        let matches: bool = match ch.op {
+            TransactionOp.AddPosting { posting } => match posting.transfer_id {
+                Option.Some(tid) => tid.raw == transfer_id,
+                Option.None => false,
+            },
+            TransactionOp.UpdatePosting { transfer_id: p_tid, .. } => match p_tid {
+                Patch.Set { value } => value.raw == transfer_id,
+                _ => false,
+            },
+            _ => false,
+        }
+        if matches {
+            by_person = ch.batch_source == BatchSource.User
+        }
+    }
+    by_person
+}
+
+priv fn ln_is_one_time_change(loans: [Loan], loan_account_id: str, payment_tx_id: str) -> bool {
+    for i in 0u64..loans.len() {
+        if loans[i].account_id != loan_account_id {
+            continue
+        }
+        let changes: Vec<LoanChange> = loans[i].changes.clone()
+        for j in 0u64..changes.len() {
+            if changes[j].payment_tx_id == payment_tx_id && changes[j].reason == LoanChangeReason.OneTime {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ln_load_tx_summaries(ws_raw: str) -> Vec<LnTxSummary> needs { sql.Db } fails { AppError } {
+    let tx_rows: Vec<LnTxRow> = lg_query_as<LnTxRow>(
+        "SELECT t.id, t.source_transaction_id, t.account_id, t.date, t.payee, t.pending, st.merchant_name, st.merchant_name_raw FROM \"transaction\" t LEFT JOIN source_transaction st ON st.workspace_id = t.workspace_id AND st.id = t.source_transaction_id WHERE t.workspace_id = ? AND t.deleted_at IS NULL ORDER BY t.date ASC, t.id ASC",
+        [sql.text(ws_raw.clone())],
+    )?
+    let posting_rows: Vec<LnPostingRow> = lg_query_as<LnPostingRow>(
+        "SELECT transaction_id, account_id, commodity, amount, transfer_id, \"primary\" AS primary_col FROM posting WHERE workspace_id = ?",
+        [sql.text(ws_raw)],
+    )?
+    let out: Vec<LnTxSummary> = []
+    for i in 0u64..tx_rows.len() {
+        let t: LnTxRow = tx_rows[i].clone()
+        let prim_opt: Option<LnPostingRow> = Option<LnPostingRow>.None
+        let tids: Vec<str> = []
+        for j in 0u64..posting_rows.len() {
+            if posting_rows[j].transaction_id != t.id {
+                continue
+            }
+            let p: LnPostingRow = posting_rows[j].clone()
+            match p.transfer_id.clone() {
+                Option.Some(tid) => {
+                    if !lg_vec_contains(tids.clone(), tid.clone()) {
+                        tids.push(tid)
+                    }
+                }
+                Option.None => (),
+            }
+            if p.primary_col {
+                prim_opt = Option.Some(p)
+            }
+        }
+        let prim: LnPostingRow = match prim_opt {
+            Option.Some(p) => p,
+            Option.None => continue,
+        }
+        let amt: decimal.Decimal = lg_parse_dec(prim.amount)?
+        let has_src: bool = t.source_transaction_id is Option.Some
+        let text: str = ln_join_text(t.clone())
+        out.push(LnTxSummary {
+            id: t.id,
+            account_id: prim.account_id,
+            date: t.date,
+            commodity: prim.commodity,
+            amount: amt,
+            pending: t.pending != 0i64,
+            bank_text: text,
+            transfer_ids: tids,
+            has_source: has_src,
+        })
+    }
+    out
+}
+
+priv fn ln_extract_linked_pairs(
+    loans: [Loan],
+    loan_ids: Vec<str>,
+    asset_ids: Vec<str>,
+    summaries: [LnTxSummary],
+    all_changes: [LedgerChange],
+) -> Vec<LinkedLoanPair> {
+    let linked: Vec<LinkedLoanPair> = []
+    for i in 0u64..summaries.len() {
+        let c: LnTxSummary = summaries[i].clone()
+        if c.pending || !c.amount.is_positive() || c.transfer_ids.len() == 0u64 {
+            continue
+        }
+        if !lg_vec_contains(loan_ids.clone(), c.account_id.clone()) {
+            continue
+        }
+        for ti in 0u64..c.transfer_ids.len() {
+            let tid: str = c.transfer_ids[ti].clone()
+            for j in 0u64..summaries.len() {
+                if i == j {
+                    continue
+                }
+                let p: LnTxSummary = summaries[j].clone()
+                if p.pending || !p.amount.is_negative() {
+                    continue
+                }
+                if !lg_vec_contains(asset_ids.clone(), p.account_id.clone()) {
+                    continue
+                }
+                if !lg_vec_contains(p.transfer_ids.clone(), tid.clone()) {
+                    continue
+                }
+                let total: decimal.Decimal = p.amount.abs()
+                let principal: decimal.Decimal = c.amount.abs()
+                if !total.gt(principal) {
+                    continue
+                }
+                let by_person: bool = ln_transfer_by_person(all_changes, tid.clone())
+                let one_time: bool = ln_is_one_time_change(loans, c.account_id.clone(), p.id.clone())
+                linked.push(LinkedLoanPair {
+                    transfer_id: tid.clone(),
+                    loan_account_id: c.account_id.clone(),
+                    credit_tx_id: c.id.clone(),
+                    credit_date: c.date.clone(),
+                    principal: principal,
+                    payment_tx_id: p.id.clone(),
+                    payment_account_id: p.account_id.clone(),
+                    payment_date: p.date.clone(),
+                    total: total,
+                    by_person: by_person,
+                    one_time: one_time,
+                })
+            }
+        }
+    }
+    linked
+}
+
+priv fn ln_load_linked_pairs(ws_raw: str, loans: Vec<Loan>) -> Vec<LinkedLoanPair> needs { sql.Db } fails { AppError } {
+    let loan_ids: Vec<str> = []
+    for i in 0u64..loans.len() {
+        loan_ids.push(loans[i].account_id.clone())
+    }
+    let acc_rows: Vec<LnIdRow> = lg_query_as<LnIdRow>(
+        "SELECT id FROM account WHERE workspace_id = ? AND deleted_at IS NULL AND system_kind IS NULL AND kind = 'asset'",
+        [sql.text(ws_raw.clone())],
+    )?
+    let asset_ids: Vec<str> = []
+    for i in 0u64..acc_rows.len() {
+        if !lg_vec_contains(loan_ids.clone(), acc_rows[i].id.clone()) {
+            asset_ids.push(acc_rows[i].id.clone())
+        }
+    }
+    let summaries: Vec<LnTxSummary> = ln_load_tx_summaries(ws_raw.clone())?
+    let all_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_raw)?
+    ln_extract_linked_pairs(loans.view_of(), loan_ids, asset_ids, summaries.view_of(), all_changes.view_of())
+}
+
+priv fn ln_build_match_input(ws_raw: str, uncat_id: str) -> LnMatchInput needs { sql.Db } fails { AppError } {
+    let loans: Vec<Loan> = ln_load_loans_raw(ws_raw.clone())?
+    let loan_ids: Vec<str> = []
+    for i in 0u64..loans.len() {
+        loan_ids.push(loans[i].account_id.clone())
+    }
+    let acc_rows: Vec<LnAccountRow> = lg_query_as<LnAccountRow>(
+        "SELECT a.id, a.name, a.kind, sa.mask, sa.institution_name FROM account a LEFT JOIN source_account sa ON sa.workspace_id = a.workspace_id AND sa.id = a.source_account_id WHERE a.workspace_id = ? AND a.deleted_at IS NULL AND a.system_kind IS NULL AND (a.kind = 'asset' OR a.kind = 'liability') ORDER BY a.id ASC",
+        [sql.text(ws_raw.clone())],
+    )?
+    let accounts: Vec<LoanAccountInfo> = []
+    let asset_ids: Vec<str> = []
+    for i in 0u64..acc_rows.len() {
+        let r: LnAccountRow = acc_rows[i].clone()
+        if r.kind == "asset" && !lg_vec_contains(loan_ids.clone(), r.id.clone()) {
+            asset_ids.push(r.id.clone())
+        }
+        accounts.push(LoanAccountInfo {
+            id: r.id,
+            name: r.name,
+            mask: r.mask,
+            institution_name: r.institution_name,
+        })
+    }
+    let summaries: Vec<LnTxSummary> = ln_load_tx_summaries(ws_raw.clone())?
+    let all_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_raw.clone())?
+    let credits: Vec<LoanCredit> = []
+    let payments: Vec<LoanPayment> = []
+    let tx_has_source: Vec<(str, bool)> = []
+    for i in 0u64..summaries.len() {
+        let s: LnTxSummary = summaries[i].clone()
+        tx_has_source.push((s.id.clone(), s.has_source))
+        if s.pending || s.transfer_ids.len() > 0u64 {
+            continue
+        }
+        let flags: (bool, bool) = lg_cat_change_flags(all_changes.view_of(), s.id.clone(), uncat_id.clone())
+        if s.amount.is_positive() && lg_vec_contains(loan_ids.clone(), s.account_id.clone()) {
+            credits.push(LoanCredit {
+                tx_id: s.id,
+                account_id: s.account_id,
+                date: s.date,
+                commodity: s.commodity,
+                amount: s.amount,
+                bank_text: s.bank_text,
+                person_set: flags.1,
+            })
+        } else if s.amount.is_negative() && lg_vec_contains(asset_ids.clone(), s.account_id.clone()) {
+            payments.push(LoanPayment {
+                tx_id: s.id,
+                account_id: s.account_id,
+                date: s.date,
+                commodity: s.commodity,
+                amount: s.amount,
+                bank_text: s.bank_text,
+                person_set: flags.1,
+            })
+        }
+    }
+    let linked: Vec<LinkedLoanPair> = ln_extract_linked_pairs(
+        loans.view_of(), loan_ids, asset_ids, summaries.view_of(), all_changes.view_of(),
+    )
+    let blocked_pairs: Vec<(str, str)> = []
+    let loan_props: Vec<Proposal> = ib_load_proposals(ws_raw, Option<ProposalStatus>.None, Option.Some(ProposalKind.Loan))?
+    for i in 0u64..loan_props.len() {
+        let p: Proposal = loan_props[i].clone()
+        if p.status == ProposalStatus.Open {
+            continue
+        }
+        match p.payload {
+            ProposalPayload.LinkLoanPayment { credit_tx_id, payment_tx_id, .. } => {
+                blocked_pairs.push((credit_tx_id, payment_tx_id))
+            }
+            _ => (),
+        }
+    }
+    let seen: Vec<(str, str)> = lg_tm_seen_pairs(all_changes.view_of())
+    for i in 0u64..seen.len() {
+        let (a, b) = seen[i].clone()
+        blocked_pairs.push((a.clone(), b.clone()))
+        blocked_pairs.push((b, a))
+    }
+    LnMatchInput {
+        loans: loans,
+        accounts: accounts,
+        credits: credits,
+        payments: payments,
+        linked: linked,
+        blocked_pairs: blocked_pairs,
+        tx_has_source: tx_has_source,
+        all_changes: all_changes,
+    }
+}
+
+priv fn ln_map_decide_err(msg: str) -> AppError {
+    if msg.contains("already linked") {
+        AppError.Conflict { message: msg.clone() }
+    } else {
+        AppError.BadRequest { message: msg.clone() }
+    }
+}
+
+priv fn ln_log_msg(principal: decimal.Decimal, escrow: decimal.Decimal, interest: decimal.Decimal) -> str {
+    let ps: str = format_decimal_db(principal)
+    let es: str = format_decimal_db(escrow)
+    let int_s: str = format_decimal_db(interest)
+    "Loan payment: principal ${ps}, escrow ${es}, interest ${int_s}"
+}
+
+priv fn ln_nearest_earlier_total(
+    linked: [LinkedLoanPair],
+    loan_account_id: str,
+    payment_date: str,
+    fallback: decimal.Decimal,
+) -> decimal.Decimal {
+    let best_date: Option<str> = Option<str>.None
+    let best_total: decimal.Decimal = fallback
+    for i in 0u64..linked.len() {
+        let p: LinkedLoanPair = linked[i].clone()
+        if p.loan_account_id != loan_account_id || !p.by_person || p.one_time {
+            continue
+        }
+        if lg_str_cmp(p.payment_date.clone(), payment_date.clone()) > 0i64 {
+            continue
+        }
+        match best_date.clone() {
+            Option.None => {
+                best_date = Option.Some(p.payment_date)
+                best_total = p.total
+            }
+            Option.Some(bd) => {
+                if lg_str_cmp(p.payment_date.clone(), bd) >= 0i64 {
+                    best_date = Option.Some(p.payment_date)
+                    best_total = p.total
+                }
+            }
+        }
+    }
+    best_total
+}
+
+priv fn ln_make_loan_proposal(s: LoanSuggestion, status: ProposalStatus) -> Proposal {
+    Proposal {
+        id: loan_proposal_id(s.credit_tx_id.clone(), s.payment_tx_id.clone()),
+        kind: ProposalKind.Loan,
+        status: status,
+        tx_ids: [s.credit_tx_id.clone(), s.payment_tx_id.clone()],
+        payload: ProposalPayload.LinkLoanPayment {
+            loan_account_id: s.loan_account_id.clone(),
+            credit_tx_id: s.credit_tx_id.clone(),
+            payment_tx_id: s.payment_tx_id.clone(),
+            extra_principal: s.extra_principal,
+        },
+        evidence: s.evidence.clone(),
+        score: s.score,
+    }
+}
+
+priv fn ln_make_change_proposal(c: LoanChangeSuggestion) -> Proposal {
+    let sug_r: Option<str> = match c.suggested_reason {
+        Option.Some(r) => Option.Some(r.as_str()),
+        Option.None => Option<str>.None,
+    }
+    Proposal {
+        id: loan_change_proposal_id(c.loan_account_id.clone(), c.payment_tx_id.clone()),
+        kind: ProposalKind.LoanChange,
+        status: ProposalStatus.Open,
+        tx_ids: [c.credit_tx_id.clone(), c.payment_tx_id.clone()],
+        payload: ProposalPayload.ExplainLoanChange {
+            loan_account_id: c.loan_account_id.clone(),
+            credit_tx_id: c.credit_tx_id.clone(),
+            payment_tx_id: c.payment_tx_id.clone(),
+            from_total: c.from_total,
+            to_total: c.to_total,
+            suggested_reason: sug_r,
+            suggested_escrow: c.suggested_escrow,
+            covered_credit_ids: c.covered_credit_ids.clone(),
+        },
+        evidence: c.evidence.clone(),
+        score: 900i64,
+    }
+}
+
+priv struct LnLinkPlanned {
+    loan: Loan,
+    loan_dirty: bool,
+    credit_ops: Vec<TransactionOp>,
+    credit_next: ReducedTransaction,
+    payment_ops: Vec<TransactionOp>,
+    payment_next: ReducedTransaction,
+    principal: decimal.Decimal,
+    escrow: decimal.Decimal,
+    interest: decimal.Decimal,
+}
+
+priv fn ln_plan_single_link(
+    ws_raw: str,
+    sys: SystemAccounts,
+    loan_account_id: str,
+    credit_id: Id<TransactionTag>,
+    payment_id: Id<TransactionTag>,
+    batch_id: Id<BatchTag>,
+    tr_id: Id<TransferTag>,
+    pids: Vec<Id<PostingTag>>,
+    change_reason: Option<LoanChangeReason>,
+    change_escrow: Option<decimal.Decimal>,
+) -> LnLinkPlanned needs { sql.Db } fails { AppError } {
+    let loan: Loan = match ln_load_one_loan(ws_raw.clone(), loan_account_id.clone())? {
+        Option.Some(l) => l,
+        Option.None => fail .NotFound { resource: "loan" },
+    }
+    let c_state: (Option<SourceTxBase>, Vec<LedgerChange>) = lg_load_existing_tx_state(ws_raw.clone(), credit_id.clone(), sys.uncategorized.clone())?
+    let p_state: (Option<SourceTxBase>, Vec<LedgerChange>) = lg_load_existing_tx_state(ws_raw.clone(), payment_id.clone(), sys.uncategorized.clone())?
+    let credit_cur: ReducedTransaction = lg_reduce(ws_raw.clone(), credit_id.clone(), c_state.0.clone(), c_state.1.clone())?
+    let payment_cur: ReducedTransaction = lg_reduce(ws_raw.clone(), payment_id.clone(), p_state.0.clone(), p_state.1.clone())?
+    let loan_dirty: bool = false
+    match change_reason {
+        Option.Some(r) => {
+            if r == LoanChangeReason.EscrowChanged {
+                let e: decimal.Decimal = match change_escrow {
+                    Option.Some(v) => v,
+                    Option.None => fail .BadRequest { message: "escrow is required when reason is escrow_changed" },
+                }
+                if e.is_positive() && (loan.escrow_category_id is Option.None) {
+                    fail .BadRequest { message: "set escrow_category_id on the loan before adding a nonzero escrow step" }
+                }
+                let step: EscrowStep = EscrowStep {
+                    from: payment_cur.date.raw.clone(),
+                    amount: e,
+                    batch_id: Option.Some(batch_id.raw.clone()),
+                }
+                loan.escrow = match loan_set_escrow_step(loan.escrow.clone(), step) {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => fail .BadRequest { message: error },
+                }
+            }
+            let pidx: u64 = match find_primary_idx(payment_cur.postings.clone()) {
+                Option.Some(i) => i,
+                Option.None => fail .BadRequest { message: "payment transaction has no primary posting" },
+            }
+            let payment_total: decimal.Decimal = payment_cur.postings[pidx].amount.abs()
+            let linked: Vec<LinkedLoanPair> = ln_load_linked_pairs(ws_raw.clone(), [loan.clone()])?
+            let from_total: decimal.Decimal = ln_nearest_earlier_total(
+                linked.view_of(), loan.account_id.clone(), payment_cur.date.raw.clone(), payment_total,
+            )
+            let next_changes: Vec<LoanChange> = loan.changes.clone()
+            next_changes.push(LoanChange {
+                date: payment_cur.date.raw.clone(),
+                payment_tx_id: payment_id.raw.clone(),
+                from_total: from_total,
+                to_total: payment_total,
+                reason: r,
+                batch_id: Option.Some(batch_id.raw.clone()),
+            })
+            loan.changes = next_changes
+            loan_dirty = true
+        }
+        Option.None => (),
+    }
+    let decided = match decide_link_loan_payment(
+        loan.clone(),
+        credit_cur,
+        payment_cur,
+        sys.in_transit.clone(),
+        tr_id,
+        pids[0u64].clone(),
+        pids[1u64].clone(),
+        pids[2u64].clone(),
+        pids[3u64].clone(),
+    ) {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail ln_map_decide_err(error),
+    }
+    let credit_ops: Vec<TransactionOp> = decided.0
+    let payment_ops: Vec<TransactionOp> = decided.1
+    let principal: decimal.Decimal = decided.2
+    let escrow: decimal.Decimal = decided.3
+    let interest: decimal.Decimal = decided.4
+    let msg: str = ln_log_msg(principal, escrow, interest)
+    credit_ops.push(TransactionOp.Log { message: msg.clone() })
+    payment_ops.push(TransactionOp.Log { message: msg })
+    let c_prov: Vec<LedgerChange> = lg_append_tx_ops(c_state.1, credit_id.clone(), batch_id.clone(), BatchSource.User, credit_ops.clone())
+    let p_prov: Vec<LedgerChange> = lg_append_tx_ops(p_state.1, payment_id.clone(), batch_id, BatchSource.User, payment_ops.clone())
+    let credit_next: ReducedTransaction = lg_reduce(ws_raw.clone(), credit_id, c_state.0, c_prov)?
+    let payment_next: ReducedTransaction = lg_reduce(ws_raw, payment_id, p_state.0, p_prov)?
+    LnLinkPlanned {
+        loan: loan,
+        loan_dirty: loan_dirty,
+        credit_ops: credit_ops,
+        credit_next: credit_next,
+        payment_ops: payment_ops,
+        payment_next: payment_next,
+        principal: principal,
+        escrow: escrow,
+        interest: interest,
+    }
+}
+
+pub fn ledger_link_loan_payment(
+    ws_id: Id<WorkspaceTag>,
+    loan_account_id: str,
+    credit_tx_id: str,
+    payment_tx_id: str,
+    change_reason: Option<LoanChangeReason>,
+    change_escrow: Option<decimal.Decimal>,
+) -> LoanLinkResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let sys: SystemAccounts = ensure_system_accounts(ws_id.clone())?
+    let batch_id: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("batch")?)
+    let tr_id: Id<TransferTag> = Id.new<TransferTag>(lg_new_id("tr")?)
+    let pids: Vec<Id<PostingTag>> = [
+        Id.new<PostingTag>(lg_new_id("p")?),
+        Id.new<PostingTag>(lg_new_id("p")?),
+        Id.new<PostingTag>(lg_new_id("p")?),
+        Id.new<PostingTag>(lg_new_id("p")?),
+    ]
+    let now_in: str = lg_now()
+    let ws_in: str = ws_id.raw.clone()
+    let sys_in: SystemAccounts = sys.clone()
+    let loan_in: str = loan_account_id.clone()
+    let cid_in: Id<TransactionTag> = Id.new<TransactionTag>(credit_tx_id.clone())
+    let pid_in: Id<TransactionTag> = Id.new<TransactionTag>(payment_tx_id.clone())
+    let batch_in: Id<BatchTag> = batch_id.clone()
+    let tr_in: Id<TransferTag> = tr_id.clone()
+    let pids_in: Vec<Id<PostingTag>> = pids.clone()
+    let reason_in: Option<LoanChangeReason> = change_reason
+    let esc_in: Option<decimal.Decimal> = change_escrow
+    let outcome: Result<(decimal.Decimal, decimal.Decimal, decimal.Decimal), AppError> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Result<(decimal.Decimal, decimal.Decimal, decimal.Decimal), AppError> {
+            let _ = provide { sql.InTx(tx.id()) } {
+                lg_sql_lock_workspace(ws_in.clone())?
+            }
+            let plan_res: Result<LnLinkPlanned, AppError> = try {
+                Result<LnLinkPlanned, AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        ln_plan_single_link(
+                            ws_in.clone(), sys_in.clone(), loan_in.clone(),
+                            cid_in.clone(), pid_in.clone(), batch_in.clone(),
+                            tr_in.clone(), pids_in.clone(), reason_in, esc_in,
+                        )?
+                    }
+                }
+            } catch {
+                e => Result<LnLinkPlanned, AppError>.Err { error: e }
+            }
+            let pl: LnLinkPlanned = match plan_res {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<(decimal.Decimal, decimal.Decimal, decimal.Decimal), AppError>.Err { error: error },
+            }
+            let _ = provide { sql.InTx(tx.id()) } {
+                if pl.loan_dirty {
+                    let esc_json: str = std.json.encode<Vec<EscrowStep>>(pl.loan.escrow.clone())
+                    let chg_json: str = std.json.encode<Vec<LoanChange>>(pl.loan.changes.clone())
+                    let _ = sql.exec(
+                        "UPDATE loan SET escrow_json = ?, changes_json = ?, updated_at = ? WHERE workspace_id = ? AND account_id = ?",
+                        [sql.text(esc_json), sql.text(chg_json), sql.text(now_in.clone()), sql.text(ws_in.clone()), sql.text(loan_in.clone())],
+                    )?
+                }
+                let total_ops: u64 = pl.credit_ops.len() + pl.payment_ops.len()
+                lg_sql_apply_one(ws_in.clone(), cid_in.clone(), batch_in.clone(), BatchSource.User, pl.credit_ops, pl.credit_next, now_in.clone())?
+                lg_sql_apply_one(ws_in.clone(), pid_in.clone(), batch_in.clone(), BatchSource.User, pl.payment_ops, pl.payment_next, now_in.clone())?
+                lg_sql_record_batch_with_summary(
+                    ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None,
+                    0u64, 2u64, total_ops, "Linked loan payment".clone(), now_in.clone(),
+                )?
+                let accepted_prop: Proposal = ln_make_loan_proposal(
+                    LoanSuggestion {
+                        loan_account_id: loan_in.clone(),
+                        credit_tx_id: cid_in.raw.clone(),
+                        payment_tx_id: pid_in.raw.clone(),
+                        extra_principal: false,
+                        score: 1000i64,
+                        evidence: [ln_log_msg(pl.principal, pl.escrow, pl.interest)],
+                    },
+                    ProposalStatus.Accepted,
+                )
+                ib_sql_record_proposal_with_status(ws_in.clone(), accepted_prop, ProposalStatus.Accepted, batch_in.raw.clone(), now_in.clone())?
+                ib_sql_withdraw_for_txs(
+                    ws_in.clone(),
+                    [cid_in.raw.clone(), pid_in.raw.clone()],
+                    ["loan".clone(), "loan_change".clone(), "category".clone(), "split".clone(), "transfer".clone()],
+                    now_in.clone(),
+                )?
+            }
+            Result<(decimal.Decimal, decimal.Decimal, decimal.Decimal), AppError>.Ok {
+                value: (pl.principal, pl.escrow, pl.interest),
+            }
+        })?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    let amts: (decimal.Decimal, decimal.Decimal, decimal.Decimal) = match outcome {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail error,
+    }
+    let mr: LoanMatchResult = ledger_match_loans(ws_id, false)?
+    LoanLinkResult {
+        batch_id: batch_id,
+        transfer_id: tr_id.raw,
+        principal: amts.0,
+        escrow: amts.1,
+        interest: amts.2,
+        auto_linked_count: mr.linked_count,
+    }
+}
+
+priv fn ln_has_source(entries: [(str, bool)], tx_id: str) -> bool {
+    for i in 0u64..entries.len() {
+        if entries[i].0 == tx_id {
+            return entries[i].1
+        }
+    }
+    false
+}
+
+priv fn ln_find_source_base(
+    ws_raw: str,
+    tx_id: str,
+    has_src: bool,
+    winners: [(str, LgSourceTxRow, TxStatus)],
+    uncat_id: Id<LedgerAccountTag>,
+) -> Option<SourceTxBase> fails { AppError } {
+    if !has_src {
+        return Option<SourceTxBase>.None
+    }
+    for i in 0u64..winners.len() {
+        if winners[i].0 == tx_id {
+            return Option.Some(lg_source_tx_base(ws_raw, winners[i].1.clone(), winners[i].2.clone(), uncat_id)?)
+        }
+    }
+    Option<SourceTxBase>.None
+}
+
+priv fn ln_find_loan(loans: [Loan], account_id: str) -> Option<Loan> {
+    for i in 0u64..loans.len() {
+        if loans[i].account_id == account_id {
+            return Option.Some(loans[i].clone())
+        }
+    }
+    Option<Loan>.None
+}
+
+priv fn ln_apply_links(
+    ws_raw: str,
+    sys: SystemAccounts,
+    batch_id: Id<BatchTag>,
+    now: str,
+    input: LnMatchInput,
+    links: Vec<LoanSuggestion>,
+) -> Vec<LoanSuggestion> needs { sql.Db } fails { AppError } {
+    if links.len() == 0u64 {
+        return []
+    }
+    let any_src: bool = false
+    for i in 0u64..links.len() {
+        if ln_has_source(input.tx_has_source.view_of(), links[i].credit_tx_id.clone())
+            || ln_has_source(input.tx_has_source.view_of(), links[i].payment_tx_id.clone())
+        {
+            any_src = true
+            break
+        }
+    }
+    let winners: Vec<(str, LgSourceTxRow, TxStatus)> = if any_src {
+        lg_pick_winning_source_txs(lg_load_source_tx_rows(ws_raw.clone())?)?
+    } else {
+        []
+    }
+    let to_insert: Vec<(Id<TransactionTag>, TransactionOp)> = []
+    let to_project: Vec<ReducedTransaction> = []
+    let applied: Vec<LoanSuggestion> = []
+    for i in 0u64..links.len() {
+        let s: LoanSuggestion = links[i].clone()
+        let loan: Loan = match ln_find_loan(input.loans.view_of(), s.loan_account_id.clone()) {
+            Option.Some(l) => l,
+            Option.None => continue,
+        }
+        let cid: Id<TransactionTag> = Id.new<TransactionTag>(s.credit_tx_id.clone())
+        let pid: Id<TransactionTag> = Id.new<TransactionTag>(s.payment_tx_id.clone())
+        let c_src: Option<SourceTxBase> = ln_find_source_base(
+            ws_raw.clone(), s.credit_tx_id.clone(),
+            ln_has_source(input.tx_has_source.view_of(), s.credit_tx_id.clone()),
+            winners.view_of(), sys.uncategorized.clone(),
+        )?
+        let p_src: Option<SourceTxBase> = ln_find_source_base(
+            ws_raw.clone(), s.payment_tx_id.clone(),
+            ln_has_source(input.tx_has_source.view_of(), s.payment_tx_id.clone()),
+            winners.view_of(), sys.uncategorized.clone(),
+        )?
+        let c_ex: Vec<LedgerChange> = lg_filter_tx_changes(input.all_changes.view_of(), s.credit_tx_id.clone())
+        let p_ex: Vec<LedgerChange> = lg_filter_tx_changes(input.all_changes.view_of(), s.payment_tx_id.clone())
+        let c_cur: ReducedTransaction = lg_reduce(ws_raw.clone(), cid.clone(), c_src.clone(), c_ex.clone())?
+        let p_cur: ReducedTransaction = lg_reduce(ws_raw.clone(), pid.clone(), p_src.clone(), p_ex.clone())?
+        let tr_id: Id<TransferTag> = Id.new<TransferTag>("tr_ln_${batch_id.raw}_${i}")
+        let decided = match decide_link_loan_payment(
+            loan, c_cur, p_cur, sys.in_transit.clone(), tr_id,
+            Id.new<PostingTag>("p_ln_${batch_id.raw}_${i}_0"),
+            Id.new<PostingTag>("p_ln_${batch_id.raw}_${i}_1"),
+            Id.new<PostingTag>("p_ln_${batch_id.raw}_${i}_2"),
+            Id.new<PostingTag>("p_ln_${batch_id.raw}_${i}_3"),
+        ) {
+            Result.Ok { value } => value,
+            Result.Err { error: _ } => continue,
+        }
+        let c_ops: Vec<TransactionOp> = decided.0
+        let p_ops: Vec<TransactionOp> = decided.1
+        let msg: str = ln_log_msg(decided.2, decided.3, decided.4)
+        c_ops.push(TransactionOp.Log { message: msg.clone() })
+        p_ops.push(TransactionOp.Log { message: msg })
+        let c_prov: Vec<LedgerChange> = lg_append_tx_ops(c_ex, cid.clone(), batch_id.clone(), BatchSource.Pipeline, c_ops.clone())
+        let p_prov: Vec<LedgerChange> = lg_append_tx_ops(p_ex, pid.clone(), batch_id.clone(), BatchSource.Pipeline, p_ops.clone())
+        let c_next: ReducedTransaction = lg_reduce(ws_raw.clone(), cid.clone(), c_src, c_prov)?
+        let p_next: ReducedTransaction = lg_reduce(ws_raw.clone(), pid.clone(), p_src, p_prov)?
+        for k in 0u64..c_ops.len() {
+            to_insert.push((cid.clone(), c_ops[k].clone()))
+        }
+        for k in 0u64..p_ops.len() {
+            to_insert.push((pid.clone(), p_ops[k].clone()))
+        }
+        to_project.push(c_next)
+        to_project.push(p_next)
+        applied.push(s)
+    }
+    if applied.len() > 0u64 {
+        let n: u64 = applied.len()
+        let proj_len: u64 = to_project.len()
+        let ops_len: u64 = to_insert.len()
+        let summary: str = if n == 1u64 {
+            "Linked 1 loan payment".clone()
+        } else {
+            "Linked ${n} loan payments"
+        }
+        try {
+            lg_sql_insert_tx_changes_batch(ws_raw.clone(), batch_id.clone(), BatchSource.Pipeline, to_insert, now.clone())?
+            lg_sql_project_reduced_batch(ws_raw.clone(), to_project)?
+            lg_sql_record_batch_with_summary(
+                ws_raw.clone(), batch_id.clone(), BatchSource.Pipeline, Option<Id<BatchTag>>.None,
+                0u64, proj_len, ops_len, summary, now.clone(),
+            )?
+            for i in 0u64..applied.len() {
+                let ap: Proposal = ln_make_loan_proposal(applied[i].clone(), ProposalStatus.Applied)
+                ib_sql_record_applied_proposal(ws_raw.clone(), ap, batch_id.raw.clone(), now.clone())?
+            }
+        } catch {
+            e => fail lg_map_sql(e)
+        }
+    }
+    applied
+}
+
+priv fn ln_match_in_tx(
+    ws_raw: str,
+    sys: SystemAccounts,
+    batch_id: Id<BatchTag>,
+    now: str,
+) -> LoanMatchResult needs { sql.Db } fails { AppError } {
+    let input: LnMatchInput = ln_build_match_input(ws_raw.clone(), sys.uncategorized.raw.clone())?
+    let loans_copy: Vec<Loan> = input.loans.clone()
+    let linked_copy: Vec<LinkedLoanPair> = input.linked.clone()
+    let plan: LoanPlan = plan_loans(
+        input.loans.clone(),
+        input.accounts.clone(),
+        input.credits.clone(),
+        input.payments.clone(),
+        input.linked.clone(),
+        input.blocked_pairs.clone(),
+    )
+    let applied: Vec<LoanSuggestion> = ln_apply_links(
+        ws_raw.clone(), sys, batch_id.clone(), now.clone(), input, plan.links,
+    )?
+    let applied_prop_ids: Vec<str> = []
+    let linked_tx_ids: Vec<str> = []
+    for i in 0u64..applied.len() {
+        let s: LoanSuggestion = applied[i].clone()
+        applied_prop_ids.push(loan_proposal_id(s.credit_tx_id.clone(), s.payment_tx_id.clone()))
+        linked_tx_ids.push(s.credit_tx_id)
+        linked_tx_ids.push(s.payment_tx_id)
+    }
+    let open_incoming: Vec<Proposal> = []
+    for i in 0u64..plan.suggestions.len() {
+        open_incoming.push(ln_make_loan_proposal(plan.suggestions[i].clone(), ProposalStatus.Open))
+    }
+    for i in 0u64..plan.changes.len() {
+        open_incoming.push(ln_make_change_proposal(plan.changes[i].clone()))
+    }
+    let withdrawn_count: u64 = try {
+        let wc: u64 = ib_sql_sync_proposals(
+            ws_raw.clone(),
+            open_incoming,
+            ["loan".clone(), "loan_change".clone()],
+            applied_prop_ids,
+            now.clone(),
+        )?
+        if linked_tx_ids.len() > 0u64 {
+            ib_sql_withdraw_for_txs(
+                ws_raw.clone(),
+                linked_tx_ids,
+                ["category".clone(), "split".clone(), "transfer".clone()],
+                now.clone(),
+            )?
+        }
+        ln_sync_loan_rules_in_tx(ws_raw, loans_copy, linked_copy, now)?
+        wc
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    let applied_batch: Option<Id<BatchTag>> = if applied.len() > 0u64 {
+        Option.Some(batch_id.clone())
+    } else {
+        Option<Id<BatchTag>>.None
+    }
+    LoanMatchResult {
+        batch_id: applied_batch,
+        linked_count: applied.len(),
+        proposed_count: plan.suggestions.len(),
+        change_proposed_count: plan.changes.len(),
+        withdrawn_count: withdrawn_count,
+    }
+}
+
+pub fn ledger_match_loans(
+    ws_id: Id<WorkspaceTag>,
+    dry_run: bool,
+) -> LoanMatchResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let loan_cnt: i64 = try {
+        sql.scalar<i64>("SELECT COUNT(*) FROM loan WHERE workspace_id = ?", [sql.text(ws_id.raw.clone())])?
+    } catch {
+        e => fail lg_map_sql(e)
+    }
+    if loan_cnt == 0i64 {
+        return LoanMatchResult {
+            batch_id: Option<Id<BatchTag>>.None,
+            linked_count: 0u64,
+            proposed_count: 0u64,
+            change_proposed_count: 0u64,
+            withdrawn_count: 0u64,
+        }
+    }
+    let sys: SystemAccounts = ensure_system_accounts(ws_id.clone())?
+    if dry_run {
+        let input: LnMatchInput = ln_build_match_input(ws_id.raw.clone(), sys.uncategorized.raw.clone())?
+        let plan: LoanPlan = plan_loans(
+            input.loans, input.accounts, input.credits, input.payments, input.linked, input.blocked_pairs,
+        )
+        return LoanMatchResult {
+            batch_id: Option<Id<BatchTag>>.None,
+            linked_count: plan.links.len(),
+            proposed_count: plan.suggestions.len(),
+            change_proposed_count: plan.changes.len(),
+            withdrawn_count: 0u64,
+        }
+    }
+    let batch_in: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("bat")?)
+    let now_in: str = lg_now()
+    let ws_in: str = ws_id.raw.clone()
+    let sys_in: SystemAccounts = sys.clone()
+    let abort_err: std.sync.Shared<std.sync.Mutex<Option<AppError>>> =
+        std.sync.Shared.new_mutex<Option<AppError>>(Option<AppError>.None)
+    let tx_res: Result<LoanMatchResult, sql.Error> = try {
+        Result<LoanMatchResult, sql.Error>.Ok {
+            value: sql.tx_write(|mut tx: sql.Tx| -> LoanMatchResult {
+                let _ = provide { sql.InTx(tx.id()) } {
+                    lg_sql_lock_workspace(ws_in.clone())?
+                }
+                let inner: Result<LoanMatchResult, AppError> = try {
+                    Result<LoanMatchResult, AppError>.Ok {
+                        value: provide { sql.InTx(tx.id()) } {
+                            ln_match_in_tx(ws_in.clone(), sys_in.clone(), batch_in.clone(), now_in.clone())?
+                        }
+                    }
+                } catch {
+                    e => Result<LoanMatchResult, AppError>.Err { error: e }
+                }
+                match inner {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => {
+                        let _ = std.sync.Shared.with_mutex<Option<AppError>, ()>(
+                            abort_err,
+                            |mut slot: Option<AppError>| -> () { slot = Option.Some(error.clone()) },
+                        )
+                        fail sql.Error.Internal
+                    }
+                }
+            })?
+        }
+    } catch {
+        e => Result<LoanMatchResult, sql.Error>.Err { error: e }
+    }
+    let saved_err: Option<AppError> = std.sync.Shared.with_mutex<Option<AppError>, Option<AppError>>(
+        abort_err,
+        |mut slot: Option<AppError>| -> Option<AppError> { slot.clone() },
+    )
+    std.sync.Shared.release_mutex(move abort_err)
+    match tx_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => match saved_err {
+            Option.Some(app_err) => fail app_err,
+            Option.None => fail lg_map_sql(error),
+        },
+    }
+}
+
+pub fn ln_sql_strip_batch_metadata(
+    ws_raw: str,
+    batch_id: str,
+    now: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<LnLoanRow> = sql.query_as<LnLoanRow>(
+        "SELECT account_id, interest_category_id, escrow_category_id, escrow_json, changes_json, created_at, updated_at FROM loan WHERE workspace_id = ?",
+        [sql.text(ws_raw.clone())],
+    )?
+    for i in 0u64..rows.len() {
+        let r: LnLoanRow = rows[i].clone()
+        let escrow: Vec<EscrowStep> = try {
+            std.json.decode<Vec<EscrowStep>>(r.escrow_json)?
+        } catch {
+            _e => continue
+        }
+        let changes: Vec<LoanChange> = try {
+            std.json.decode<Vec<LoanChange>>(r.changes_json)?
+        } catch {
+            _e => continue
+        }
+        let next_esc: Vec<EscrowStep> = []
+        let dirty: bool = false
+        for j in 0u64..escrow.len() {
+            let st: EscrowStep = escrow[j].clone()
+            if st.batch_id == Option.Some(batch_id.clone()) {
+                dirty = true
+            } else {
+                next_esc.push(st)
+            }
+        }
+        let next_chg: Vec<LoanChange> = []
+        for j in 0u64..changes.len() {
+            let ch: LoanChange = changes[j].clone()
+            if ch.batch_id == Option.Some(batch_id.clone()) {
+                dirty = true
+            } else {
+                next_chg.push(ch)
+            }
+        }
+        if dirty {
+            let esc_json: str = std.json.encode<Vec<EscrowStep>>(next_esc)
+            let chg_json: str = std.json.encode<Vec<LoanChange>>(next_chg)
+            let _ = sql.exec(
+                "UPDATE loan SET escrow_json = ?, changes_json = ?, updated_at = ? WHERE workspace_id = ? AND account_id = ?",
+                [sql.text(esc_json), sql.text(chg_json), sql.text(now.clone()), sql.text(ws_raw.clone()), sql.text(r.account_id)],
+            )?
+        }
+    }
+    ()
+}
