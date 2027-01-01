@@ -60,6 +60,7 @@ pub struct HouseholdPlan {
     pub categorizable_rows: u64,
     pub unmapped_cost_cats: Vec<str>,
     pub accounts: Vec<PlannedAccount>,
+    pub plaid_steps: Vec<PlaidStepPlan> = [],
 }
 
 @derive(Eq, Show)
@@ -539,6 +540,213 @@ priv fn plan_account_txns(
     (txns, sum_units)
 }
 
+@derive(Eq, Show)
+pub struct PlaidStepPlan {
+    pub conn_file: str,
+    pub step_name: str,
+    pub body_json: str,
+}
+
+@derive(Eq, Show)
+pub struct PlaidConnPlan {
+    pub file: str,
+    pub item_id: str,
+    pub steps: Vec<PlaidStepPlan>,
+}
+
+priv fn empty_json_array() -> std.json.Value {
+    match (try std.json.Value.parse("[]")) {
+        .Ok(v) => v,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+/// Parse `<hh>/feed/<subdir>/manifest.json` supporting `connections: [string]` or `connections: [{ file: string }]`.
+pub fn parse_plaid_manifest_files(val: std.json.Value) -> Result<Vec<str>, str> {
+    let arr: std.json.Value = match (try val.get("connections")) {
+        .Ok(v) => if v.is_array() { v } else {
+            return Result<Vec<str>, str>.Err { error: "plaid manifest: connections must be an array".clone() }
+        },
+        .Err(_) => return Result<Vec<str>, str>.Err { error: "plaid manifest: missing connections".clone() },
+    }
+    let out: Vec<str> = []
+    for i in 0u64..arr.len() {
+        let item: std.json.Value = match (try arr.at(i)) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        match item.as_str() {
+            .Some(s) => if s.len() > 0u64 { out.push(s) },
+            .None => match json_str(item, "file") {
+                .Some(f) => if f.len() > 0u64 { out.push(f) },
+                .None => return Result<Vec<str>, str>.Err {
+                    error: "plaid manifest: connections[${i}] must be a string or {file}".clone(),
+                },
+            },
+        }
+    }
+    Result<Vec<str>, str>.Ok { value: out }
+}
+
+priv fn build_plaid_step_body(
+    inst_id: str,
+    inst_name: str,
+    item_id: str,
+    fallback_accounts: std.json.Value,
+    step: std.json.Value,
+    default_cursor: str,
+) -> str {
+    let cursor: str = match json_str(step, "cursor") {
+        .Some(c) => c,
+        .None => json_str(step, "next_cursor") ?? default_cursor,
+    }
+    let accounts: std.json.Value = match (try step.get("accounts")) {
+        .Ok(v) => if v.is_array() { v } else { fallback_accounts.clone() },
+        .Err(_) => fallback_accounts.clone(),
+    }
+    let added: std.json.Value = match (try step.get("added")) {
+        .Ok(v) => if v.is_array() { v } else { empty_json_array() },
+        .Err(_) => empty_json_array(),
+    }
+    let modified: std.json.Value = match (try step.get("modified")) {
+        .Ok(v) => if v.is_array() { v } else { empty_json_array() },
+        .Err(_) => empty_json_array(),
+    }
+    let removed: std.json.Value = match (try step.get("removed")) {
+        .Ok(v) => if v.is_array() { v } else { empty_json_array() },
+        .Err(_) => empty_json_array(),
+    }
+    let s_inst_id: str = json_str(step, "institution_id") ?? inst_id
+    let s_inst_name: str = json_str(step, "institution_name") ?? inst_name
+    let s_item_id: str = json_str(step, "item_id") ?? item_id
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("institution_id", std.json.Value.Str { value: s_inst_id })
+    ob.push("institution_name", std.json.Value.Str { value: s_inst_name })
+    ob.push("item_id", std.json.Value.Str { value: s_item_id })
+    ob.push("cursor", std.json.Value.Str { value: cursor })
+    ob.push("accounts", accounts)
+    ob.push("added", added)
+    ob.push("modified", modified)
+    ob.push("removed", removed)
+    std.json.encode<std.json.Value>(std.json.ObjectBuilder.finish(move ob))
+}
+
+/// Parse a single Plaid connection fixture file into ordered `PlaidStepPlan` entries.
+pub fn parse_plaid_connection_steps(file: str, val: std.json.Value) -> Result<PlaidConnPlan, str> {
+    if !val.is_object() {
+        return Result<PlaidConnPlan, str>.Err { error: "${file}: expected JSON object" }
+    }
+    let inst_id: str = json_str(val, "institution_id") ?? "ins_fixture".clone()
+    let inst_name: str = json_str(val, "institution_name") ?? inst_id.clone()
+    let item_id: str = json_str(val, "item_id") ?? file.clone()
+    let fallback_accounts: std.json.Value = match (try val.get("accounts")) {
+        .Ok(v) => if v.is_array() { v } else { empty_json_array() },
+        .Err(_) => empty_json_array(),
+    }
+    let steps: Vec<PlaidStepPlan> = []
+    match (try val.get("steps")) {
+        .Ok(sarr) => {
+            if !sarr.is_array() {
+                return Result<PlaidConnPlan, str>.Err { error: "${file}: steps must be an array" }
+            }
+            for i in 0u64..sarr.len() {
+                let st: std.json.Value = match (try sarr.at(i)) {
+                    .Ok(v) => v,
+                    .Err(_) => continue,
+                }
+                let step_name: str = json_str(st, "name") ?? "step_${i}"
+                let body_json: str = build_plaid_step_body(
+                    inst_id.clone(), inst_name.clone(), item_id.clone(),
+                    fallback_accounts.clone(), st, "cur_${i}",
+                )
+                steps.push(PlaidStepPlan { conn_file: file.clone(), step_name, body_json })
+            }
+        }
+        .Err(_) => {
+            let body_json: str = build_plaid_step_body(
+                inst_id, inst_name, item_id.clone(),
+                fallback_accounts, val, "cur_0".clone(),
+            )
+            steps.push(PlaidStepPlan { conn_file: file.clone(), step_name: "initial".clone(), body_json })
+        }
+    }
+    Result<PlaidConnPlan, str>.Ok { value: PlaidConnPlan { file: file.clone(), item_id, steps } }
+}
+
+/// Interleave connection steps breadth-first: step 0 across all connections, then step 1, etc.
+pub fn order_plaid_steps(conns: [PlaidConnPlan]) -> Vec<PlaidStepPlan> {
+    let max_steps: u64 = 0u64
+    for i in 0u64..conns.len() {
+        if conns[i].steps.len() > max_steps {
+            max_steps = conns[i].steps.len()
+        }
+    }
+    let out: Vec<PlaidStepPlan> = []
+    for s in 0u64..max_steps {
+        for i in 0u64..conns.len() {
+            if s < conns[i].steps.len() {
+                out.push(conns[i].steps[s].clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn load_plaid_connections(hh_dir: str, subdir: str) -> Result<Vec<PlaidConnPlan>, str> needs { std.sys.Fs } {
+    let plaid_dir: str = std.path.join(std.path.join(hh_dir, "feed"), subdir)
+    let manifest_path: str = std.path.join(plaid_dir.clone(), "manifest.json")
+    let has_manifest: bool = match (try std.sys.Fs.exists(manifest_path.clone())) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    let files: Vec<str> = if has_manifest {
+        let text: str = match read_text_file(manifest_path.clone()) {
+            .Ok { value } => value,
+            .Err { error } => return Result<Vec<PlaidConnPlan>, str>.Err { error },
+        }
+        let parsed: std.json.Value = match (try std.json.Value.parse(text)) {
+            .Ok(v) => v,
+            .Err(_) => return Result<Vec<PlaidConnPlan>, str>.Err { error: "Invalid JSON in ${manifest_path}" },
+        }
+        match parse_plaid_manifest_files(parsed) {
+            .Ok { value } => value,
+            .Err { error } => return Result<Vec<PlaidConnPlan>, str>.Err { error },
+        }
+    } else {
+        let entries: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(plaid_dir.clone())) {
+            .Ok(v) => v,
+            .Err(_) => return Result<Vec<PlaidConnPlan>, str>.Err { error: "Failed to list ${plaid_dir}" },
+        }
+        let names: Vec<str> = []
+        for i in 0u64..entries.len() {
+            let nm: str = entries[i].name.clone()
+            if nm.starts_with("conn-") && nm.ends_with(".json") {
+                names.push(nm)
+            }
+        }
+        names.sort()
+        names
+    }
+    let out: Vec<PlaidConnPlan> = []
+    for i in 0u64..files.len() {
+        let fname: str = files[i].clone()
+        let fp: str = std.path.join(plaid_dir.clone(), fname.clone())
+        let text: str = match read_text_file(fp.clone()) {
+            .Ok { value } => value,
+            .Err { error } => return Result<Vec<PlaidConnPlan>, str>.Err { error },
+        }
+        let parsed: std.json.Value = match (try std.json.Value.parse(text)) {
+            .Ok(v) => v,
+            .Err(_) => return Result<Vec<PlaidConnPlan>, str>.Err { error: "Invalid JSON in ${fp}" },
+        }
+        match parse_plaid_connection_steps(fname, parsed) {
+            .Ok { value } => out.push(value),
+            .Err { error } => return Result<Vec<PlaidConnPlan>, str>.Err { error },
+        }
+    }
+    Result<Vec<PlaidConnPlan>, str>.Ok { value: out }
+}
+
 pub fn prepare_household(
     data_dir: str,
     manifest: Map<str, ManifestEntry>,
@@ -563,13 +771,30 @@ pub fn prepare_household(
         .Ok(v) => v,
         .Err(_) => return Result<HouseholdPlan, str>.Err { error: "${hh_id}: invalid truth/ledger.json" },
     }
-    let labels: Map<str, LabelInfo> = match load_labels(hh_dir) {
-        .Ok { value } => value,
-        .Err { error } => return Result<HouseholdPlan, str>.Err { error },
+    let plaid_steps: Vec<PlaidStepPlan> = if opts.plaid {
+        let conns: Vec<PlaidConnPlan> = match load_plaid_connections(hh_dir, opts.plaid_subdir) {
+            .Ok { value } => value,
+            .Err { error } => return Result<HouseholdPlan, str>.Err { error },
+        }
+        order_plaid_steps(conns)
+    } else {
+        []
     }
-    let feeds: Vec<FeedAccount> = match load_feed_accounts(hh_dir) {
-        .Ok { value } => value,
-        .Err { error } => return Result<HouseholdPlan, str>.Err { error },
+    let labels: Map<str, LabelInfo> = if opts.plaid {
+        Map.new<str, LabelInfo>()
+    } else {
+        match load_labels(hh_dir) {
+            .Ok { value } => value,
+            .Err { error } => return Result<HouseholdPlan, str>.Err { error },
+        }
+    }
+    let feeds: Vec<FeedAccount> = if opts.plaid {
+        []
+    } else {
+        match load_feed_accounts(hh_dir) {
+            .Ok { value } => value,
+            .Err { error } => return Result<HouseholdPlan, str>.Err { error },
+        }
     }
 
     let start: str = match json_str(ledger, "start") {
@@ -609,7 +834,7 @@ pub fn prepare_household(
     let untracked_count: u64 = 0u64
     let accounts: Vec<PlannedAccount> = []
 
-    if truth_accts.is_array() {
+    if !opts.plaid && truth_accts.is_array() {
         for i in 0u64..truth_accts.len() {
             let ta: std.json.Value = match (try truth_accts.at(i)) {
                 .Ok(v) => v,
@@ -688,6 +913,7 @@ pub fn prepare_household(
             categorizable_rows: counters.categorizable_rows,
             unmapped_cost_cats: unmapped_list,
             accounts,
+            plaid_steps,
         },
     }
 }

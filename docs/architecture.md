@@ -17,7 +17,7 @@ lives in [docs/deferred.md](deferred.md).
 ## Database: 26 provider-neutral tables
 
 All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
-and creates exactly these 26 tables (278 fields, +1 MySQL virtual column: `posting.primary_flag`) and 43 indexes
+and creates exactly these 26 tables (279 fields, +1 MySQL virtual column `posting.primary_flag`) and 43 indexes
 (9 ledger — 6 ledger/FX + `rule`, `proposal`, `loan` beside the ledger — 7 sync, 5 tenant, 5 OAuth).
 Monetary amounts are stored in major units as MySQL `DECIMAL(28, 10)` (Blood `pkg/decimal`,
 serialized as strict JSON decimal strings on REST/MCP, e.g. `"-50.00"`); FX rates
@@ -113,15 +113,15 @@ projection tables; skipped by `rebuild_workspace_ledger`). Undoing a pending pay
 synced account rename) resumes tracking `source_*` automatically.
 
 **Per-field-group + cross-entity conflict checks:** `TxSlots` (5 slots: `date`, `payee`, `notes`,
-`deleted_at`, `postings`; `deleted_at` conflicts with `postings`, `Create` with all, `Log` with none) and `AccountSlots` (`name`,
-`parent_id`, `description`, `closed`, `deleted_at`; `Create` and `deleted_at` conflict with
+`deleted_at`, `postings`; `deleted_at` conflicts with `postings`, `Create` with all, `Log` with none) and `AccountSlots` (6 slots: `name`,
+`parent_id`, `subtype`, `description`, `closed`, `deleted_at`; `Create` and `deleted_at` conflict with
 all). Any overlapping later active edit or cross-entity conflict (referenced account/category,
 active child account, deleted parent/cycle, deleted category or orphaned transfer on restore,
 active transfer counterpart on remove, duplicate `external_id`) returns `409 Conflict`
 and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
 
 - `batch` — header table with 1 row per user/agent mutation, pipeline run, or undo/redo action:
-  `workspace_id`, `id`, `seq`, `source` (`user | undo | pipeline`), `summary`, `reverts_batch_id`,
+  `workspace_id`, `id` (all batch IDs use the unified `bat_` prefix), `seq`, `source` (`user | undo | pipeline`), `summary`, `reverts_batch_id`,
   `undone_by_batch_id`, `entity_count`, `op_count`, and `created_at`. Indexed by
   `idx_batch_seq (workspace_id, seq)` and unique `uq_batch_reverts (workspace_id,
   reverts_batch_id)`.
@@ -139,7 +139,7 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   `RuleOp`). Nullable fields use `Patch<T> = Keep | Clear | Set(T)` (unchanged fields are
   omitted in JSON; `Clear` is encoded as `null`). There are no bank-update or source-account-relink ops.
 - `account` — rebuildable unified chart of accounts projected via `reduce(source?, changes)`,
-  with kind `asset | liability | income | expense | equity`, nullable `commodity`
+  with kind `asset | liability | income | expense | equity`, nullable `subtype` (normalized lowercase `snake_case` `VARCHAR(64)`, projected from `source_account.subtype` for synced accounts, optional and undoable on `POST`/`PATCH /accounts` and MCP `account_create`/`account_update`, `NULL` for categories and system accounts), nullable `commodity`
   (`VARCHAR(64)`; `NULL` for multi-commodity accounts: categories, system accounts, and
   brokerages), optional `source_account_id`
   (present for synced bank accounts, `NULL` for manual, category, and system accounts; strict
@@ -200,7 +200,7 @@ default categories documented in [docs/categories.md](categories.md) (4 flat `in
 
 ID prefixes and order-independent pending → posted: source rows use 24-hex deterministic hashes
 with distinct prefixes (`sacc_`, `stx_`, `snp_`); bridged ledger rows use clean `acc_`, `tx_`,
-and `p_<stem>_1`/`p_<stem>_2` prefixes (no double-prefixing). `transaction.id` is derived from
+and `p_<stem>_1`/`p_<stem>_2` prefixes (no double-prefixing); all batch IDs use the unified `bat_` prefix. `transaction.id` is derived from
 `replaces_pending_ext_id ?? external_id` (`tx_<24-hex>`), with initial postings `p_<stem>_1`
 and `p_<stem>_2`. `Posted` always beats `Pending` (including a late `Pending` arriving in a
 later sync, marked `Superseded`); `Removed` only sets `deleted_at` (`TxStatus.Removed.at`) when no active `Posted`/`Pending` row
@@ -487,8 +487,10 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `data/potion-base-8m-i8.bin` — ~7.7 MB MIT `minishlab/potion-base-8M` static-embedding model
   (`29,523 × 256` `int8`), loaded once at startup via `EMBEDDING_MODEL_PATH` (default
   `data/potion-base-8m-i8.bin`).
-- `tools/pack_potion/` — builds `data/potion-base-8m-i8.bin` (`RBEM` v1 `int8`) from
-  `minishlab/potion-base-8M`.
+- `tools/pack_potion/` — standalone Blood tool that builds `data/potion-base-8m-i8.bin`
+  (`RBEM` v1 `int8`) from `minishlab/potion-base-8M`.
+- `tools/synth/` — standalone Blood synthetic data tool (including `render-plaid`).
+- `tools/seed/` — standalone Blood workspace seeding tool (including `--plaid`).
 - `src/transfer_match.blood` — pure, rules-only, zero-AI transfer matcher + one-sided transfer
   hold check (`tm_looks_like_transfer_hold`), ported from Cost's `cost-match`.
 - `src/rules.blood` — pure structural rules engine (validation, matchers, `priority DESC, id ASC`
@@ -563,7 +565,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 
 ## HTTP surface
 
-91 REST routes (`0..90`):
+92 REST routes (`0..91`):
 
 - `GET /health` — `{"ok":true,"service":"radiant-blood"}`.
 - `POST /webhooks/plaid` — verified with the cached JWK service, updates reauth/dirty state,
@@ -677,6 +679,8 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - Source mirror reads under `/api/v1/workspaces/{ws}/source/`: `GET /source/accounts`,
   `GET /source/balances/summary`, `GET /source/balances/history`, `GET /source/transactions`,
   and `GET /source/transactions/{tx_id}`.
+- Dev-mode-only: `POST /api/v1/workspaces/{ws}/dev/plaid-sync` (`404` when `dev_mode` is off;
+  requires `.Admin`).
 - Auth and OAuth:
   - OIDC sign-in with `account.anoma.ly` (discovery, state/nonce/browser binding, ES256
     verification, user upsert and personal workspace provisioning).
