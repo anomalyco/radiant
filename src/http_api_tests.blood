@@ -4026,3 +4026,65 @@ test "HTTP account subtype CRUD and dev/plaid-sync (404 off, 200 on, opening bal
         }
     }
 }
+
+test "HTTP dev/plaid-sync refreshes FX and proposes cross-currency transfer immediately without auto-linking" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                provide { PlaidClientStub(PlaidStubConfig.empty()) } {
+                    provide { PlaidWebhookCacheLive() } {
+                        api_init()
+                        let cfg: ServerConfig = api_test_config()?
+                        cfg.dev_mode = true
+                        let owner: V2User = v2_upsert_user("iss", "s43fx", "s43fx@example.com", Option.None)?
+                        let session: str = v2_create_session(owner.id, 3600000u64)?
+                        let cookie: Vec<(str, str)> = api_cookie(session)
+                        let ws: V2Workspace = v2_create_workspace(owner.id, "S43 FX WS", "s43-fx-ws", Currency.parse("USD")?)?
+                        let base: str = "/api/v1/workspaces/${ws.id.raw}"
+
+                        let fx_before: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM fx", [])?
+                        assert fx_before == 0i64
+
+                        let payload: str = r#"{"institution_id":"ins_wise","institution_name":"Wise","item_id":"item_s43_fx","cursor":"cur_fx_1","accounts":[{"account_id":"pa_usd","name":"USD Checking","type":"depository","subtype":"checking","balances":{"current":0.0,"iso_currency_code":"USD"}},{"account_id":"pa_eur","name":"EUR Checking","type":"depository","subtype":"checking","balances":{"current":910.0,"iso_currency_code":"EUR"}}],"added":[{"transaction_id":"ptx_usd_out","account_id":"pa_usd","amount":1000.0,"iso_currency_code":"USD","date":"2026-06-10","name":"Transfer to EUR","pending":false,"personal_finance_category":{"primary":"TRANSFER_OUT","detailed":"TRANSFER_OUT_ACCOUNT_TRANSFER"}},{"transaction_id":"ptx_eur_in","account_id":"pa_eur","amount":-910.0,"iso_currency_code":"EUR","date":"2026-06-10","name":"Transfer from USD","pending":false,"personal_finance_category":{"primary":"TRANSFER_IN","detailed":"TRANSFER_IN_ACCOUNT_TRANSFER"}}]}"#
+                        let stub_rates: Vec<FrankfurterRate> = [
+                            FrankfurterRate { date: "2026-06-10".clone(), base: "EUR".clone(), quote: "USD".clone(), rate: api_dec("1.10") },
+                        ]
+                        let sync_r: http.Response = provide { OidcClientStub(api_discovery(), "".clone(), "{}".clone()), FxClientStub(stub_rates) } {
+                            dispatch_with_services(
+                                cfg.clone(),
+                                api_request(http.Method.Post, "${base}/dev/plaid-sync", cookie.clone(), payload),
+                            )
+                        }
+                        assert sync_r.status == 200u16
+
+                        // Immediately visible as an open cross_currency transfer proposal (no 2nd sync or manual /transfers/match).
+                        let pr: http.Response = dispatch(cfg, api_request(http.Method.Get, "${base}/proposals?status=open", cookie, ""))
+                        assert pr.status == 200u16
+                        let props: Vec<Proposal> = std.json.decode<Vec<Proposal>>(rb_body_text(pr))?
+                        let found_fx_transfer: bool = false
+                        for i in 0u64..props.len() {
+                            if props[i].kind == ProposalKind.Transfer {
+                                match props[i].payload.clone() {
+                                    ProposalPayload.LinkTransfer { cross_currency, .. } => {
+                                        if cross_currency {
+                                            found_fx_transfer = true
+                                        }
+                                    }
+                                    _ => (),
+                                }
+                            }
+                        }
+                        assert found_fx_transfer
+
+                        // Must NOT be auto-linked.
+                        let linked_cnt: i64 = sql.scalar<i64>(
+                            "SELECT COUNT(*) FROM posting WHERE workspace_id = ? AND transfer_id IS NOT NULL",
+                            [sql.text(ws.id.raw)],
+                        )?
+                        assert linked_cnt == 0i64
+                    }
+                }
+            }
+        }
+    }
+}
