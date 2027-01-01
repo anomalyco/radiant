@@ -10,6 +10,26 @@ type Props = {
   accountId?: string
 }
 
+const addDecimalStrings = (a: string, b: string): string => {
+  const parse = (raw: string) => {
+    const neg = raw.startsWith("-")
+    const body = neg || raw.startsWith("+") ? raw.slice(1) : raw
+    const [intPart = "0", fracPart = ""] = body.split(".")
+    const digits = BigInt((intPart || "0") + fracPart)
+    return { digits: neg ? -digits : digits, scale: fracPart.length }
+  }
+  const pa = parse(a.trim())
+  const pb = parse(b.trim())
+  const scale = Math.max(pa.scale, pb.scale)
+  const sum = pa.digits * 10n ** BigInt(scale - pa.scale) + pb.digits * 10n ** BigInt(scale - pb.scale)
+  if (scale === 0) return sum.toString()
+  const neg = sum < 0n
+  const abs = (neg ? -sum : sum).toString().padStart(scale + 1, "0")
+  const frac = abs.slice(-scale).replace(/0+$/, "")
+  const out = frac ? `${abs.slice(0, -scale)}.${frac}` : abs.slice(0, -scale)
+  return neg && out !== "0" ? `-${out}` : out
+}
+
 export function Transactions(props: Props) {
   const ws = () => props.workspace.id
   const accountId = () => props.accountId
@@ -52,13 +72,24 @@ export function Transactions(props: Props) {
   const loading = () => transactions.loading && !transactions.latest
   const rows = () => transactions.latest ?? []
   const accountCommodity = () => selectedAccount()?.commodity ?? props.workspace.currency
-  const settledSum = createMemo(() =>
-    String(
-      rows()
-        .filter((t) => !t.pending && !t.voided && t.commodity === accountCommodity())
-        .reduce((sum, t) => sum + Number(t.amount), 0),
-    ),
-  )
+  const settledSum = createMemo(() => {
+    const accId = accountId()
+    const comm = accountCommodity()
+    let sum = "0"
+    for (const t of rows()) {
+      if (t.pending || t.voided) continue
+      if (!accId || t.account_id === accId) {
+        if (t.commodity === comm) sum = addDecimalStrings(sum, t.amount)
+      } else if (t.splits) {
+        for (const s of t.splits) {
+          if (s.account_id === accId && s.commodity === comm) {
+            sum = addDecimalStrings(sum, s.amount)
+          }
+        }
+      }
+    }
+    return sum
+  })
   const backTarget = () => ({ kind: "workspace" as const, slug: props.workspace.slug, tab: "accounts" as const })
 
   return (
@@ -123,7 +154,7 @@ export function Transactions(props: Props) {
               <div class="stat">
                 <span class="stat-label">Bank balance</span>
                 <strong class="stat-value">
-                  {formatMoney(selectedAccount()?.bank_balance, accountCommodity())}
+                  {formatMoney(selectedAccount()?.bank_balance, selectedAccount()?.bank_currency ?? accountCommodity())}
                 </strong>
               </div>
             </Show>

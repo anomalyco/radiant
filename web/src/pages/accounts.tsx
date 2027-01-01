@@ -379,7 +379,7 @@ export function Accounts(props: Props) {
                       </td>
                       <td class="hide-narrow muted">{account.kind}</td>
                       <td class="num hide-narrow muted">
-                        {formatMoney(account.bank_balance, account.commodity ?? props.workspace.currency)}
+                        {formatMoney(account.bank_balance, account.bank_currency ?? account.commodity ?? props.workspace.currency)}
                       </td>
                       <td class="num">
                         <strong>{formatMoney(account.book_balance, account.commodity ?? props.workspace.currency)}</strong>

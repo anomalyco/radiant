@@ -4073,7 +4073,7 @@ test "ledger_store s4c #4a undo restore re-delete unlinks transfer counterpart a
                     let _ = ledger_undo_batch(ws.clone(), b2)?
                     false
                 } catch {
-                    AppError.Conflict { message } => message == "linked transfer counterpart is still active",
+                    AppError.Conflict { message } => message == "account has newer transactions or edits",
                     _ => false,
                 }
                 assert link_conflict
@@ -5599,6 +5599,336 @@ test "ledger_store multi-currency change workspace currency USD to EUR reproject
                 let summary: LedgerBalancesSummary = ledger_balances_summary(ws.clone(), Option.Some(ls_iso("2026-02-01")))?
                 assert summary.currency == "EUR"
                 assert summary.net_worth == ls_dec("-120.00")
+            }
+        }
+    }
+}
+
+test "ledger_store R1-H2 redo after later interleaved redo is blocked" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let owner: V2User = v2_upsert_user("iss", "r1h2", "r1h2@example.com", Option.None)?
+                let ws: Id<WorkspaceTag> = v2_create_workspace(owner.id, "R1H2", "r1h2", Currency.parse("USD")?)?.id
+                let acc: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Checking", .Asset, Option.None, Option.None,
+                    Option.None, Option.None, Option.Some("USD".clone()),
+                )?
+                // B1: delete acc
+                let del: DeleteAccountResult = ledger_delete_account(ws.clone(), acc.id.clone(), Option.None)?
+                let b1: Id<BatchTag> = match del.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected delete batch" },
+                }
+                // U1: undo B1
+                let u1: UndoBatchResult = ledger_undo_batch(ws.clone(), b1)?
+                // B2: rename acc
+                let _ = ledger_update_account(
+                    ws.clone(), acc.id.clone(), Option.Some("Checking 2".clone()),
+                    false, Option.None, false, Option.None, Option.None,
+                )?
+                let after_b2: LedgerBatchList = ledger_list_batches(ws.clone(), 10u64)?
+                let b2: Id<BatchTag> = after_b2.batches[0u64].id.clone()
+                // U2: undo B2
+                let u2: UndoBatchResult = ledger_undo_batch(ws.clone(), b2)?
+                // R1: redo B1 (undo U1)
+                let _ = ledger_undo_batch(ws.clone(), u1.undo_batch_id)?
+
+                // U2 must now report undoable == false in ledger_list_batches (backs GET /activity)
+                let list: LedgerBatchList = ledger_list_batches(ws.clone(), 20u64)?
+                let found_u2: bool = false
+                for i in 0u64..list.batches.len() {
+                    if list.batches[i].id.raw == u2.undo_batch_id.raw {
+                        found_u2 = true
+                        assert !list.batches[i].undoable
+                        assert list.batches[i].undo_blocked_reason is Option.Some
+                    }
+                }
+                assert found_u2
+
+                // R2: attempting to undo U2 must fail with Conflict
+                let blocked: bool = try {
+                    let _ = ledger_undo_batch(ws.clone(), u2.undo_batch_id)?
+                    false
+                } catch {
+                    AppError.Conflict { .. } => true,
+                    _ => false,
+                }
+                assert blocked
+            }
+        }
+    }
+}
+
+test "ledger_store R1-H3/R2-H2 reconciled USD tx reprojects to JPY on workspace currency change" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let owner: V2User = v2_upsert_user("iss", "r1h3", "r1h3@example.com", Option.None)?
+                let ws: Id<WorkspaceTag> = v2_create_workspace(owner.id, "R1H3", "r1h3", Currency.parse("USD")?)?.id
+                let _ = fx_upsert_rates([
+                    FxRate { from_commodity: "USD".clone(), to_commodity: "JPY".clone(), date: "2026-02-01".clone(), rate: ls_dec("150") },
+                ], "2026-02-01T00:00:00Z".clone())?
+                let chk: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Chase USD", .Asset, Option.None, Option.None,
+                    Option.None, Option.None, Option.Some("USD".clone()),
+                )?
+                let tx: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), chk.id.clone(), "r1h3-1", ls_iso("2026-02-01"),
+                    ls_dec("-50.00"), Option.Some("Dinner"), Option.None, Option.None, Option.None,
+                )?
+                let _ = ledger_patch_transaction(
+                    ws.clone(), tx.transaction.id.clone(), Option.None, false, Option.None, false, Option.None,
+                    Option.None, Option.Some(true), Option.None,
+                )?
+                let _ = ledger_change_workspace_currency(ws.clone(), Currency.parse("JPY")?)?
+                let got: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx.transaction.id.clone(), false)?
+                assert got.base_amount == Option.Some(ls_dec("-7500"))
+            }
+        }
+    }
+}
+
+test "ledger_store R2-H5 redo delete account fails when newer tx exists" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let owner: V2User = v2_upsert_user("iss", "r2h5", "r2h5@example.com", Option.None)?
+                let ws: Id<WorkspaceTag> = v2_create_workspace(owner.id, "R2H5", "r2h5", Currency.parse("USD")?)?.id
+                let acc: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Checking", .Asset, Option.None, Option.None,
+                    Option.None, Option.None, Option.Some("USD".clone()),
+                )?
+                let del: DeleteAccountResult = ledger_delete_account(ws.clone(), acc.id.clone(), Option.None)?
+                let b_del: Id<BatchTag> = match del.batch_id {
+                    Option.Some(b) => b,
+                    Option.None => fail AppError.Internal { message: "expected delete batch" },
+                }
+                let u_del: UndoBatchResult = ledger_undo_batch(ws.clone(), b_del)?
+                let _ = ledger_create_manual_transaction(
+                    ws.clone(), acc.id.clone(), "r2h5-new", ls_iso("2026-02-05"),
+                    ls_dec("-10.00"), Option.Some("New"), Option.None, Option.None, Option.None,
+                )?
+                let blocked: bool = try {
+                    let _ = ledger_undo_batch(ws.clone(), u_del.undo_batch_id)?
+                    false
+                } catch {
+                    AppError.Conflict { .. } => true,
+                    _ => false,
+                }
+                assert blocked
+            }
+        }
+    }
+}
+
+test "ledger_store R2-H6 EUR to GBP transfer in USD workspace reports accurate fx_gain" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let owner: V2User = v2_upsert_user("iss", "r2h6", "r2h6@example.com", Option.None)?
+                let ws: Id<WorkspaceTag> = v2_create_workspace(owner.id, "R2H6", "r2h6", Currency.parse("USD")?)?.id
+                let _ = fx_upsert_rates([
+                    FxRate { from_commodity: "EUR".clone(), to_commodity: "USD".clone(), date: "2026-02-01".clone(), rate: ls_dec("1.00") },
+                    FxRate { from_commodity: "EUR".clone(), to_commodity: "USD".clone(), date: "2026-02-02".clone(), rate: ls_dec("1.50") },
+                    FxRate { from_commodity: "GBP".clone(), to_commodity: "USD".clone(), date: "2026-02-02".clone(), rate: ls_dec("1.25") },
+                ], "2026-02-02T00:00:00Z".clone())?
+                let eur_acc: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "EUR", .Asset, Option.None, Option.None,
+                    Option.Some(ls_dec("100.00")), Option.Some(ls_iso("2026-02-01")), Option.Some("EUR".clone()),
+                )?
+                let gbp_acc: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "GBP", .Asset, Option.None, Option.None,
+                    Option.None, Option.None, Option.Some("GBP".clone()),
+                )?
+                let out_tx: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), eur_acc.id.clone(), "r2h6-out", ls_iso("2026-02-02"),
+                    ls_dec("-100.00"), Option.Some("FX out"), Option.None, Option.None, Option.None,
+                )?
+                let in_tx: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), gbp_acc.id.clone(), "r2h6-in", ls_iso("2026-02-02"),
+                    ls_dec("84.00"), Option.Some("FX in"), Option.None, Option.None, Option.None,
+                )?
+                let _ = ledger_link_transfer(ws.clone(), out_tx.transaction.id, in_tx.transaction.id)?
+                let summary: LedgerBalancesSummary = ledger_balances_summary(ws.clone(), Option.Some(ls_iso("2026-02-02")))?
+                assert summary.fx_gain.to_str() == "5.00"
+                assert summary.net_worth.to_str() == "105.00"
+            }
+        }
+    }
+}
+
+test "ledger_store R2-M1.1 payee edit on deleted account tx is marked not undoable" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let owner: V2User = v2_upsert_user("iss", "r2m1", "r2m1@example.com", Option.None)?
+                let ws: Id<WorkspaceTag> = v2_create_workspace(owner.id, "R2M1", "r2m1", Currency.parse("USD")?)?.id
+                let acc: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Checking", .Asset, Option.None, Option.None,
+                    Option.None, Option.None, Option.Some("USD".clone()),
+                )?
+                let tx: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), acc.id.clone(), "r2m1-1", ls_iso("2026-02-01"),
+                    ls_dec("-20.00"), Option.Some("Old"), Option.None, Option.None, Option.None,
+                )?
+                let b1: LedgerWriteResult = ledger_patch_transaction(
+                    ws.clone(), tx.transaction.id.clone(), Option.None, true, Option.Some("New".clone()),
+                    false, Option.None, Option.None, Option.None, Option.None,
+                )?
+                let _ = ledger_delete_account(ws.clone(), acc.id.clone(), Option.None)?
+                let list: LedgerBatchList = ledger_list_batches(ws.clone(), 20u64)?
+                let found: bool = false
+                for i in 0u64..list.batches.len() {
+                    if list.batches[i].id.raw == b1.batch_id.raw {
+                        found = true
+                        assert !list.batches[i].undoable
+                        assert list.batches[i].undo_blocked_reason == Option.Some("references a deleted account or category".clone())
+                    }
+                }
+                assert found
+            }
+        }
+    }
+}
+
+test "ledger_store R2-M3 category balance stays at historical base_amount when spot moves" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let owner: V2User = v2_upsert_user("iss", "r2m3", "r2m3@example.com", Option.None)?
+                let ws: Id<WorkspaceTag> = v2_create_workspace(owner.id, "R2M3", "r2m3", Currency.parse("USD")?)?.id
+                let _ = fx_upsert_rates([
+                    FxRate { from_commodity: "EUR".clone(), to_commodity: "USD".clone(), date: "2026-02-01".clone(), rate: ls_dec("1.10") },
+                ], "2026-02-01T00:00:00Z".clone())?
+                let eur_acc: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Wise EUR", .Asset, Option.None, Option.None,
+                    Option.None, Option.None, Option.Some("EUR".clone()),
+                )?
+                let food: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Food", .Expense, Option.None, Option.None,
+                    Option.None, Option.None, Option.None,
+                )?
+                let _ = ledger_create_manual_transaction(
+                    ws.clone(), eur_acc.id.clone(), "r2m3-1", ls_iso("2026-02-01"),
+                    ls_dec("-100.00"), Option.Some("Groceries"), Option.Some(food.id.clone()), Option.None, Option.None,
+                )?
+                let _ = fx_upsert_rates([
+                    FxRate { from_commodity: "EUR".clone(), to_commodity: "USD".clone(), date: "2026-02-10".clone(), rate: ls_dec("1.25") },
+                ], "2026-02-10T00:00:00Z".clone())?
+                let cats: Vec<LedgerAccountRow> = ledger_list_categories(ws.clone(), false, false)?
+                let found: bool = false
+                for i in 0u64..cats.len() {
+                    if cats[i].id.raw == food.id.raw {
+                        found = true
+                        assert cats[i].book_balance.to_str() == "110.00"
+                        assert cats[i].base_balance == Option.Some(ls_dec("110.00"))
+                    }
+                }
+                assert found
+            }
+        }
+    }
+}
+
+test "ledger_store R2-M4 and R2-M5 investment commodity=NULL EUR swap refresh and re-import conflict" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let keys: CryptoKeys = ls_keys()?
+                let owner: V2User = v2_upsert_user("iss", "r2m4", "r2m4@example.com", Option.None)?
+                let ws: Id<WorkspaceTag> = v2_create_workspace(owner.id, "R2M4", "r2m4", Currency.parse("USD")?)?.id
+                let conn_id: str = v2_save_new_connection(
+                    ws.raw.clone(), owner.id.raw.clone(), .Plaid, "ext_item_r2m4", "ins_brk", "Broker",
+                    ProviderSecret.Plaid { access_token: "tok-r2m4".clone() }, Option<str>.None, keys,
+                )?
+                let inv_src: NormAccount = ls_norm_account("ext_inv", "Brokerage", "investment", Option.Some(1000i64))
+                let lease: SyncLease = acquire_sync_lease(ws.raw.clone(), conn_id, .Manual, 60000u64, keys)?
+                let _ = commit_sync(move lease, SyncBatch {
+                    accounts: [inv_src],
+                    upserted: [],
+                    removed: [],
+                    next_cursor: SyncCursor.Plaid { cursor: Option.Some("cur-r2m4".clone()) },
+                    status: ConnectionStatus.Healthy { last_synced_at: Option.None },
+                })?
+                let accs: Vec<LedgerAccountRow> = ledger_list_accounts(ws.clone(), false, false)?
+                assert accs.len() == 1u64
+                let inv: LedgerAccountRow = accs[0u64].clone()
+                assert inv.commodity is Option.None
+
+                // R2-M5: manual tx in USD, re-import same external_id in EUR -> Conflict
+                let m1: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), inv.id.clone(), "inv-ext-1", ls_iso("2026-02-01"),
+                    ls_dec("-110.00"), Option.Some("Swap"), Option.None, Option.None, Option.Some("USD".clone()),
+                )?
+                let conflict: bool = try {
+                    let _ = ledger_create_manual_transaction(
+                        ws.clone(), inv.id.clone(), "inv-ext-1", ls_iso("2026-02-01"),
+                        ls_dec("-100.00"), Option.Some("Swap"), Option.None, Option.None, Option.Some("EUR".clone()),
+                    )?
+                    false
+                } catch {
+                    AppError.Conflict { .. } => true,
+                    _ => false,
+                }
+                assert conflict
+
+                // R2-M4: replace m1 with a USD -> EUR Conversions swap (already priced via exec_ws_total, so base_amount != NULL)
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let _ = ledger_set_journal(ws.clone(), m1.transaction.id.clone(), [
+                    Posting { id: Id.new<PostingTag>("p_sw_1"), account_id: inv.id.clone(), commodity: "USD".clone(), amount: ls_dec("-110.00"), transfer_id: Option.None, primary: true },
+                    Posting { id: Id.new<PostingTag>("p_sw_2"), account_id: sys.conversions.clone(), commodity: "USD".clone(), amount: ls_dec("110.00"), transfer_id: Option.None, primary: false },
+                    Posting { id: Id.new<PostingTag>("p_sw_3"), account_id: sys.conversions.clone(), commodity: "EUR".clone(), amount: ls_dec("-100.00"), transfer_id: Option.None, primary: false },
+                    Posting { id: Id.new<PostingTag>("p_sw_4"), account_id: inv.id.clone(), commodity: "EUR".clone(), amount: ls_dec("100.00"), transfer_id: Option.None, primary: false },
+                ])?
+                let range: (str, Vec<str>, Option<str>, Option<str>) = ledger_missing_fx_range(ws.clone())?
+                assert range.1 == ["EUR".clone()]
+                let stub_rates: Vec<FrankfurterRate> = [
+                    FrankfurterRate { date: "2026-02-01".clone(), base: "EUR".clone(), quote: "USD".clone(), rate: ls_dec("1.12") },
+                ]
+                let refreshed: (u64, u64) = provide { FxClientStub(stub_rates) } {
+                    ledger_refresh_fx_rates(ws.clone())?
+                }
+                assert refreshed.0 == 1u64
+            }
+        }
+    }
+}
+
+test "ledger_store R1-H6 stale Jan FX rate does not price Aug tx until Aug rate added" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                ls_init()
+                let owner: V2User = v2_upsert_user("iss", "r1h6", "r1h6@example.com", Option.None)?
+                let ws: Id<WorkspaceTag> = v2_create_workspace(owner.id, "R1H6", "r1h6", Currency.parse("USD")?)?.id
+                let _ = fx_upsert_rates([
+                    FxRate { from_commodity: "EUR".clone(), to_commodity: "USD".clone(), date: "2026-01-05".clone(), rate: ls_dec("1.10") },
+                ], "2026-01-05T00:00:00Z".clone())?
+                let eur_acc: LedgerAccountRow = ledger_create_account(
+                    ws.clone(), "Wise EUR", .Asset, Option.None, Option.None,
+                    Option.None, Option.None, Option.Some("EUR".clone()),
+                )?
+                let tx: LedgerWriteResult = ledger_create_manual_transaction(
+                    ws.clone(), eur_acc.id.clone(), "r1h6-1", ls_iso("2026-08-15"),
+                    ls_dec("-50.00"), Option.Some("Summer"), Option.None, Option.None, Option.None,
+                )?
+                assert tx.transaction.base_amount is Option.None
+
+                let _ = fx_upsert_rates([
+                    FxRate { from_commodity: "EUR".clone(), to_commodity: "USD".clone(), date: "2026-08-14".clone(), rate: ls_dec("1.20") },
+                ], "2026-08-15T00:00:00Z".clone())?
+                let updated: u64 = ledger_reproject_fx(ws.clone(), true)?
+                assert updated == 1u64
+                let got: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx.transaction.id.clone(), false)?
+                assert got.base_amount == Option.Some(ls_dec("-60.00"))
             }
         }
     }

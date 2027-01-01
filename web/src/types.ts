@@ -38,6 +38,7 @@ export interface Account {
   readonly base_balance?: string | null
   readonly balances?: ReadonlyArray<CommodityBalance>
   readonly bank_balance: string | null
+  readonly bank_currency?: string | null
   readonly drift: string | null
 }
 

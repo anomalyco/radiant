@@ -29,6 +29,8 @@ pub fn frankfurter_rates_url(base: str, quotes: Vec<str>, from_date: str, to_dat
     "https://api.frankfurter.dev/v2/rates?base=${base}&quotes=${joined}&from=${from_date}&to=${to_date}"
 }
 
+pub const MAX_FX_CARRY_DAYS: u64 = 10u64
+
 pub fn parse_frankfurter_rates(body: str) -> Vec<FrankfurterRate> fails { DomainError } {
     let rows: Vec<FrankfurterRate> = try {
         std.json.decode<Vec<FrankfurterRate>>(body)?
@@ -36,12 +38,19 @@ pub fn parse_frankfurter_rates(body: str) -> Vec<FrankfurterRate> fails { Domain
         _e => fail .Validation { message: "invalid frankfurter rates json" }
     }
     for i in 0u64..rows.len() {
-        if rows[i].date.len() != 10u64 {
-            fail .InvalidDate
+        let _ = IsoDate.parse(rows[i].date.clone())?
+        let _ = Currency.parse_commodity(rows[i].base.clone())?
+        let _ = Currency.parse_commodity(rows[i].quote.clone())?
+        let r: decimal.Decimal = if rows[i].rate.normalize().scale() > 12u8 {
+            try {
+                rows[i].rate.round_dp_with(12u8, decimal.Rounding.HalfEven)?
+            } catch {
+                _e => fail .InvalidAmount
+            }
+        } else {
+            rows[i].rate
         }
-        if !rows[i].rate.gt(decimal.Decimal.ZERO) {
-            fail .InvalidAmount
-        }
+        rows[i].rate = validate_rate_decimal(r)?
     }
     rows
 }
@@ -87,10 +96,19 @@ priv fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yf, m, d)
 }
 
-/// Pure Gregorian calendar subtraction on an ISO-8601 "YYYY-MM-DD" date string.
-pub fn iso_date_sub_days(date: str, days: u64) -> str {
+priv fn fx_parse_iso_days(date: str) -> Option<i64> {
     if date.len() != 10u64 {
-        return date.clone()
+        return Option<i64>.None
+    }
+    if std.text.byte(date, 4u64) != '-' || std.text.byte(date, 7u64) != '-' {
+        return Option<i64>.None
+    }
+    for i in 0u64..10u64 {
+        if i == 4u64 || i == 7u64 { continue }
+        let c: u8 = std.text.byte(date, i)
+        if c < '0' || c > '9' {
+            return Option<i64>.None
+        }
     }
     let y: i64 = fx_digit_i64(date, 0u64) * 1000i64
         + fx_digit_i64(date, 1u64) * 100i64
@@ -98,20 +116,60 @@ pub fn iso_date_sub_days(date: str, days: u64) -> str {
         + fx_digit_i64(date, 3u64)
     let m: i64 = fx_digit_i64(date, 5u64) * 10i64 + fx_digit_i64(date, 6u64)
     let d: i64 = fx_digit_i64(date, 8u64) * 10i64 + fx_digit_i64(date, 9u64)
-    let z: i64 = days_from_civil(y, m, d) - days.to_i64()
+    if m < 1i64 || m > 12i64 || d < 1i64 || d > 31i64 {
+        return Option<i64>.None
+    }
+    Option.Some(days_from_civil(y, m, d))
+}
+
+/// Returns `days(a) - days(b)` for valid ISO-8601 "YYYY-MM-DD" strings, or `None` if malformed.
+pub fn iso_date_diff_days(a: str, b: str) -> Option<i64> {
+    match fx_parse_iso_days(a) {
+        Option.Some(da) => match fx_parse_iso_days(b) {
+            Option.Some(db) => Option.Some(da - db),
+            Option.None => Option<i64>.None,
+        },
+        Option.None => Option<i64>.None,
+    }
+}
+
+/// Pure Gregorian calendar subtraction on an ISO-8601 "YYYY-MM-DD" date string.
+/// Returns `date` unchanged if malformed; clamps to "0001-01-01" if crossing year 0.
+pub fn iso_date_sub_days(date: str, days: u64) -> str {
+    let z0: i64 = match fx_parse_iso_days(date) {
+        Option.Some(v) => v,
+        Option.None => return date.clone(),
+    }
+    let min_z: i64 = days_from_civil(1i64, 1i64, 1i64)
+    if z0 <= min_z {
+        return "0001-01-01".clone()
+    }
+    let avail: u64 = (z0 - min_z).to_u64()
+    if days >= avail {
+        return "0001-01-01".clone()
+    }
+    let z: i64 = z0 - days.to_i64()
     let (ry, rm, rd) = civil_from_days(z)
+    if ry < 1i64 {
+        return "0001-01-01".clone()
+    }
     let ys: str = fx_pad4(ry)
     let ms: str = fx_pad2(rm)
     let ds: str = fx_pad2(rd)
     "${ys}-${ms}-${ds}"
 }
 
-priv fn fx_best_direct(rates: Vec<FxRate>, a: str, b: str, as_of: str) -> Option<FxRate> {
+priv fn fx_best_direct(rates: Vec<FxRate>, a: str, b: str, as_of: str, min_date: Option<str>) -> Option<FxRate> {
     let best: Option<FxRate> = Option<FxRate>.None
     for i in 0u64..rates.len() {
         let p: FxRate = rates[i].clone()
+        let in_min: bool = match min_date.clone() {
+            Option.Some(md) => p.date >= md,
+            Option.None => true,
+        }
         if p.from_commodity == a
             && p.to_commodity == b
+            && in_min
             && p.date <= as_of
             && p.rate.gt(decimal.Decimal.ZERO)
         {
@@ -141,37 +199,51 @@ priv fn fx_invert_rate(rate: decimal.Decimal) -> Option<decimal.Decimal> {
     }
 }
 
-priv fn fx_direct_or_inv(rates: Vec<FxRate>, a: str, b: str, as_of: str) -> Option<decimal.Decimal> {
-    let dir: Option<FxRate> = fx_best_direct(rates.clone(), a, b, as_of)
-    let inv: Option<FxRate> = fx_best_direct(rates, b, a, as_of)
+priv fn fx_direct_or_inv(rates: Vec<FxRate>, a: str, b: str, as_of: str, min_date: Option<str>) -> Option<(decimal.Decimal, str)> {
+    let dir: Option<FxRate> = fx_best_direct(rates.clone(), a, b, as_of, min_date.clone())
+    let inv: Option<FxRate> = fx_best_direct(rates, b, a, as_of, min_date)
     match dir {
         Option.Some(dp) => match inv {
             Option.Some(ip) => {
                 if ip.date > dp.date {
                     match fx_invert_rate(ip.rate) {
-                        Option.Some(r) => Option.Some(r),
-                        Option.None => Option.Some(dp.rate),
+                        Option.Some(r) => Option.Some((r, ip.date)),
+                        Option.None => Option.Some((dp.rate, dp.date)),
                     }
                 } else {
-                    Option.Some(dp.rate)
+                    Option.Some((dp.rate, dp.date))
                 }
             }
-            Option.None => Option.Some(dp.rate),
+            Option.None => Option.Some((dp.rate, dp.date)),
         },
         Option.None => match inv {
-            Option.Some(ip) => fx_invert_rate(ip.rate),
-            Option.None => Option<decimal.Decimal>.None,
+            Option.Some(ip) => match fx_invert_rate(ip.rate) {
+                Option.Some(r) => Option.Some((r, ip.date)),
+                Option.None => Option<(decimal.Decimal, str)>.None,
+            },
+            Option.None => Option<(decimal.Decimal, str)>.None,
         },
     }
 }
 
-priv fn fx_triangulate(rates: Vec<FxRate>, from_c: str, to_c: str, pivot: str, as_of: str) -> Option<decimal.Decimal> {
+priv fn fx_triangulate(rates: Vec<FxRate>, from_c: str, to_c: str, pivot: str, as_of: str, min_date: Option<str>) -> Option<decimal.Decimal> {
     if from_c == pivot || to_c == pivot {
         return Option<decimal.Decimal>.None
     }
-    match fx_direct_or_inv(rates.clone(), from_c, pivot, as_of) {
-        Option.Some(r1) => match fx_direct_or_inv(rates, pivot, to_c, as_of) {
-            Option.Some(r2) => {
+    match fx_direct_or_inv(rates.clone(), from_c, pivot, as_of, min_date.clone()) {
+        Option.Some((r1, d1)) => match fx_direct_or_inv(rates, pivot, to_c, as_of, min_date.clone()) {
+            Option.Some((r2, d2)) => {
+                if min_date is Option.None {
+                    match iso_date_diff_days(d1, d2) {
+                        Option.Some(diff) => {
+                            let max_gap: i64 = MAX_FX_CARRY_DAYS.to_i64()
+                            if diff < -max_gap || diff > max_gap {
+                                return Option<decimal.Decimal>.None
+                            }
+                        }
+                        Option.None => return Option<decimal.Decimal>.None,
+                    }
+                }
                 try {
                     let r: decimal.Decimal = r1.mul_rounded(r2, MAX_RATE_SCALE, decimal.Rounding.HalfEven)?
                     if r.gt(decimal.Decimal.ZERO) {
@@ -189,19 +261,33 @@ priv fn fx_triangulate(rates: Vec<FxRate>, from_c: str, to_c: str, pivot: str, a
     }
 }
 
-pub fn resolve_fx_rate(rates: Vec<FxRate>, from_c: str, to_c: str, as_of: str) -> Option<decimal.Decimal> {
+pub fn resolve_fx_rate_within(
+    rates: Vec<FxRate>,
+    from_c: str,
+    to_c: str,
+    as_of: str,
+    max_age_days: Option<u64>,
+) -> Option<decimal.Decimal> {
     if from_c == to_c {
         return Option.Some(decimal.Decimal.ONE)
     }
-    match fx_direct_or_inv(rates.clone(), from_c, to_c, as_of) {
+    let min_date: Option<str> = match max_age_days {
+        Option.Some(max_d) => Option.Some(iso_date_sub_days(as_of, max_d)),
+        Option.None => Option<str>.None,
+    }
+    match fx_direct_or_inv(rates.clone(), from_c, to_c, as_of, min_date.clone()) {
+        Option.Some((r, _d)) => return Option.Some(r),
+        Option.None => (),
+    }
+    match fx_triangulate(rates.clone(), from_c, to_c, "EUR", as_of, min_date.clone()) {
         Option.Some(r) => return Option.Some(r),
         Option.None => (),
     }
-    match fx_triangulate(rates.clone(), from_c, to_c, "EUR", as_of) {
-        Option.Some(r) => return Option.Some(r),
-        Option.None => (),
-    }
-    fx_triangulate(rates, from_c, to_c, "USD", as_of)
+    fx_triangulate(rates, from_c, to_c, "USD", as_of, min_date)
+}
+
+pub fn resolve_fx_rate(rates: Vec<FxRate>, from_c: str, to_c: str, as_of: str) -> Option<decimal.Decimal> {
+    resolve_fx_rate_within(rates, from_c, to_c, as_of, Option<u64>.None)
 }
 
 priv fn fx_contains_str(xs: Vec<str>, target: str) -> bool {
@@ -243,6 +329,7 @@ pub fn project_posting_fx(
 
     // Detect 2-commodity {c, ws_currency} conversion via conversions_id.
     let exec_ws_total: decimal.Decimal = decimal.Decimal.ZERO
+    let exec_other_conv_abs: decimal.Decimal = decimal.Decimal.ZERO
     if distinct.len() == 2u64 && fx_contains_str(distinct.clone(), ws_currency) {
         match conversions_id.clone() {
             Option.Some(cid) => {
@@ -254,6 +341,7 @@ pub fn project_posting_fx(
                 let has_ws: bool = false
                 let has_other: bool = false
                 let ws_sum: decimal.Decimal = decimal.Decimal.ZERO
+                let other_conv_sum: decimal.Decimal = decimal.Decimal.ZERO
                 let sum_ok: bool = true
                 for i in 0u64..n {
                     let p: Posting = tx.postings[i].clone()
@@ -266,11 +354,16 @@ pub fn project_posting_fx(
                             }
                         } else if p.commodity == other_c {
                             has_other = true
+                            match (try { Option.Some(other_conv_sum.checked_add(p.amount)?) } catch { _e => Option<decimal.Decimal>.None }) {
+                                Option.Some(s) => { other_conv_sum = s }
+                                Option.None => { sum_ok = false }
+                            }
                         }
                     }
                 }
-                if has_ws && has_other && sum_ok {
+                if has_ws && has_other && sum_ok && !other_conv_sum.is_zero() {
                     exec_ws_total = ws_sum.abs()
+                    exec_other_conv_abs = other_conv_sum.abs()
                 }
             }
             Option.None => (),
@@ -325,7 +418,7 @@ pub fn project_posting_fx(
         let block_total_opt: Option<decimal.Decimal> = Option<decimal.Decimal>.None
         let chosen: bool = false
 
-        if tx.reconciled && c == primary_commodity {
+        if tx.reconciled && c == primary_commodity && tx.locked_base_commodity == Option.Some(ws_currency.clone()) {
             match tx.locked_base_amount {
                 Option.Some(lba) => {
                     chosen = true
@@ -338,7 +431,7 @@ pub fn project_posting_fx(
                 Option.None => (),
             }
         }
-        if !chosen && exec_ws_total.is_positive() {
+        if !chosen && exec_ws_total.is_positive() && !exec_other_conv_abs.is_zero() && exec_other_conv_abs == pos_sum {
             chosen = true
             block_total_opt = try {
                 Option.Some(exec_ws_total.round_dp_with(ws_scale, decimal.Rounding.HalfEven)?)
@@ -347,7 +440,7 @@ pub fn project_posting_fx(
             }
         }
         if !chosen {
-            match resolve_fx_rate(rates.clone(), c, ws_currency, tx.date.raw) {
+            match resolve_fx_rate_within(rates.clone(), c, ws_currency, tx.date.raw, Option.Some(MAX_FX_CARRY_DAYS)) {
                 Option.Some(r) => {
                     block_total_opt = try {
                         Option.Some(pos_sum.mul_rounded(r, ws_scale, decimal.Rounding.HalfEven)?)
@@ -357,6 +450,16 @@ pub fn project_posting_fx(
                 }
                 Option.None => (),
             }
+        }
+
+        block_total_opt = match block_total_opt {
+            Option.Some(bt) => try {
+                let _ = validate_amount_decimal(bt)?
+                Option.Some(bt)
+            } catch {
+                _e => Option<decimal.Decimal>.None
+            },
+            Option.None => Option<decimal.Decimal>.None,
         }
 
         match block_total_opt {

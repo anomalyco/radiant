@@ -1,4 +1,4 @@
-import { createMemo, createResource, createSignal, For, Show } from "solid-js"
+import { createResource, createSignal, For, Show } from "solid-js"
 import { Button } from "@opencode/ui/button"
 import { wsApi, wsRead } from "../api"
 import type { BootWorkspace } from "../boot"
@@ -16,25 +16,7 @@ export function Activity(props: Props) {
   const [busy, setBusy] = createSignal<string | null>(null)
   const viewer = () => props.workspace.role === "viewer"
 
-  const itemById = createMemo(() => {
-    const map = new Map<string, ActivityItem>()
-    for (const item of activity.latest?.items ?? []) map.set(item.id, item)
-    return map
-  })
-
-  const isRedoAction = (item: ActivityItem): boolean => {
-    if (item.kind !== "undo") return false
-    const map = itemById()
-    const visited = new Set<string>()
-    let depth = 0
-    let cur: ActivityItem | undefined = item
-    while (cur && cur.kind === "undo" && !visited.has(cur.id)) {
-      visited.add(cur.id)
-      depth += 1
-      cur = cur.reverts_id ? map.get(cur.reverts_id) : undefined
-    }
-    return depth % 2 === 1
-  }
+  const isRedoAction = (item: ActivityItem): boolean => item.kind === "undo" && item.summary.startsWith("Undid ")
 
   const undo = async (item: ActivityItem) => {
     setBusy(item.id)
