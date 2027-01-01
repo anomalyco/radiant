@@ -31,6 +31,7 @@ export interface Account {
   readonly parent_id: string | null
   readonly name: string
   readonly kind: string
+  readonly subtype?: string | null
   readonly commodity: string | null
   readonly source_account_id: string | null
   readonly system_kind: string | null

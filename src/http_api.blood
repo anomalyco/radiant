@@ -502,6 +502,7 @@ priv struct PlaidWebhookPayload {
 priv struct LedgerCreateAccountReq {
     name: Option<str> = Option.None,
     kind: Option<str> = Option.None,
+    subtype: Option<str> = Option.None,
     commodity: Option<str> = Option.None,
     parent_id: Option<str> = Option.None,
     description: Option<str> = Option.None,
@@ -1104,6 +1105,7 @@ const R_LOAN_ESCROW: u64 = 87u64
 const R_LOAN_DELETE: u64 = 88u64
 const R_LOAN_LINK: u64 = 89u64
 const R_LOANS_MATCH: u64 = 90u64
+const R_DEV_PLAID_SYNC: u64 = 91u64
 
 @derive(std.Json)
 priv struct AcceptProposalBody {
@@ -1265,6 +1267,7 @@ pub fn api_routes() -> Vec<http.Endpoint> {
     routes.push(http.delete_route("/api/v1/workspaces/{ws}/loans/{id}"))
     routes.push(http.post_route("/api/v1/workspaces/{ws}/loans/{id}/link"))
     routes.push(http.post_route("/api/v1/workspaces/{ws}/loans/match"))
+    routes.push(http.post_route("/api/v1/workspaces/{ws}/dev/plaid-sync"))
     routes
 }
 
@@ -2444,7 +2447,9 @@ priv fn handle_route_fallible(
     headers: Vec<(str, str)>,
     body: str,
 ) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
-    if index >= R_INBOX_GET {
+    if index == R_DEV_PLAID_SYNC {
+        handle_dev_plaid_sync(config, ws, headers, body)?
+    } else if index >= R_INBOX_GET {
         handle_route_inbox_loans(index, ws, id, query, headers, body)?
     } else if index >= R_RULES_LIST {
         handle_route_rules_patterns(index, ws, id, query, headers, body)?
@@ -2881,10 +2886,10 @@ priv fn handle_route_source_ledger_a(
             Option.Some(raw) => Option.Some(http_parse_amount_str(raw, "opening_balance")?),
             Option.None => Option<decimal.Decimal>.None,
         }
-        let created: LedgerAccountRow = ledger_create_account(
+        let created: LedgerAccountRow = ledger_create_account_with_subtype(
             Id.new<WorkspaceTag>(ws.clone()), name, kind, parent_id,
             req.description.clone(), opening_balance, opening_date,
-            req.commodity.clone(),
+            req.commodity.clone(), req.subtype.clone(),
         )?
         return http.Response.json(201u16, created)
     }
@@ -2910,8 +2915,10 @@ priv fn handle_route_source_ledger_a(
         let parent_id: Option<Id<LedgerAccountTag>> = parse_opt_ledger_account_id(json_opt_str(root, "parent_id")?)
         let description_set: bool = json_field_present(root, "description")?
         let description: Option<str> = json_opt_str(root, "description")?
+        let subtype_set: bool = json_field_present(root, "subtype")?
+        let subtype: Option<str> = json_opt_str(root, "subtype")?
         let closed: Option<bool> = json_opt_bool(root, "closed")?
-        let updated: LedgerAccountRow = ledger_update_account(
+        let updated: LedgerAccountRow = ledger_update_account_with_subtype(
             Id.new<WorkspaceTag>(ws.clone()),
             Id.new<LedgerAccountTag>(id.clone()),
             name,
@@ -2920,6 +2927,8 @@ priv fn handle_route_source_ledger_a(
             description_set,
             description,
             closed,
+            subtype_set,
+            subtype,
         )?
         return http.Response.json(200u16, updated)
     }
@@ -4196,6 +4205,80 @@ priv fn handle_route_inbox_loans(
         return http.Response.json(200u16, result)
     }
     fail .NotFound { resource: "route" }
+}
+
+@derive(std.Json)
+priv struct DevPlaidSyncReq {
+    institution_id: str,
+    institution_name: str,
+    item_id: str,
+    cursor: str,
+    accounts: Vec<PlaidAccount>,
+    added: Vec<PlaidTransaction>,
+    modified: Vec<PlaidTransaction> = [],
+    removed: Vec<PlaidRemovedTransaction> = [],
+}
+
+priv fn handle_dev_plaid_sync(
+    config: ServerConfig,
+    ws: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> http.Response needs { sql.Db, FxClient, Embedder, std.sys.Clock, std.sys.Random } fails { AppError } {
+    if !config.dev_mode {
+        fail .NotFound { resource: "route" }
+    }
+    let auth: AuthContext = authenticate_headers(headers)?
+    let _ = authorize_workspace(auth.clone(), ws.clone(), .Admin)?
+    let req: DevPlaidSyncReq = decode_json_body<DevPlaidSyncReq>(body)?
+    let existing_conn: Option<str> = v2_find_active_connection_by_external_id(
+        ws.clone(), .Plaid, req.item_id.clone(),
+    )?
+    let conn_id: str = match existing_conn {
+        Option.Some(cid) => cid,
+        Option.None => v2_save_new_connection(
+            ws.clone(),
+            auth.user_id.raw.clone(),
+            .Plaid,
+            req.item_id.clone(),
+            req.institution_id.clone(),
+            req.institution_name.clone(),
+            ProviderSecret.Plaid { access_token: "dev-fixture-${req.item_id}" },
+            Option<str>.None,
+            config.crypto.clone(),
+        )?,
+    }
+    let now: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let batch: SyncBatch = try {
+        provider_plaid_normalize_fixture(
+            req.accounts,
+            req.added,
+            req.modified,
+            req.removed,
+            req.cursor,
+            req.institution_id,
+            req.institution_name,
+            now,
+        )?
+    } catch {
+        err => fail http_provider_error(err)
+    }
+    let summary: V2SyncRunSummary = try {
+        run_sync_batch_with_emb(ws.clone(), conn_id, .Manual, 60000u64, config.crypto.clone(), batch)?
+    } catch {
+        AuthError.Conflict { message } => fail .Conflict { message: message },
+        AuthError.NotFound => fail .NotFound { resource: "connection" },
+        AuthError.Forbidden => fail .Forbidden,
+        AuthError.Unauthorized => fail .Unauthorized,
+        err => fail err,
+    }
+    let _ = try {
+        let _ = ledger_refresh_fx_rates(Id.new<WorkspaceTag>(ws))?
+        ()
+    } catch {
+        _e => ()
+    }
+    http.Response.json(200u16, summary_view(summary))
 }
 
 priv fn handle_hit(

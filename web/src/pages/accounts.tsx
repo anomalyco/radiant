@@ -393,7 +393,7 @@ export function Accounts(props: Props) {
                           </Show>
                         </span>
                       </td>
-                      <td class="hide-narrow muted">{account.kind}</td>
+                      <td class="hide-narrow muted">{account.subtype ? account.subtype.replace(/_/g, " ") : account.kind}</td>
                       <td class="num hide-narrow muted">
                         {formatMoney(account.bank_balance, account.bank_currency ?? account.commodity ?? props.workspace.currency)}
                       </td>
@@ -459,7 +459,7 @@ export function Accounts(props: Props) {
                           </Show>
                         </span>
                       </td>
-                      <td class="hide-narrow muted">{account.kind}</td>
+                      <td class="hide-narrow muted">{account.subtype ? account.subtype.replace(/_/g, " ") : account.kind}</td>
                       <td class="num muted">
                         {formatMoney(account.bank_balance, account.bank_currency ?? account.commodity ?? props.workspace.currency)}
                       </td>

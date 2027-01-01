@@ -777,6 +777,26 @@ pub fn v2_consume_connect_token(raw_token: str) -> V2ConnectTokenInfo needs { sq
     }
 }
 
+/// Return the active (not disconnected) connection ID for `(ws_id, provider, ext_connection_id)`, if any.
+pub fn v2_find_active_connection_by_external_id(
+    ws_id: str,
+    provider: ProviderKind,
+    ext_connection_id: str,
+) -> Option<str> needs { sql.Db } fails { AppError } {
+    let row_opt: Option<SyncSaveItemRow> = try {
+        sql.query_opt<SyncSaveItemRow>(
+            "SELECT id, disconnected_at FROM connection WHERE workspace_id = ? AND provider = ? AND external_id = ? LIMIT 1",
+            [sql.text(ws_id), sql.text(provider.as_str()), sql.text(ext_connection_id)],
+        )?
+    } catch {
+        e => fail sync_map_sql(e)
+    }
+    match row_opt {
+        Option.Some(item) => if item.disconnected_at is Option.None { Option.Some(item.id) } else { Option<str>.None },
+        Option.None => Option<str>.None,
+    }
+}
+
 pub fn v2_save_new_connection(
     ws_id: str,
     user_id: str,
@@ -1814,6 +1834,46 @@ pub fn run_sync(
     }
 }
 
+priv fn sync_commit_and_post_with_emb(
+    ws_id: str,
+    move lease: SyncLease,
+    batch: SyncBatch,
+) -> V2SyncRunSummary needs { sql.Db, Embedder, std.sys.Clock, std.sys.Random } fails { AppError, AuthError } {
+    let summary: V2SyncRunSummary = commit_sync(move lease, batch)?
+    if summary.new_source_account_ids.len() > 0u64 {
+        let _ = ledger_ensure_opening_balances(
+            Id.new<WorkspaceTag>(ws_id.clone()),
+            summary.new_source_account_ids.clone(),
+        )?
+    }
+    if summary.touched_tx_ids.len() > 0u64 {
+        let _ = ledger_match_transfers(Id.new<WorkspaceTag>(ws_id.clone()), false)?
+        let _ = ledger_match_loans(Id.new<WorkspaceTag>(ws_id.clone()), false)?
+        let _ = ledger_auto_categorize_with_emb(
+            Id.new<WorkspaceTag>(ws_id),
+            Option.Some(summary.touched_tx_ids.clone()),
+            false,
+            Option<CategorizeMode>.None,
+            summary.initial_sync,
+        )?
+    }
+    summary
+}
+
+/// Acquire a lease, commit a pre-normalized `SyncBatch`, and run the full post-sync pipeline using `Embedder`.
+pub fn run_sync_batch_with_emb(
+    ws_id: str,
+    conn_id: str,
+    trigger: SyncTrigger,
+    lease_ms: u64,
+    keys: CryptoKeys,
+    batch: SyncBatch,
+) -> V2SyncRunSummary needs { sql.Db, Embedder, std.sys.Clock, std.sys.Random } fails { AppError, AuthError } {
+    let ws_id_copy: str = ws_id.clone()
+    let lease: SyncLease = acquire_sync_lease(ws_id, conn_id, trigger, lease_ms, keys)?
+    sync_commit_and_post_with_emb(ws_id_copy, move lease, batch)?
+}
+
 /// Acquire a lease, pull from the provider, commit atomically, and auto-categorize using `Embedder`.
 pub fn run_sync_with_emb(
     ws_id: str,
@@ -1832,27 +1892,7 @@ pub fn run_sync_with_emb(
         err => Result<SyncBatch, ProviderError>.Err { error: err }
     }
     match pulled {
-        Result.Ok { value } => {
-            let summary: V2SyncRunSummary = commit_sync(move lease, value)?
-            if summary.new_source_account_ids.len() > 0u64 {
-                let _ = ledger_ensure_opening_balances(
-                    Id.new<WorkspaceTag>(ws_id_copy.clone()),
-                    summary.new_source_account_ids.clone(),
-                )?
-            }
-            if summary.touched_tx_ids.len() > 0u64 {
-                let _ = ledger_match_transfers(Id.new<WorkspaceTag>(ws_id_copy.clone()), false)?
-                let _ = ledger_match_loans(Id.new<WorkspaceTag>(ws_id_copy.clone()), false)?
-                let _ = ledger_auto_categorize_with_emb(
-                    Id.new<WorkspaceTag>(ws_id_copy),
-                    Option.Some(summary.touched_tx_ids.clone()),
-                    false,
-                    Option<CategorizeMode>.None,
-                    summary.initial_sync,
-                )?
-            }
-            summary
-        },
+        Result.Ok { value } => sync_commit_and_post_with_emb(ws_id_copy, move lease, value)?,
         Result.Err { error } => {
             let mapped: AppError = sync_provider_error_to_app(error.clone())
             fail_sync(move lease, error)?
