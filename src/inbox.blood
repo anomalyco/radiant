@@ -181,7 +181,7 @@ pub enum ProposalPayload {
         cross_currency: bool = false,
     }
     SetCategory {
-        tx_id: str,
+        tx_id: str = "",
         category_id: Option<str> = Option.None,
     }
     SplitNeeded {
@@ -210,6 +210,8 @@ pub struct Proposal {
     pub id: str,
     pub kind: ProposalKind,
     pub status: ProposalStatus,
+    pub reason: str = "",
+    @std.Json(omit_empty: true) pub dedupe_key: Option<str> = Option.None,
     pub tx_ids: Vec<str>,
     pub payload: ProposalPayload,
     pub evidence: Vec<str>,
@@ -262,15 +264,105 @@ pub fn loan_change_proposal_id(loan_account_id: str, payment_tx_id: str) -> str 
 }
 
 // ---------------------------------------------------------------------------
+// Proposal reason & category dedupe key
+// ---------------------------------------------------------------------------
+
+pub fn proposal_effective_reason(p: Proposal) -> str {
+    if p.reason.len() > 0u64 {
+        return p.reason.clone()
+    }
+    match p.payload {
+        ProposalPayload.LinkTransfer { cross_currency, .. } => {
+            if cross_currency { "cross_currency_transfer".clone() } else { "transfer".clone() }
+        }
+        ProposalPayload.SplitNeeded { .. } => "split".clone(),
+        ProposalPayload.LinkLoanPayment { .. } => "loan_payment".clone(),
+        ProposalPayload.ExplainLoanChange { .. } => "loan_payment_changed".clone(),
+        ProposalPayload.SetCategory { category_id, .. } => match category_id {
+            Option.Some(_) => "ambiguous_history".clone(),
+            Option.None => "uncategorized".clone(),
+        },
+    }
+}
+
+priv fn inbox_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn inbox_trim_ascii_lower(raw: str) -> str {
+    let trimmed: str = std.text.trim(raw).clone()
+    let n: u64 = trimmed.len()
+    let out: str = std.text.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = std.text.byte(trimmed, i)
+        if b < 128u8 {
+            out.push_byte(inbox_ascii_lower_byte(b))
+            i += 1u64
+        } else {
+            let want: u64 = if b >= 240u8 {
+                4u64
+            } else if b >= 224u8 {
+                3u64
+            } else if b >= 192u8 {
+                2u64
+            } else {
+                1u64
+            }
+            let step: u64 = if i + want <= n { want } else { n - i }
+            std.text.push(mut out, trimmed[i..(i + step)].clone())
+            i += step
+        }
+    }
+    out
+}
+
+pub fn category_dedupe_key(
+    account_id: str,
+    commodity: str,
+    amount: decimal.Decimal,
+    pending: bool,
+    payee: Option<str>,
+    reason: str,
+    suggested_category_id: Option<str>,
+) -> Option<str> {
+    let allowed: bool = reason == "uncategorized"
+        || reason == "ambiguous_history"
+        || reason == "wait_for_link_expired"
+        || reason == "in_transit_expired"
+    if !allowed {
+        return Option<str>.None
+    }
+    let raw_payee: str = match payee {
+        Option.Some(p) => p,
+        Option.None => return Option<str>.None,
+    }
+    let payee_norm: str = inbox_trim_ascii_lower(raw_payee)
+    if payee_norm.len() == 0u64 {
+        return Option<str>.None
+    }
+    let amt_norm: str = format_decimal_db(amount)
+    let pend: str = if pending { "1" } else { "0" }
+    let sug: str = match suggested_category_id {
+        Option.Some(cid) => cid.clone(),
+        Option.None => "".clone(),
+    }
+    let input: str = "cat|${account_id}|${commodity}|${amt_norm}|${pend}|${payee_norm}|${reason}|${sug}"
+    let digest: [u8; 32] = std.crypto.sha256(input)
+    let hex: str = std.enc.hex_32(digest)
+    Option.Some(hex[0u64..32u64].clone())
+}
+
+// ---------------------------------------------------------------------------
 // Inbox types
 // ---------------------------------------------------------------------------
 
 pub const WAIT_FOR_LINK_MAX_DAYS: i64 = 14i64
 pub const TRANSFER_HOLD_MAX_DAYS: i64 = 3i64
 
-@derive(Eq, Show)
-pub struct InboxTxInput {
-    pub tx_id: str,
+@derive(Eq, Show, std.Json)
+pub struct InboxTxSummary {
+    pub id: str,
     pub account_id: str,
     pub date: str,
     pub payee: Option<str>,
@@ -278,34 +370,31 @@ pub struct InboxTxInput {
     pub commodity: str,
     pub amount: decimal.Decimal,
     pub pending: bool,
-    pub uncategorized: bool,
-    pub unlinked_loan_credit: bool = false,
-    pub wait_for_link: bool = false,
-    pub wait_for_link_expired: bool = false,
-    pub in_transit_expired: bool = false,
-    pub ask_rule_name: Option<str> = Option.None,
-    pub latest_log: Option<str> = Option.None,
+    @std.Json(omit_empty: true) pub latest_log: Option<str> = Option.None,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct InboxItem {
-    pub transaction_id: str,
+    pub proposal: Proposal,
+    pub reason: str,
+    pub count: u64,
+    pub date_min: str,
+    pub date_max: str,
     pub account_id: str,
-    pub date: str,
     pub payee: Option<str>,
     pub bank_text: Option<str>,
     pub commodity: str,
     pub amount: decimal.Decimal,
     pub pending: bool,
-    pub reasons: Vec<str>,
-    pub proposals: Vec<Proposal>,
     @std.Json(omit_empty: true) pub latest_log: Option<str> = Option.None,
+    pub transactions: Vec<InboxTxSummary>,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct InboxResult {
     pub items: Vec<InboxItem>,
     pub total: u64,
+    pub transaction_count: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -338,18 +427,18 @@ priv fn inbox_contains_str(xs: Vec<str>, needle: str) -> bool {
     false
 }
 
-priv fn inbox_proposal_before(a: Proposal, b: Proposal) -> bool {
-    a.score > b.score || (a.score == b.score && inbox_str_lt(a.id, b.id))
+priv fn inbox_tx_before(a: InboxTxSummary, b: InboxTxSummary) -> bool {
+    inbox_str_lt(b.date, a.date) || (a.date == b.date && inbox_str_lt(a.id, b.id))
 }
 
-priv fn inbox_sort_proposals(xs: Vec<Proposal>) -> Vec<Proposal> {
-    let out: Vec<Proposal> = xs.clone()
+priv fn inbox_sort_txs(xs: Vec<InboxTxSummary>) -> Vec<InboxTxSummary> {
+    let out: Vec<InboxTxSummary> = xs.clone()
     let n: u64 = out.len()
     let i: u64 = 1u64
     while i < n {
-        let key: Proposal = out[i].clone()
+        let key: InboxTxSummary = out[i].clone()
         let j: u64 = i
-        while j > 0u64 && inbox_proposal_before(key.clone(), out[j - 1u64].clone()) {
+        while j > 0u64 && inbox_tx_before(key.clone(), out[j - 1u64].clone()) {
             out[j] = out[j - 1u64].clone()
             j -= 1u64
         }
@@ -359,9 +448,18 @@ priv fn inbox_sort_proposals(xs: Vec<Proposal>) -> Vec<Proposal> {
     out
 }
 
+priv fn inbox_find_tx(xs: [InboxTxSummary], tx_id: str) -> Option<InboxTxSummary> {
+    for i in 0u64..xs.len() {
+        if xs[i].id == tx_id {
+            return Option.Some(xs[i].clone())
+        }
+    }
+    Option<InboxTxSummary>.None
+}
+
 priv fn inbox_item_before(a: InboxItem, b: InboxItem) -> bool {
-    inbox_str_lt(b.date, a.date)
-        || (a.date == b.date && inbox_str_lt(a.transaction_id, b.transaction_id))
+    inbox_str_lt(b.date_max, a.date_max)
+        || (a.date_max == b.date_max && inbox_str_lt(a.proposal.id, b.proposal.id))
 }
 
 priv fn inbox_sort_items(xs: Vec<InboxItem>) -> Vec<InboxItem> {
@@ -381,173 +479,100 @@ priv fn inbox_sort_items(xs: Vec<InboxItem>) -> Vec<InboxItem> {
     out
 }
 
-priv fn inbox_collect_covered_credits(open_proposals: Vec<Proposal>) -> Vec<str> {
-    let covered: Vec<str> = []
-    for i in 0u64..open_proposals.len() {
-        let p: Proposal = open_proposals[i].clone()
-        if p.kind != ProposalKind.LoanChange {
-            continue
-        }
-        match p.payload {
-            ProposalPayload.ExplainLoanChange { credit_tx_id, covered_credit_ids, .. } => {
-                for j in 0u64..covered_credit_ids.len() {
-                    let cid: str = covered_credit_ids[j].clone()
-                    if cid != credit_tx_id && !inbox_contains_str(covered.clone(), cid.clone()) {
-                        covered.push(cid)
-                    }
-                }
-            }
-            _ => (),
-        }
-    }
-    covered
-}
-
-priv fn inbox_build_one(t: InboxTxInput, open_proposals: Vec<Proposal>) -> Option<InboxItem> {
-    let attached: Vec<Proposal> = []
-    let has_loan_change: bool = false
-    let has_fx_transfer: bool = false
-    let has_transfer: bool = false
-    let has_split: bool = false
-    let has_category_proposal: bool = false
-
-    for i in 0u64..open_proposals.len() {
-        let p: Proposal = open_proposals[i].clone()
-        match p.payload.clone() {
-            ProposalPayload.LinkLoanPayment { credit_tx_id, .. } => {
-                if credit_tx_id == t.tx_id {
-                    attached.push(p)
-                }
-            }
-            ProposalPayload.ExplainLoanChange { credit_tx_id, .. } => {
-                if credit_tx_id == t.tx_id {
-                    has_loan_change = true
-                    attached.push(p)
-                }
-            }
-            ProposalPayload.LinkTransfer { from_tx_id, to_tx_id, cross_currency } => {
-                if from_tx_id == t.tx_id || to_tx_id == t.tx_id {
-                    if cross_currency {
-                        has_fx_transfer = true
-                    } else {
-                        has_transfer = true
-                    }
-                    attached.push(p)
-                }
-            }
-            ProposalPayload.SetCategory { tx_id, category_id } => {
-                if tx_id == t.tx_id {
-                    if category_id is Option.Some {
-                        has_category_proposal = true
-                    }
-                    attached.push(p)
-                }
-            }
-            ProposalPayload.SplitNeeded { tx_id } => {
-                if tx_id == t.tx_id {
-                    has_split = true
-                    attached.push(p)
-                }
-            }
-        }
-    }
-
-    let reasons: Vec<str> = []
-    if has_loan_change {
-        reasons.push("loan_payment_changed".clone())
-    } else if t.unlinked_loan_credit {
-        reasons.push("loan_payment".clone())
-    }
-    if has_fx_transfer {
-        reasons.push("cross_currency_transfer".clone())
-    } else if has_transfer {
-        reasons.push("transfer".clone())
-    }
-    if t.wait_for_link_expired && !t.unlinked_loan_credit {
-        reasons.push("wait_for_link_expired".clone())
-    }
-    if t.in_transit_expired && !t.unlinked_loan_credit {
-        reasons.push("in_transit_expired".clone())
-    }
-    if t.ask_rule_name is Option.Some {
-        reasons.push("ask_rule".clone())
-    }
-    if has_split {
-        reasons.push("split".clone())
-    }
-    if has_category_proposal {
-        reasons.push("proposal".clone())
-    }
-    if t.uncategorized && !t.unlinked_loan_credit {
-        reasons.push("uncategorized".clone())
-    }
-
-    if reasons.len() == 0u64 {
-        return Option<InboxItem>.None
-    }
-
-    let sorted_proposals: Vec<Proposal> = inbox_sort_proposals(attached)
-    Option.Some(InboxItem {
-        transaction_id: t.tx_id.clone(),
-        account_id: t.account_id.clone(),
-        date: t.date.clone(),
-        payee: t.payee.clone(),
-        bank_text: t.bank_text.clone(),
-        commodity: t.commodity.clone(),
-        amount: lg_display_dec(t.amount, t.commodity.clone()),
-        pending: t.pending,
-        reasons: reasons,
-        proposals: sorted_proposals,
-        latest_log: t.latest_log.clone(),
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Public inbox builder
 // ---------------------------------------------------------------------------
 
-/// Builds the review inbox from candidate transactions and proposals.
-/// Only `ProposalStatus.Open` proposals are considered.
-/// Items are sorted by `date DESC, transaction_id ASC`; each item's attached
-/// proposals are sorted by `score DESC, id ASC`.
-pub fn build_inbox_items(txns: Vec<InboxTxInput>, proposals: Vec<Proposal>) -> InboxResult {
-    let open_proposals: Vec<Proposal> = []
-    for i in 0u64..proposals.len() {
-        let p: Proposal = proposals[i].clone()
-        if p.status == ProposalStatus.Open {
-            open_proposals.push(p)
-        }
-    }
-
-    let covered_by_loan_change: Vec<str> = inbox_collect_covered_credits(open_proposals.clone())
-
+/// Builds the proposal-based review inbox from open proposals and live
+/// transaction summaries. Only `ProposalStatus.Open` proposals with at least
+/// one live transaction are emitted. Items are sorted by `date_max DESC, proposal.id ASC`.
+pub fn build_inbox_from_proposals(
+    open_proposals: Vec<Proposal>,
+    tx_summaries: Vec<InboxTxSummary>,
+) -> InboxResult {
     let items: Vec<InboxItem> = []
-    for i in 0u64..txns.len() {
-        let t: InboxTxInput = txns[i].clone()
-        if t.wait_for_link && !t.wait_for_link_expired && !t.unlinked_loan_credit {
-            let has_open_xfer: bool = false
-            for j in 0u64..open_proposals.len() {
-                if open_proposals[j].kind == ProposalKind.Transfer
-                    && inbox_contains_str(open_proposals[j].tx_ids.clone(), t.tx_id.clone())
-                {
-                    has_open_xfer = true
-                    break
-                }
-            }
-            if !has_open_xfer {
-                continue
-            }
-        }
-        if t.unlinked_loan_credit && inbox_contains_str(covered_by_loan_change.clone(), t.tx_id.clone()) {
+    let distinct_tx_ids: Vec<str> = []
+    for i in 0u64..open_proposals.len() {
+        let p: Proposal = open_proposals[i].clone()
+        if p.status != ProposalStatus.Open {
             continue
         }
-        match inbox_build_one(t, open_proposals.clone()) {
-            Option.Some(item) => items.push(item),
-            Option.None => (),
+        let matched: Vec<InboxTxSummary> = []
+        let seen_in_prop: Vec<str> = []
+        for j in 0u64..p.tx_ids.len() {
+            let tid: str = p.tx_ids[j].clone()
+            if inbox_contains_str(seen_in_prop.clone(), tid.clone()) {
+                continue
+            }
+            match inbox_find_tx(tx_summaries.view_of(), tid.clone()) {
+                Option.Some(s) => {
+                    seen_in_prop.push(tid)
+                    matched.push(s)
+                }
+                Option.None => (),
+            }
         }
+        if matched.len() == 0u64 {
+            continue
+        }
+        let ordered: Vec<InboxTxSummary> = match p.payload.clone() {
+            ProposalPayload.LinkTransfer { from_tx_id, to_tx_id, .. } => {
+                let from_opt: Option<InboxTxSummary> = inbox_find_tx(matched.view_of(), from_tx_id.clone())
+                let to_opt: Option<InboxTxSummary> = inbox_find_tx(matched.view_of(), to_tx_id.clone())
+                match (from_opt, to_opt) {
+                    (Option.Some(ft), Option.Some(tt)) => {
+                        let pair: Vec<InboxTxSummary> = [ft, tt]
+                        for k in 0u64..matched.len() {
+                            if matched[k].id != from_tx_id && matched[k].id != to_tx_id {
+                                pair.push(matched[k].clone())
+                            }
+                        }
+                        pair
+                    }
+                    _ => inbox_sort_txs(matched),
+                }
+            }
+            _ => inbox_sort_txs(matched),
+        }
+        let date_min: str = ordered[0u64].date.clone()
+        let date_max: str = ordered[0u64].date.clone()
+        for k in 0u64..ordered.len() {
+            let d: str = ordered[k].date.clone()
+            if inbox_str_lt(d.clone(), date_min.clone()) {
+                date_min = d.clone()
+            }
+            if inbox_str_lt(date_max.clone(), d.clone()) {
+                date_max = d
+            }
+            let oid: str = ordered[k].id.clone()
+            if !inbox_contains_str(distinct_tx_ids.clone(), oid.clone()) {
+                distinct_tx_ids.push(oid)
+            }
+        }
+        let rep: InboxTxSummary = ordered[0u64].clone()
+        let count: u64 = ordered.len()
+        let reason: str = proposal_effective_reason(p.clone())
+        items.push(InboxItem {
+            proposal: p,
+            reason: reason,
+            count: count,
+            date_min: date_min,
+            date_max: date_max,
+            account_id: rep.account_id,
+            payee: rep.payee,
+            bank_text: rep.bank_text,
+            commodity: rep.commodity,
+            amount: rep.amount,
+            pending: rep.pending,
+            latest_log: rep.latest_log,
+            transactions: ordered,
+        })
     }
-
     let sorted: Vec<InboxItem> = inbox_sort_items(items)
     let total: u64 = sorted.len()
-    InboxResult { items: sorted, total: total }
+    InboxResult {
+        items: sorted,
+        total: total,
+        transaction_count: distinct_tx_ids.len(),
+    }
 }

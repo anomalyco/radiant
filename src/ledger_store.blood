@@ -4488,12 +4488,20 @@ pub fn ledger_create_manual_transaction(
                 let inner: Result<(Id<BatchTag>, Id<TransactionTag>), AppError> = try {
                     Result<(Id<BatchTag>, Id<TransactionTag>), AppError>.Ok {
                         value: provide { sql.InTx(tx.id()) } {
-                            lg_create_manual_tx_in_tx(
+                            let created: (Id<BatchTag>, Id<TransactionTag>) = lg_create_manual_tx_in_tx(
                                 ws_in.clone(), acc_in.clone(), ext_in.clone(), date_in.clone(),
                                 clean_amount, comm_in.clone(), payee_in.clone(), cat_in.clone(), notes_in.clone(),
                                 uncat_in.clone(), batch_in.clone(), tx_id_in.clone(),
                                 p1_in.clone(), p2_in.clone(), now_in.clone(),
                             )?
+                            let need_uncat_sync: bool = match cat_in.clone() {
+                                Option.None => true,
+                                Option.Some(c) => c.raw == uncat_in.raw,
+                            }
+                            if need_uncat_sync {
+                                ib_sql_sync_uncat_tx_ids(ws_in.clone(), [created.1.raw.clone()], now_in.clone())?
+                            }
+                            created
                         }
                     }
                 } catch {
@@ -5070,6 +5078,16 @@ priv struct LgCatPostingRow {
     primary: bool,
 }
 
+@derive(Eq, Show)
+priv struct LgCatPropMeta {
+    tx_id: str,
+    account_id: str,
+    commodity: str,
+    amount: decimal.Decimal,
+    pending: bool,
+    payee: Option<str>,
+}
+
 priv struct LgCatInput {
     targets: Vec<CatTarget>,
     history: Vec<CatHistoryRow>,
@@ -5085,6 +5103,9 @@ priv struct LgCatInput {
     target_primaries: Vec<(str, str, str, decimal.Decimal)>,
     expired_transit_ids: Vec<str>,
     expired_wait_ids: Vec<str>,
+    expired_wait_prop_ids: Vec<str>,
+    open_xfer_tx_ids: Vec<str>,
+    prop_metas: Vec<LgCatPropMeta>,
 }
 
 @derive(sql.Row)
@@ -5559,9 +5580,11 @@ pub fn ledger_find_expired_in_transit_ids(
     out
 }
 
-/// In `hands_off` workspaces only, returns IDs of live, settled, unlinked, uncategorized
-/// transactions older than `WAIT_FOR_LINK_MAX_DAYS` (14 days) whose winning enabled rule
-/// is `RuleAction.WaitForLink`.
+/// Returns IDs of live, settled, unlinked, uncategorized transactions older than
+/// `WAIT_FOR_LINK_MAX_DAYS` (14 days) whose winning enabled rule is `RuleAction.WaitForLink`.
+/// In `hands_off`, returns all such rows for auto-categorization. In `balanced`/`hands_on`,
+/// excludes rows already in an `open` or `rejected` `category` proposal with
+/// `reason == "wait_for_link_expired"` so sync opens their proposal once without looping.
 pub fn ledger_find_expired_wait_for_link_ids(
     ws_id: Id<WorkspaceTag>,
 ) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { AppError } {
@@ -5573,9 +5596,6 @@ pub fn ledger_find_expired_wait_for_link_ids(
     let hands_off: bool = match mode_row {
         Option.Some(r) => r.val == "hands_off",
         Option.None => false,
-    }
-    if !hands_off {
-        return []
     }
     let enabled_rules: Vec<Rule> = ledger_load_enabled_rules(ws_raw.clone())?
     let has_wait: bool = false
@@ -5602,6 +5622,26 @@ pub fn ledger_find_expired_wait_for_link_ids(
     }
     if stale_ids.len() == 0u64 {
         return []
+    }
+    let already_proposed: Vec<str> = []
+    if !hands_off {
+        let cat_props: Vec<Proposal> = ib_load_proposals(
+            ws_raw.clone(),
+            Option<ProposalStatus>.None,
+            Option.Some(ProposalKind.Category),
+        )?
+        for i in 0u64..cat_props.len() {
+            let cp: Proposal = cat_props[i].clone()
+            let active_or_rej: bool = cp.status == ProposalStatus.Open || cp.status == ProposalStatus.Rejected
+            if active_or_rej && cp.reason == "wait_for_link_expired" {
+                for j in 0u64..cp.tx_ids.len() {
+                    let tid: str = cp.tx_ids[j].clone()
+                    if !lg_vec_contains(already_proposed.clone(), tid.clone()) {
+                        already_proposed.push(tid)
+                    }
+                }
+            }
+        }
     }
     let loan_ids: Vec<str> = ln_load_loan_ids(ws_raw.clone())?
     let uncat_id: str = lg_uncat_id_for_ws(ws_raw.clone())?.raw
@@ -5667,7 +5707,9 @@ pub fn ledger_find_expired_wait_for_link_ids(
                     }
                     match pick_rule(enabled_rules.clone(), rule_in) {
                         Option.Some(rule) => {
-                            if rule.action is RuleAction.WaitForLink {
+                            if (rule.action is RuleAction.WaitForLink)
+                                && (hands_off || !lg_vec_contains(already_proposed.clone(), t.id.clone()))
+                            {
                                 out.push(t.id)
                             }
                         }
@@ -5846,6 +5888,8 @@ priv fn lg_build_categorize_input(
     let target_primaries: Vec<(str, str, str, decimal.Decimal)> = []
     let expired_transit_ids: Vec<str> = []
     let expired_wait_ids: Vec<str> = []
+    let expired_wait_prop_ids: Vec<str> = []
+    let prop_metas: Vec<LgCatPropMeta> = []
 
     for i in 0u64..tx_rows.len() {
         let t: LgCatTxRow = tx_rows[i].clone()
@@ -5957,6 +6001,7 @@ priv fn lg_build_categorize_input(
                 target_uncat_postings.push((t.id.clone(), non_primary[0u64].id.clone()))
                 target_has_source.push((t.id.clone(), t.source_transaction_id is Option.Some))
                 target_primaries.push((t.id.clone(), prim.account_id.clone(), prim.commodity.clone(), amt.abs()))
+                prop_metas.push(LgCatPropMeta { tx_id: t.id.clone(), account_id: prim.account_id.clone(), commodity: prim.commodity.clone(), amount: amt, pending: false, payee: t.payee.clone() })
             }
             continue
         }
@@ -5995,6 +6040,10 @@ priv fn lg_build_categorize_input(
                                         target_primaries.push((t.id.clone(), prim.account_id.clone(), prim.commodity.clone(), amt.abs()))
                                     } else {
                                         skipped_rule_count += 1u64
+                                        if !pending && age > WAIT_FOR_LINK_MAX_DAYS {
+                                            expired_wait_prop_ids.push(t.id.clone())
+                                            prop_metas.push(LgCatPropMeta { tx_id: t.id.clone(), account_id: prim.account_id.clone(), commodity: prim.commodity.clone(), amount: amt, pending: false, payee: t.payee.clone() })
+                                        }
                                         let msg: str = rule_log_message(rule, Option<str>.None)
                                         if lg_latest_active_log_message(all_changes.view_of(), t.id.clone()) != Option.Some(msg.clone()) {
                                             rule_logs.push((t.id.clone(), msg))
@@ -6034,6 +6083,7 @@ priv fn lg_build_categorize_input(
                 target_uncat_postings.push((t.id.clone(), non_primary[0u64].id.clone()))
                 target_has_source.push((t.id.clone(), t.source_transaction_id is Option.Some))
                 target_primaries.push((t.id.clone(), prim.account_id.clone(), prim.commodity.clone(), amt.abs()))
+                prop_metas.push(LgCatPropMeta { tx_id: t.id.clone(), account_id: prim.account_id.clone(), commodity: prim.commodity.clone(), amount: amt, pending: pending, payee: t.payee.clone() })
             }
         } else if !pending {
             let cat_cnt: u64 = 0u64
@@ -6082,6 +6132,9 @@ priv fn lg_build_categorize_input(
         target_primaries: target_primaries,
         expired_transit_ids: expired_transit_ids,
         expired_wait_ids: expired_wait_ids,
+        expired_wait_prop_ids: expired_wait_prop_ids,
+        open_xfer_tx_ids: open_xfer_tx_ids,
+        prop_metas: prop_metas,
     }
 }
 
@@ -6631,53 +6684,133 @@ priv fn lg_apply_categorize_plan(
     }
 }
 
+priv fn lg_cat_dedupe_key_for(
+    metas: [LgCatPropMeta],
+    tx_id: str,
+    reason: str,
+    suggested_category_id: Option<str>,
+) -> Option<str> {
+    for i in 0u64..metas.len() {
+        if metas[i].tx_id == tx_id {
+            let m: LgCatPropMeta = metas[i].clone()
+            return category_dedupe_key(
+                m.account_id, m.commodity, m.amount, m.pending, m.payee, reason, suggested_category_id,
+            )
+        }
+    }
+    Option<str>.None
+}
+
 priv fn lg_cat_sync_proposals(
     ws_raw: str,
+    hands_off: bool,
     rule_asks: Vec<(str, str)>,
     suggestions: Vec<CatSuggestion>,
+    targets: Vec<CatTarget>,
+    prop_metas: Vec<LgCatPropMeta>,
+    expired_transit_ids: Vec<str>,
+    expired_wait_prop_ids: Vec<str>,
+    open_xfer_tx_ids: Vec<str>,
     resolved_tx_ids: Vec<str>,
     now: str,
-) -> () needs { sql.Db } fails { AppError } {
-    let incoming: Vec<Proposal> = []
-    for i in 0u64..rule_asks.len() {
-        let (tx_id, rname) = rule_asks[i].clone()
-        incoming.push(Proposal {
-            id: category_proposal_id(tx_id.clone(), Option<str>.None),
-            kind: ProposalKind.Category,
-            status: ProposalStatus.Open,
-            tx_ids: [tx_id.clone()],
-            payload: ProposalPayload.SetCategory { tx_id: tx_id, category_id: Option<str>.None },
-            evidence: ["Rule '${rname}': ask"],
-            score: 0i64,
-        })
-    }
-    for i in 0u64..suggestions.len() {
-        let s: CatSuggestion = suggestions[i].clone()
-        if s.split {
-            incoming.push(Proposal {
-                id: split_proposal_id(s.tx_id.clone()),
-                kind: ProposalKind.Split,
-                status: ProposalStatus.Open,
-                tx_ids: [s.tx_id.clone()],
-                payload: ProposalPayload.SplitNeeded { tx_id: s.tx_id },
-                evidence: [s.evidence],
-                score: s.score,
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let split_incoming: Vec<Proposal> = []
+    let split_tx_ids: Vec<str> = []
+    if !hands_off {
+        let cat_entries: Vec<IbCatProposalEntry> = []
+        let suggested_tx_ids: Vec<str> = []
+        for i in 0u64..rule_asks.len() {
+            let (tx_id, rname) = rule_asks[i].clone()
+            cat_entries.push(IbCatProposalEntry {
+                tx_id: tx_id,
+                reason: "ask_rule".clone(),
+                dedupe_key: Option<str>.None,
+                category_id: Option<str>.None,
+                evidence: ["Rule '${rname}': ask"],
+                score: 0i64,
             })
-        } else {
-            incoming.push(Proposal {
-                id: category_proposal_id(s.tx_id.clone(), s.category_id.clone()),
-                kind: ProposalKind.Category,
-                status: ProposalStatus.Open,
-                tx_ids: [s.tx_id.clone()],
-                payload: ProposalPayload.SetCategory { tx_id: s.tx_id, category_id: s.category_id },
-                evidence: [s.evidence],
-                score: s.score,
+        }
+        for i in 0u64..suggestions.len() {
+            let s: CatSuggestion = suggestions[i].clone()
+            suggested_tx_ids.push(s.tx_id.clone())
+            if s.split {
+                split_tx_ids.push(s.tx_id.clone())
+                split_incoming.push(Proposal {
+                    id: split_proposal_id(s.tx_id.clone()),
+                    kind: ProposalKind.Split,
+                    status: ProposalStatus.Open,
+                    reason: "split".clone(),
+                    tx_ids: [s.tx_id.clone()],
+                    payload: ProposalPayload.SplitNeeded { tx_id: s.tx_id },
+                    evidence: [s.evidence],
+                    score: s.score,
+                })
+            } else {
+                let dk: Option<str> = lg_cat_dedupe_key_for(
+                    prop_metas.view_of(), s.tx_id.clone(), "ambiguous_history".clone(), s.category_id.clone(),
+                )
+                cat_entries.push(IbCatProposalEntry {
+                    tx_id: s.tx_id,
+                    reason: "ambiguous_history".clone(),
+                    dedupe_key: dk,
+                    category_id: s.category_id,
+                    evidence: [s.evidence],
+                    score: s.score,
+                })
+            }
+        }
+        for i in 0u64..targets.len() {
+            let tid: str = targets[i].tx_id.clone()
+            if lg_vec_contains(resolved_tx_ids.clone(), tid.clone())
+                || lg_vec_contains(suggested_tx_ids.clone(), tid.clone())
+                || lg_vec_contains(open_xfer_tx_ids.clone(), tid.clone())
+            {
+                continue
+            }
+            let reason: str = if lg_vec_contains(expired_transit_ids.clone(), tid.clone()) {
+                "in_transit_expired".clone()
+            } else {
+                "uncategorized".clone()
+            }
+            let dk: Option<str> = lg_cat_dedupe_key_for(
+                prop_metas.view_of(), tid.clone(), reason.clone(), Option<str>.None,
+            )
+            cat_entries.push(IbCatProposalEntry {
+                tx_id: tid,
+                reason: reason,
+                dedupe_key: dk,
+                category_id: Option<str>.None,
+                evidence: [],
+                score: 0i64,
             })
+        }
+        for i in 0u64..expired_wait_prop_ids.len() {
+            let wid: str = expired_wait_prop_ids[i].clone()
+            if lg_vec_contains(resolved_tx_ids.clone(), wid.clone())
+                || lg_vec_contains(open_xfer_tx_ids.clone(), wid.clone())
+            {
+                continue
+            }
+            let dk: Option<str> = lg_cat_dedupe_key_for(
+                prop_metas.view_of(), wid.clone(), "wait_for_link_expired".clone(), Option<str>.None,
+            )
+            cat_entries.push(IbCatProposalEntry {
+                tx_id: wid,
+                reason: "wait_for_link_expired".clone(),
+                dedupe_key: dk,
+                category_id: Option<str>.None,
+                evidence: [],
+                score: 0i64,
+            })
+        }
+        if cat_entries.len() > 0u64 {
+            ib_sql_upsert_category_proposals(ws_raw.clone(), cat_entries, now.clone())?
         }
     }
     try {
-        if incoming.len() > 0u64 {
-            let _ = ib_sql_sync_proposals(ws_raw.clone(), incoming, [], [], now.clone())?
+        if split_incoming.len() > 0u64 {
+            let _ = ib_sql_sync_proposals(ws_raw.clone(), split_incoming, [], [], now.clone())?
+            ib_sql_withdraw_for_txs(ws_raw.clone(), split_tx_ids, ["category".clone()], now.clone())?
         }
         if resolved_tx_ids.len() > 0u64 {
             ib_sql_withdraw_for_txs(ws_raw, resolved_tx_ids, ["category".clone(), "split".clone()], now)?
@@ -6772,9 +6905,10 @@ pub fn ledger_auto_categorize_with_emb(
                     Result<CategorizeResult, AppError>.Ok {
                         value: provide { sql.InTx(tx.id()) } {
                             let policy: CatPolicy = lg_load_cat_policy(ws_in.clone(), mode_in, initial_sync)?
+                            let hands_off_mode: bool = policy.mode is CategorizeMode.HandsOff
                             let input: LgCatInput = lg_build_categorize_input(
                                 ws_in.clone(), uncat_in.raw.clone(), transit_in.clone(), payment_in.clone(),
-                                only_in.clone(), today_in.clone(), policy.mode is CategorizeMode.HandsOff, initial_sync,
+                                only_in.clone(), today_in.clone(), hands_off_mode, initial_sync,
                             )?
                             let skip_rule_n: u64 = input.skipped_rule_count
                             let rule_hold_n: u64 = input.rule_holds.len()
@@ -6791,6 +6925,11 @@ pub fn ledger_auto_categorize_with_emb(
                                 input.expired_transit_ids.view_of(), plan.decisions.view_of(), plan.payments.view_of(),
                             )
                             let rule_asks_copy: Vec<(str, str)> = input.rule_asks.clone()
+                            let targets_copy: Vec<CatTarget> = input.targets.clone()
+                            let prop_metas_copy: Vec<LgCatPropMeta> = input.prop_metas.clone()
+                            let expired_transit_copy: Vec<str> = input.expired_transit_ids.clone()
+                            let expired_wait_prop_copy: Vec<str> = input.expired_wait_prop_ids.clone()
+                            let open_xfer_copy: Vec<str> = input.open_xfer_tx_ids.clone()
                             let resolved_ids: Vec<str> = []
                             for ri in 0u64..plan.decisions.len() {
                                 resolved_ids.push(plan.decisions[ri].tx_id.clone())
@@ -6831,7 +6970,11 @@ pub fn ledger_auto_categorize_with_emb(
                                 }
                                 Option<Id<BatchTag>>.None
                             }
-                            lg_cat_sync_proposals(ws_in.clone(), rule_asks_copy, plan.suggestions.clone(), resolved_ids, now_in.clone())?
+                            lg_cat_sync_proposals(
+                                ws_in.clone(), hands_off_mode, rule_asks_copy, plan.suggestions.clone(),
+                                targets_copy, prop_metas_copy, expired_transit_copy, expired_wait_prop_copy,
+                                open_xfer_copy, resolved_ids, now_in.clone(),
+                            )?
                             CategorizeResult {
                                 batch_id: applied_batch,
                                 categorized_count: plan.decisions.len() + refund_n,
@@ -7505,6 +7648,7 @@ priv fn lg_tm_make_proposal(pair: TmPair, status: ProposalStatus) -> Proposal {
         id: transfer_proposal_id(pair.from_tx_id.clone(), pair.to_tx_id.clone()),
         kind: ProposalKind.Transfer,
         status: status,
+        reason: if fx { "cross_currency_transfer".clone() } else { "transfer".clone() },
         tx_ids: [pair.from_tx_id.clone(), pair.to_tx_id.clone()],
         payload: ProposalPayload.LinkTransfer {
             from_tx_id: pair.from_tx_id.clone(),
@@ -7964,6 +8108,29 @@ pub fn ledger_delete_account(
                     }
                 }
                 lg_sql_delete_tx_batch(ws_in.clone(), plan.delete_tx_ids.clone())?
+                let del_prop_tx_ids: Vec<str> = plan.delete_tx_ids.clone()
+                for i in 0u64..plan.other_txs.len() {
+                    if plan.other_txs[i].2.deleted_at is Option.Some {
+                        let dtid: str = plan.other_txs[i].0.raw.clone()
+                        if !lg_vec_contains(del_prop_tx_ids.clone(), dtid.clone()) {
+                            del_prop_tx_ids.push(dtid)
+                        }
+                    }
+                }
+                for i in 0u64..purge_ids.len() {
+                    let ptid: str = purge_ids[i].clone()
+                    if !lg_vec_contains(del_prop_tx_ids.clone(), ptid.clone()) {
+                        del_prop_tx_ids.push(ptid)
+                    }
+                }
+                if del_prop_tx_ids.len() > 0u64 {
+                    ib_sql_withdraw_for_txs(
+                        ws_in.clone(),
+                        del_prop_tx_ids,
+                        ["category".clone(), "split".clone(), "transfer".clone(), "loan".clone(), "loan_change".clone()],
+                        now_in.clone(),
+                    )?
+                }
                 match plan.del_reduced.source_account_id.clone() {
                     Option.Some(sa_id) => {
                         lg_sql_deactivate_tx_changes(ws_in.clone(), purge_ids)?
@@ -8510,8 +8677,21 @@ priv fn lg_patch_transaction_inner(
                 lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, 0u64, tx_cnt, total_ops, now_in.clone())?
                 if deleted_in == Option.Some(true) {
                     ib_sql_withdraw_for_txs(ws_in.clone(), [tx_in.raw.clone()], ["category".clone(), "split".clone(), "transfer".clone(), "loan".clone(), "loan_change".clone()], now_in.clone())?
-                } else if category_in is Option.Some {
-                    ib_sql_withdraw_for_txs(ws_in.clone(), [tx_in.raw.clone()], ["category".clone(), "split".clone()], now_in.clone())?
+                } else {
+                    if category_in is Option.Some {
+                        ib_sql_withdraw_for_txs(ws_in.clone(), [tx_in.raw.clone()], ["category".clone(), "split".clone()], now_in.clone())?
+                    }
+                    let set_uncat: bool = match category_in.clone() {
+                        Option.Some(c) => c.raw == uncat_in.raw,
+                        Option.None => false,
+                    }
+                    if payee_set || set_uncat || deleted_in == Option.Some(false) {
+                        try {
+                            ib_sql_sync_uncat_tx_ids(ws_in.clone(), [tx_in.raw.clone()], now_in.clone())?
+                        } catch {
+                            _e => fail sql.Error.Internal
+                        }
+                    }
                 }
             }
             Result<bool, AppError>.Ok { value: true }
@@ -10398,6 +10578,38 @@ pub fn ledger_undo_batch(
                     "UPDATE \"change\" SET active = ? WHERE workspace_id = ? AND batch_id = ?",
                     [sql.bool(plan.new_active), sql.text(ws_in.clone()), sql.text(plan.root_batch_id.clone())],
                 )?
+                let undo_withdraw_all: Vec<str> = plan.drop_tx_ids.clone()
+                let undo_withdraw_cat: Vec<str> = []
+                let undo_uncat_cands: Vec<str> = []
+                for i in 0u64..plan.upsert_txs.len() {
+                    let utx: ReducedTransaction = plan.upsert_txs[i].clone()
+                    let uid: str = utx.id.raw.clone()
+                    if utx.deleted_at is Option.Some {
+                        undo_withdraw_all.push(uid)
+                    } else {
+                        let linked: bool = false
+                        let np_cnt: u64 = 0u64
+                        let on_uncat: bool = false
+                        for j in 0u64..utx.postings.len() {
+                            if utx.postings[j].transfer_id is Option.Some {
+                                linked = true
+                            }
+                            if !utx.postings[j].primary {
+                                np_cnt += 1u64
+                                if utx.postings[j].account_id.raw == uncat_in.raw {
+                                    on_uncat = true
+                                }
+                            }
+                        }
+                        if linked {
+                            undo_withdraw_all.push(uid)
+                        } else if np_cnt == 1u64 && on_uncat {
+                            undo_uncat_cands.push(uid)
+                        } else {
+                            undo_withdraw_cat.push(uid)
+                        }
+                    }
+                }
                 lg_sql_project_account_batch(ws_in.clone(), plan.upsert_accs)?
                 lg_sql_delete_tx_batch(ws_in.clone(), plan.drop_tx_ids)?
                 lg_sql_delete_account_batch(ws_in.clone(), plan.delete_acc_ids)?
@@ -10429,6 +10641,29 @@ pub fn ledger_undo_batch(
                 )?
                 if updated == 0i64 {
                     fail sql.Error.UniqueViolation
+                }
+                if undo_withdraw_all.len() > 0u64 {
+                    ib_sql_withdraw_for_txs(
+                        ws_in.clone(),
+                        undo_withdraw_all,
+                        ["category".clone(), "split".clone(), "transfer".clone(), "loan".clone(), "loan_change".clone()],
+                        now_in.clone(),
+                    )?
+                }
+                if undo_withdraw_cat.len() > 0u64 {
+                    ib_sql_withdraw_for_txs(
+                        ws_in.clone(),
+                        undo_withdraw_cat,
+                        ["category".clone(), "split".clone()],
+                        now_in.clone(),
+                    )?
+                }
+                if undo_uncat_cands.len() > 0u64 {
+                    try {
+                        ib_sql_sync_uncat_tx_ids(ws_in.clone(), undo_uncat_cands, now_in.clone())?
+                    } catch {
+                        _e => fail sql.Error.Internal
+                    }
                 }
             }
             Result<LgUndoIds, AppError>.Ok {
@@ -12233,7 +12468,7 @@ pub fn lg_sync_source_incremental_in_tx(
     touched_source_account_ids: Vec<str>,
     touched_source_tx_ids: Vec<str>,
     touched_ext_ids: Vec<str>,
-) -> u64 needs { sql.Db } fails { AppError } {
+) -> u64 needs { sql.Db, std.sys.Clock } fails { AppError } {
     lg_sync_touched_accounts_in_tx(ws_raw.clone(), touched_source_account_ids)?
     if touched_source_tx_ids.len() == 0u64 && touched_ext_ids.len() == 0u64 {
         return 0u64
@@ -12292,10 +12527,27 @@ pub fn lg_sync_source_incremental_in_tx(
             delete_tx_ids.push(eid)
         }
     }
+    let withdraw_tx_ids: Vec<str> = delete_tx_ids.clone()
+    for i in 0u64..planned_txs.len() {
+        if planned_txs[i].deleted_at is Option.Some {
+            let dtid: str = planned_txs[i].id.raw.clone()
+            if !lg_vec_contains(withdraw_tx_ids.clone(), dtid.clone()) {
+                withdraw_tx_ids.push(dtid)
+            }
+        }
+    }
     let count: u64 = planned_txs.len()
     try {
         lg_sql_delete_tx_batch(ws_raw.clone(), delete_tx_ids)?
-        lg_sql_project_reduced_batch(ws_raw, planned_txs)?
+        lg_sql_project_reduced_batch(ws_raw.clone(), planned_txs)?
+        if withdraw_tx_ids.len() > 0u64 {
+            ib_sql_withdraw_for_txs(
+                ws_raw,
+                withdraw_tx_ids,
+                ["category".clone(), "split".clone(), "transfer".clone(), "loan".clone(), "loan_change".clone()],
+                lg_now(),
+            )?
+        }
     } catch {
         e => fail lg_map_sql(e)
     }
