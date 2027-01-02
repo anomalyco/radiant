@@ -17,6 +17,7 @@ const REASON_LABELS: Record<string, string> = {
   loan_payment: "loan payment",
   loan_payment_changed: "payment changed",
   wait_for_link_expired: "wait expired",
+  in_transit_expired: "transfer expired",
   ask_rule: "ask rule",
   split: "split",
   proposal: "proposal",
@@ -187,7 +188,9 @@ export function Inbox(props: Props) {
               {(item) => {
                 const proposals = () => openProposals(item)
                 const showInlineCategory = () =>
-                  !viewer() && item.reasons.includes("uncategorized") && !hasSetCategoryProposal(item)
+                  !viewer() &&
+                  (item.reasons.includes("uncategorized") || item.reasons.includes("in_transit_expired")) &&
+                  !hasSetCategoryProposal(item)
                 const title = () => item.payee || item.bank_text || "—"
                 const subtitle = () =>
                   item.payee && item.bank_text && item.bank_text !== item.payee ? item.bank_text : null

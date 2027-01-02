@@ -257,9 +257,11 @@ Transfer matching (`src/transfer_match.blood`, pure, rules-only, zero-AI, ported
 - **Modes & writes:** `balanced` and `hands_on` auto-link strict 1-edge clusters; `hands_off` also
   auto-links same-currency 2–3 biz day clue-backed and best-assignment pairs. Writes one undoable
   `pipeline` batch (`"Linked N transfer(s)"`) with `TransactionOp.Log` on each leg.
-- **One-sided transfer hold (`tm_looks_like_transfer_hold`):** skips auto-categorizing rows naming
-  another tracked account's `mask`/issuer + transfer wording (in all 3 modes) while waiting for
-  the other leg.
+- **Transfer hold & 14-day expiry:** detected transfers (provider `TRANSFER_*`/`LOAN_*`, fallback
+  `tm_looks_like_transfer_hold`) skip Tiers 1 & 2 and are held in `Transfers in transit` while
+  `<= 14` days old (or pending); after `14` days, unlinked `pipeline`-held rows expire and are
+  rethought via Tier 3 (normal thresholds in `balanced`/`hands_on`, default fallback in `hands_off`)
+  or moved to `Uncategorized` (and surfaced in Inbox as `in_transit_expired` before the next sync).
 
 Loans & escrow (`src/loans.blood` + `src/loans_store.blood`, stored beside the ledger in `loan`,
 untouched by `rebuild_workspace_ledger`, cleared on `dev/reset`):
