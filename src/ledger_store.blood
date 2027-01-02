@@ -104,6 +104,7 @@ pub struct CategorizeResult {
     pub skipped_low_confidence_count: u64 = 0u64,
     pub skipped_rule_count: u64 = 0u64,
     pub held_transfer_count: u64 = 0u64,
+    pub expired_transfer_count: u64 = 0u64,
     pub refund_count: u64 = 0u64,
     pub unmatched_count: u64,
 }
@@ -4951,6 +4952,7 @@ priv struct LgCatInput {
     skipped_rule_count: u64,
     refund_outflows: Vec<RefundOutflow>,
     target_primaries: Vec<(str, str, str, decimal.Decimal)>,
+    expired_transit_ids: Vec<str>,
 }
 
 @derive(sql.Row)
@@ -5177,11 +5179,57 @@ priv fn lg_latest_active_log_message(all_changes: [LedgerChange], tx_id: str) ->
     latest
 }
 
+priv fn lg_detect_transfer_hold_reason(
+    t: LgCatTxRow,
+    hold_text: str,
+    own_account_id: str,
+    tm_accs: Vec<TmAccount>,
+) -> Option<str> {
+    if cat_transfer_provider_category(t.category_primary.clone()) {
+        let code: str = match t.category_detailed.clone() {
+            Option.Some(d) => if d.len() > 0u64 { d } else { t.category_primary.clone() ?? "".clone() },
+            Option.None => t.category_primary.clone() ?? "".clone(),
+        }
+        return Option.Some("In transit: provider category ${code}")
+    }
+    if tm_looks_like_transfer_hold(hold_text, own_account_id, tm_accs) {
+        return Option.Some("In transit: payee matches tracked account".clone())
+    }
+    Option<str>.None
+}
+
+@derive(sql.Row)
+priv struct LgTransitIdDateRow {
+    id: str,
+    date: str,
+}
+
+/// Returns IDs of live, settled, unlinked transactions with a non-primary posting on
+/// `Transfers in transit` older than `WAIT_FOR_LINK_MAX_DAYS` (14 days).
+pub fn ledger_find_expired_in_transit_ids(
+    ws_id: Id<WorkspaceTag>,
+) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let today: str = lg_today()
+    let rows: Vec<LgTransitIdDateRow> = lg_query_as<LgTransitIdDateRow>(
+        "SELECT DISTINCT t.id, t.date FROM \"transaction\" t INNER JOIN posting p ON p.workspace_id = t.workspace_id AND p.transaction_id = t.id AND p.\"primary\" = 0 INNER JOIN account a ON a.workspace_id = p.workspace_id AND a.id = p.account_id AND a.system_kind = 'transfers_in_transit' WHERE t.workspace_id = ? AND t.deleted_at IS NULL AND t.pending = 0 AND p.transfer_id IS NULL ORDER BY t.date ASC, t.id ASC",
+        [sql.text(ws_id.raw)],
+    )?
+    let out: Vec<str> = []
+    for i in 0u64..rows.len() {
+        let age: i64 = iso_date_diff_days(today.clone(), rows[i].date.clone()) ?? 0i64
+        if age > WAIT_FOR_LINK_MAX_DAYS {
+            out.push(rows[i].id.clone())
+        }
+    }
+    out
+}
+
 priv fn lg_build_categorize_input(
     ws_raw: str,
     uncat_id: str,
     transit_id: str,
     only_tx_ids: Option<Vec<str>>,
+    today: str,
 ) -> LgCatInput needs { sql.Db } fails { AppError } {
     let acc_rows: Vec<LgCatAccountRow> = lg_query_as<LgCatAccountRow>(
         "SELECT id, parent_id, name, kind, system_kind, closed, description FROM account WHERE workspace_id = ? AND deleted_at IS NULL",
@@ -5254,20 +5302,25 @@ priv fn lg_build_categorize_input(
     let skipped_rule_count: u64 = 0u64
     let refund_outflows: Vec<RefundOutflow> = []
     let target_primaries: Vec<(str, str, str, decimal.Decimal)> = []
+    let expired_transit_ids: Vec<str> = []
 
     for i in 0u64..tx_rows.len() {
         let t: LgCatTxRow = tx_rows[i].clone()
         let primary_opt: Option<LgCatPostingRow> = Option<LgCatPostingRow>.None
         let non_primary: Vec<LgCatPostingRow> = []
-        let has_transfer: bool = false
+        let has_transfer_id: bool = false
+        let has_transit: bool = false
         for j in 0u64..posting_rows.len() {
             if posting_rows[j].transaction_id != t.id {
                 continue
             }
             let p: LgCatPostingRow = posting_rows[j].clone()
-            if (p.transfer_id is Option.Some) || p.account_id == transit_id {
-                has_transfer = true
+            if p.transfer_id is Option.Some {
+                has_transfer_id = true
                 break
+            }
+            if p.account_id == transit_id {
+                has_transit = true
             }
             if p.primary {
                 primary_opt = Option.Some(p)
@@ -5275,7 +5328,7 @@ priv fn lg_build_categorize_input(
                 non_primary.push(p)
             }
         }
-        if has_transfer {
+        if has_transfer_id {
             continue
         }
         let prim: LgCatPostingRow = match primary_opt {
@@ -5292,6 +5345,37 @@ priv fn lg_build_categorize_input(
         }
         let dkey: str = descriptor_key(lg_cat_raw_key_text(t.clone()))
         let pending: bool = t.pending != 0i64
+        if has_transit {
+            if non_primary.len() == 1u64 && non_primary[0u64].account_id == transit_id && !pending {
+                let in_scope: bool = match only_tx_ids.clone() {
+                    Option.None => true,
+                    Option.Some(ids) => lg_vec_contains(ids, t.id.clone()),
+                }
+                let age: i64 = iso_date_diff_days(today.clone(), t.date.clone()) ?? 0i64
+                if in_scope && age > WAIT_FOR_LINK_MAX_DAYS && !lg_vec_contains(loan_ids.clone(), prim.account_id.clone()) {
+                    let tflags: (bool, bool) = lg_cat_change_flags(all_changes.view_of(), t.id.clone(), uncat_id.clone())
+                    if !tflags.1 {
+                        expired_transit_ids.push(t.id.clone())
+                        targets.push(CatTarget {
+                            tx_id: t.id.clone(),
+                            date: t.date.clone(),
+                            pending: false,
+                            direction: direction,
+                            merchant_id: t.merchant_id.clone(),
+                            descriptor_key: dkey,
+                            category_primary: t.category_primary.clone(),
+                            category_detailed: t.category_detailed.clone(),
+                            transfer_hold: true,
+                            transfer_expired: true,
+                        })
+                        target_uncat_postings.push((t.id.clone(), non_primary[0u64].id.clone()))
+                        target_has_source.push((t.id.clone(), t.source_transaction_id is Option.Some))
+                        target_primaries.push((t.id.clone(), prim.account_id.clone(), prim.commodity.clone(), amt.abs()))
+                    }
+                }
+            }
+            continue
+        }
         if !pending && amt.is_negative() {
             refund_outflows.push(lg_cat_refund_outflow(t.clone(), prim.clone(), amt.abs(), dkey.clone(), non_primary.view_of(), options.view_of(), uncat_id.clone())?)
         }
@@ -5364,7 +5448,22 @@ priv fn lg_build_categorize_input(
                         Option.None => (),
                     }
                 }
-                let transfer_hold: bool = tm_looks_like_transfer_hold(hold_text, prim.account_id.clone(), tm_accs.clone())
+                let transfer_hold: bool = false
+                let transfer_expired: bool = false
+                match lg_detect_transfer_hold_reason(t.clone(), hold_text, prim.account_id.clone(), tm_accs.clone()) {
+                    Option.Some(reason) => {
+                        let age: i64 = iso_date_diff_days(today.clone(), t.date.clone()) ?? 0i64
+                        if pending || age <= WAIT_FOR_LINK_MAX_DAYS {
+                            rule_holds.push((t.id.clone(), reason))
+                            target_uncat_postings.push((t.id.clone(), non_primary[0u64].id.clone()))
+                            target_has_source.push((t.id.clone(), t.source_transaction_id is Option.Some))
+                            continue
+                        }
+                        transfer_hold = true
+                        transfer_expired = true
+                    }
+                    Option.None => (),
+                }
                 targets.push(CatTarget {
                     tx_id: t.id.clone(),
                     date: t.date.clone(),
@@ -5375,6 +5474,7 @@ priv fn lg_build_categorize_input(
                     category_primary: t.category_primary.clone(),
                     category_detailed: t.category_detailed.clone(),
                     transfer_hold: transfer_hold,
+                    transfer_expired: transfer_expired,
                 })
                 target_uncat_postings.push((t.id.clone(), non_primary[0u64].id.clone()))
                 target_has_source.push((t.id.clone(), t.source_transaction_id is Option.Some))
@@ -5423,6 +5523,7 @@ priv fn lg_build_categorize_input(
         skipped_rule_count: skipped_rule_count,
         refund_outflows: refund_outflows,
         target_primaries: target_primaries,
+        expired_transit_ids: expired_transit_ids,
     }
 }
 
@@ -5497,7 +5598,7 @@ priv fn lg_plan_refunds(
     let unmatched_count: u64 = 0u64
     for idx in 0u64..targets.len() {
         let t: CatTarget = targets[idx].clone()
-        if t.direction != TxDirection.Inflow || t.transfer_hold || cat_transfer_provider_category(t.category_primary.clone()) {
+        if t.direction != TxDirection.Inflow || t.transfer_hold || t.transfer_expired || cat_transfer_provider_category(t.category_primary.clone()) {
             remaining.push(t)
             continue
         }
@@ -5677,6 +5778,65 @@ priv fn lg_plan_cat_and_refunds(
     (merged_plan, rf_plan)
 }
 
+priv fn lg_count_expired_to_uncat(expired_ids: [str], decisions: [CatDecision]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..expired_ids.len() {
+        let tid: str = expired_ids[i].clone()
+        let decided: bool = false
+        for j in 0u64..decisions.len() {
+            if decisions[j].tx_id == tid {
+                decided = true
+                break
+            }
+        }
+        if !decided {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn lg_cat_batch_summary(cat_n: u64, hold_n: u64, expired_n: u64) -> str {
+    let parts: Vec<str> = []
+    if cat_n > 0u64 {
+        if cat_n == 1u64 {
+            parts.push("Categorized 1 transaction".clone())
+        } else {
+            parts.push("Categorized ${cat_n} transactions")
+        }
+    }
+    if hold_n > 0u64 {
+        if parts.len() == 0u64 {
+            if hold_n == 1u64 {
+                parts.push("Held 1 transfer in transit".clone())
+            } else {
+                parts.push("Held ${hold_n} transfers in transit")
+            }
+        } else {
+            parts.push("held ${hold_n} in transit")
+        }
+    }
+    if expired_n > 0u64 {
+        if parts.len() == 0u64 {
+            if expired_n == 1u64 {
+                parts.push("Expired 1 transfer in transit".clone())
+            } else {
+                parts.push("Expired ${expired_n} transfers in transit")
+            }
+        } else {
+            parts.push("expired ${expired_n} in transit")
+        }
+    }
+    let out: str = "".clone()
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
 priv fn lg_apply_categorize_plan(
     ws_raw: str,
     uncat_id: Id<LedgerAccountTag>,
@@ -5693,7 +5853,31 @@ priv fn lg_apply_categorize_plan(
     }
     for i in 0u64..plan.decisions.len() {
         let d: CatDecision = plan.decisions[i].clone()
-        actions.push((d.tx_id, d.category_id, d.log_message))
+        let msg: str = if lg_vec_contains(input.expired_transit_ids.clone(), d.tx_id.clone()) {
+            "In transit expired (14d) — ${d.log_message}"
+        } else {
+            d.log_message
+        }
+        actions.push((d.tx_id, d.category_id, msg))
+    }
+    let expired_to_uncat_n: u64 = 0u64
+    for i in 0u64..input.expired_transit_ids.len() {
+        let tid: str = input.expired_transit_ids[i].clone()
+        let decided: bool = false
+        for j in 0u64..plan.decisions.len() {
+            if plan.decisions[j].tx_id == tid {
+                decided = true
+                break
+            }
+        }
+        if !decided {
+            actions.push((
+                tid,
+                uncat_id.raw.clone(),
+                "In transit expired after 14 days; moved to Uncategorized for review".clone(),
+            ))
+            expired_to_uncat_n += 1u64
+        }
     }
     let any_source: bool = false
     for i in 0u64..actions.len() {
@@ -5813,28 +5997,9 @@ priv fn lg_apply_categorize_plan(
     }
     let cat_n: u64 = plan.decisions.len() + refund_ops.len()
     let hold_n: u64 = input.rule_holds.len()
-    let n: u64 = cat_n + hold_n
+    let n: u64 = cat_n + hold_n + expired_to_uncat_n
     let total_ops: u64 = to_insert_changes.len()
-    let summary: str = if cat_n > 0u64 && hold_n == 0u64 {
-        if cat_n == 1u64 {
-            "Categorized 1 transaction".clone()
-        } else {
-            "Categorized ${cat_n} transactions"
-        }
-    } else if cat_n == 0u64 && hold_n > 0u64 {
-        if hold_n == 1u64 {
-            "Held 1 transfer in transit".clone()
-        } else {
-            "Held ${hold_n} transfers in transit"
-        }
-    } else {
-        let cat_part: str = if cat_n == 1u64 {
-            "Categorized 1 transaction".clone()
-        } else {
-            "Categorized ${cat_n} transactions"
-        }
-        "${cat_part}, held ${hold_n} in transit"
-    }
+    let summary: str = lg_cat_batch_summary(cat_n, hold_n, expired_to_uncat_n)
     try {
         lg_sql_insert_tx_changes_batch(ws_raw.clone(), batch_id.clone(), BatchSource.Pipeline, to_insert_changes, now.clone())?
         lg_sql_project_reduced_batch(ws_raw.clone(), to_project)?
@@ -5932,13 +6097,15 @@ pub fn ledger_auto_categorize_with_emb(
         Option.None => (),
     }
     let sys: SystemAccounts = ensure_system_accounts(ws_id.clone())?
+    let today: str = lg_today()
     if dry_run {
         let policy: CatPolicy = lg_load_cat_policy(ws_id.raw.clone(), mode_override, initial_sync)?
         let input: LgCatInput = lg_build_categorize_input(
-            ws_id.raw.clone(), sys.uncategorized.raw.clone(), sys.in_transit.raw.clone(), only_tx_ids,
+            ws_id.raw.clone(), sys.uncategorized.raw.clone(), sys.in_transit.raw.clone(), only_tx_ids, today,
         )?
         let skip_rule_n: u64 = input.skipped_rule_count
         let hold_n: u64 = input.rule_holds.len()
+        let expired_n: u64 = input.expired_transit_ids.len()
         let (plan, rf_plan) = lg_plan_cat_and_refunds(
             input.targets, input.target_primaries, input.target_uncat_postings,
             input.refund_outflows, input.history, input.options, policy, "dry".clone(),
@@ -5954,6 +6121,7 @@ pub fn ledger_auto_categorize_with_emb(
             skipped_low_confidence_count: plan.skipped_low_confidence_count,
             skipped_rule_count: skip_rule_n,
             held_transfer_count: hold_n,
+            expired_transfer_count: expired_n,
             refund_count: refund_n,
             unmatched_count: plan.unmatched_count + rf_plan.unmatched_count,
         }
@@ -5966,6 +6134,7 @@ pub fn ledger_auto_categorize_with_emb(
     let only_in: Option<Vec<str>> = only_tx_ids.clone()
     let batch_in: Id<BatchTag> = batch_id.clone()
     let now_in: str = now.clone()
+    let today_in: str = today.clone()
     let mode_in: Option<CategorizeMode> = mode_override.clone()
     let abort_err: std.sync.Shared<std.sync.Mutex<Option<AppError>>> =
         std.sync.Shared.new_mutex<Option<AppError>>(Option<AppError>.None)
@@ -5980,16 +6149,20 @@ pub fn ledger_auto_categorize_with_emb(
                         value: provide { sql.InTx(tx.id()) } {
                             let policy: CatPolicy = lg_load_cat_policy(ws_in.clone(), mode_in, initial_sync)?
                             let input: LgCatInput = lg_build_categorize_input(
-                                ws_in.clone(), uncat_in.raw.clone(), transit_in.clone(), only_in.clone(),
+                                ws_in.clone(), uncat_in.raw.clone(), transit_in.clone(), only_in.clone(), today_in.clone(),
                             )?
                             let skip_rule_n: u64 = input.skipped_rule_count
                             let hold_n: u64 = input.rule_holds.len()
+                            let expired_n: u64 = input.expired_transit_ids.len()
                             let (plan, rf_plan) = lg_plan_cat_and_refunds(
                                 input.targets.clone(), input.target_primaries.clone(), input.target_uncat_postings.clone(),
                                 input.refund_outflows.clone(), input.history.clone(), input.options.clone(), policy, batch_in.raw.clone(),
                             )
                             let refund_n: u64 = rf_plan.refund_ops.len()
                             let rf_unmatched: u64 = rf_plan.unmatched_count
+                            let expired_to_uncat_n: u64 = lg_count_expired_to_uncat(
+                                input.expired_transit_ids.view_of(), plan.decisions.view_of(),
+                            )
                             let rule_asks_copy: Vec<(str, str)> = input.rule_asks.clone()
                             let resolved_ids: Vec<str> = []
                             for ri in 0u64..plan.decisions.len() {
@@ -6001,7 +6174,7 @@ pub fn ledger_auto_categorize_with_emb(
                             for ri in 0u64..input.rule_holds.len() {
                                 resolved_ids.push(input.rule_holds[ri].0.clone())
                             }
-                            let applied_batch: Option<Id<BatchTag>> = if plan.decisions.len() + refund_n + hold_n > 0u64 {
+                            let applied_batch: Option<Id<BatchTag>> = if plan.decisions.len() + refund_n + hold_n + expired_to_uncat_n > 0u64 {
                                 lg_apply_categorize_plan(
                                     ws_in.clone(), uncat_in.clone(), transit_in.clone(), batch_in.clone(), now_in.clone(),
                                     input, plan.clone(), rf_plan.refund_ops,
@@ -6036,6 +6209,7 @@ pub fn ledger_auto_categorize_with_emb(
                                 skipped_low_confidence_count: plan.skipped_low_confidence_count,
                                 skipped_rule_count: skip_rule_n,
                                 held_transfer_count: hold_n,
+                                expired_transfer_count: expired_n,
                                 refund_count: refund_n,
                                 unmatched_count: plan.unmatched_count + rf_unmatched,
                             }
