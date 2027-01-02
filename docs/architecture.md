@@ -1,6 +1,6 @@
 # radiant-blood architecture
 
-`radiant-blood` is a Blood 0.0.21, provider-neutral bank-sync server. It is a typed source
+`radiant-blood` is a Blood 0.0.30, provider-neutral bank-sync server. It is a typed source
 mirror of provider data (Plaid today) with OIDC sign-in against `account.anoma.ly`, slim
 browser sessions, workspace API tokens, MCP OAuth 2.1 authorization, RFC 8628 Device Flow,
 RBAC, encrypted provider credentials, an atomic lease-based sync engine, typed read queries,
@@ -736,19 +736,42 @@ Pages cover the landing page, workspace app (Accounts, Inbox, Activity, Settings
 
 ## Package wiring
 
-Blood 0.0.21 resolves first-party packages lockstep with the active toolchain via
-`Dep { source: .Blood }` from `https://github.com/anomalyco/blood.git` (`v0.0.21`) via
+Blood 0.0.30 resolves first-party packages lockstep with the active toolchain via
+`Dep { source: .Blood }` from `https://github.com/anomalyco/blood.git` (`v0.0.30`) via
 `package.lock`. `workspace.blood` lists only `["."]`; the `vendor` directory is completely
-removed (there is no vendored `pkg/` or `vendor` directory). `blood pkg lock` pins the exact
-official package trees in `package.lock` and `blood pkg fetch` materializes them under
-`.blood/pkgs/` for `blood check`, `blood test`, and `blood build`.
+removed (there is no vendored `pkg/` or `vendor` directory). `blood pkg lock` / `blood pkg update`
+pins the exact official package trees in `package.lock`, and `blood pkg fetch` materializes them
+in the package cache (`$BLOOD_PKG_CACHE`, default `~/.cache/blood/v1/pkgs`, alongside the
+query-v2 store and shared object cache under `$XDG_CACHE_HOME/blood`).
 
-All 9 dependencies (`decimal`, `sql`, `sql.sqlite`, `bsqlite`, `http`, `tls`, `tls.io`,
-`schedule`, and `verify`) resolve via `source: .Blood` from
-`https://github.com/anomalyco/blood.git` (`v0.0.21`) in `package.lock`. In `package.blood`,
+All 10 locked dependencies (`decimal`, `sql`, `sql.sqlite`, `bsqlite`, `http`, `html`, `tls`,
+`tls.io`, `schedule`, and `verify`) resolve via `source: .Blood` from
+`https://github.com/anomalyco/blood.git` (`v0.0.30`) in `package.lock`. In `package.blood`,
 `deps` declares `decimal` (with no capabilities), `sql` (`[.Clock]`),
-`sql.sqlite` and `bsqlite` (`[.Clock, .Fs, .Stdio]`), `http`
+`sql.sqlite` and `bsqlite` (`[.Clock, .Fs, .Random, .Stdio]`), `http`
 (`[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`), `tls` (`[.Fs]`), and `tls.io`
-(`[.Fs, .Net]`), `grants` declares `Grant { via: ["http", "schedule"], caps: [.Clock] }` for
-`http`'s transitive `schedule` dependency, and `test_deps` declares `verify` (with no
-capabilities).
+(`[.Fs, .Net]`), `grants` declares
+`Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }` for `http`'s transitive
+`schedule` dependency, and `test_deps` declares `verify` (with no capabilities). `main()` in
+`src/main.blood` (and `tools/seed/src/main.blood`) provides `tls.Unaudited` for `tls.Tls`,
+required by `http.Client.Reactor` and `http.ClientFetch` since Blood 0.0.27 (`tls.awslc` is the
+optional FFI alternative).
+
+Blood supports a project-local compiler pin via `toolchain: "0.0.30"` in `workspace.blood` (or a
+standalone `package.blood`, written by `blood toolchain use 0.0.30`; no `.toml` file is used).
+Override with `BLOOD_TOOLCHAIN=local` when running an isolated toolchain directly.
+
+### Recommended build and test flags (Blood 0.0.30)
+
+- Run with `RAYON_NUM_THREADS=4 BLOOD_JOBS=4 BLOOD_THREADS=4` (on 8-vCPU/16 GB workers, `JOBS=4`
+  beats `JOBS=8` on fresh-store builds because `JOBS=8` hits query-pool contention during `check`,
+  and stays around ~2.4–2.6 GiB peak RSS). Guard worker runs with
+  `systemd-run --user --scope -q -p MemoryMax=10500M -p MemorySwapMax=0`.
+- Keep `XDG_CACHE_HOME` (and `BLOOD_PKG_CACHE`) persistent across runs so the definition-granular
+  query-v2 store, verdict cache, and shared object cache stay warm (1-line body edits in
+  `src/ledger_store.blood` take ~0.24s for `blood check` and ~6–7s for `blood build --dev`).
+- Batch multiple test files into a single `blood test` invocation using the default native engine
+  (and `BLOOD_TEST_COHORT=1` for slightly faster multi-file runs). Avoid `BLOOD_TEST_VM=1` for
+  speed on `radiant-blood`'s pure tests (lower RSS, ~2.2x slower wall time than native). Use
+  `BLOOD_TEST_PROFILE=1` and `--self-profile` to inspect phase timings, and
+  `BLOOD_NO_VERDICT_CACHE=1` when forcing re-execution of cached passing tests.
