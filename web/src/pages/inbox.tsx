@@ -1,10 +1,11 @@
-import { createMemo, createResource, createSignal, For, Show } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, For, Show } from "solid-js"
 import { Button } from "@opencode/ui/button"
 import { wsApi, wsRead } from "../api"
 import type { BootWorkspace } from "../boot"
 import { formatCategoryName, formatMoney } from "../format"
 import type { Account, InboxItem, InboxResult, LoanChangeReason, Proposal } from "../types"
 import { attempt } from "../ui/feedback"
+import { TransactionDrawer } from "../ui/transaction-drawer"
 
 type Props = { workspace: BootWorkspace }
 
@@ -46,7 +47,9 @@ export function Inbox(props: Props) {
 
   const [inbox, { refetch }] = createResource(ws, (id) => wsRead<InboxResult>(id, "/inbox"))
   const [categories] = createResource(ws, (id) => wsRead<ReadonlyArray<Account>>(id, "/categories?include_balances=false"))
-  const [accounts] = createResource(ws, (id) => wsRead<ReadonlyArray<Account>>(id, "/accounts?include_closed=true"))
+  const [accounts] = createResource(ws, (id) =>
+    wsRead<ReadonlyArray<Account>>(id, "/accounts?include_closed=true&include_system=true"),
+  )
 
   const [busy, setBusy] = createSignal<string | null>(null)
   const [pickedCategory, setPickedCategory] = createSignal<Record<string, string>>({})
@@ -150,6 +153,28 @@ export function Inbox(props: Props) {
   const total = () => inbox.latest?.total ?? items().length
   const loading = () => inbox.loading && !inbox.latest
 
+  const [selectedId, setSelectedId] = createSignal<string | null>(null)
+  createEffect(() => {
+    ws()
+    setSelectedId(null)
+  })
+
+  const nameById = createMemo(() => {
+    const map = new Map<string, string>(accountNameById())
+    for (const [id, label] of categoryData().labelById) map.set(id, label)
+    return map
+  })
+
+  const stepSelection = (delta: -1 | 1) => {
+    const list = items()
+    const id = selectedId()
+    if (!id || list.length === 0) return
+    const idx = list.findIndex((r) => r.transaction_id === id)
+    if (idx === -1) return
+    const next = list[idx + delta]
+    if (next) setSelectedId(next.transaction_id)
+  }
+
   return (
     <main class="shell fade-in">
       <div class="section-heading">
@@ -196,7 +221,14 @@ export function Inbox(props: Props) {
                   item.payee && item.bank_text && item.bank_text !== item.payee ? item.bank_text : null
 
                 return (
-                  <tr>
+                  <tr
+                    data-clickable=""
+                    data-selected={selectedId() === item.transaction_id ? "" : undefined}
+                    onClick={(e) => {
+                      if ((e.target as HTMLElement | null)?.closest("button, select, input, textarea, a, label")) return
+                      setSelectedId((cur) => (cur === item.transaction_id ? null : item.transaction_id))
+                    }}
+                  >
                     <td class="nowrap muted">{item.date}</td>
                     <td>
                       <div class="cell-title-row">
@@ -359,6 +391,17 @@ export function Inbox(props: Props) {
           <p class="table-empty">Inbox is clear — nothing needs review.</p>
         </Show>
       </div>
+
+      <TransactionDrawer
+        workspaceId={props.workspace.id}
+        workspaceSlug={props.workspace.slug}
+        workspaceCurrency={props.workspace.currency}
+        transactionId={selectedId()}
+        nameById={nameById()}
+        onClose={() => setSelectedId(null)}
+        onSelectTransaction={(id) => setSelectedId(id)}
+        onStep={stepSelection}
+      />
     </main>
   )
 }
