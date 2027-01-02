@@ -533,3 +533,208 @@ test "ledger_scan_patterns and ledger_get_pattern detect monthly Netflix and ign
         }
     }
 }
+
+priv fn rpt_find_batch(list: LedgerBatchList, id: Id<BatchTag>) -> Option<LedgerBatchSummary> {
+    for i in 0u64..list.batches.len() {
+        if list.batches[i].id.raw == id.raw {
+            return Option.Some(list.batches[i].clone())
+        }
+    }
+    Option<LedgerBatchSummary>.None
+}
+
+test "rules in change log: create, activity, undo/redo, disjoint/conflicting updates, delete undo, rebuild" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                rpt_init()
+                let ws: Id<WorkspaceTag> = rpt_ws("ws_rules_chg")
+                let _sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let sav: LedgerAccountRow = rpt_create_acct(ws.clone(), "Savings", AccountKind.Asset)?
+
+                // 1. Create -> change row + bat_ batch in Activity -> undo -> redo.
+                let r1: Rule = ledger_create_rule(
+                    ws.clone(), "Venmo Ask", RuleMatch { payee: Option.Some("Venmo") }, RuleAction.Ask, 5i64, true,
+                )?
+                let chg_cnt: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ? AND entity_type = 'rule' AND entity_id = ?",
+                    [sql.text(ws.raw.clone()), sql.text(r1.id.clone())],
+                )?
+                assert chg_cnt == 1i64
+                let b_create: LedgerBatchSummary = ledger_list_batches(ws.clone(), 1u64)?.batches[0u64].clone()
+                assert b_create.id.raw.starts_with("bat_")
+                assert b_create.summary == Option.Some("Created rule 'Venmo Ask'".clone())
+                assert b_create.entity_count == 1u64
+                assert b_create.op_count == 1u64
+                assert b_create.undoable
+
+                let u_create: UndoBatchResult = ledger_undo_batch(ws.clone(), b_create.id.clone())?
+                assert ledger_list_rules(ws.clone())?.len() == 0u64
+                let b_undo: LedgerBatchSummary = ledger_list_batches(ws.clone(), 1u64)?.batches[0u64].clone()
+                assert b_undo.summary == Option.Some("Undid 1 rule".clone())
+                assert b_undo.entity_count == 1u64
+                assert b_undo.undoable
+
+                let _r_create: UndoBatchResult = ledger_undo_batch(ws.clone(), u_create.undo_batch_id)?
+                let restored1: Vec<Rule> = ledger_list_rules(ws.clone())?
+                assert restored1.len() == 1u64
+                assert restored1[0u64] == r1
+                assert ledger_list_batches(ws.clone(), 1u64)?.batches[0u64].summary == Option.Some("Redid 1 rule".clone())
+
+                // 2. No-op update emits no batch or change row.
+                let batches_pre_noop: u64 = ledger_list_batches(ws.clone(), 50u64)?.batches.len()
+                let _ = ledger_update_rule(ws.clone(), r1.id.clone(), Option.Some("Venmo Ask"), Option<RuleMatch>.None, Option<RuleAction>.None, Option.Some(5i64), Option.Some(true))?
+                assert ledger_list_batches(ws.clone(), 50u64)?.batches.len() == batches_pre_noop
+
+                // 3. Disjoint updates (name then enabled) -> undo first succeeds and keeps enabled = false.
+                let _ = ledger_update_rule(ws.clone(), r1.id.clone(), Option.Some("Venmo Check"), Option<RuleMatch>.None, Option<RuleAction>.None, Option<i64>.None, Option<bool>.None)?
+                let b_name: LedgerBatchSummary = ledger_list_batches(ws.clone(), 1u64)?.batches[0u64].clone()
+                assert b_name.summary == Option.Some("Updated rule 'Venmo Check'".clone())
+
+                let _ = ledger_update_rule(ws.clone(), r1.id.clone(), Option<str>.None, Option<RuleMatch>.None, Option<RuleAction>.None, Option<i64>.None, Option.Some(false))?
+                let bl_disj: LedgerBatchList = ledger_list_batches(ws.clone(), 20u64)?
+                match rpt_find_batch(bl_disj, b_name.id.clone()) {
+                    Option.Some(s) => assert s.undoable,
+                    Option.None => assert false,
+                }
+                let _ = ledger_undo_batch(ws.clone(), b_name.id)?
+                let after_disj: Rule = ledger_list_rules(ws.clone())?[0u64].clone()
+                assert after_disj.name == "Venmo Ask"
+                assert !after_disj.enabled
+
+                // 4. Same-field update twice (priority) -> undoing earlier conflicts.
+                let _ = ledger_update_rule(ws.clone(), r1.id.clone(), Option<str>.None, Option<RuleMatch>.None, Option<RuleAction>.None, Option.Some(10i64), Option<bool>.None)?
+                let b_p1: Id<BatchTag> = ledger_list_batches(ws.clone(), 1u64)?.batches[0u64].id.clone()
+                let _ = ledger_update_rule(ws.clone(), r1.id.clone(), Option<str>.None, Option<RuleMatch>.None, Option<RuleAction>.None, Option.Some(20i64), Option<bool>.None)?
+                let bl_conf: LedgerBatchList = ledger_list_batches(ws.clone(), 20u64)?
+                match rpt_find_batch(bl_conf, b_p1.clone()) {
+                    Option.Some(s) => assert !s.undoable,
+                    Option.None => assert false,
+                }
+                let conflicted: bool = try {
+                    let _ = ledger_undo_batch(ws.clone(), b_p1)?
+                    false
+                } catch {
+                    AppError.Conflict { .. } => true,
+                    _ => false,
+                }
+                assert conflicted
+
+                // 5. Delete rule (Transfer to Savings) -> close Savings -> undo delete still restores original fields.
+                let r_tr: Rule = ledger_create_rule(
+                    ws.clone(), "Hold Sav", RuleMatch { payee: Option.Some("Move") },
+                    RuleAction.Transfer { account_id: sav.id.raw.clone() }, 7i64, true,
+                )?
+                ledger_delete_rule(ws.clone(), r_tr.id.clone())?
+                let b_del: LedgerBatchSummary = ledger_list_batches(ws.clone(), 1u64)?.batches[0u64].clone()
+                assert b_del.summary == Option.Some("Deleted rule 'Hold Sav'".clone())
+                assert ledger_list_rules(ws.clone())?.len() == 1u64
+                let _ = ledger_update_account(
+                    ws.clone(), sav.id.clone(),
+                    Option<str>.None, false, Option<Id<LedgerAccountTag>>.None,
+                    false, Option<str>.None, Option.Some(true),
+                )?
+                let _ = ledger_undo_batch(ws.clone(), b_del.id)?
+                let after_undel: Vec<Rule> = ledger_list_rules(ws.clone())?
+                assert after_undel.len() == 2u64
+                assert after_undel[1u64] == r_tr
+
+                // 6. Delete a third rule, wipe projected rule rows, and verify rebuild_workspace_ledger recreates exact table.
+                let r_gone: Rule = ledger_create_rule(
+                    ws.clone(), "Gone", RuleMatch { payee: Option.Some("Tmp") }, RuleAction.Ask, 1i64, true,
+                )?
+                ledger_delete_rule(ws.clone(), r_gone.id)?
+                let expected: Vec<Rule> = ledger_list_rules(ws.clone())?
+                assert expected.len() == 2u64
+                for i in 0u64..expected.len() {
+                    rp_sql_project_rule(ws.raw.clone(), expected[i].id.clone(), Option<Rule>.None)?
+                }
+                assert ledger_list_rules(ws.clone())?.len() == 0u64
+                let _ = rebuild_workspace_ledger(ws.clone())?
+                assert ledger_list_rules(ws)? == expected
+            }
+        }
+    }
+}
+
+test "rules: hands_off wait_for_link expires after 14 days, skips history, balanced stays in inbox" {
+    provide { std.sys.MemFs } {
+        provide { RbTestEnv } {
+            provide { sql.sqlite.Memory } {
+                rpt_init()
+                // 2026-04-19T00:00:00Z
+                RbTestClockControl.advance(std.time.seconds(1776556800i64))
+                assert lg_today() == "2026-04-19"
+
+                let owner: V2User = v2_upsert_user("iss", "rpt_wfl", "rpt_wfl@example.com", Option<str>.None)?
+                let ws_row: V2Workspace = v2_create_workspace(owner.id, "WFL Exp", "wfl-exp", Currency.parse("USD")?)?
+                let ws: Id<WorkspaceTag> = ws_row.id.clone()
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let chk: LedgerAccountRow = rpt_create_acct(ws.clone(), "Checking", AccountKind.Asset)?
+                let food: LedgerAccountRow = rpt_create_acct(ws.clone(), "Food", AccountKind.Expense)?
+                let misc: LedgerAccountRow = rpt_create_acct(ws.clone(), "Misc", AccountKind.Expense)?
+                let inc: LedgerAccountRow = rpt_create_acct(ws.clone(), "Income", AccountKind.Income)?
+
+                let _ = v2_update_workspace_categorization(
+                    ws.clone(),
+                    Option.Some(CategorizeMode.HandsOff),
+                    true, Option.Some(misc.id.raw.clone()),
+                    true, Option.Some(inc.id.raw.clone()),
+                )?
+
+                // Seed Tier 2 history: "Zelle" -> Food (must be skipped when wait_for_link expires!).
+                let _ = rpt_create_tx(ws.clone(), chk.id.clone(), "h1", "2026-04-01", "-50.00", "Zelle", Option.Some(food.id.clone()))?
+                let _ = ledger_create_rule(ws.clone(), "Zelle Wait", RuleMatch { payee: Option.Some("Zelle") }, RuleAction.WaitForLink, 10i64, true)?
+                let tx_wait: Id<TransactionTag> = rpt_create_tx(ws.clone(), chk.id.clone(), "w1", "2026-04-19", "-75.00", "Zelle", Option<Id<LedgerAccountTag>>.None)?
+
+                // Age 14 days (2026-05-03): still <= 14d -> stays Uncategorized in hands_off.
+                RbTestClockControl.advance(std.time.seconds(1209600i64))
+                assert lg_today() == "2026-05-03"
+                assert ledger_find_expired_wait_for_link_ids(ws.clone())?.len() == 0u64
+                let r14: CategorizeResult = ledger_auto_categorize(ws.clone(), Option<Vec<str>>.None, false, Option<CategorizeMode>.None, false)?
+                assert r14.skipped_rule_count == 1u64
+                assert r14.categorized_count == 0u64
+                assert ledger_get_transaction(ws.clone(), tx_wait.clone(), false)?.category_id == Option.Some(sys.uncategorized.clone())
+
+                // Age 15 days (2026-05-04): in balanced mode -> stays Uncategorized and surfaces in Inbox.
+                RbTestClockControl.advance(std.time.seconds(86400i64))
+                assert lg_today() == "2026-05-04"
+                let _ = v2_update_workspace_categorization(
+                    ws.clone(), Option.Some(CategorizeMode.Balanced), false, Option<str>.None, false, Option<str>.None,
+                )?
+                assert ledger_find_expired_wait_for_link_ids(ws.clone())?.len() == 0u64
+                let r_bal: CategorizeResult = ledger_auto_categorize(ws.clone(), Option<Vec<str>>.None, false, Option<CategorizeMode>.None, false)?
+                assert r_bal.skipped_rule_count == 1u64
+                assert r_bal.categorized_count == 0u64
+                assert ledger_get_transaction(ws.clone(), tx_wait.clone(), false)?.category_id == Option.Some(sys.uncategorized.clone())
+                let ib: InboxResult = ledger_get_inbox(ws.clone())?
+                let saw_expired: bool = false
+                for i in 0u64..ib.items.len() {
+                    if ib.items[i].transaction_id == tx_wait.raw {
+                        assert lg_vec_contains(ib.items[i].reasons.clone(), "wait_for_link_expired".clone())
+                        saw_expired = true
+                    }
+                }
+                assert saw_expired
+
+                // Switch back to hands_off: returned by finder, skips history (Food), uses default fallback (Misc), logs prefix.
+                let _ = v2_update_workspace_categorization(
+                    ws.clone(), Option.Some(CategorizeMode.HandsOff), false, Option<str>.None, false, Option<str>.None,
+                )?
+                let exp_ids: Vec<str> = ledger_find_expired_wait_for_link_ids(ws.clone())?
+                assert exp_ids == [tx_wait.raw.clone()]
+                let r_ho: CategorizeResult = ledger_auto_categorize(ws.clone(), Option.Some(exp_ids), false, Option<CategorizeMode>.None, false)?
+                assert r_ho.skipped_rule_count == 0u64
+                assert r_ho.categorized_count == 1u64
+                let v_after: LedgerTransactionView = ledger_get_transaction(ws.clone(), tx_wait.clone(), false)?
+                assert v_after.category_id == Option.Some(misc.id)
+                let log_cnt: i64 = sql.scalar<i64>(
+                    "SELECT COUNT(*) FROM \"change\" WHERE workspace_id = ? AND entity_type = 'transaction' AND entity_id = ? AND active = 1 AND op_json LIKE '%Wait for link expired (14d) — %'",
+                    [sql.text(ws.raw.clone()), sql.text(tx_wait.raw)],
+                )?
+                assert log_cnt == 1i64
+                assert ledger_find_expired_wait_for_link_ids(ws)?.len() == 0u64
+            }
+        }
+    }
+}

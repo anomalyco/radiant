@@ -234,7 +234,7 @@ pub fn ledger_set_loan(
     account_id: str,
     interest_category_id: str,
     escrow_category_id: Option<str>,
-) -> Loan needs { sql.Db, std.sys.Clock } fails { AppError } {
+) -> Loan needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
     let ws_in: str = ws_id.raw.clone()
     let acc_in: str = account_id.clone()
     let int_in: str = interest_category_id.clone()
@@ -242,6 +242,7 @@ pub fn ledger_set_loan(
         Option.Some(s) => if s.len() > 0u64 { Option.Some(s) } else { Option<str>.None },
         Option.None => Option<str>.None,
     }
+    let batch_in: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("bat")?)
     let now_in: str = lg_now()
     let outcome: Result<Loan, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<Loan, AppError> {
@@ -315,7 +316,19 @@ pub fn ledger_set_loan(
                         [sql.text(ws_in.clone()), sql.text(loan.account_id.clone()), sql.text(loan.interest_category_id.clone()), rb_opt_text(loan.escrow_category_id.clone()), sql.text(esc_json), sql.text(chg_json), sql.text(now_in.clone()), sql.text(now_in.clone())],
                     )?
                 }
-                ln_sync_loan_rules_in_tx(ws_in.clone(), [loan.clone()], linked, now_in.clone())?
+                let rule_sums: Vec<str> = try {
+                    ln_sync_loan_rules_in_tx(ws_in.clone(), [loan.clone()], linked, batch_in.raw.clone(), BatchSource.Pipeline, now_in.clone())?
+                } catch {
+                    _e => fail sql.Error.Internal
+                }
+                if rule_sums.len() > 0u64 {
+                    let rn: u64 = rule_sums.len()
+                    let rsum: str = if rn == 1u64 { rule_sums[0u64].clone() } else { "Updated ${rn} loan rules" }
+                    lg_sql_record_batch_with_summary(
+                        ws_in.clone(), batch_in.clone(), BatchSource.Pipeline, Option<Id<BatchTag>>.None,
+                        rn, 0u64, rn, rsum, now_in.clone(),
+                    )?
+                }
             }
             Result<Loan, AppError>.Ok { value: loan }
         })?
@@ -392,10 +405,11 @@ pub fn ledger_set_loan_escrow(
 pub fn ledger_delete_loan(
     ws_id: Id<WorkspaceTag>,
     account_id: str,
-) -> () needs { sql.Db, std.sys.Clock } fails { AppError } {
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
     let ws_in: str = ws_id.raw.clone()
     let acc_in: str = account_id.clone()
     let rid_in: str = loan_rule_id(account_id)
+    let batch_in: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("bat")?)
     let now_in: str = lg_now()
     let outcome: Result<bool, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<bool, AppError> {
@@ -411,15 +425,36 @@ pub fn ledger_delete_loan(
             if cnt == 0i64 {
                 return Result<bool, AppError>.Err { error: .NotFound { resource: "loan" } }
             }
+            let rule_res: Result<Option<Rule>, AppError> = try {
+                Result<Option<Rule>, AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        let chgs: Vec<RuleChange> = rp_load_rule_changes(ws_in.clone(), rid_in.clone())?
+                        reduce_rule(rid_in.clone(), chgs)
+                    }
+                }
+            } catch {
+                e => Result<Option<Rule>, AppError>.Err { error: e }
+            }
+            let existing_rule: Option<Rule> = match rule_res {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<bool, AppError>.Err { error: error },
+            }
             let _ = provide { sql.InTx(tx.id()) } {
                 let _ = sql.exec(
                     "DELETE FROM loan WHERE workspace_id = ? AND account_id = ?",
                     [sql.text(ws_in.clone()), sql.text(acc_in.clone())],
                 )?
-                let _ = sql.exec(
-                    "DELETE FROM rule WHERE workspace_id = ? AND id = ?",
-                    [sql.text(ws_in.clone()), sql.text(rid_in.clone())],
-                )?
+                match existing_rule {
+                    Option.Some(cur) => {
+                        rp_sql_insert_rule_change(ws_in.clone(), rid_in.clone(), batch_in.raw.clone(), BatchSource.User, RuleOp.Delete, now_in.clone())?
+                        rp_sql_project_rule(ws_in.clone(), rid_in.clone(), Option<Rule>.None)?
+                        lg_sql_record_batch_with_summary(
+                            ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None,
+                            1u64, 0u64, 1u64, "Deleted rule '${cur.name}'", now_in.clone(),
+                        )?
+                    }
+                    Option.None => (),
+                }
                 ln_sql_withdraw_for_loan(ws_in.clone(), acc_in.clone(), now_in.clone())?
             }
             Result<bool, AppError>.Ok { value: true }
@@ -461,8 +496,11 @@ pub fn ln_sync_loan_rules_in_tx(
     ws_raw: str,
     loans: Vec<Loan>,
     linked: Vec<LinkedLoanPair>,
+    batch_id: str,
+    source: BatchSource,
     now: str,
-) -> () needs { sql.Db } fails { sql.Error } {
+) -> Vec<str> needs { sql.Db } fails { AppError } {
+    let summaries: Vec<str> = []
     for i in 0u64..loans.len() {
         let loan: Loan = loans[i].clone()
         let rid: str = loan_rule_id(loan.account_id.clone())
@@ -485,15 +523,23 @@ pub fn ln_sync_loan_rules_in_tx(
                 }
             }
         }
+        let chgs: Vec<RuleChange> = rp_load_rule_changes(ws_raw.clone(), rid.clone())?
+        let cur_opt: Option<Rule> = reduce_rule(rid.clone(), chgs.clone())
         match best_opt {
-            Option.None => {
-                let _ = sql.exec(
-                    "DELETE FROM rule WHERE workspace_id = ? AND id = ?",
-                    [sql.text(ws_raw.clone()), sql.text(rid)],
-                )?
-            }
+            Option.None => match cur_opt {
+                Option.Some(cur) => {
+                    try {
+                        rp_sql_insert_rule_change(ws_raw.clone(), rid.clone(), batch_id.clone(), source.clone(), RuleOp.Delete, now.clone())?
+                        rp_sql_project_rule(ws_raw.clone(), rid, Option<Rule>.None)?
+                    } catch {
+                        e => fail lg_map_sql(e)
+                    }
+                    summaries.push("Deleted rule '${cur.name}'")
+                }
+                Option.None => (),
+            },
             Option.Some(anchor) => {
-                let payee_row: Option<LnPayeeRow> = sql.query_opt<LnPayeeRow>(
+                let payee_row: Option<LnPayeeRow> = lg_opt<LnPayeeRow>(
                     "SELECT payee FROM \"transaction\" WHERE workspace_id = ? AND id = ? LIMIT 1",
                     [sql.text(ws_raw.clone()), sql.text(anchor.payment_tx_id.clone())],
                 )?
@@ -527,48 +573,82 @@ pub fn ln_sync_loan_rules_in_tx(
                         direction: Option.Some(RuleDirection.Outflow),
                     },
                 }
-                let matcher_json: str = std.json.encode<RuleMatch>(matcher)
-                let exists: i64 = sql.scalar<i64>(
-                    "SELECT COUNT(*) FROM rule WHERE workspace_id = ? AND id = ?",
-                    [sql.text(ws_raw.clone()), sql.text(rid.clone())],
-                )?
-                if exists > 0i64 {
-                    let _ = sql.exec(
-                        "UPDATE rule SET matcher_json = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
-                        [sql.text(matcher_json), sql.text(now.clone()), sql.text(ws_raw.clone()), sql.text(rid)],
-                    )?
-                } else {
-                    let name_row: Option<LnNameRow> = sql.query_opt<LnNameRow>(
-                        "SELECT name FROM account WHERE workspace_id = ? AND id = ? LIMIT 1",
-                        [sql.text(ws_raw.clone()), sql.text(loan.account_id.clone())],
-                    )?
-                    let loan_name: str = match name_row {
-                        Option.Some(r) => r.name,
-                        Option.None => loan.account_id.clone(),
+                match cur_opt {
+                    Option.Some(cur) => {
+                        let op_opt: Option<RuleOp> = decide_update_rule(
+                            cur.clone(),
+                            Option<str>.None,
+                            Option.Some(matcher),
+                            Option.Some(RuleAction.WaitForLink),
+                            Option<i64>.None,
+                            Option<bool>.None,
+                        )
+                        match op_opt {
+                            Option.Some(op) => {
+                                let prov: Vec<RuleChange> = chgs.clone()
+                                prov.push(RuleChange {
+                                    id: rp_next_rule_change_id(chgs.view_of()),
+                                    rule_id: rid.clone(),
+                                    batch_id: Id.new<BatchTag>(batch_id.clone()),
+                                    batch_source: source.clone(),
+                                    op: op.clone(),
+                                    active: true,
+                                    created_at: now.clone(),
+                                })
+                                let reduced: Option<Rule> = reduce_rule(rid.clone(), prov)
+                                try {
+                                    rp_sql_insert_rule_change(ws_raw.clone(), rid.clone(), batch_id.clone(), source.clone(), op, now.clone())?
+                                    rp_sql_project_rule(ws_raw.clone(), rid, reduced)?
+                                } catch {
+                                    e => fail lg_map_sql(e)
+                                }
+                                summaries.push("Updated rule '${cur.name}'")
+                            }
+                            Option.None => (),
+                        }
                     }
-                    let rule_name: str = "Loan payment: ${loan_name}"
-                    let action_json: str = std.json.encode<RuleAction>(RuleAction.WaitForLink)
-                    let origin_json: str = std.json.encode<RuleOrigin>(RuleOrigin.Loan { account_id: loan.account_id.clone() })
-                    let _ = sql.exec(
-                        "INSERT INTO rule (workspace_id, id, name, matcher_json, action_json, priority, enabled, origin_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        [
-                            sql.text(ws_raw.clone()),
-                            sql.text(rid),
-                            sql.text(rule_name),
-                            sql.text(matcher_json),
-                            sql.text(action_json),
-                            sql.int(0i64),
-                            sql.int(1i64),
-                            sql.text(origin_json),
-                            sql.text(now.clone()),
-                            sql.text(now.clone()),
-                        ],
-                    )?
+                    Option.None => {
+                        let name_row: Option<LnNameRow> = lg_opt<LnNameRow>(
+                            "SELECT name FROM account WHERE workspace_id = ? AND id = ? LIMIT 1",
+                            [sql.text(ws_raw.clone()), sql.text(loan.account_id.clone())],
+                        )?
+                        let loan_name: str = match name_row {
+                            Option.Some(r) => r.name,
+                            Option.None => loan.account_id.clone(),
+                        }
+                        let rule_name: str = "Loan payment: ${loan_name}"
+                        let op: RuleOp = RuleOp.Create {
+                            name: rule_name.clone(),
+                            matcher: matcher,
+                            action: RuleAction.WaitForLink,
+                            priority: 0i64,
+                            enabled: true,
+                            origin: RuleOrigin.Loan { account_id: loan.account_id.clone() },
+                        }
+                        let prov: Vec<RuleChange> = chgs.clone()
+                        prov.push(RuleChange {
+                            id: rp_next_rule_change_id(chgs.view_of()),
+                            rule_id: rid.clone(),
+                            batch_id: Id.new<BatchTag>(batch_id.clone()),
+                            batch_source: source.clone(),
+                            op: op.clone(),
+                            active: true,
+                            created_at: now.clone(),
+                        })
+                        let reduced: Option<Rule> = reduce_rule(rid.clone(), prov)
+                        try {
+                            rp_sql_insert_rule_change(ws_raw.clone(), rid.clone(), batch_id.clone(), source.clone(), op, now.clone())?
+                            rp_sql_project_rule(ws_raw.clone(), rid, reduced)?
+                        } catch {
+                            e => fail lg_map_sql(e)
+                        }
+                        summaries.push("Created rule '${rule_name}'")
+                    }
                 }
             }
         }
     }
-    ()
+    summaries
 }
 
 priv fn ln_join_text(t: LnTxRow) -> str {
@@ -1125,9 +1205,16 @@ pub fn ledger_link_loan_payment(
                 let total_ops: u64 = pl.credit_ops.len() + pl.payment_ops.len()
                 lg_sql_apply_one(ws_in.clone(), cid_in.clone(), batch_in.clone(), BatchSource.User, pl.credit_ops, pl.credit_next, now_in.clone())?
                 lg_sql_apply_one(ws_in.clone(), pid_in.clone(), batch_in.clone(), BatchSource.User, pl.payment_ops, pl.payment_next, now_in.clone())?
+                let rule_sums: Vec<str> = try {
+                    let linked_now: Vec<LinkedLoanPair> = ln_load_linked_pairs(ws_in.clone(), [pl.loan.clone()])?
+                    ln_sync_loan_rules_in_tx(ws_in.clone(), [pl.loan.clone()], linked_now, batch_in.raw.clone(), BatchSource.User, now_in.clone())?
+                } catch {
+                    _e => fail sql.Error.Internal
+                }
+                let rule_n: u64 = rule_sums.len()
                 lg_sql_record_batch_with_summary(
                     ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None,
-                    0u64, 2u64, total_ops, "Linked loan payment".clone(), now_in.clone(),
+                    rule_n, 2u64, total_ops + rule_n, "Linked loan payment".clone(), now_in.clone(),
                 )?
                 let accepted_prop: Proposal = ln_make_loan_proposal(
                     LoanSuggestion {
@@ -1364,10 +1451,31 @@ priv fn ln_match_in_tx(
                 now.clone(),
             )?
         }
-        ln_sync_loan_rules_in_tx(ws_raw, loans_copy, linked_copy, now)?
         wc
     } catch {
         e => fail lg_map_sql(e)
+    }
+    let rule_sums: Vec<str> = ln_sync_loan_rules_in_tx(
+        ws_raw.clone(), loans_copy, linked_copy, batch_id.raw.clone(), BatchSource.Pipeline, now.clone(),
+    )?
+    if rule_sums.len() > 0u64 {
+        let rn: u64 = rule_sums.len()
+        try {
+            if applied.len() > 0u64 {
+                let _ = sql.exec(
+                    "UPDATE batch SET entity_count = entity_count + ?, op_count = op_count + ? WHERE workspace_id = ? AND id = ?",
+                    [sql.int(rn.to_i64()), sql.int(rn.to_i64()), sql.text(ws_raw), sql.text(batch_id.raw.clone())],
+                )?
+            } else {
+                let rsum: str = if rn == 1u64 { rule_sums[0u64].clone() } else { "Updated ${rn} loan rules" }
+                lg_sql_record_batch_with_summary(
+                    ws_raw, batch_id.clone(), BatchSource.Pipeline, Option<Id<BatchTag>>.None,
+                    rn, 0u64, rn, rsum, now,
+                )?
+            }
+        } catch {
+            e => fail lg_map_sql(e)
+        }
     }
     let applied_batch: Option<Id<BatchTag>> = if applied.len() > 0u64 {
         Option.Some(batch_id.clone())

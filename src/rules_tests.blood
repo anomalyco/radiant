@@ -478,3 +478,175 @@ test "std.Json round-trips RuleDirection, RuleAmount, RuleMatch, RuleAction, Rul
     assert minimal.updated_at == ""
     assert std.json.decode<Rule>(std.json.encode(minimal.clone()))? == minimal
 }
+
+priv fn rt_rchg(id: i64, rid: str, bid: str, op: RuleOp, active: bool, ts: str) -> RuleChange {
+    RuleChange {
+        id: id,
+        rule_id: rid.clone(),
+        batch_id: Id.new<BatchTag>(bid),
+        batch_source: BatchSource.User,
+        op: op.clone(),
+        active: active,
+        created_at: ts.clone(),
+    }
+}
+
+test "RuleOp JSON round-trip and exact loan Create wire format" {
+    let loan_create: RuleOp = RuleOp.Create {
+        name: "Loan payment: Mortgage",
+        matcher: RuleMatch {
+            payee: Option.Some("Home Mortgage Servicer"),
+            account_id: Option.Some("acc_chk"),
+            direction: Option.Some(RuleDirection.Outflow),
+        },
+        action: RuleAction.WaitForLink,
+        priority: 0i64,
+        enabled: true,
+        origin: RuleOrigin.Loan { account_id: "acc_mtg" },
+    }
+    let loan_json: str = encode_rule_op(loan_create.clone())
+    assert loan_json == "{\"Create\":{\"name\":\"Loan payment: Mortgage\",\"matcher\":{\"payee\":\"Home Mortgage Servicer\",\"account_id\":\"acc_chk\",\"direction\":\"outflow\"},\"action\":\"WaitForLink\",\"priority\":0,\"enabled\":true,\"origin\":{\"Loan\":{\"account_id\":\"acc_mtg\"}}}}"
+    assert decode_rule_op(loan_json)? == loan_create
+
+    let ops: Vec<RuleOp> = [
+        RuleOp.Create {
+            name: "Hold",
+            matcher: RuleMatch { text_contains: Option.Some("savings") },
+            action: RuleAction.Transfer { account_id: "acc_sav" },
+            priority: 5i64,
+            enabled: false,
+            origin: RuleOrigin.Person,
+        },
+        RuleOp.Update { name: Option.Some("Renamed") },
+        RuleOp.Update { enabled: Option.Some(false), priority: Option.Some(9i64) },
+        RuleOp.Update { matcher: Option.Some(RuleMatch { payee: Option.Some("Venmo") }), action: Option.Some(RuleAction.Ask) },
+        RuleOp.Update {},
+        RuleOp.Delete,
+    ]
+    for i in 0u64..ops.len() {
+        let enc: str = encode_rule_op(ops[i].clone())
+        let dec: RuleOp = decode_rule_op(enc)?
+        assert dec == ops[i]
+    }
+    assert encode_rule_op(RuleOp.Update { name: Option.Some("X") }) == "{\"Update\":{\"name\":\"X\"}}"
+    assert encode_rule_op(RuleOp.Delete) == "\"Delete\""
+
+    let bad: bool = try {
+        let _ = decode_rule_op("{not json")?
+        false
+    } catch {
+        _e => true,
+    }
+    assert bad
+}
+
+test "reduce_rule: create, update, delete, re-create same ID, inactive skipped, decide_update_rule" {
+    assert reduce_rule("r1", []) is Option.None
+    let c1: RuleOp = RuleOp.Create {
+        name: "V1",
+        matcher: RuleMatch { payee: Option.Some("Zelle") },
+        action: RuleAction.WaitForLink,
+        priority: 1i64,
+        enabled: true,
+        origin: RuleOrigin.Loan { account_id: "acc_ln" },
+    }
+    let chgs: Vec<RuleChange> = [
+        // Deliberately out of order + other rule + inactive update
+        rt_rchg(3i64, "r1", "b3", RuleOp.Update { enabled: Option.Some(false) }, true, "2026-01-03T00:00:00Z"),
+        rt_rchg(2i64, "r1", "b2", RuleOp.Update { name: Option.Some("Skipped") }, false, "2026-01-02T00:00:00Z"),
+        rt_rchg(1i64, "r1", "b1", c1.clone(), true, "2026-01-01T00:00:00Z"),
+        rt_rchg(4i64, "r_other", "b4", RuleOp.Delete, true, "2026-01-04T00:00:00Z"),
+    ]
+    let r: Rule = match reduce_rule("r1", chgs.clone()) {
+        Option.Some(v) => v,
+        Option.None => { assert false; return () },
+    }
+    assert r.id == "r1"
+    assert r.name == "V1"
+    assert !r.enabled
+    assert r.priority == 1i64
+    assert r.created_at == "2026-01-01T00:00:00Z"
+    assert r.updated_at == "2026-01-03T00:00:00Z"
+
+    // decide_update_rule no-op vs minimal diff
+    assert decide_update_rule(r.clone(), Option.Some("V1"), Option<RuleMatch>.None, Option<RuleAction>.None, Option.Some(1i64), Option.Some(false)) is Option.None
+    assert decide_update_rule(r.clone(), Option.Some("V2"), Option<RuleMatch>.None, Option<RuleAction>.None, Option.Some(1i64), Option<bool>.None)
+        == Option.Some(RuleOp.Update { name: Option.Some("V2") })
+
+    // Delete -> None; inactive Delete -> still Some
+    let with_del: Vec<RuleChange> = chgs.clone()
+    with_del.push(rt_rchg(5i64, "r1", "b5", RuleOp.Delete, true, "2026-01-05T00:00:00Z"))
+    assert reduce_rule("r1", with_del.clone()) is Option.None
+
+    let with_undone_del: Vec<RuleChange> = chgs.clone()
+    with_undone_del.push(rt_rchg(5i64, "r1", "b5", RuleOp.Delete, false, "2026-01-05T00:00:00Z"))
+    assert reduce_rule("r1", with_undone_del) is Option.Some
+
+    // Re-create with same deterministic ID after Delete
+    let recreated: Vec<RuleChange> = with_del
+    recreated.push(rt_rchg(6i64, "r1", "b6", RuleOp.Create {
+        name: "V2",
+        matcher: RuleMatch { payee: Option.Some("New Servicer") },
+        action: RuleAction.WaitForLink,
+        priority: 0i64,
+        enabled: true,
+        origin: RuleOrigin.Loan { account_id: "acc_ln" },
+    }, true, "2026-02-01T00:00:00Z"))
+    let r2: Rule = match reduce_rule("r1", recreated) {
+        Option.Some(v) => v,
+        Option.None => { assert false; return () },
+    }
+    assert r2.name == "V2"
+    assert r2.enabled
+    assert r2.created_at == "2026-02-01T00:00:00Z"
+    assert r2.updated_at == "2026-02-01T00:00:00Z"
+}
+
+test "RuleSlots conflict matrix and toggle checks" {
+    let s_name: RuleSlots = rule_op_slots(RuleOp.Update { name: Option.Some("A") })
+    let s_en: RuleSlots = rule_op_slots(RuleOp.Update { enabled: Option.Some(false) })
+    let s_prio: RuleSlots = rule_op_slots(RuleOp.Update { priority: Option.Some(2i64) })
+    let s_create: RuleSlots = rule_op_slots(RuleOp.Create {
+        name: "A",
+        matcher: RuleMatch { payee: Option.Some("X") },
+        action: RuleAction.Ask,
+        priority: 0i64,
+        enabled: true,
+        origin: RuleOrigin.Person,
+    })
+    let s_del: RuleSlots = rule_op_slots(RuleOp.Delete)
+
+    assert rule_slots_conflict(s_name.clone(), s_en.clone()) is Option.None
+    assert rule_slots_conflict(s_name.clone(), s_prio.clone()) is Option.None
+    assert rule_slots_conflict(s_name.clone(), s_name.clone()) == Option.Some("name".clone())
+    assert rule_slots_conflict(s_en.clone(), s_en.clone()) == Option.Some("enabled".clone())
+    assert rule_slots_conflict(s_create.clone(), s_en.clone()) is Option.Some
+    assert rule_slots_conflict(s_del.clone(), s_name.clone()) is Option.Some
+    assert rule_slots_conflict(s_create, s_del) is Option.Some
+    assert rule_slots_conflict(rule_slots_union(s_name, s_prio), s_en) is Option.None
+
+    let c_op: RuleOp = RuleOp.Create {
+        name: "A",
+        matcher: RuleMatch { payee: Option.Some("X") },
+        action: RuleAction.Ask,
+        priority: 0i64,
+        enabled: true,
+        origin: RuleOrigin.Person,
+    }
+    let chgs: Vec<RuleChange> = [
+        rt_rchg(1i64, "r1", "b_c", c_op.clone(), true, "2026-01-01T00:00:00Z"),
+        rt_rchg(2i64, "r1", "b_n", RuleOp.Update { name: Option.Some("B") }, true, "2026-01-02T00:00:00Z"),
+        rt_rchg(3i64, "r1", "b_e", RuleOp.Update { enabled: Option.Some(false) }, true, "2026-01-03T00:00:00Z"),
+    ]
+    // Undoing Create after later Update conflicts; undoing name update with later enabled update does not.
+    assert check_rule_batch_toggle_conflict(chgs.clone(), Id.new<BatchTag>("b_c"), false) is Option.Some
+    assert check_rule_batch_toggle_conflict(chgs.clone(), Id.new<BatchTag>("b_n"), false) is Option.None
+    assert check_rule_batch_toggle_conflict(chgs, Id.new<BatchTag>("b_e"), false) is Option.None
+
+    // Redoing Update when Create is inactive conflicts.
+    let undone_create: Vec<RuleChange> = [
+        rt_rchg(1i64, "r1", "b_c", c_op, false, "2026-01-01T00:00:00Z"),
+        rt_rchg(2i64, "r1", "b_n", RuleOp.Update { name: Option.Some("B") }, false, "2026-01-02T00:00:00Z"),
+    ]
+    assert check_rule_batch_toggle_conflict(undone_create, Id.new<BatchTag>("b_n"), true) is Option.Some
+}

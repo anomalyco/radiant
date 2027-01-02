@@ -506,3 +506,303 @@ pub fn rule_log_message(rule: Rule, target_account_name: Option<str>) -> str {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Change log model (entity_type = 'rule')
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub enum RuleOp {
+    Create {
+        name: str,
+        matcher: RuleMatch,
+        action: RuleAction,
+        priority: i64,
+        enabled: bool,
+        origin: RuleOrigin,
+    }
+    Update {
+        @std.Json(omit_empty: true) name: Option<str> = Option.None,
+        @std.Json(omit_empty: true) matcher: Option<RuleMatch> = Option.None,
+        @std.Json(omit_empty: true) action: Option<RuleAction> = Option.None,
+        @std.Json(omit_empty: true) priority: Option<i64> = Option.None,
+        @std.Json(omit_empty: true) enabled: Option<bool> = Option.None,
+    }
+    Delete
+}
+
+pub fn encode_rule_op(op: RuleOp) -> str {
+    std.json.encode<RuleOp>(op)
+}
+
+pub fn decode_rule_op(raw: str) -> RuleOp fails { LedgerError } {
+    let op: RuleOp = try {
+        std.json.decode<RuleOp>(raw)?
+    } catch {
+        _e => fail .InvalidInput { message: "invalid rule op json" }
+    }
+    op
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RuleChange {
+    pub id: i64,
+    pub rule_id: str,
+    pub batch_id: Id<BatchTag>,
+    pub batch_source: BatchSource,
+    pub op: RuleOp,
+    pub active: bool = true,
+    pub created_at: str,
+}
+
+@derive(Eq, Show)
+pub struct RuleSlots {
+    pub name: bool = false,
+    pub matcher: bool = false,
+    pub action: bool = false,
+    pub priority: bool = false,
+    pub enabled: bool = false,
+    pub deleted: bool = false,
+}
+
+pub fn rule_op_slots(op: RuleOp) -> RuleSlots {
+    match op {
+        RuleOp.Create { .. } => RuleSlots {
+            name: true,
+            matcher: true,
+            action: true,
+            priority: true,
+            enabled: true,
+            deleted: true,
+        },
+        RuleOp.Update { name, matcher, action, priority, enabled } => RuleSlots {
+            name: name is Option.Some,
+            matcher: matcher is Option.Some,
+            action: action is Option.Some,
+            priority: priority is Option.Some,
+            enabled: enabled is Option.Some,
+            deleted: false,
+        },
+        RuleOp.Delete => RuleSlots {
+            name: true,
+            matcher: true,
+            action: true,
+            priority: true,
+            enabled: true,
+            deleted: true,
+        },
+    }
+}
+
+pub fn rule_slots_union(a: RuleSlots, b: RuleSlots) -> RuleSlots {
+    RuleSlots {
+        name: a.name || b.name,
+        matcher: a.matcher || b.matcher,
+        action: a.action || b.action,
+        priority: a.priority || b.priority,
+        enabled: a.enabled || b.enabled,
+        deleted: a.deleted || b.deleted,
+    }
+}
+
+pub fn rule_slots_any(a: RuleSlots) -> bool {
+    a.name || a.matcher || a.action || a.priority || a.enabled || a.deleted
+}
+
+pub fn rule_slots_conflict(a: RuleSlots, b: RuleSlots) -> Option<str> {
+    if a.name && b.name { return Option.Some("name".clone()) }
+    if a.matcher && b.matcher { return Option.Some("matcher".clone()) }
+    if a.action && b.action { return Option.Some("action".clone()) }
+    if a.priority && b.priority { return Option.Some("priority".clone()) }
+    if a.enabled && b.enabled { return Option.Some("enabled".clone()) }
+    if (a.deleted && rule_slots_any(b.clone())) || (b.deleted && rule_slots_any(a.clone())) {
+        return Option.Some("deleted".clone())
+    }
+    Option<str>.None
+}
+
+priv fn rule_lookup_batch_seq(active_since: Vec<(str, i64)>, batch_id: str) -> i64 {
+    for i in 0u64..active_since.len() {
+        if active_since[i].0 == batch_id {
+            return active_since[i].1
+        }
+    }
+    0i64
+}
+
+pub fn check_rule_batch_toggle_conflict_seq(
+    all_changes: Vec<RuleChange>,
+    root_batch_id: Id<BatchTag>,
+    target_seq: i64,
+    active_since: Vec<(str, i64)>,
+    new_active: bool,
+) -> Option<str> {
+    let found: bool = false
+    let min_id: i64 = 0i64
+    let target_slots: RuleSlots = RuleSlots {}
+    let has_create: bool = false
+    let rid: str = "".clone()
+    for i in 0u64..all_changes.len() {
+        let ch: RuleChange = all_changes[i].clone()
+        if ch.batch_id.raw == root_batch_id.raw {
+            if !found || ch.id < min_id {
+                min_id = ch.id
+                rid = ch.rule_id.clone()
+                found = true
+            }
+            target_slots = rule_slots_union(target_slots, rule_op_slots(ch.op.clone()))
+            if ch.op is RuleOp.Create {
+                has_create = true
+            }
+        }
+    }
+    if !found {
+        return Option<str>.None
+    }
+    if new_active && !has_create {
+        let prior: Vec<RuleChange> = []
+        for i in 0u64..all_changes.len() {
+            if all_changes[i].id < min_id {
+                prior.push(all_changes[i].clone())
+            }
+        }
+        if reduce_rule(rid, prior) is Option.None {
+            return Option.Some("rule creation was undone".clone())
+        }
+    }
+    for i in 0u64..all_changes.len() {
+        let ch: RuleChange = all_changes[i].clone()
+        let later: bool = ch.id > min_id
+            || (new_active && rule_lookup_batch_seq(active_since.clone(), ch.batch_id.raw.clone()) > target_seq)
+        if ch.active && ch.batch_id.raw != root_batch_id.raw && later {
+            match rule_slots_conflict(target_slots.clone(), rule_op_slots(ch.op.clone())) {
+                Option.Some(field) => return Option.Some("later edit modified ${field}"),
+                Option.None => (),
+            }
+        }
+    }
+    Option<str>.None
+}
+
+pub fn check_rule_batch_toggle_conflict(
+    all_changes: Vec<RuleChange>,
+    root_batch_id: Id<BatchTag>,
+    new_active: bool,
+) -> Option<str> {
+    check_rule_batch_toggle_conflict_seq(all_changes, root_batch_id, 0i64, [], new_active)
+}
+
+/// Reduces active `RuleChange` rows for `rule_id` in `id ASC` order.
+/// Returns `None` when no active `Create` remains or the latest lifecycle op is `Delete`.
+pub fn reduce_rule(rule_id: str, changes: Vec<RuleChange>) -> Option<Rule> {
+    let ordered: Vec<RuleChange> = []
+    for i in 0u64..changes.len() {
+        let ch: RuleChange = changes[i].clone()
+        if !ch.active || ch.rule_id != rule_id {
+            continue
+        }
+        ordered.push(ch)
+    }
+    for i in 1u64..ordered.len() {
+        let j: u64 = i
+        while j > 0u64 && ordered[j].id < ordered[j - 1u64].id {
+            let tmp: RuleChange = ordered[j - 1u64].clone()
+            ordered[j - 1u64] = ordered[j].clone()
+            ordered[j] = tmp
+            j -= 1u64
+        }
+    }
+    let cur: Option<Rule> = Option<Rule>.None
+    for i in 0u64..ordered.len() {
+        let ch: RuleChange = ordered[i].clone()
+        match ch.op {
+            RuleOp.Create { name, matcher, action, priority, enabled, origin } => {
+                cur = Option.Some(Rule {
+                    id: rule_id.clone(),
+                    name: name,
+                    matcher: matcher,
+                    action: action,
+                    priority: priority,
+                    enabled: enabled,
+                    origin: origin,
+                    created_at: ch.created_at.clone(),
+                    updated_at: ch.created_at.clone(),
+                })
+            }
+            RuleOp.Update { name, matcher, action, priority, enabled } => {
+                match cur.clone() {
+                    Option.Some(r) => {
+                        let next_name: str = match name { Option.Some(v) => v, Option.None => r.name }
+                        let next_matcher: RuleMatch = match matcher { Option.Some(v) => v, Option.None => r.matcher }
+                        let next_action: RuleAction = match action { Option.Some(v) => v, Option.None => r.action }
+                        let next_priority: i64 = priority ?? r.priority
+                        let next_enabled: bool = enabled ?? r.enabled
+                        cur = Option.Some(Rule {
+                            id: r.id,
+                            name: next_name,
+                            matcher: next_matcher,
+                            action: next_action,
+                            priority: next_priority,
+                            enabled: next_enabled,
+                            origin: r.origin,
+                            created_at: r.created_at,
+                            updated_at: ch.created_at.clone(),
+                        })
+                    }
+                    Option.None => (),
+                }
+            }
+            RuleOp.Delete => {
+                cur = Option<Rule>.None
+            }
+        }
+    }
+    cur
+}
+
+/// Builds a minimal `RuleOp.Update` containing only fields that differ from `current`,
+/// or `None` when the update is a no-op.
+pub fn decide_update_rule(
+    current: Rule,
+    name: Option<str>,
+    matcher: Option<RuleMatch>,
+    action: Option<RuleAction>,
+    priority: Option<i64>,
+    enabled: Option<bool>,
+) -> Option<RuleOp> {
+    let d_name: Option<str> = match name {
+        Option.Some(v) => if v != current.name { Option.Some(v.clone()) } else { Option<str>.None },
+        Option.None => Option<str>.None,
+    }
+    let d_matcher: Option<RuleMatch> = match matcher {
+        Option.Some(v) => if v != current.matcher { Option.Some(v.clone()) } else { Option<RuleMatch>.None },
+        Option.None => Option<RuleMatch>.None,
+    }
+    let d_action: Option<RuleAction> = match action {
+        Option.Some(v) => if v != current.action { Option.Some(v.clone()) } else { Option<RuleAction>.None },
+        Option.None => Option<RuleAction>.None,
+    }
+    let d_priority: Option<i64> = match priority {
+        Option.Some(v) => if v != current.priority { Option.Some(v) } else { Option<i64>.None },
+        Option.None => Option<i64>.None,
+    }
+    let d_enabled: Option<bool> = match enabled {
+        Option.Some(v) => if v != current.enabled { Option.Some(v) } else { Option<bool>.None },
+        Option.None => Option<bool>.None,
+    }
+    if (d_name is Option.None)
+        && (d_matcher is Option.None)
+        && (d_action is Option.None)
+        && (d_priority is Option.None)
+        && (d_enabled is Option.None)
+    {
+        return Option<RuleOp>.None
+    }
+    Option.Some(RuleOp.Update {
+        name: d_name,
+        matcher: d_matcher,
+        action: d_action,
+        priority: d_priority,
+        enabled: d_enabled,
+    })
+}
