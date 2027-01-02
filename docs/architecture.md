@@ -488,7 +488,7 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 - `src/types.blood` — shared `WorkspaceRole`, `SyncTrigger`, `SyncRunStatus`, `ConnectMode`,
   `AppError`, and prefixed UUIDv7 `new_id`.
 - `src/domain.blood` — typed provider-neutral domain core and normalized sync records.
-- `src/default_categories.blood` — 46 default income/expense categories seeded into new workspaces and on `dev/reset`.
+- `src/default_categories.blood` — 47 default income/expense categories seeded into new workspaces and on `dev/reset`.
 - `src/pfc_taxonomy.blood` — 127 official Plaid PFCv2 descriptions used by Tier 3 of `src/categorize.blood`.
 - `src/embedding.blood` — pure-Blood `RBEM` v1 `int8` static-embedding loader, WordPiece
   tokenizer, sum pooling, and cosine similarity.

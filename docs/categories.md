@@ -1,6 +1,6 @@
 # Default Categories
 
-Seeded atomically into every new workspace (`v2_create_workspace`, and re-seeded on `POST /api/v1/workspaces/{ws}/dev/reset`) from `src/default_categories.blood` as normal, editable double-entry `account` rows (`commodity = NULL`, `system_kind = NULL`, 46 total: 4 flat `income` + 11 `expense` parent groups + 31 `expense` children). Stored as `AccountOp.Create` rows in `change` (`batch_id = bat_seed_<workspace_id>`, no `batch` row so Activity starts clean; preserved by `rebuild_workspace_ledger`).
+Seeded atomically into every new workspace (`v2_create_workspace`, and re-seeded on `POST /api/v1/workspaces/{ws}/dev/reset`) from `src/default_categories.blood` as normal, editable double-entry `account` rows (`commodity = NULL`, `system_kind = NULL`, 47 total: 4 flat `income` + 12 top-level `expense` accounts + 31 `expense` children). Stored as `AccountOp.Create` rows in `change` (`batch_id = bat_seed_<workspace_id>`, no `batch` row so Activity starts clean; preserved by `rebuild_workspace_ledger`).
 
 ## Income (`kind: income`, flat — no parent group)
 
@@ -76,3 +76,6 @@ Seeded atomically into every new workspace (`v2_create_workspace`, and re-seeded
 *Taxes, fees, and financial services*
 - **Taxes** — Federal, state, local, and property taxes
 - **Fees** — Bank fees, ATM fees, overdrafts, and interest charges
+
+### Payment
+*Credit card, loan, and other payments to accounts not tracked here*
