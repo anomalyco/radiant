@@ -98,7 +98,7 @@ a unified `change` log + `reduce(source?, changes)`:
 - **Synced entities** have `source = Some(row)` and `0..N` edit ops in `change` (never
   `Create`); untouched synced rows have **0** rows in `change`.
 - **User-created entities** (manual transactions, manual `asset`/`liability` accounts,
-  categories, and rules) have `source = None` and `changes[0] = Create*` (rules may also be deleted and re-created with the same deterministic `rule_loan_<hash>` ID). The 5 system accounts are seeded
+  categories, and rules) have `source = None` and `changes[0] = Create*` (rules may also be deleted and re-created with the same deterministic `rule_loan_<hash>` ID). The 6 system accounts are seeded
   directly. (`proposal` and `loan` live beside the ledger in their own tables, outside `change`.)
 
 **Bank syncs are NOT undoable** and never write to `batch` or `change` (sync history lives in
@@ -186,13 +186,15 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   `escrow_json` (dated `EscrowStep`s), `changes_json` (recorded `LoanChange` explanations),
   `created_at`, and `updated_at`, with primary key `(workspace_id, account_id)`.
 
-`rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` (plus the 5
+`rebuild_workspace_ledger` rebuilds `account`, `"transaction"`, and `posting` (plus the 6
 system accounts) in 2 passes: all `source_*` winners first, then `change` entity IDs not in
 `seen` (applying only `active = 1` rows and skipping entities whose `Create` is inactive).
 
-Each workspace has five system accounts (`SystemAccountKind`), seeded directly with 0 `change`
+Each workspace has six system accounts (`SystemAccountKind`), seeded directly with 0 `change`
 rows unless renamed or edited: `Uncategorized`, `Transfers in transit`, `Opening balances`,
-`Reconciliation differences`, and `Conversions` (`conversions`, `equity`, multi-commodity).
+`Reconciliation differences`, `Conversions` (`conversions`, `equity`, multi-commodity), and
+`Payment` (`payment`, `equity`, `sys_payment_<ws>`, for payments to untracked accounts and expired
+transfer holds).
 Every new workspace (and `POST /api/v1/workspaces/{ws}/dev/reset`) is also seeded with the 46
 default categories documented in [docs/categories.md](categories.md) (4 flat `income` + 11
 `expense` groups + 31 `expense` children). They are normal, editable `account` rows with
@@ -239,29 +241,34 @@ and MCP `transfers_match`.
 
 Transfer matching (`src/transfer_match.blood`, pure, rules-only, zero-AI, ported from Cost's
 `cost-match`):
-- **Candidates:** live, settled, unlinked 2-posting rows on tracked `asset`/`liability` accounts
-  whose counter-posting is `Uncategorized`, unlinked `Transfers in transit`, or
-  `pipeline`-categorized (never `user`-categorized).
+- **Candidates & pair-level guard:** live, settled, unlinked 2-posting rows on tracked
+  `asset`/`liability` accounts (including `Uncategorized`, unlinked `Transfers in transit`,
+  `pipeline_categorized`, and `user_owned` rows), evaluated with a pair-level `match_transfers`
+  guard (using provider-neutral `provider_transfer`, `in_transit`, `pipeline_categorized`,
+  `user_owned`, and `rule_target_account_id` flags). Pairs touching a `user_owned` leg are emitted
+  as proposals in `balanced`/`hands_on` and auto-linked in `hands_off`.
 - **Order:**
   1. **Vetoes:** pending rows; previously linked & undone/unlinked pair from `change`; refunds/fee
      waivers (ignoring account name after `transfer from|to`); card inflow without payment phrase
-     or provider transfer tag; two liabilities without balance-transfer text.
+     or provider transfer flag; two liabilities without balance-transfer text.
   2. **Same-currency card payments:** `card_date ∈ [bank − 3 cal days, bank + 1 biz day]`.
   3. **Same-currency generic:** `≤ 1` biz day strict, `≤ 3` biz days with `mask` /
-     `institution_name` / dual `TRANSFER_*` clue; 1-to-1 best assignment per cluster, no
+     `institution_name` / dual `provider_transfer` clue; 1-to-1 best assignment per cluster, no
      subset-sum.
   4. **Cross-currency suggestions:** `≤ 5` biz days, `base_amount` within 5%, transfer signal.
 - **Hard rule:** cross-currency transfers are **never** auto-linked — not even in `hands_off` mode
   (always left unlinked and returned only in `suggestions` for the inbox; manual
   `POST /transfers/link` still links them).
-- **Modes & writes:** `balanced` and `hands_on` auto-link strict 1-edge clusters; `hands_off` also
-  auto-links same-currency 2–3 biz day clue-backed and best-assignment pairs. Writes one undoable
-  `pipeline` batch (`"Linked N transfer(s)"`) with `TransactionOp.Log` on each leg.
-- **Transfer hold & 14-day expiry:** detected transfers (provider `TRANSFER_*`/`LOAN_*`, fallback
-  `tm_looks_like_transfer_hold`) skip Tiers 1 & 2 and are held in `Transfers in transit` while
-  `<= 14` days old (or pending); after `14` days, unlinked `pipeline`-held rows expire and are
-  rethought via Tier 3 (normal thresholds in `balanced`/`hands_on`, default fallback in `hands_off`)
-  or moved to `Uncategorized` (and surfaced in Inbox as `in_transit_expired` before the next sync).
+- **Modes & writes:** `balanced` and `hands_on` auto-link strict 1-edge clusters (proposing pairs
+  with a `user_owned` leg); `hands_off` also auto-links same-currency 2–3 biz day clue-backed,
+  best-assignment, and `user_owned` pairs. Writes one undoable `pipeline` batch
+  (`"Linked N transfer(s)"`) with `TransactionOp.Log` on each leg.
+- **Transfer hold & 3-day expiry:** detected one-sided transfers (provider-neutral
+  `ProviderCategoryKind` transfer-like hints or `tm_looks_like_transfer_hold`, with `shared_issuer`
+  and counter-mask veto) are held in `Transfers in transit` for up to 3 days
+  (`TRANSFER_HOLD_MAX_DAYS = 3`); once expired without a match, they route to the `Payment` system
+  account (with `LoanPayment` trying Tier 3 first, else `Payment`; `AccountTransfer` and
+  `OtherTransfer` never run Tier 3).
 
 Loans & escrow (`src/loans.blood` + `src/loans_store.blood`, stored beside the ledger in `loan`,
 untouched by `rebuild_workspace_ledger`, cleared on `dev/reset`):
@@ -284,8 +291,9 @@ untouched by `rebuild_workspace_ledger`, cleared on `dev/reset`):
   `EscrowStep` when `escrow_changed`) tagged with `batch_id`, and undoing that batch strips the
   matching `EscrowStep` / `LoanChange` entries.
 - **Auto `wait_for_link` rule:** tracking a loan automatically maintains a `wait_for_link` rule
-  with `RuleOrigin.Loan { account_id }` (deterministic ID via `loan_rule_id`) so incoming loan
-  payments wait to be linked instead of being auto-categorized.
+  with `RuleOrigin.Loan { account_id }` (deterministic ID via `loan_rule_id`), matching on the
+  normalized payee with no `RuleAmount.Exact` constraint, so incoming loan payments wait to be
+  linked instead of being auto-categorized.
 
 Inbox & proposals (`src/inbox.blood` + `src/inbox_store.blood`, stored beside the ledger in
 `proposal`, untouched by `rebuild_workspace_ledger`, cleared on `dev/reset`):
@@ -351,7 +359,9 @@ Refund month rule (`src/refund.blood`, pure, 120-day window, no `refund_of` colu
   `INCOME_REFUND` for Tier 3).
 
 Manual payee cleanup (`src/payee_clean.blood`, on-demand only, never on import):
-- Ports Cost's full `clean_payee` / `chosen_payee` display-name cleanup.
+- Ports Cost's full `clean_payee` / `chosen_payee` display-name cleanup, plus
+  `clean_payee_with(raw, true)` when `merchant_name` is `null` (strips noise on mixed-case strings
+  while preserving kept-word casing and masked/cued account last-4 digits).
 - Exposed via `POST /api/v1/workspaces/{ws}/transactions/clean-payees`
   (`{ transaction_ids?, dry_run? }`, writing one undoable `user` batch) and MCP
   `transactions_clean_payees`.
@@ -363,27 +373,39 @@ Auto-categorization (`src/categorize.blood`, deterministic, local-only):
   `POST /api/v1/workspaces/{ws}/transactions/categorize` (optional
   `{ dry_run?: bool, mode?: "hands_off" | "balanced" | "hands_on" }`, replacing `guess`)
   and MCP `transactions_categorize`.
-- **No LLM / no automatic payee cleanup:** `transaction.payee` is never mutated on import or
-  auto-categorization (payee cleanup is strictly on-demand via
-  `POST /transactions/clean-payees` / MCP `transactions_clean_payees`); `descriptor_key` is
-  matching-only. Static embeddings run locally in pure Blood with no network calls.
-- **Eligible targets:** active, non-transfer, single `Uncategorized` counter-posting, with zero
-  prior posting-touching `change` rows (active or undone, so undoing a categorization is never
-  re-applied). Pending rows are categorized, never used as evidence. Skips `TRANSFER_IN`,
-  `TRANSFER_OUT`, `LOAN_PAYMENTS`, and `LOAN_DISBURSEMENTS`.
+- **No LLM / payee projection on import:** on import, `merchant_name` is used as-is when present;
+  when `merchant_name` is `null`/empty, the projected base `payee` is cleaned via
+  `clean_payee_with(merchant_name_raw, true)` while `source_transaction.merchant_name_raw` stays
+  untouched. Auto-categorization never mutates `transaction.payee` (further payee cleanup is
+  on-demand via `POST /transactions/clean-payees` / MCP `transactions_clean_payees`);
+  `descriptor_key` is matching-only. Static embeddings run locally in pure Blood with no network
+  calls.
+- **Provider-category isolation:** `provider_category_hint` in `src/provider_plaid.blood` (strictly
+  gated on `provider == "plaid"`) translates raw Plaid PFCv2 codes into provider-neutral
+  `ProviderCategoryKind` (`Normal | AccountTransfer | OtherTransfer | LoanPayment | BankFee`) plus
+  an optional `category_description` (via `src/pfc_taxonomy.blood`). Zero Plaid PFCv2 strings live
+  in `src/categorize.blood`, `src/embedding.blood`, `src/transfer_match.blood`, or
+  `src/ledger_store.blood`.
+- **Eligible targets:** active, non-transfer, single `Uncategorized` counter-posting (plus expired
+  holds), with zero prior posting-touching `change` rows (active or undone, so undoing a
+  categorization is never re-applied). Pending rows are categorized, never used as evidence.
+  Transfer-like targets hold in `Transfers in transit` for up to 3 days (`TRANSFER_HOLD_MAX_DAYS`)
+  then resolve to `Payment` (`LoanPayment` tries Tier 3 first, else `Payment`; `AccountTransfer`
+  and `OtherTransfer` — i.e., `TRANSFER_*` / `LOAN_DISBURSEMENTS` — never run Tier 3).
 - **3-tier matching** (stops at the first tier with `>= 1` match; does not fall through on
   mixed/`SPLIT`, except `SPLIT` falls through to Tier 3 / default fallback in `hands_off`):
-  - **Tier 1 (`merchant_id`)** and **Tier 2 (`descriptor_key`):** all-dates (past, same-day,
-    and future; no `row.date < target.date` restriction), **3 closest in date**, no in-batch
-    self-chaining (order-independent), and **`user_owned` beats `pipeline`** whenever any
-    user-owned match exists. Stops at the first tier with `>= 1` match.
+  - **Tier 1 (`merchant_id`, skipped when `provider_cat_skip_merchant_id`)** and **Tier 2
+    (`descriptor_key`, preserving masked/cued last-4s):** all-dates (past, same-day, and future;
+    no `row.date < target.date` restriction), **3 closest in date**, no in-batch self-chaining
+    (order-independent), **`user_owned` beats `pipeline`** whenever any user-owned match exists,
+    and asymmetric 4-vote history (`CatVote`: `Category`, `Split`, `Transfer`, `Payment`).
   - **Tier 3 (Hybrid `potion-base-8M` `int8` + lexical match, no history needed; replaces the old
     `category_detailed`-history tier):** combines cosine similarity from the local `RBEM` v1
     `int8` static-embedding model (`src/embedding.blood`, `data/potion-base-8m-i8.bin`) with the
     IDF-weighted lexical score via `0.65 * max(0, emb_cos) + 0.35 * min(1, lex_score / 50)`,
     falling back to lexical-only when no model is loaded. The lexical scorer weights provider
-    `category_detailed` suffix (`3.0`), `category_primary` (`1.5`), official PFCv2 description
-    (`1.0`, from `src/pfc_taxonomy.blood`), and `descriptor_key` (`0.5`) against each open
+    `category_detailed` suffix (`3.0`), `category_primary` (`1.5`), injected `category_description`
+    (`1.0`, supplied by `provider_category_hint`), and `descriptor_key` (`0.5`) against each open
     direction-eligible workspace category's `name` (`4.0`), `parent.name` (`2.5`), and
     `description` (`1.2`) with stemming, ~33 synonym groups (`0.65×`), IDF weighting, and parent
     fallback when a child has 0 own hits. Works on any custom categories (zero hardcoded category
@@ -394,7 +416,8 @@ Auto-categorization (`src/categorize.blood`, deterministic, local-only):
   - `hands_off` — requires both open `default_expense_category_id` and
     `default_income_category_id` (`409` on deleting or closing an assigned default category);
     uses a noise floor of `0.15`, else falls back to the direction's default category; `SPLIT`
-    falls through to Tier 3 / default fallback; `TRANSFER_*` and `LOAN_*` are still skipped.
+    falls through to Tier 3 / default fallback; `AccountTransfer`/`OtherTransfer` never run Tier 3
+    (3-day hold → `Payment`), and `LoanPayment` tries Tier 3 then falls back to `Payment`.
   - `balanced` (default) — `0.35` / `0.08` (score / margin) on ongoing syncs, and a `0.15` floor
     on `initial_sync` (when `cursor_before IS NULL`); leaves lower-confidence matches as
     `Uncategorized` (`skipped_low_confidence_count`).
@@ -487,9 +510,9 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
 
 - `src/types.blood` — shared `WorkspaceRole`, `SyncTrigger`, `SyncRunStatus`, `ConnectMode`,
   `AppError`, and prefixed UUIDv7 `new_id`.
-- `src/domain.blood` — typed provider-neutral domain core and normalized sync records.
-- `src/default_categories.blood` — 47 default income/expense categories seeded into new workspaces and on `dev/reset`.
-- `src/pfc_taxonomy.blood` — 127 official Plaid PFCv2 descriptions used by Tier 3 of `src/categorize.blood`.
+- `src/domain.blood` — typed provider-neutral domain core (including `ProviderCategoryKind`) and normalized sync records.
+- `src/default_categories.blood` — 46 default income/expense categories seeded into new workspaces and on `dev/reset`.
+- `src/pfc_taxonomy.blood` — 127 official Plaid PFCv2 descriptions, consulted only via `provider_category_hint` in `src/provider_plaid.blood`.
 - `src/embedding.blood` — pure-Blood `RBEM` v1 `int8` static-embedding loader, WordPiece
   tokenizer, sum pooling, and cosine similarity.
 - `data/potion-base-8m-i8.bin` — ~7.7 MB MIT `minishlab/potion-base-8M` static-embedding model
@@ -542,7 +565,8 @@ Crypto and encoding helpers (`src/crypto.blood`: SHA-256, AES-256-GCM secret env
   and JWKS verification, user provisioning), MCP OAuth 2.1 authorization server (DCR, PKCE
   S256 codes, rotating `rdm1.` access/refresh tokens, revocation), and RFC 8628 Device Flow.
 - `src/plaid_client.blood` / `src/provider_plaid.blood` — typed Plaid HTTP client and the
-  provider boundary: typed connect start/finish, normalized sync pull, and disconnect.
+  provider boundary: typed connect start/finish, normalized sync pull, disconnect, and
+  `provider_category_hint` (isolating Plaid PFCv2 codes into `ProviderCategoryKind` + description).
 - `src/plaid_webhook.blood` — ES256 Plaid webhook verification and shared JWK cache service.
 - `src/fx_client.blood` / `src/fx.blood` — `FxClient` service (`FxClientLive` / `FxClientStub`)
   for Frankfurter v2 ECB rates, and global `fx` rate storage, lookup, and refresh logic.

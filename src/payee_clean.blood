@@ -28,22 +28,57 @@ priv const PC_STATES: str = "alakazarcactdedcflgahiidiliniakskylamemdmamimnmsmom
 /// (only whitespace is collapsed and trimmed). When dropping noise would leave
 /// no alphabetic character behind, the lighter casing-only clean is returned.
 pub fn clean_payee(name: str) -> str {
+    clean_payee_with(name, false)
+}
+
+/// Like `clean_payee`, except when `clean_mixed_case` is true it also strips
+/// descriptor noise from mixed-case strings (preserving the existing casing of
+/// kept words), preserves account last-4 digits from masked tokens and 3–4
+/// digit tokens right after an account cue word, drops inline reference labels
+/// with their following digit-bearing token, and keeps trailing `<city> <state>`
+/// when preceded by `to` or `from`.
+pub fn clean_payee_with(name: str, clean_mixed_case: bool) -> str {
+    let cur: str = pc_clean_payee_once(name, clean_mixed_case)
+    if !clean_mixed_case {
+        return cur
+    }
+    for _step in 0u64..8u64 {
+        let next: str = pc_clean_payee_once(cur.clone(), true)
+        if next == cur {
+            return cur
+        }
+        cur = next
+    }
+    cur
+}
+
+priv fn pc_clean_payee_once(name: str, clean_mixed_case: bool) -> str {
     let text: str = pc_collapse(name)
-    if text.len() == 0u64 || pc_has_lowercase(text) {
+    if text.len() == 0u64 {
+        return text
+    }
+    let had_lower: bool = pc_has_lowercase(text)
+    if had_lower && !clean_mixed_case {
         return text
     }
     let stripped: str = pc_strip_prefixes(text)
     let without_domains: str = pc_strip_domains(stripped)
-    let merchant: str = pc_before_star(without_domains)
-    let kept: Vec<str> = pc_words(merchant)
-    let trimmed_words: Vec<str> = pc_drop_trailing(kept)
+    let merchant: str = pc_before_star_with(without_domains, clean_mixed_case)
+    let kept: Vec<str> = pc_words_with(merchant, clean_mixed_case)
+    let trimmed_words: Vec<str> = pc_drop_trailing_with(kept, clean_mixed_case)
     let cased_words: Vec<str> = []
     for i in 0u64..trimmed_words.len() {
-        cased_words.push(pc_title_word(trimmed_words[i]))
+        if had_lower {
+            cased_words.push(trimmed_words[i].clone())
+        } else {
+            cased_words.push(pc_title_word(trimmed_words[i]))
+        }
     }
     let cased: str = pc_join_space(cased_words)
     if pc_has_alpha(cased) {
         cased
+    } else if had_lower {
+        text
     } else {
         pc_title_words(text)
     }
@@ -468,16 +503,59 @@ priv fn pc_strip_domains(text: str) -> str {
     out
 }
 
+priv fn pc_star_mask_end(text: str, pos: u64) -> Option<u64> {
+    let n: u64 = text.len()
+    let i: u64 = pos
+    let stars: u64 = 0u64
+    while i < n && std.text.byte(text, i) == '*' {
+        stars += 1u64
+        i += 1u64
+    }
+    if stars < 2u64 || i + 4u64 > n {
+        return Option<u64>.None
+    }
+    for d in 0u64..4u64 {
+        if !pc_ascii_digit_byte(std.text.byte(text, i + d)) {
+            return Option<u64>.None
+        }
+    }
+    let after: u64 = i + 4u64
+    if after == n || pc_ws_at(text, after) {
+        return Option.Some(after)
+    }
+    let b: u8 = std.text.byte(text, after)
+    if b == ',' || b == '.' || b == ';' || b == ':' || b == ')' {
+        return Option.Some(after)
+    }
+    Option<u64>.None
+}
+
 /// A `MERCHANT*CODE` descriptor keeps the merchant part before the star.
 /// When nothing before the star has a letter, the part after it is kept.
-priv fn pc_before_star(text: str) -> str {
+/// When `keep_last4` is true, standalone `**1234`-style masked tokens are
+/// skipped so they survive to token filtering.
+priv fn pc_before_star_with(text: str, keep_last4: bool) -> str {
     let n: u64 = text.len()
     let star: u64 = n
-    for i in 0u64..n {
+    let i: u64 = 0u64
+    let prev_ws: bool = true
+    while i < n {
         if std.text.byte(text, i) == '*' {
+            if keep_last4 && prev_ws {
+                match pc_star_mask_end(text, i) {
+                    Option.Some(after) => {
+                        i = after
+                        prev_ws = false
+                        continue
+                    }
+                    Option.None => (),
+                }
+            }
             star = i
             break
         }
+        prev_ws = pc_ws_at(text, i)
+        i += pc_utf8_len(text, i)
     }
     if star == n {
         return text.clone()
@@ -494,7 +572,127 @@ priv fn pc_before_star(text: str) -> str {
 // Token filtering (store numbers, reference codes, masked cards, dates)
 // ---------------------------------------------------------------------------
 
-priv fn pc_noise(token: str) -> bool {
+priv fn pc_has_ascii_digit(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if pc_ascii_digit_byte(std.text.byte(s, i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pc_all_ascii_digits(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        if !pc_ascii_digit_byte(std.text.byte(s, i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pc_mask_char_len(s: str, i: u64) -> u64 {
+    let n: u64 = s.len()
+    let b: u8 = std.text.byte(s, i)
+    if b == 'x' || b == 'X' || b == '.' || b == '*' {
+        return 1u64
+    }
+    // UTF-8 bullet U+2022 ('•'): 0xE2 0x80 0xA2
+    if b == 226u8 && i + 2u64 < n
+        && std.text.byte(s, i + 1u64) == 128u8
+        && std.text.byte(s, i + 2u64) == 162u8
+    {
+        return 3u64
+    }
+    0u64
+}
+
+priv fn pc_masked_last4(tok: str) -> Option<str> {
+    let n: u64 = tok.len()
+    let i: u64 = 0u64
+    let masks: u64 = 0u64
+    while i < n {
+        let step: u64 = pc_mask_char_len(tok, i)
+        if step == 0u64 {
+            break
+        }
+        masks += 1u64
+        i += step
+    }
+    if masks < 2u64 || i + 4u64 > n {
+        return Option<str>.None
+    }
+    for d in 0u64..4u64 {
+        if !pc_ascii_digit_byte(std.text.byte(tok, i + d)) {
+            return Option<str>.None
+        }
+    }
+    let j: u64 = i + 4u64
+    while j < n {
+        let b: u8 = std.text.byte(tok, j)
+        if !(b == ',' || b == '.' || b == ';' || b == ':' || b == ')') {
+            return Option<str>.None
+        }
+        j += 1u64
+    }
+    Option.Some(tok[i..(i + 4u64)].clone())
+}
+
+priv fn pc_account_cue(word: str) -> bool {
+    if word.len() == 0u64 {
+        return false
+    }
+    let cues: Vec<str> = [
+        "card", "crd", "chk", "sav", "checking", "savings", "acct", "account", "ending", "in",
+        "to", "from",
+    ]
+    for k in 0u64..cues.len() {
+        if pc_eq_ascii_ci(word, cues[k]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns 0 for no match, 1 for a standalone ref label (also drop the next
+/// token if it contains a digit), or 2 for an attached label+value token.
+priv fn pc_ref_label_match(tok: str) -> u64 {
+    let labels: Vec<str> = [
+        "transaction#:",
+        "transaction#",
+        "txn#:",
+        "txn#",
+        "confirmation#:",
+        "confirmation#",
+        "conf#:",
+        "conf#",
+        "ref#:",
+        "ref#",
+        "id#:",
+        "id#",
+        "id:",
+    ]
+    let n: u64 = tok.len()
+    for k in 0u64..labels.len() {
+        let lbl: str = labels[k].clone()
+        let ln: u64 = lbl.len()
+        if pc_matches_ci_at(tok, 0u64, lbl) {
+            if n == ln {
+                return 1u64
+            }
+            let rest: str = tok[ln..n].clone()
+            if pc_has_ascii_digit(rest) {
+                return 2u64
+            }
+        }
+    }
+    0u64
+}
+
+priv fn pc_noise_with(token: str, clean_mixed_case: bool) -> bool {
     let n: u64 = token.len()
     if n == 0u64 {
         return true
@@ -504,7 +702,9 @@ priv fn pc_noise(token: str) -> bool {
     let digits: u64 = 0u64
     let letters: u64 = 0u64
     let vowels: u64 = 0u64
+    let has_lower: bool = false
     let has_date_punct: bool = false
+    let letter_after_digit: bool = false
     let i: u64 = 0u64
     while i < n {
         let b: u8 = std.text.byte(token, i)
@@ -516,6 +716,12 @@ priv fn pc_noise(token: str) -> bool {
         }
         if pc_alpha_at(token, i) {
             letters += 1u64
+            if digits > 0u64 {
+                letter_after_digit = true
+            }
+        }
+        if pc_lower_at(token, i) {
+            has_lower = true
         }
         if b < 128u8 && pc_ascii_vowel_byte(b) {
             vowels += 1u64
@@ -535,7 +741,8 @@ priv fn pc_noise(token: str) -> bool {
     let store_number: bool = (all_digits && digits >= 3u64) || first == '#'
     let date: bool = digits > 0u64 && letters == 0u64 && has_date_punct
     let parenthesized: bool = first == '(' && last == ')'
-    let reference: bool = letters > 0u64 && digits > 0u64 && char_count >= 5u64 && vowels == 0u64
+    let reference: bool = letters > 0u64 && digits > 0u64 && char_count >= 5u64
+        && (vowels == 0u64 || (clean_mixed_case && digits >= 2u64 && !has_lower && letter_after_digit))
     store_number || date || parenthesized || reference
 }
 
@@ -557,17 +764,66 @@ priv fn pc_trim_token_punct(token: str) -> str {
     token[start..end].clone()
 }
 
-priv fn pc_words(text: str) -> Vec<str> {
+priv fn pc_words_with(text: str, keep_last4: bool) -> Vec<str> {
     let raw: Vec<str> = pc_split_ws(text)
     let out: Vec<str> = []
-    for i in 0u64..raw.len() {
+    let prev_word: str = "".clone()
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
         let tok: str = raw[i].clone()
-        if !pc_noise(tok) {
-            let trimmed: str = pc_trim_token_punct(tok)
-            if trimmed.len() > 0u64 {
-                out.push(trimmed)
+        if keep_last4 {
+            let rl: u64 = pc_ref_label_match(tok)
+            if rl == 1u64 {
+                if i + 1u64 < n && pc_has_ascii_digit(raw[i + 1u64]) {
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+                prev_word = "".clone()
+                continue
+            }
+            if rl == 2u64 {
+                i += 1u64
+                prev_word = "".clone()
+                continue
+            }
+            match pc_masked_last4(tok) {
+                Option.Some(digits) => {
+                    if pc_account_cue(prev_word) {
+                        out.push(digits.clone())
+                        prev_word = digits
+                    } else {
+                        prev_word = "".clone()
+                    }
+                    i += 1u64
+                    continue
+                }
+                Option.None => (),
+            }
+            if tok.len() > 0u64 && std.text.byte(tok, 0u64) != '#' && pc_account_cue(prev_word) {
+                let trimmed_num: str = pc_trim_token_punct(tok)
+                let tn: u64 = trimmed_num.len()
+                if (tn == 3u64 || tn == 4u64) && pc_all_ascii_digits(trimmed_num) {
+                    out.push(trimmed_num.clone())
+                    prev_word = trimmed_num
+                    i += 1u64
+                    continue
+                }
             }
         }
+        if !pc_noise_with(tok, keep_last4) {
+            let trimmed: str = pc_trim_token_punct(tok)
+            if trimmed.len() > 0u64 {
+                out.push(trimmed.clone())
+                prev_word = trimmed
+            } else {
+                prev_word = "".clone()
+            }
+        } else {
+            prev_word = "".clone()
+        }
+        i += 1u64
     }
     out
 }
@@ -745,7 +1001,11 @@ priv fn pc_vec_take(items: Vec<str>, count: u64) -> Vec<str> {
     out
 }
 
-priv fn pc_drop_trailing(initial: Vec<str>) -> Vec<str> {
+priv fn pc_to_or_from(word: str) -> bool {
+    pc_eq_ascii_ci(word, "to") || pc_eq_ascii_ci(word, "from")
+}
+
+priv fn pc_drop_trailing_with(initial: Vec<str>, guard_to_from: bool) -> Vec<str> {
     let words: Vec<str> = initial.clone()
     while true {
         let joined: str = pc_join_space(words)
@@ -759,7 +1019,16 @@ priv fn pc_drop_trailing(initial: Vec<str>) -> Vec<str> {
         let len: u64 = words.len()
         if len > 0u64 && pc_state(words[len - 1u64]) {
             let next_len: u64 = len - 1u64
-            if next_len > 1u64 && pc_looks_like_city(words[next_len - 1u64]) {
+            let drop_city: bool = next_len > 1u64 && pc_looks_like_city(words[next_len - 1u64])
+            if guard_to_from {
+                if next_len > 0u64 && pc_to_or_from(words[next_len - 1u64]) {
+                    return words
+                }
+                if drop_city && pc_to_or_from(words[next_len - 2u64]) {
+                    return words
+                }
+            }
+            if drop_city {
                 next_len -= 1u64
             }
             words = pc_vec_take(words, next_len)

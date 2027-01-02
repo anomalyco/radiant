@@ -459,6 +459,20 @@ pub fn ledger_get_inbox(ws_id: Id<WorkspaceTag>) -> InboxResult needs { sql.Db, 
         "SELECT transaction_id, account_id, commodity, amount, transfer_id, \"primary\" AS primary_col FROM posting WHERE workspace_id = ?",
         [sql.text(ws_raw.clone())],
     )?
+    let any_unlinked_transit: bool = false
+    if transit_id.len() > 0u64 {
+        for i in 0u64..posting_rows.len() {
+            if posting_rows[i].account_id == transit_id && (posting_rows[i].transfer_id is Option.None) {
+                any_unlinked_transit = true
+                break
+            }
+        }
+    }
+    let expired_transit_ids: Vec<str> = if any_unlinked_transit {
+        ledger_find_expired_in_transit_ids(ws_id.clone())?
+    } else {
+        []
+    }
 
     let inputs: Vec<InboxTxInput> = []
     for i in 0u64..tx_rows.len() {
@@ -495,7 +509,10 @@ pub fn ledger_get_inbox(ws_id: Id<WorkspaceTag>) -> InboxResult needs { sql.Db, 
         let amount: decimal.Decimal = lg_parse_dec(prim.amount)?
         let pending: bool = t.pending != 0i64
         let uncategorized: bool = !has_transfer_id && !has_transit && non_prim_count > 0u64 && has_uncat
-        let in_transit_expired: bool = !pending && !has_transfer_id && has_transit && ((iso_date_diff_days(today.clone(), t.date.clone()) ?? 0i64) > WAIT_FOR_LINK_MAX_DAYS)
+        let in_transit_expired: bool = !pending
+            && !has_transfer_id
+            && has_transit
+            && lg_vec_contains(expired_transit_ids.clone(), t.id.clone())
         let unlinked_loan_credit: bool = !pending
             && amount.is_positive()
             && lg_vec_contains(loan_ids.clone(), t.account_id.clone())
@@ -568,50 +585,97 @@ pub fn ledger_get_inbox(ws_id: Id<WorkspaceTag>) -> InboxResult needs { sql.Db, 
 pub fn ledger_reject_proposal(
     ws_id: Id<WorkspaceTag>,
     proposal_id: str,
-) -> Proposal needs { sql.Db, std.sys.Clock } fails { AppError } {
+) -> Proposal needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
     let ws_in: str = ws_id.raw.clone()
     let pid_in: str = proposal_id.clone()
     let now_in: str = lg_now()
-    let outcome: Result<Proposal, AppError> = try {
-        sql.tx_write(|mut tx: sql.Tx| -> Result<Proposal, AppError> {
-            let _ = provide { sql.InTx(tx.id()) } {
-                lg_sql_lock_workspace(ws_in.clone())?
-            }
-            let loaded: Result<Proposal, AppError> = try {
-                Result<Proposal, AppError>.Ok {
-                    value: provide { sql.InTx(tx.id()) } {
-                        ib_load_one_proposal(ws_in.clone(), pid_in.clone())?
+    let batch_in: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("bat")?)
+    let abort_err: std.sync.Shared<std.sync.Mutex<Option<AppError>>> =
+        std.sync.Shared.new_mutex<Option<AppError>>(Option<AppError>.None)
+    let tx_res: Result<Proposal, sql.Error> = try {
+        Result<Proposal, sql.Error>.Ok {
+            value: sql.tx_write(|mut tx: sql.Tx| -> Proposal {
+                let _ = provide { sql.InTx(tx.id()) } {
+                    lg_sql_lock_workspace(ws_in.clone())?
+                }
+                let inner: Result<Proposal, AppError> = try {
+                    Result<Proposal, AppError>.Ok {
+                        value: provide { sql.InTx(tx.id()) } {
+                            let p: Proposal = ib_load_one_proposal(ws_in.clone(), pid_in.clone())?
+                            if p.status != ProposalStatus.Open {
+                                fail AppError.Conflict { message: "proposal is not open" }
+                            }
+                            try {
+                                let _ = sql.exec(
+                                    "UPDATE proposal SET status = 'rejected', updated_at = ? WHERE workspace_id = ? AND id = ?",
+                                    [sql.text(now_in.clone()), sql.text(ws_in.clone()), sql.text(pid_in.clone())],
+                                )?
+                            } catch {
+                                e => fail lg_map_sql(e)
+                            }
+                            match p.payload.clone() {
+                                ProposalPayload.LinkTransfer { from_tx_id, to_tx_id, .. } => {
+                                    let other_open: Vec<Proposal> = ib_load_proposals(
+                                        ws_in.clone(),
+                                        Option.Some(ProposalStatus.Open),
+                                        Option.Some(ProposalKind.Transfer),
+                                    )?
+                                    let still_open: Vec<str> = []
+                                    for oi in 0u64..other_open.len() {
+                                        for tj in 0u64..other_open[oi].tx_ids.len() {
+                                            still_open.push(other_open[oi].tx_ids[tj].clone())
+                                        }
+                                    }
+                                    let release_ids: Vec<str> = []
+                                    if !lg_vec_contains(still_open.clone(), from_tx_id.clone()) {
+                                        release_ids.push(from_tx_id)
+                                    }
+                                    if !lg_vec_contains(still_open, to_tx_id.clone())
+                                        && !lg_vec_contains(release_ids.clone(), to_tx_id.clone())
+                                    {
+                                        release_ids.push(to_tx_id)
+                                    }
+                                    if release_ids.len() > 0u64 {
+                                        lg_release_in_transit_legs_in_tx(ws_in.clone(), release_ids, batch_in.clone(), now_in.clone())?
+                                    }
+                                }
+                                _ => (),
+                            }
+                            let updated: Proposal = p.clone()
+                            updated.status = ProposalStatus.Rejected
+                            updated.updated_at = now_in.clone()
+                            updated
+                        }
+                    }
+                } catch {
+                    e => Result<Proposal, AppError>.Err { error: e }
+                }
+                match inner {
+                    Result.Ok { value } => value,
+                    Result.Err { error } => {
+                        let _ = std.sync.Shared.with_mutex<Option<AppError>, ()>(
+                            abort_err,
+                            |mut slot: Option<AppError>| -> () { slot = Option.Some(error.clone()) },
+                        )
+                        fail sql.Error.Internal
                     }
                 }
-            } catch {
-                e => Result<Proposal, AppError>.Err { error: e }
-            }
-            let p: Proposal = match loaded {
-                Result.Ok { value } => value,
-                Result.Err { error } => return Result<Proposal, AppError>.Err { error: error },
-            }
-            if p.status != ProposalStatus.Open {
-                return Result<Proposal, AppError>.Err {
-                    error: AppError.Conflict { message: "proposal is not open" },
-                }
-            }
-            let _ = provide { sql.InTx(tx.id()) } {
-                sql.exec(
-                    "UPDATE proposal SET status = 'rejected', updated_at = ? WHERE workspace_id = ? AND id = ?",
-                    [sql.text(now_in.clone()), sql.text(ws_in.clone()), sql.text(pid_in.clone())],
-                )?
-            }
-            let updated: Proposal = p.clone()
-            updated.status = ProposalStatus.Rejected
-            updated.updated_at = now_in.clone()
-            Result<Proposal, AppError>.Ok { value: updated }
-        })?
+            })?
+        }
     } catch {
-        e => fail lg_map_sql(e)
+        e => Result<Proposal, sql.Error>.Err { error: e }
     }
-    match outcome {
+    let saved_err: Option<AppError> = std.sync.Shared.with_mutex<Option<AppError>, Option<AppError>>(
+        abort_err,
+        |mut slot: Option<AppError>| -> Option<AppError> { slot.clone() },
+    )
+    std.sync.Shared.release_mutex(move abort_err)
+    match tx_res {
         Result.Ok { value } => value,
-        Result.Err { error } => fail error,
+        Result.Err { error } => match saved_err {
+            Option.Some(app_err) => fail app_err,
+            Option.None => fail lg_map_sql(error),
+        },
     }
 }
 

@@ -275,7 +275,7 @@ test "inbox and proposals: ambiguous and cross-currency transfer reject-sticks a
                 ilt_init()
                 let ws_raw: str = "ws_ilt_fx"
                 let ws: Id<WorkspaceTag> = ilt_ws(ws_raw.clone())
-                let _sys: SystemAccounts = ensure_system_accounts(ws.clone())?
+                let sys: SystemAccounts = ensure_system_accounts(ws.clone())?
 
                 let _ = sql.exec(
                     "INSERT INTO source_account (workspace_id, id, connection_id, provider, external_id, institution_id, institution_name, name, type, currency, current_balance, created_at, updated_at) VALUES (?, 'sacc_usd', 'conn_ilt', 'plaid', 'ext_usd', 'ins_1', 'Chase', 'USD Checking', 'depository', 'USD', '5000.00', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z')",
@@ -324,10 +324,29 @@ test "inbox and proposals: ambiguous and cross-currency transfer reject-sticks a
                 assert lg_vec_contains(amb_item.reasons, "transfer".clone())
                 assert amb_item.proposals.len() == 1u64
 
+                // Hold the ambiguous proposal's legs in sys.in_transit via auto-categorize, then reject:
+                // both legs must move back to sys.uncategorized and stay visible in GET /inbox.
+                let rej_prop: Proposal = amb_item.proposals[0u64].clone()
+                let rej_id: str = rej_prop.id.clone()
+                let (rej_from, rej_to) = match rej_prop.payload {
+                    ProposalPayload.LinkTransfer { from_tx_id, to_tx_id, .. } => (from_tx_id, to_tx_id),
+                    _ => { assert false; return () },
+                }
+                let hold_res: CategorizeResult = ledger_auto_categorize(
+                    ws.clone(), Option.Some([rej_from.clone(), rej_to.clone()]), false, Option<CategorizeMode>.None, false,
+                )?
+                assert hold_res.held_transfer_count == 2u64
+                assert ledger_get_transaction(ws.clone(), Id.new<TransactionTag>(rej_from.clone()), false)?.category_id == Option.Some(sys.in_transit.clone())
+                assert ledger_get_transaction(ws.clone(), Id.new<TransactionTag>(rej_to.clone()), false)?.category_id == Option.Some(sys.in_transit.clone())
+
                 // Reject the ambiguous proposal; re-running match_transfers must NOT re-propose it.
-                let rej_id: str = amb_item.proposals[0u64].id.clone()
                 let rej: Proposal = ledger_reject_proposal(ws.clone(), rej_id.clone())?
                 assert rej.status == ProposalStatus.Rejected
+                assert ledger_get_transaction(ws.clone(), Id.new<TransactionTag>(rej_from.clone()), false)?.category_id == Option.Some(sys.uncategorized.clone())
+                assert ledger_get_transaction(ws.clone(), Id.new<TransactionTag>(rej_to.clone()), false)?.category_id == Option.Some(sys.uncategorized.clone())
+                let inbox_after_rej: InboxResult = ledger_get_inbox(ws.clone())?
+                assert ilt_find_item(inbox_after_rej.clone(), rej_from) is Option.Some
+                assert ilt_find_item(inbox_after_rej, rej_to) is Option.Some
 
                 let r2: MatchTransfersResult = ledger_match_transfers(ws.clone(), false)?
                 for si in 0u64..r2.suggestions.len() {
@@ -557,7 +576,7 @@ test "s40 polish: InboxItem amount display scale and loan rule digit-payee match
                 let it_json: str = std.json.encode<InboxItem>(it)
                 assert it_json.contains("\"amount\":\"1607.60\"")
 
-                // Loan rule with ASCII digit in payee uses account_id + Outflow + Exact(total) + text_contains(first token)
+                // Loan rule uses normalized payee (clean_payee_with) + account_id + Outflow (no Exact amount).
                 let _ = ledger_set_loan(ws.clone(), auto_ln.id.raw.clone(), int_cat.id.raw.clone(), Option<str>.None)?
                 let p1: Id<TransactionTag> = ilt_create_tx(ws.clone(), chk.id.clone(), "lp_jun", "2026-06-15", "-425.50", "UFCU TRANSFER 260615 2Z5JX4", Option<Id<LedgerAccountTag>>.None)?
                 let c1: Id<TransactionTag> = ilt_create_tx(ws.clone(), auto_ln.id.clone(), "lc_jun", "2026-06-15", "380.00", "Principal", Option<Id<LedgerAccountTag>>.None)?
@@ -567,11 +586,11 @@ test "s40 polish: InboxItem amount display scale and loan rule digit-payee match
                 let rules: Vec<Rule> = ledger_list_rules(ws.clone())?
                 assert rules.len() == 1u64
                 let m: RuleMatch = rules[0u64].matcher.clone()
-                assert m.payee is Option.None
+                assert m.payee == Option.Some("Ufcu Transfer".clone())
                 assert m.account_id == Option.Some(chk.id.raw.clone())
                 assert m.direction == Option.Some(RuleDirection.Outflow)
-                assert m.text_contains == Option.Some("ufcu".clone())
-                assert m.amount is Option.Some
+                assert m.text_contains is Option.None
+                assert m.amount is Option.None
 
                 let next_month: RuleInput = RuleInput {
                     payee: Option.Some("UFCU TRANSFER 260715 9K1AB2".clone()),
@@ -582,14 +601,23 @@ test "s40 polish: InboxItem amount display scale and loan rule digit-payee match
                 }
                 assert rule_matches(m.clone(), next_month)
 
-                let wrong_amt: RuleInput = RuleInput {
+                let diff_amt: RuleInput = RuleInput {
                     payee: Option.Some("UFCU TRANSFER 260715 9K1AB2".clone()),
                     account_id: chk.id.raw.clone(),
                     commodity: "USD".clone(),
                     amount: ilt_dec("-100.00"),
                     bank_text: "UFCU TRANSFER 260715 9K1AB2".clone(),
                 }
-                assert !rule_matches(m, wrong_amt)
+                assert rule_matches(m.clone(), diff_amt)
+
+                let other_payee: RuleInput = RuleInput {
+                    payee: Option.Some("OTHER BANK 260715 9K1AB2".clone()),
+                    account_id: chk.id.raw.clone(),
+                    commodity: "USD".clone(),
+                    amount: ilt_dec("-425.50"),
+                    bank_text: "OTHER BANK 260715 9K1AB2".clone(),
+                }
+                assert !rule_matches(m, other_payee)
 
                 // Undoing the first loan link also undoes the auto-created wait_for_link rule.
                 let _ = ledger_undo_batch(ws.clone(), link_res.batch_id)?
