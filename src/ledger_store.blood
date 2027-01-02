@@ -422,10 +422,12 @@ priv struct LgUndoPlan {
     root_op_count: u64,
     acc_count: u64,
     tx_count: u64,
+    rule_count: u64,
     upsert_accs: Vec<ReducedAccount>,
     delete_acc_ids: Vec<str>,
     upsert_txs: Vec<ReducedTransaction>,
     drop_tx_ids: Vec<str>,
+    project_rules: Vec<(str, Option<Rule>)>,
     return_acc_ids: Vec<Id<LedgerAccountTag>>,
     return_tx_ids: Vec<Id<TransactionTag>>,
 }
@@ -1042,18 +1044,35 @@ pub fn lg_sql_lock_workspace(ws_id: str) -> () needs { sql.Db } fails { sql.Erro
     }
 }
 
-priv fn lg_format_batch_summary_verb(verb: str, acc_count: u64, tx_count: u64) -> str {
-    let acc_noun: str = if acc_count == 1u64 { "account" } else { "accounts" }
-    let tx_noun: str = if tx_count == 1u64 { "transaction" } else { "transactions" }
-    if acc_count > 0u64 && tx_count > 0u64 {
-        "${verb} ${acc_count} ${acc_noun}, ${tx_count} ${tx_noun}"
-    } else if acc_count > 0u64 {
-        "${verb} ${acc_count} ${acc_noun}"
-    } else if tx_count > 0u64 {
-        "${verb} ${tx_count} ${tx_noun}"
-    } else {
-        "${verb} 0 items"
+priv fn lg_format_batch_summary_verb_all(verb: str, acc_count: u64, tx_count: u64, rule_count: u64) -> str {
+    let parts: Vec<str> = []
+    if acc_count > 0u64 {
+        let n: str = if acc_count == 1u64 { "account" } else { "accounts" }
+        parts.push("${acc_count} ${n}")
     }
+    if tx_count > 0u64 {
+        let n: str = if tx_count == 1u64 { "transaction" } else { "transactions" }
+        parts.push("${tx_count} ${n}")
+    }
+    if rule_count > 0u64 {
+        let n: str = if rule_count == 1u64 { "rule" } else { "rules" }
+        parts.push("${rule_count} ${n}")
+    }
+    if parts.len() == 0u64 {
+        return "${verb} 0 items"
+    }
+    let out: str = "${verb} "
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+priv fn lg_format_batch_summary_verb(verb: str, acc_count: u64, tx_count: u64) -> str {
+    lg_format_batch_summary_verb_all(verb, acc_count, tx_count, 0u64)
 }
 
 priv fn lg_format_batch_summary(source: BatchSource, acc_count: u64, tx_count: u64) -> str {
@@ -3105,8 +3124,8 @@ pub fn rebuild_workspace_ledger(ws_id: Id<WorkspaceTag>) -> u64 needs { sql.Db }
             let _ = provide { sql.InTx(tx.id()) } {
                 lg_sql_lock_workspace(ws_in.clone())?
             }
-            let plan_res: Result<(Vec<ReducedAccount>, Vec<ReducedTransaction>), AppError> = try {
-                Result<(Vec<ReducedAccount>, Vec<ReducedTransaction>), AppError>.Ok {
+            let plan_res: Result<(Vec<ReducedAccount>, Vec<ReducedTransaction>, Vec<Rule>), AppError> = try {
+                Result<(Vec<ReducedAccount>, Vec<ReducedTransaction>, Vec<Rule>), AppError>.Ok {
                     value: provide { sql.InTx(tx.id()) } {
                         let existing_acc_rows: Vec<LgAccountStateRow> = lg_query_as<LgAccountStateRow>(
                             "SELECT id, deleted_at, created_at FROM account WHERE workspace_id = ?",
@@ -3114,6 +3133,7 @@ pub fn rebuild_workspace_ledger(ws_id: Id<WorkspaceTag>) -> u64 needs { sql.Db }
                         )?
                         let all_acc_changes: Vec<AccountChange> = lg_load_all_account_changes(ws_in.clone())?
                         let all_tx_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_in.clone())?
+                        let all_rule_changes: Vec<RuleChange> = rp_load_all_rule_changes(ws_in.clone())?
                         let rebuilt_accs: Vec<ReducedAccount> = []
                         let seen_acc_ids: Vec<str> = []
                         // 1. Reduce the 5 deterministic system accounts, preserving created_at if present.
@@ -3245,25 +3265,45 @@ pub fn rebuild_workspace_ledger(ws_id: Id<WorkspaceTag>) -> u64 needs { sql.Db }
                             }
                             rebuilt_txs.push(lg_remap_deleted_non_primary(lg_reduce(ws_in.clone(), tx_in, Option<SourceTxBase>.None, changes)?, active_account_ids.clone(), uncat_id.clone()))
                         }
-                        (rebuilt_accs, rebuilt_txs)
+                        let seen_rule_ids: Vec<str> = []
+                        let rebuilt_rules: Vec<Rule> = []
+                        for i in 0u64..all_rule_changes.len() {
+                            let rid: str = all_rule_changes[i].rule_id.clone()
+                            if lg_vec_contains(seen_rule_ids.clone(), rid.clone()) {
+                                continue
+                            }
+                            seen_rule_ids.push(rid.clone())
+                            let rchgs: Vec<RuleChange> = lg_filter_rule_changes(all_rule_changes.view_of(), rid.clone())
+                            match reduce_rule(rid, rchgs) {
+                                Option.Some(r) => rebuilt_rules.push(r),
+                                Option.None => (),
+                            }
+                        }
+                        (rebuilt_accs, rebuilt_txs, rebuilt_rules)
                     }
                 }
             } catch {
-                e => Result<(Vec<ReducedAccount>, Vec<ReducedTransaction>), AppError>.Err { error: e }
+                e => Result<(Vec<ReducedAccount>, Vec<ReducedTransaction>, Vec<Rule>), AppError>.Err { error: e }
             }
-            let pair: (Vec<ReducedAccount>, Vec<ReducedTransaction>) = match plan_res {
+            let pair: (Vec<ReducedAccount>, Vec<ReducedTransaction>, Vec<Rule>) = match plan_res {
                 Result.Ok { value } => value,
                 Result.Err { error } => return Result<u64, AppError>.Err { error: error },
             }
             let rebuilt_accs: Vec<ReducedAccount> = pair.0
             let rebuilt_txs: Vec<ReducedTransaction> = pair.1
+            let rebuilt_rules: Vec<Rule> = pair.2
             let _ = rb_tx_exec(tx, "DELETE FROM posting WHERE workspace_id = ?", [sql.text(ws_in.clone())])?
             let _ = rb_tx_exec(tx, "DELETE FROM \"transaction\" WHERE workspace_id = ?", [sql.text(ws_in.clone())])?
             let _ = rb_tx_exec(tx, "DELETE FROM account WHERE workspace_id = ?", [sql.text(ws_in.clone())])?
+            let _ = rb_tx_exec(tx, "DELETE FROM rule WHERE workspace_id = ?", [sql.text(ws_in.clone())])?
             let rebuilt_count: u64 = rebuilt_txs.len()
             let _ = provide { sql.InTx(tx.id()) } {
                 lg_sql_project_account_batch(ws_in.clone(), rebuilt_accs)?
                 lg_sql_project_reduced_batch(ws_in.clone(), rebuilt_txs)?
+                for i in 0u64..rebuilt_rules.len() {
+                    let r: Rule = rebuilt_rules[i].clone()
+                    rp_sql_project_rule(ws_in.clone(), r.id.clone(), Option.Some(r))?
+                }
             }
             Result<u64, AppError>.Ok { value: rebuilt_count }
         })?
@@ -4953,6 +4993,7 @@ priv struct LgCatInput {
     refund_outflows: Vec<RefundOutflow>,
     target_primaries: Vec<(str, str, str, decimal.Decimal)>,
     expired_transit_ids: Vec<str>,
+    expired_wait_ids: Vec<str>,
 }
 
 @derive(sql.Row)
@@ -5224,12 +5265,119 @@ pub fn ledger_find_expired_in_transit_ids(
     out
 }
 
+/// In `hands_off` workspaces only, returns IDs of live, settled, unlinked, uncategorized
+/// transactions older than `WAIT_FOR_LINK_MAX_DAYS` (14 days) whose winning enabled rule
+/// is `RuleAction.WaitForLink`.
+pub fn ledger_find_expired_wait_for_link_ids(
+    ws_id: Id<WorkspaceTag>,
+) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { AppError } {
+    let ws_raw: str = ws_id.raw.clone()
+    let mode_row: Option<LgTextRow> = lg_opt<LgTextRow>(
+        "SELECT categorize_mode AS val FROM workspace WHERE id = ? LIMIT 1",
+        [sql.text(ws_raw.clone())],
+    )?
+    let hands_off: bool = match mode_row {
+        Option.Some(r) => r.val == "hands_off",
+        Option.None => false,
+    }
+    if !hands_off {
+        return []
+    }
+    let enabled_rules: Vec<Rule> = ledger_load_enabled_rules(ws_raw.clone())?
+    let has_wait: bool = false
+    for i in 0u64..enabled_rules.len() {
+        if enabled_rules[i].action is RuleAction.WaitForLink {
+            has_wait = true
+            break
+        }
+    }
+    if !has_wait {
+        return []
+    }
+    let today: str = lg_today()
+    let cand_rows: Vec<LgTransitIdDateRow> = lg_query_as<LgTransitIdDateRow>(
+        "SELECT DISTINCT t.id, t.date FROM \"transaction\" t INNER JOIN posting p ON p.workspace_id = t.workspace_id AND p.transaction_id = t.id AND p.\"primary\" = 0 INNER JOIN account a ON a.workspace_id = p.workspace_id AND a.id = p.account_id AND a.system_kind = 'uncategorized' WHERE t.workspace_id = ? AND t.deleted_at IS NULL AND t.pending = 0 AND p.transfer_id IS NULL ORDER BY t.date ASC, t.id ASC",
+        [sql.text(ws_raw.clone())],
+    )?
+    let stale_ids: Vec<str> = []
+    for i in 0u64..cand_rows.len() {
+        let age: i64 = iso_date_diff_days(today.clone(), cand_rows[i].date.clone()) ?? 0i64
+        if age > WAIT_FOR_LINK_MAX_DAYS {
+            stale_ids.push(cand_rows[i].id.clone())
+        }
+    }
+    if stale_ids.len() == 0u64 {
+        return []
+    }
+    let out: Vec<str> = []
+    let chunk: u64 = 200u64
+    let pos: u64 = 0u64
+    while pos < stale_ids.len() {
+        let end: u64 = if pos + chunk < stale_ids.len() { pos + chunk } else { stale_ids.len() }
+        let ph: str = "".clone()
+        let params: Vec<sql.Val> = [sql.text(ws_raw.clone())]
+        for i in pos..end {
+            if i > pos { ph.push(", ") }
+            ph.push("?")
+            params.push(sql.text(stale_ids[i].clone()))
+        }
+        let tx_q: str = "SELECT t.id, t.source_transaction_id, t.date, t.payee, t.pending, st.merchant_id, st.merchant_name, st.merchant_name_raw, st.category_primary, st.category_detailed FROM \"transaction\" t LEFT JOIN source_transaction st ON st.workspace_id = t.workspace_id AND st.id = t.source_transaction_id WHERE t.workspace_id = ? AND t.id IN (${ph}) ORDER BY t.date ASC, t.id ASC"
+        let p_q: str = "SELECT transaction_id, id, account_id, commodity, amount, transfer_id, \"primary\" FROM posting WHERE workspace_id = ? AND transaction_id IN (${ph})"
+        let txs: Vec<LgCatTxRow> = lg_query_as<LgCatTxRow>(tx_q, params.view_of())?
+        let ps: Vec<LgCatPostingRow> = lg_query_as<LgCatPostingRow>(p_q, params.view_of())?
+        for i in 0u64..txs.len() {
+            let t: LgCatTxRow = txs[i].clone()
+            let prim_opt: Option<LgCatPostingRow> = Option<LgCatPostingRow>.None
+            let linked: bool = false
+            for j in 0u64..ps.len() {
+                if ps[j].transaction_id != t.id { continue }
+                if ps[j].transfer_id is Option.Some {
+                    linked = true
+                    break
+                }
+                if ps[j].primary {
+                    prim_opt = Option.Some(ps[j].clone())
+                }
+            }
+            if linked { continue }
+            match prim_opt {
+                Option.Some(prim) => {
+                    let amt: decimal.Decimal = try {
+                        parse_decimal_str(prim.amount.clone())?
+                    } catch {
+                        _e => fail .Internal { message: "invalid posting amount in database" }
+                    }
+                    let rule_in: RuleInput = RuleInput {
+                        payee: t.payee.clone(),
+                        account_id: prim.account_id,
+                        commodity: prim.commodity,
+                        amount: amt,
+                        bank_text: lg_cat_hold_raw_text(t.clone()),
+                    }
+                    match pick_rule(enabled_rules.clone(), rule_in) {
+                        Option.Some(rule) => {
+                            if rule.action is RuleAction.WaitForLink {
+                                out.push(t.id)
+                            }
+                        }
+                        Option.None => (),
+                    }
+                }
+                Option.None => (),
+            }
+        }
+        pos = end
+    }
+    out
+}
+
 priv fn lg_build_categorize_input(
     ws_raw: str,
     uncat_id: str,
     transit_id: str,
     only_tx_ids: Option<Vec<str>>,
     today: str,
+    hands_off: bool,
 ) -> LgCatInput needs { sql.Db } fails { AppError } {
     let acc_rows: Vec<LgCatAccountRow> = lg_query_as<LgCatAccountRow>(
         "SELECT id, parent_id, name, kind, system_kind, closed, description FROM account WHERE workspace_id = ? AND deleted_at IS NULL",
@@ -5303,6 +5451,7 @@ priv fn lg_build_categorize_input(
     let refund_outflows: Vec<RefundOutflow> = []
     let target_primaries: Vec<(str, str, str, decimal.Decimal)> = []
     let expired_transit_ids: Vec<str> = []
+    let expired_wait_ids: Vec<str> = []
 
     for i in 0u64..tx_rows.len() {
         let t: LgCatTxRow = tx_rows[i].clone()
@@ -5402,10 +5551,30 @@ priv fn lg_build_categorize_input(
                         Option.Some(rule) => {
                             match rule.action.clone() {
                                 RuleAction.WaitForLink => {
-                                    skipped_rule_count += 1u64
-                                    let msg: str = rule_log_message(rule, Option<str>.None)
-                                    if lg_latest_active_log_message(all_changes.view_of(), t.id.clone()) != Option.Some(msg.clone()) {
-                                        rule_logs.push((t.id.clone(), msg))
+                                    let age: i64 = iso_date_diff_days(today.clone(), t.date.clone()) ?? 0i64
+                                    if hands_off && !pending && age > WAIT_FOR_LINK_MAX_DAYS {
+                                        expired_wait_ids.push(t.id.clone())
+                                        targets.push(CatTarget {
+                                            tx_id: t.id.clone(),
+                                            date: t.date.clone(),
+                                            pending: false,
+                                            direction: direction,
+                                            merchant_id: t.merchant_id.clone(),
+                                            descriptor_key: dkey,
+                                            category_primary: t.category_primary.clone(),
+                                            category_detailed: t.category_detailed.clone(),
+                                            transfer_hold: true,
+                                            transfer_expired: true,
+                                        })
+                                        target_uncat_postings.push((t.id.clone(), non_primary[0u64].id.clone()))
+                                        target_has_source.push((t.id.clone(), t.source_transaction_id is Option.Some))
+                                        target_primaries.push((t.id.clone(), prim.account_id.clone(), prim.commodity.clone(), amt.abs()))
+                                    } else {
+                                        skipped_rule_count += 1u64
+                                        let msg: str = rule_log_message(rule, Option<str>.None)
+                                        if lg_latest_active_log_message(all_changes.view_of(), t.id.clone()) != Option.Some(msg.clone()) {
+                                            rule_logs.push((t.id.clone(), msg))
+                                        }
                                     }
                                 }
                                 RuleAction.Ask => {
@@ -5524,6 +5693,7 @@ priv fn lg_build_categorize_input(
         refund_outflows: refund_outflows,
         target_primaries: target_primaries,
         expired_transit_ids: expired_transit_ids,
+        expired_wait_ids: expired_wait_ids,
     }
 }
 
@@ -5855,6 +6025,8 @@ priv fn lg_apply_categorize_plan(
         let d: CatDecision = plan.decisions[i].clone()
         let msg: str = if lg_vec_contains(input.expired_transit_ids.clone(), d.tx_id.clone()) {
             "In transit expired (14d) — ${d.log_message}"
+        } else if lg_vec_contains(input.expired_wait_ids.clone(), d.tx_id.clone()) {
+            "Wait for link expired (14d) — ${d.log_message}"
         } else {
             d.log_message
         }
@@ -6102,6 +6274,7 @@ pub fn ledger_auto_categorize_with_emb(
         let policy: CatPolicy = lg_load_cat_policy(ws_id.raw.clone(), mode_override, initial_sync)?
         let input: LgCatInput = lg_build_categorize_input(
             ws_id.raw.clone(), sys.uncategorized.raw.clone(), sys.in_transit.raw.clone(), only_tx_ids, today,
+            policy.mode is CategorizeMode.HandsOff,
         )?
         let skip_rule_n: u64 = input.skipped_rule_count
         let hold_n: u64 = input.rule_holds.len()
@@ -6150,6 +6323,7 @@ pub fn ledger_auto_categorize_with_emb(
                             let policy: CatPolicy = lg_load_cat_policy(ws_in.clone(), mode_in, initial_sync)?
                             let input: LgCatInput = lg_build_categorize_input(
                                 ws_in.clone(), uncat_in.raw.clone(), transit_in.clone(), only_in.clone(), today_in.clone(),
+                                policy.mode is CategorizeMode.HandsOff,
                             )?
                             let skip_rule_n: u64 = input.skipped_rule_count
                             let hold_n: u64 = input.rule_holds.len()
@@ -7163,26 +7337,30 @@ pub fn ledger_delete_account(
             let _ = provide { sql.InTx(tx.id()) } {
                 lg_sql_lock_workspace(ws_in.clone())?
             }
-            let plan_res: Result<(LgDeleteAccountPlan, Vec<str>), AppError> = try {
-                Result<(LgDeleteAccountPlan, Vec<str>), AppError>.Ok {
+            let plan_res: Result<(LgDeleteAccountPlan, Vec<str>, bool), AppError> = try {
+                Result<(LgDeleteAccountPlan, Vec<str>, bool), AppError>.Ok {
                     value: provide { sql.InTx(tx.id()) } {
                         let p: LgDeleteAccountPlan = lg_plan_delete_account(ws_in.clone(), account_in.clone(), reassign_in.clone(), sys_in.clone(), batch_in.clone(), now_in.clone())?
                         let pids: Vec<str> = match p.del_reduced.source_account_id.clone() {
                             Option.Some(sa_id) => lg_collect_source_purge_tx_ids(ws_in.clone(), sa_id.raw, p.delete_tx_ids.clone())?,
                             Option.None => [],
                         }
-                        (p, pids)
+                        let lrid: str = loan_rule_id(account_in.raw.clone())
+                        let lchgs: Vec<RuleChange> = rp_load_rule_changes(ws_in.clone(), lrid.clone())?
+                        let has_loan_rule: bool = reduce_rule(lrid, lchgs) is Option.Some
+                        (p, pids, has_loan_rule)
                     }
                 }
             } catch {
-                e => Result<(LgDeleteAccountPlan, Vec<str>), AppError>.Err { error: e }
+                e => Result<(LgDeleteAccountPlan, Vec<str>, bool), AppError>.Err { error: e }
             }
-            let plan_pair: (LgDeleteAccountPlan, Vec<str>) = match plan_res {
+            let plan_pair: (LgDeleteAccountPlan, Vec<str>, bool) = match plan_res {
                 Result.Ok { value } => value,
                 Result.Err { error } => return Result<DeleteAccountResult, AppError>.Err { error: error },
             }
             let plan: LgDeleteAccountPlan = plan_pair.0
             let purge_ids: Vec<str> = plan_pair.1
+            let has_loan_rule: bool = plan_pair.2
             let _ = provide { sql.InTx(tx.id()) } {
                 let tx_cnt: u64 = 0u64
                 let acc_cnt: u64 = 0u64
@@ -7227,9 +7405,17 @@ pub fn ledger_delete_account(
                     total_ops += dlen
                 }
                 let _ = sql.exec("DELETE FROM loan WHERE workspace_id = ? AND account_id = ?", [sql.text(ws_in.clone()), sql.text(account_in.raw.clone())])?
-                let _ = sql.exec("DELETE FROM rule WHERE workspace_id = ? AND id = ?", [sql.text(ws_in.clone()), sql.text(loan_rule_id(account_in.raw.clone()))])?
+                let rule_cnt: u64 = 0u64
+                if has_loan_rule {
+                    let lrid: str = loan_rule_id(account_in.raw.clone())
+                    rp_sql_insert_rule_change(ws_in.clone(), lrid.clone(), batch_in.raw.clone(), BatchSource.User, RuleOp.Delete, now_in.clone())?
+                    rp_sql_project_rule(ws_in.clone(), lrid, Option<Rule>.None)?
+                    rule_cnt = 1u64
+                    total_ops += 1u64
+                }
                 ln_sql_withdraw_for_loan(ws_in.clone(), account_in.raw.clone(), now_in.clone())?
-                lg_sql_record_batch(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, acc_cnt, tx_cnt, total_ops, now_in.clone())?
+                let del_summary: str = lg_format_batch_summary_verb_all("Updated", acc_cnt, tx_cnt, rule_cnt)
+                lg_sql_record_batch_with_summary(ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None, acc_cnt + rule_cnt, tx_cnt, total_ops, del_summary, now_in.clone())?
             }
             Result<DeleteAccountResult, AppError>.Ok {
                 value: DeleteAccountResult {
@@ -8403,6 +8589,60 @@ priv fn lg_resolve_batch_root(ws_raw: str, target_id: str) -> (str, u64, u64) ne
     fail .Internal { message: "batch revert cycle" }
 }
 
+priv fn lg_filter_rule_changes(all: [RuleChange], rule_id: str) -> Vec<RuleChange> {
+    let out: Vec<RuleChange> = []
+    for i in 0u64..all.len() {
+        if all[i].rule_id == rule_id {
+            out.push(all[i].clone())
+        }
+    }
+    out
+}
+
+priv fn lg_toggle_rule_changes(chgs: Vec<RuleChange>, root_id: str, new_active: bool) -> Vec<RuleChange> {
+    let out: Vec<RuleChange> = []
+    for i in 0u64..chgs.len() {
+        let ch: RuleChange = chgs[i].clone()
+        if ch.batch_id.raw == root_id {
+            out.push(RuleChange {
+                id: ch.id,
+                rule_id: ch.rule_id,
+                batch_id: ch.batch_id,
+                batch_source: ch.batch_source,
+                op: ch.op,
+                active: new_active,
+                created_at: ch.created_at,
+            })
+        } else {
+            out.push(ch)
+        }
+    }
+    out
+}
+
+priv fn lg_undo_sim_rules(
+    root_id: str,
+    target_seq: i64,
+    active_since: Vec<(str, i64)>,
+    new_active: bool,
+    rule_ids: [str],
+    all_rule_changes: [RuleChange],
+) -> Vec<(str, Option<Rule>)> fails { AppError } {
+    let root_batch_id: Id<BatchTag> = Id.new<BatchTag>(root_id.clone())
+    let out: Vec<(str, Option<Rule>)> = []
+    for i in 0u64..rule_ids.len() {
+        let rid: str = rule_ids[i].clone()
+        let chgs: Vec<RuleChange> = lg_filter_rule_changes(all_rule_changes, rid.clone())
+        match check_rule_batch_toggle_conflict_seq(chgs.clone(), root_batch_id.clone(), target_seq, active_since.clone(), new_active) {
+            Option.Some(reason) => fail .Conflict { message: reason },
+            Option.None => (),
+        }
+        let sim: Vec<RuleChange> = lg_toggle_rule_changes(chgs, root_id.clone(), new_active)
+        out.push((rid.clone(), reduce_rule(rid, sim)))
+    }
+    out
+}
+
 priv fn lg_toggle_acc_changes(chgs: Vec<AccountChange>, root_id: str, new_active: bool) -> Vec<AccountChange> {
     let out: Vec<AccountChange> = []
     for i in 0u64..chgs.len() {
@@ -9302,6 +9542,7 @@ priv fn lg_plan_undo_batch_cached(
     active_since: Vec<(str, i64)>,
     all_acc_changes: [AccountChange],
     all_tx_changes: [LedgerChange],
+    all_rule_changes: [RuleChange],
     db_accs: [LgAccountTreeRow],
     cached_winners: Option<Vec<(str, LgSourceTxRow, TxStatus)>>,
 ) -> LgUndoPlan needs { sql.Db } fails { AppError } {
@@ -9388,11 +9629,35 @@ priv fn lg_plan_undo_batch_cached(
             }
         }
     }
-    if acc_ids.len() == 0u64 && tx_ids.len() == 0u64 {
+    let rule_ids: Vec<str> = []
+    for i in 0u64..all_rule_changes.len() {
+        if all_rule_changes[i].batch_id.raw == root_id {
+            if !new_active && !all_rule_changes[i].active {
+                fail .Conflict { message: "batch has already been undone" }
+            }
+            if all_rule_changes[i].id > root_max_id {
+                root_max_id = all_rule_changes[i].id
+            }
+            let rid: str = all_rule_changes[i].rule_id.clone()
+            if !lg_vec_contains(rule_ids.clone(), rid.clone()) {
+                rule_ids.push(rid)
+            }
+        }
+    }
+    if acc_ids.len() == 0u64 && tx_ids.len() == 0u64 && rule_ids.len() == 0u64 {
         fail .NotFound { resource: "batch" }
     }
     lg_sort_strs_asc(mut acc_ids)
     lg_sort_strs_asc(mut tx_ids)
+    lg_sort_strs_asc(mut rule_ids)
+    let project_rules: Vec<(str, Option<Rule>)> = lg_undo_sim_rules(
+        root_id.clone(),
+        target_row.seq,
+        active_since.clone(),
+        new_active,
+        rule_ids.view_of(),
+        all_rule_changes,
+    )?
     let sim: LgUndoSimResult = lg_undo_sim_entities(
         ws_raw.clone(),
         uncat_id.clone(),
@@ -9466,10 +9731,12 @@ priv fn lg_plan_undo_batch_cached(
         root_op_count: root_op_count
         acc_count: acc_ids.len()
         tx_count: tx_ids.len()
+        rule_count: rule_ids.len()
         upsert_accs: sim.upsert_accs
         delete_acc_ids: sim.delete_acc_ids
         upsert_txs: upsert_txs
         drop_tx_ids: drop_tx_ids
+        project_rules: project_rules
         return_acc_ids: return_acc_ids
         return_tx_ids: return_tx_ids
     }
@@ -9487,6 +9754,7 @@ priv fn lg_plan_undo_batch(
     let active_since: Vec<(str, i64)> = lg_compute_active_since(all_batches.clone())
     let all_acc_changes: Vec<AccountChange> = lg_load_all_account_changes(ws_raw.clone())?
     let all_tx_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_raw.clone())?
+    let all_rule_changes: Vec<RuleChange> = rp_load_all_rule_changes(ws_raw.clone())?
     let db_accs: Vec<LgAccountTreeRow> = lg_query_as<LgAccountTreeRow>(
         "SELECT id, parent_id, source_account_id, deleted_at FROM account WHERE workspace_id = ?",
         [sql.text(ws_raw.clone())],
@@ -9499,6 +9767,7 @@ priv fn lg_plan_undo_batch(
         active_since,
         all_acc_changes.view_of(),
         all_tx_changes.view_of(),
+        all_rule_changes.view_of(),
         db_accs.view_of(),
         Option<Vec<(str, LgSourceTxRow, TxStatus)>>.None,
     )?
@@ -9544,18 +9813,22 @@ pub fn ledger_undo_batch(
                 lg_sql_delete_tx_batch(ws_in.clone(), plan.drop_tx_ids)?
                 lg_sql_delete_account_batch(ws_in.clone(), plan.delete_acc_ids)?
                 lg_sql_project_reduced_batch(ws_in.clone(), plan.upsert_txs)?
+                for i in 0u64..plan.project_rules.len() {
+                    let pr: (str, Option<Rule>) = plan.project_rules[i].clone()
+                    rp_sql_project_rule(ws_in.clone(), pr.0, pr.1)?
+                }
                 if !plan.new_active {
                     ln_sql_strip_batch_metadata(ws_in.clone(), plan.root_batch_id.clone(), now_in.clone())?
                 }
                 let op_cnt: u64 = if plan.root_op_count > 0u64 { plan.root_op_count } else { 1u64 }
                 let verb: str = if plan.new_active { "Redid" } else { "Undid" }
-                let summary: str = lg_format_batch_summary_verb(verb, plan.acc_count, plan.tx_count)
+                let summary: str = lg_format_batch_summary_verb_all(verb, plan.acc_count, plan.tx_count, plan.rule_count)
                 lg_sql_record_batch_with_summary(
                     ws_in.clone(),
                     batch_in.clone(),
                     BatchSource.Undo,
                     Option.Some(target_in.clone()),
-                    plan.acc_count,
+                    plan.acc_count + plan.rule_count,
                     plan.tx_count,
                     op_cnt,
                     summary,
@@ -10038,6 +10311,7 @@ priv fn lg_check_sensitive_batches(
     active_since: Vec<(str, i64)>,
     all_acc_changes: [AccountChange],
     all_tx_changes: [LedgerChange],
+    all_rule_changes: [RuleChange],
     root_ids: [str],
     new_actives: [bool],
     sensitive_flags: [bool],
@@ -10277,6 +10551,7 @@ priv fn lg_check_sensitive_batches(
                     active_since.clone(),
                     all_acc_changes,
                     all_tx_changes,
+                    all_rule_changes,
                     accounts.view_of(),
                     cached_winners.clone(),
                 )?
@@ -10344,6 +10619,7 @@ pub fn ledger_list_batches(
         let active_since: Vec<(str, i64)> = lg_compute_active_since(links.clone())
         let all_acc_changes: Vec<AccountChange> = lg_load_all_account_changes(ws_raw.clone())?
         let all_tx_changes: Vec<LedgerChange> = lg_load_all_tx_changes(ws_raw.clone())?
+        let all_rule_changes: Vec<RuleChange> = rp_load_all_rule_changes(ws_raw.clone())?
         let has_deleted_acc_hint: bool = false
         for k in 0u64..all_acc_changes.len() {
             if !all_acc_changes[k].active && (all_acc_changes[k].op is AccountOp.Create) {
@@ -10437,10 +10713,31 @@ pub fn ledger_list_batches(
                     }
                 }
             }
+            let touched_rules: Vec<str> = []
+            for k in 0u64..all_rule_changes.len() {
+                if all_rule_changes[k].batch_id.raw == rid {
+                    let rule_id: str = all_rule_changes[k].rule_id.clone()
+                    if !lg_vec_contains(touched_rules.clone(), rule_id.clone()) {
+                        touched_rules.push(rule_id)
+                    }
+                }
+            }
             let conflict: Option<str> = if has_inactive_root {
                 Option.Some("transaction was removed when its account was deleted".clone())
             } else {
                 Option<str>.None
+            }
+            if conflict is Option.None {
+                for k in 0u64..touched_rules.len() {
+                    let chgs: Vec<RuleChange> = lg_filter_rule_changes(all_rule_changes.view_of(), touched_rules[k].clone())
+                    match check_rule_batch_toggle_conflict_seq(chgs, rid_tag.clone(), target_seq, active_since.clone(), nact) {
+                        Option.Some(reason) => {
+                            conflict = Option.Some(reason)
+                            break
+                        }
+                        Option.None => (),
+                    }
+                }
             }
             if conflict is Option.None {
                 for k in 0u64..touched_accs.len() {
@@ -10492,6 +10789,7 @@ pub fn ledger_list_batches(
                 active_since,
                 all_acc_changes.view_of(),
                 all_tx_changes.view_of(),
+                all_rule_changes.view_of(),
                 root_ids.view_of(),
                 new_actives.view_of(),
                 sensitive_flags.view_of(),

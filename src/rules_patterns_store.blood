@@ -1,6 +1,17 @@
-/// Store functions for structural rules (CRUD, stored beside the ledger) and
-/// read-only pattern scans (zero DB writes, bulk queries).
+/// Store functions for structural rules (projected from `change` with `entity_type = 'rule'`)
+/// and read-only pattern scans (zero DB writes, bulk queries).
 namespace radiant.blood
+
+@derive(sql.Row)
+priv struct RpRuleChangeRow {
+    id: i64,
+    entity_id: str,
+    batch_id: str,
+    batch_source: str,
+    op_json: str,
+    active: bool,
+    created_at: str,
+}
 
 @derive(sql.Row)
 priv struct RpRuleRow {
@@ -133,6 +144,122 @@ pub fn ledger_load_enabled_rules(ws_raw: str) -> Vec<Rule> needs { sql.Db } fail
     out
 }
 
+priv fn rp_decode_rule_change_rows(rows: Vec<RpRuleChangeRow>) -> Vec<RuleChange> fails { AppError } {
+    let out: Vec<RuleChange> = []
+    for i in 0u64..rows.len() {
+        let r: RpRuleChangeRow = rows[i].clone()
+        let source: BatchSource = try {
+            BatchSource.parse(r.batch_source.clone())?
+        } catch {
+            _e => fail .Internal { message: "Invalid batch source in database" }
+        }
+        let op: RuleOp = try {
+            decode_rule_op(r.op_json.clone())?
+        } catch {
+            _e => fail .Internal { message: "invalid rule op JSON in database" }
+        }
+        out.push(RuleChange {
+            id: r.id,
+            rule_id: r.entity_id.clone(),
+            batch_id: Id.new<BatchTag>(r.batch_id.clone()),
+            batch_source: source,
+            op: op,
+            active: r.active,
+            created_at: r.created_at.clone(),
+        })
+    }
+    out
+}
+
+pub fn rp_load_rule_changes(ws_raw: str, rule_id: str) -> Vec<RuleChange> needs { sql.Db } fails { AppError } {
+    let rows: Vec<RpRuleChangeRow> = lg_query_as<RpRuleChangeRow>(
+        "SELECT id, entity_id, batch_id, batch_source, op_json, active, created_at FROM \"change\" WHERE workspace_id = ? AND entity_type = 'rule' AND entity_id = ? ORDER BY id ASC",
+        [sql.text(ws_raw), sql.text(rule_id)],
+    )?
+    rp_decode_rule_change_rows(rows)?
+}
+
+pub fn rp_load_all_rule_changes(ws_raw: str) -> Vec<RuleChange> needs { sql.Db } fails { AppError } {
+    let rows: Vec<RpRuleChangeRow> = lg_query_as<RpRuleChangeRow>(
+        "SELECT id, entity_id, batch_id, batch_source, op_json, active, created_at FROM \"change\" WHERE workspace_id = ? AND entity_type = 'rule' ORDER BY id ASC",
+        [sql.text(ws_raw)],
+    )?
+    rp_decode_rule_change_rows(rows)?
+}
+
+pub fn rp_next_rule_change_id(changes: [RuleChange]) -> i64 {
+    let max_id: i64 = 0i64
+    for i in 0u64..changes.len() {
+        if changes[i].id > max_id {
+            max_id = changes[i].id
+        }
+    }
+    max_id + 1i64
+}
+
+pub fn rp_sql_insert_rule_change(
+    ws_raw: str,
+    rule_id: str,
+    batch_id: str,
+    source: BatchSource,
+    op: RuleOp,
+    now: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let op_json: str = encode_rule_op(op)
+    let _ = sql.exec(
+        "INSERT INTO \"change\" (workspace_id, entity_type, entity_id, batch_id, batch_source, op_json, created_at) VALUES (?, 'rule', ?, ?, ?, ?, ?)",
+        [
+            sql.text(ws_raw),
+            sql.text(rule_id),
+            sql.text(batch_id),
+            sql.text(source.as_str()),
+            sql.text(op_json),
+            sql.text(now),
+        ],
+    )?
+}
+
+pub fn rp_sql_project_rule(
+    ws_raw: str,
+    rule_id: str,
+    reduced: Option<Rule>,
+) -> () needs { sql.Db } fails { sql.Error } {
+    match reduced {
+        Option.None => {
+            let _ = sql.exec(
+                "DELETE FROM rule WHERE workspace_id = ? AND id = ?",
+                [sql.text(ws_raw), sql.text(rule_id)],
+            )?
+        }
+        Option.Some(r) => {
+            let matcher_json: str = std.json.encode<RuleMatch>(r.matcher)
+            let action_json: str = std.json.encode<RuleAction>(r.action)
+            let origin_json: str = std.json.encode<RuleOrigin>(r.origin)
+            let enabled_i: i64 = if r.enabled { 1i64 } else { 0i64 }
+            let stmt: str = if sql.Db.dialect() == sql.Dialect.Mysql {
+                "INSERT INTO rule (workspace_id, id, name, matcher_json, action_json, priority, enabled, origin_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE name = VALUES(name), matcher_json = VALUES(matcher_json), action_json = VALUES(action_json), priority = VALUES(priority), enabled = VALUES(enabled), origin_json = VALUES(origin_json), created_at = VALUES(created_at), updated_at = VALUES(updated_at)"
+            } else {
+                "INSERT INTO rule (workspace_id, id, name, matcher_json, action_json, priority, enabled, origin_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (workspace_id, id) DO UPDATE SET name = excluded.name, matcher_json = excluded.matcher_json, action_json = excluded.action_json, priority = excluded.priority, enabled = excluded.enabled, origin_json = excluded.origin_json, created_at = excluded.created_at, updated_at = excluded.updated_at"
+            }
+            let _ = sql.exec(
+                stmt,
+                [
+                    sql.text(ws_raw),
+                    sql.text(r.id),
+                    sql.text(r.name),
+                    sql.text(matcher_json),
+                    sql.text(action_json),
+                    sql.int(r.priority),
+                    sql.int(enabled_i),
+                    sql.text(origin_json),
+                    sql.text(r.created_at),
+                    sql.text(r.updated_at),
+                ],
+            )?
+        }
+    }
+}
+
 pub fn ledger_create_rule(
     ws_id: Id<WorkspaceTag>,
     name: str,
@@ -147,18 +274,13 @@ pub fn ledger_create_rule(
         Result.Err { error } => fail .BadRequest { message: error },
     }
     let id: str = lg_new_id("rule")?
-    let now: str = lg_now()
-    let origin: RuleOrigin = RuleOrigin.Person
-    let matcher_json: str = std.json.encode<RuleMatch>(matcher.clone())
-    let action_json: str = std.json.encode<RuleAction>(action.clone())
-    let origin_json: str = std.json.encode<RuleOrigin>(origin.clone())
-    let enabled_i: i64 = if enabled { 1i64 } else { 0i64 }
+    let batch_in: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("bat")?)
+    let now_in: str = lg_now()
     let ws_in: str = ws_id.raw.clone()
     let id_in: str = id.clone()
     let name_in: str = clean_name.clone()
     let matcher_in: RuleMatch = matcher.clone()
     let action_in: RuleAction = action.clone()
-    let now_in: str = now.clone()
     let outcome: Result<Rule, AppError> = try {
         sql.tx_write(|mut tx: sql.Tx| -> Result<Rule, AppError> {
             let _ = provide { sql.InTx(tx.id()) } {
@@ -178,36 +300,37 @@ pub fn ledger_create_rule(
                 Result.Ok { .. } => (),
                 Result.Err { error } => return Result<Rule, AppError>.Err { error: error },
             }
+            let op: RuleOp = RuleOp.Create {
+                name: name_in.clone(),
+                matcher: matcher_in.clone(),
+                action: action_in.clone(),
+                priority: priority,
+                enabled: enabled,
+                origin: RuleOrigin.Person,
+            }
+            let prov: Vec<RuleChange> = [RuleChange {
+                id: 1i64,
+                rule_id: id_in.clone(),
+                batch_id: batch_in.clone(),
+                batch_source: BatchSource.User,
+                op: op.clone(),
+                active: true,
+                created_at: now_in.clone(),
+            }]
+            let created: Rule = match reduce_rule(id_in.clone(), prov) {
+                Option.Some(r) => r,
+                Option.None => return Result<Rule, AppError>.Err { error: .Internal { message: "failed to reduce created rule" } },
+            }
+            let summary: str = "Created rule '${created.name}'"
             let _ = provide { sql.InTx(tx.id()) } {
-                sql.exec(
-                    "INSERT INTO rule (workspace_id, id, name, matcher_json, action_json, priority, enabled, origin_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    [
-                        sql.text(ws_in.clone()),
-                        sql.text(id_in.clone()),
-                        sql.text(name_in.clone()),
-                        sql.text(matcher_json.clone()),
-                        sql.text(action_json.clone()),
-                        sql.int(priority),
-                        sql.int(enabled_i),
-                        sql.text(origin_json.clone()),
-                        sql.text(now_in.clone()),
-                        sql.text(now_in.clone()),
-                    ],
+                rp_sql_insert_rule_change(ws_in.clone(), id_in.clone(), batch_in.raw.clone(), BatchSource.User, op, now_in.clone())?
+                rp_sql_project_rule(ws_in.clone(), id_in.clone(), Option.Some(created.clone()))?
+                lg_sql_record_batch_with_summary(
+                    ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None,
+                    1u64, 0u64, 1u64, summary, now_in.clone(),
                 )?
             }
-            Result<Rule, AppError>.Ok {
-                value: Rule {
-                    id: id_in.clone(),
-                    name: name_in.clone(),
-                    matcher: matcher_in.clone(),
-                    action: action_in.clone(),
-                    priority: priority,
-                    enabled: enabled,
-                    origin: origin.clone(),
-                    created_at: now_in.clone(),
-                    updated_at: now_in.clone(),
-                },
-            }
+            Result<Rule, AppError>.Ok { value: created }
         })?
     } catch {
         e => fail lg_map_sql(e)
@@ -226,7 +349,8 @@ pub fn ledger_update_rule(
     action: Option<RuleAction>,
     priority: Option<i64>,
     enabled: Option<bool>,
-) -> Rule needs { sql.Db, std.sys.Clock } fails { AppError } {
+) -> Rule needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let batch_in: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("bat")?)
     let now_in: str = lg_now()
     let ws_in: str = ws_id.raw.clone()
     let id_in: str = rule_id.clone()
@@ -238,19 +362,20 @@ pub fn ledger_update_rule(
             let _ = provide { sql.InTx(tx.id()) } {
                 lg_sql_lock_workspace(ws_in.clone())?
             }
-            let prep: Result<Rule, AppError> = try {
-                Result<Rule, AppError>.Ok {
+            let prep: Result<(Rule, Option<RuleOp>), AppError> = try {
+                Result<(Rule, Option<RuleOp>), AppError>.Ok {
                     value: provide { sql.InTx(tx.id()) } {
-                        let row_opt: Option<RpRuleRow> = lg_opt<RpRuleRow>(
-                            "SELECT id, name, matcher_json, action_json, priority, enabled, origin_json, created_at, updated_at FROM rule WHERE workspace_id = ? AND id = ? LIMIT 1",
-                            [sql.text(ws_in.clone()), sql.text(id_in.clone())],
-                        )?
-                        let existing: Rule = match row_opt {
-                            Option.Some(r) => rp_decode_rule_row(r)?,
+                        let chgs: Vec<RuleChange> = rp_load_rule_changes(ws_in.clone(), id_in.clone())?
+                        let existing: Rule = match reduce_rule(id_in.clone(), chgs.clone()) {
+                            Option.Some(r) => r,
                             Option.None => fail .NotFound { resource: "rule" },
                         }
-                        let next_name: str = match name_in.clone() {
-                            Option.Some(n) => std.text.trim(n).clone(),
+                        let trimmed_name_opt: Option<str> = match name_in.clone() {
+                            Option.Some(n) => Option.Some(std.text.trim(n).clone()),
+                            Option.None => Option<str>.None,
+                        }
+                        let next_name: str = match trimmed_name_opt.clone() {
+                            Option.Some(n) => n,
                             Option.None => existing.name.clone(),
                         }
                         let next_matcher: RuleMatch = match matcher_in.clone() {
@@ -261,50 +386,57 @@ pub fn ledger_update_rule(
                             Option.Some(a) => a,
                             Option.None => existing.action.clone(),
                         }
-                        let next_priority: i64 = priority ?? existing.priority
-                        let next_enabled: bool = enabled ?? existing.enabled
-                        match validate_rule(next_name.clone(), next_matcher.clone(), next_action.clone()) {
+                        match validate_rule(next_name, next_matcher.clone(), next_action.clone()) {
                             Result.Ok { .. } => (),
                             Result.Err { error } => fail .BadRequest { message: error },
                         }
-                        rp_validate_rule_accounts(ws_in.clone(), next_matcher.clone(), next_action.clone())?
-                        Rule {
-                            id: existing.id,
-                            name: next_name,
-                            matcher: next_matcher,
-                            action: next_action,
-                            priority: next_priority,
-                            enabled: next_enabled,
-                            origin: existing.origin,
-                            created_at: existing.created_at,
-                            updated_at: now_in.clone(),
+                        rp_validate_rule_accounts(ws_in.clone(), next_matcher, next_action)?
+                        let op_opt: Option<RuleOp> = decide_update_rule(
+                            existing.clone(), trimmed_name_opt, matcher_in.clone(), action_in.clone(), priority, enabled,
+                        )
+                        match op_opt {
+                            Option.None => (existing, Option<RuleOp>.None),
+                            Option.Some(op) => {
+                                let prov: Vec<RuleChange> = chgs.clone()
+                                prov.push(RuleChange {
+                                    id: rp_next_rule_change_id(chgs.view_of()),
+                                    rule_id: id_in.clone(),
+                                    batch_id: batch_in.clone(),
+                                    batch_source: BatchSource.User,
+                                    op: op.clone(),
+                                    active: true,
+                                    created_at: now_in.clone(),
+                                })
+                                let reduced: Rule = match reduce_rule(id_in.clone(), prov) {
+                                    Option.Some(r) => r,
+                                    Option.None => fail .Internal { message: "failed to reduce updated rule" },
+                                }
+                                (reduced, Option.Some(op))
+                            }
                         }
                     }
                 }
             } catch {
-                e => Result<Rule, AppError>.Err { error: e }
+                e => Result<(Rule, Option<RuleOp>), AppError>.Err { error: e }
             }
-            let updated: Rule = match prep {
+            let pair: (Rule, Option<RuleOp>) = match prep {
                 Result.Ok { value } => value,
                 Result.Err { error } => return Result<Rule, AppError>.Err { error: error },
             }
-            let m_json: str = std.json.encode<RuleMatch>(updated.matcher.clone())
-            let a_json: str = std.json.encode<RuleAction>(updated.action.clone())
-            let en_i: i64 = if updated.enabled { 1i64 } else { 0i64 }
-            let _ = provide { sql.InTx(tx.id()) } {
-                sql.exec(
-                    "UPDATE rule SET name = ?, matcher_json = ?, action_json = ?, priority = ?, enabled = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
-                    [
-                        sql.text(updated.name.clone()),
-                        sql.text(m_json),
-                        sql.text(a_json),
-                        sql.int(updated.priority),
-                        sql.int(en_i),
-                        sql.text(updated.updated_at.clone()),
-                        sql.text(ws_in.clone()),
-                        sql.text(id_in.clone()),
-                    ],
-                )?
+            let updated: Rule = pair.0
+            match pair.1 {
+                Option.Some(op) => {
+                    let summary: str = "Updated rule '${updated.name}'"
+                    let _ = provide { sql.InTx(tx.id()) } {
+                        rp_sql_insert_rule_change(ws_in.clone(), id_in.clone(), batch_in.raw.clone(), BatchSource.User, op, now_in.clone())?
+                        rp_sql_project_rule(ws_in.clone(), id_in.clone(), Option.Some(updated.clone()))?
+                        lg_sql_record_batch_with_summary(
+                            ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None,
+                            1u64, 0u64, 1u64, summary, now_in.clone(),
+                        )?
+                    }
+                }
+                Option.None => (),
             }
             Result<Rule, AppError>.Ok { value: updated }
         })?
@@ -320,7 +452,9 @@ pub fn ledger_update_rule(
 pub fn ledger_delete_rule(
     ws_id: Id<WorkspaceTag>,
     rule_id: str,
-) -> () needs { sql.Db } fails { AppError } {
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { AppError } {
+    let batch_in: Id<BatchTag> = Id.new<BatchTag>(lg_new_id("bat")?)
+    let now_in: str = lg_now()
     let ws_in: str = ws_id.raw.clone()
     let id_in: str = rule_id.clone()
     let outcome: Result<bool, AppError> = try {
@@ -328,19 +462,30 @@ pub fn ledger_delete_rule(
             let _ = provide { sql.InTx(tx.id()) } {
                 lg_sql_lock_workspace(ws_in.clone())?
             }
-            let cnt: i64 = provide { sql.InTx(tx.id()) } {
-                sql.scalar<i64>(
-                    "SELECT COUNT(*) FROM rule WHERE workspace_id = ? AND id = ?",
-                    [sql.text(ws_in.clone()), sql.text(id_in.clone())],
-                )?
+            let prep: Result<Rule, AppError> = try {
+                Result<Rule, AppError>.Ok {
+                    value: provide { sql.InTx(tx.id()) } {
+                        let chgs: Vec<RuleChange> = rp_load_rule_changes(ws_in.clone(), id_in.clone())?
+                        match reduce_rule(id_in.clone(), chgs) {
+                            Option.Some(r) => r,
+                            Option.None => fail .NotFound { resource: "rule" },
+                        }
+                    }
+                }
+            } catch {
+                e => Result<Rule, AppError>.Err { error: e }
             }
-            if cnt == 0i64 {
-                return Result<bool, AppError>.Err { error: .NotFound { resource: "rule" } }
+            let existing: Rule = match prep {
+                Result.Ok { value } => value,
+                Result.Err { error } => return Result<bool, AppError>.Err { error: error },
             }
+            let summary: str = "Deleted rule '${existing.name}'"
             let _ = provide { sql.InTx(tx.id()) } {
-                sql.exec(
-                    "DELETE FROM rule WHERE workspace_id = ? AND id = ?",
-                    [sql.text(ws_in.clone()), sql.text(id_in.clone())],
+                rp_sql_insert_rule_change(ws_in.clone(), id_in.clone(), batch_in.raw.clone(), BatchSource.User, RuleOp.Delete, now_in.clone())?
+                rp_sql_project_rule(ws_in.clone(), id_in.clone(), Option<Rule>.None)?
+                lg_sql_record_batch_with_summary(
+                    ws_in.clone(), batch_in.clone(), BatchSource.User, Option<Id<BatchTag>>.None,
+                    1u64, 0u64, 1u64, summary, now_in.clone(),
                 )?
             }
             Result<bool, AppError>.Ok { value: true }

@@ -93,13 +93,13 @@ Only entities customized by the user carry the `source_` prefix: `source_account
 
 ### Double-entry ledger (9)
 
-Six ledger/FX tables plus `rule`, `proposal`, and `loan` stored beside the ledger. Both transactions and accounts follow
+Six ledger/FX tables plus `rule` (projected from `change`), and `proposal` and `loan` stored beside the ledger. Transactions, accounts, and rules follow
 a unified `change` log + `reduce(source?, changes)`:
 - **Synced entities** have `source = Some(row)` and `0..N` edit ops in `change` (never
   `Create`); untouched synced rows have **0** rows in `change`.
-- **User-created entities** (manual transactions, manual `asset`/`liability` accounts, and
-  categories) have `source = None` and `changes[0] = Create*`. The 5 system accounts are seeded
-  directly. (`rule`, `proposal`, and `loan` live beside the ledger in their own tables, outside `change`.)
+- **User-created entities** (manual transactions, manual `asset`/`liability` accounts,
+  categories, and rules) have `source = None` and `changes[0] = Create*` (rules may also be deleted and re-created with the same deterministic `rule_loan_<hash>` ID). The 5 system accounts are seeded
+  directly. (`proposal` and `loan` live beside the ledger in their own tables, outside `change`.)
 
 **Bank syncs are NOT undoable** and never write to `batch` or `change` (sync history lives in
 `sync_run`; post-sync auto opening balances, transfer matching, loan matching, and auto-categorization each write a separate undoable `pipeline` batch). User,
@@ -113,9 +113,9 @@ projection tables; skipped by `rebuild_workspace_ledger`). Undoing a pending pay
 synced account rename) resumes tracking `source_*` automatically.
 
 **Per-field-group + cross-entity conflict checks:** `TxSlots` (5 slots: `date`, `payee`, `notes`,
-`deleted_at`, `postings`; `deleted_at` conflicts with `postings`, `Create` with all, `Log` with none) and `AccountSlots` (6 slots: `name`,
+`deleted_at`, `postings`; `deleted_at` conflicts with `postings`, `Create` with all, `Log` with none), `AccountSlots` (6 slots: `name`,
 `parent_id`, `subtype`, `description`, `closed`, `deleted_at`; `Create` and `deleted_at` conflict with
-all). Any overlapping later active edit or cross-entity conflict (referenced account/category,
+all), and `RuleSlots` (6 slots: `name`, `matcher`, `action`, `priority`, `enabled`, `deleted`; `Create` and `Delete` conflict with all). Any overlapping later active edit or cross-entity conflict (referenced account/category,
 active child account, deleted parent/cycle, deleted category or orphaned transfer on restore,
 active transfer counterpart on remove, duplicate `external_id`) returns `409 Conflict`
 and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
@@ -128,8 +128,8 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
 - `change` — unified event log enforced by SQLite triggers, recording `(entity_type, entity_id)`
   (indexed on `(workspace_id, entity_type, entity_id, id)`), `batch_id`, `batch_source`,
   `op_json`, and `active` (`1` = active, `0` = undone; all other columns remain immutable, rows
-  are never deleted). Covers `transaction` (projects to `"transaction"` and `posting`) and
-  `account` (projects to `account`). `BatchSource` has 3 variants: `user`, `undo`, and `pipeline`
+  are never deleted). Covers `transaction` (projects to `"transaction"` and `posting`),
+  `account` (projects to `account`), and `rule` (projects to `rule` via `RuleOp` `Create`/`Update`/`Delete`). `BatchSource` has 3 variants: `user`, `undo`, and `pipeline`
   (no schema change; no `import`, no `system`; `pipeline` batches are undoable in Activity).
   `TransactionOp` has **6** variants: `Create`, `Update` (with
   `deleted_at: Patch<str>` for delete/restore), `AddPosting`,
@@ -169,8 +169,8 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   no `source`): `from_commodity`, `to_commodity`, `date`, `rate` (`DECIMAL(28, 12)`), and
   `updated_at`, with primary key `(from_commodity, to_commodity, date)` and index
   `idx_fx_lookup (to_commodity, from_commodity, date)`.
-- `rule` — workspace-scoped structural post-import rules stored beside the ledger (10 columns;
-  not in `change`, untouched by `rebuild_workspace_ledger`, cleared on `dev/reset`):
+- `rule` — workspace-scoped structural post-import rules projected from `change` (`entity_type = 'rule'`, 10 columns;
+  undoable/redoable in Activity, recreated by `rebuild_workspace_ledger`, cleared on `dev/reset`):
   `workspace_id`, `id`, `name`, `matcher_json`, `action_json`, `priority`, `enabled`,
   `origin_json`, `created_at`, and `updated_at`, with primary key `(workspace_id, id)` and index
   `idx_rule_ws_priority (workspace_id, enabled, priority DESC, id)`.
@@ -312,7 +312,8 @@ Inbox & proposals (`src/inbox.blood` + `src/inbox_store.blood`, stored beside th
   required), and inline `"Parent > Child"` categorization for uncategorized items.
 
 Rules (`src/rules.blood` + `src/rules_patterns_store.blood`, ported from Cost's `docs/rules.md`,
-stored beside the ledger in `rule`, untouched by `rebuild_workspace_ledger`, cleared on
+projected from `change` with `entity_type = 'rule'` via `RuleOp` `Create`/`Update`/`Delete`,
+`RuleSlots` = 6, undoable/redoable, recreated by `rebuild_workspace_ledger`, cleared on
 `dev/reset`):
 - **Evaluation:** enabled rules only, ordered by `priority DESC, id ASC`, first match wins,
   applied to undecided rows only (between `match_loans` and `refunds` / `auto_categorize`).
@@ -322,7 +323,12 @@ stored beside the ledger in `rule`, untouched by `rebuild_workspace_ledger`, cle
   - `wait_for_link` and `ask` — leave the transaction `Uncategorized` even in `hands_off` mode
     (counted in `skipped_rule_count`) and append a deduped `TransactionOp.Log` (skipped when it
     matches the transaction's latest active `Log` message; written under `bat_rlog_*` with no
-    `batch` row when only rule logs are emitted so Activity stays uncluttered).
+    `batch` row when only rule logs are emitted so Activity stays uncluttered). In `hands_off`
+    mode only, settled `wait_for_link` rows older than 14 days (`WAIT_FOR_LINK_MAX_DAYS`) expire
+    via the same Tier 3 / default fallback rethink as `Transfers in transit` (skipping Tiers 1 & 2,
+    logging `"Wait for link expired (14d) — ..."`, and swept on sync via
+    `ledger_find_expired_wait_for_link_ids`); `balanced` and `hands_on` keep them `Uncategorized`
+    and surface them in Inbox as `wait_for_link_expired`.
   - `transfer { account_id }` — holds the counter-posting on `Transfers in transit` with
     `TransactionOp.Log` in the undoable `pipeline` batch (counted in `held_transfer_count`).
 
