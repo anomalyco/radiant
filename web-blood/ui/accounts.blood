@@ -1,0 +1,1070 @@
+/// Accounts page (`/radiant-blood/v2/w/<slug>/accounts`): summary strip (net worth, assets,
+/// liabilities), Plaid bank connections with grouped accounts, manual/unlinked accounts
+/// (create, inline edit, close/reopen, 2-step delete), and deleted synced accounts (restore).
+namespace radiant.ui
+
+@derive(Eq, Show, Default)
+priv struct AcctTotals {
+    net_worth: i64 = 0i64
+    assets: i64 = 0i64
+    liabilities: i64 = 0i64
+    asset_count: u64 = 0u64
+    liability_count: u64 = 0u64
+    unpriced_fx: u64 = 0u64
+}
+
+pub fn draw_accounts(s: State, ws: Workspace, mut v: web.View<Msg>) {
+    let base_cur = ws_currency(s)
+    let admin = workspace_admin(ws)
+    let can_edit = workspace_can_edit(ws)
+    let any_busy = !s.accounts_busy.is_empty() || s.plaid_busy
+    let all_active = active_accounts(s)
+    let deleted = deleted_accounts(s)
+
+    let open_count = 0u64
+    let closed_count = 0u64
+    let visible: Vec<Account> = []
+    for i in 0u64..all_active.len() {
+        let a = all_active[i]
+        if a.closed {
+            closed_count += 1u64
+            if s.show_closed_accounts {
+                visible.push(a.clone())
+            }
+        } else {
+            open_count += 1u64
+            visible.push(a.clone())
+        }
+    }
+
+    v.main(class: "r-acct-main") { v =>
+        acct_draw_header(s, admin, can_edit, any_busy, open_count, closed_count, mut v)
+
+        if admin && s.dev_mode && s.confirm_reset {
+            acct_draw_reset_confirm(any_busy, mut v)
+        }
+
+        if can_edit && s.new_acct_open {
+            acct_draw_new_form(s, base_cur, any_busy, mut v)
+        }
+
+        if !s.accounts_loaded && !s.connections_loaded {
+            v.div(class: "r-center") { v =>
+                draw_spinner("Loading accounts…", mut v)
+            }
+        } else {
+            if s.accounts_loaded {
+                let totals = acct_compute_totals(all_active, base_cur)
+                acct_draw_summary(totals, base_cur, mut v)
+            }
+
+            if !s.connections_loaded {
+                v.div(class: "r-acct-inline-load") { v =>
+                    draw_spinner("Loading bank connections…", mut v)
+                }
+            } else if s.connections.len() == 0u64 {
+                v.section(class: "r-acct-empty-card") { v =>
+                    draw_empty_state(
+                        "No banks connected yet",
+                        "Connect a bank with Plaid, or ask your agent for a connect link.",
+                        mut v,
+                    )
+                }
+            } else {
+                for i in 0u64..s.connections.len() {
+                    let conn = s.connections[i]
+                    let grouped = acct_for_connection(s, visible, conn.id)
+                    let closed_in_conn = acct_closed_count_for_connection(s, all_active, conn.id)
+                    acct_draw_connection_section(
+                        s,
+                        ws,
+                        conn,
+                        grouped,
+                        closed_in_conn,
+                        base_cur,
+                        admin,
+                        can_edit,
+                        any_busy,
+                        mut v,
+                    )
+                }
+            }
+
+            if !s.accounts_loaded {
+                v.div(class: "r-acct-inline-load") { v =>
+                    draw_spinner("Loading accounts…", mut v)
+                }
+            } else {
+                let unlinked = acct_unlinked(s, visible)
+                let has_conns = s.connections_loaded && s.connections.len() > 0u64
+                if unlinked.len() > 0u64 {
+                    let heading = if has_conns { "Manual & unlinked accounts" } else { "Accounts" }
+                    v.section(class: "r-section r-acct-section") { v =>
+                        v.div(class: "r-sec-head") { v =>
+                            v.h2(class: "r-sec-title") { v =>
+                                v.text(heading)
+                                let n_lbl = "${unlinked.len()}"
+                                v.span(class: "r-sec-meta") { v => v.text(n_lbl) }
+                            }
+                        }
+                        acct_draw_table(s, ws, unlinked, base_cur, can_edit, any_busy, mut v)
+                    }
+                } else if all_active.len() == 0u64 {
+                    let empty_title = if s.accounts_busy == "connect" || s.plaid_busy {
+                        "Waiting for accounts…"
+                    } else {
+                        "No accounts yet"
+                    }
+                    let empty_body = if can_edit {
+                        "Connect a bank or add a manual account to start tracking balances."
+                    } else {
+                        "No accounts have been added to this workspace yet."
+                    }
+                    v.section(class: "r-section r-acct-section") { v =>
+                        draw_empty_state(empty_title, empty_body, mut v)
+                    }
+                } else if visible.len() == 0u64 && closed_count > 0u64 {
+                    v.section(class: "r-section r-acct-section") { v =>
+                        v.div(class: "r-empty") { v =>
+                            v.strong { v => v.text("All accounts are closed") }
+                            let msg = if closed_count == 1u64 {
+                                "1 closed account is hidden."
+                            } else {
+                                "${closed_count} closed accounts are hidden."
+                            }
+                            v.span { v => v.text(msg) }
+                            draw_button("show-closed-empty", "Show closed", false, false, .ToggleShowClosedAccounts, mut v)
+                        }
+                    }
+                }
+            }
+
+            if s.accounts_loaded && deleted.len() > 0u64 {
+                acct_draw_deleted_section(s, deleted, base_cur, can_edit, any_busy, mut v)
+            }
+        }
+    }
+}
+
+// ── Pure helpers ─────────────────────────────────────────────────────────────
+
+priv fn acct_compute_totals(accts: [Account], base_cur: str) -> AcctTotals {
+    let assets = 0i64
+    let liabilities = 0i64
+    let asset_count = 0u64
+    let liability_count = 0u64
+    let unpriced_fx = 0u64
+
+    for i in 0u64..accts.len() {
+        let a = accts[i]
+        if a.closed || a.deleted_at is .Some(_) || a.system_kind is .Some(_) { continue }
+        let ac = acct_currency_of(a.commodity, base_cur)
+        let same_cur = ac == base_cur
+        let bal_str = match a.base_balance {
+            .Some(bb) => if !bb.is_empty() {
+                bb.clone()
+            } else if same_cur {
+                a.book_balance.clone()
+            } else {
+                ""
+            },
+            .None => if same_cur { a.book_balance.clone() } else { "" },
+        }
+        let bal = if bal_str.is_empty() {
+            unpriced_fx += 1u64
+            0i64
+        } else {
+            parse_fixed4(bal_str)
+        }
+        if a.kind == "asset" {
+            assets += bal
+            asset_count += 1u64
+        } else if a.kind == "liability" {
+            liabilities += bal
+            liability_count += 1u64
+        }
+    }
+
+    // Liabilities are stored negative, so net_worth = assets + liabilities.
+    AcctTotals {
+        net_worth: assets + liabilities,
+        assets,
+        liabilities,
+        asset_count,
+        liability_count,
+        unpriced_fx,
+    }
+}
+
+priv fn acct_currency_of(opt: Option<str>, fallback: str) -> str {
+    match opt {
+        .Some(c) => if c.is_empty() { fallback.clone() } else { c.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn acct_for_connection(s: State, accts: [Account], conn_id: str) -> Vec<Account> {
+    let out: Vec<Account> = []
+    for i in 0u64..accts.len() {
+        let a = accts[i]
+        if account_connection_id(s, a) == conn_id {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+priv fn acct_closed_count_for_connection(s: State, accts: [Account], conn_id: str) -> u64 {
+    let n = 0u64
+    for i in 0u64..accts.len() {
+        let a = accts[i]
+        if a.closed && account_connection_id(s, a) == conn_id {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn acct_unlinked(s: State, accts: [Account]) -> Vec<Account> {
+    let out: Vec<Account> = []
+    for i in 0u64..accts.len() {
+        let a = accts[i]
+        let cid = account_connection_id(s, a)
+        if cid.is_empty() || !s.connections_loaded {
+            out.push(a.clone())
+        } else if !(find_connection(s, cid) is .Some(_)) {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+priv fn acct_kind_label(acct: Account) -> str {
+    match acct.subtype {
+        .Some(sub) => if !sub.is_empty() { format_subtype(sub) } else { acct.kind.clone() },
+        .None => acct.kind.clone(),
+    }
+}
+
+priv fn acct_delete_prompt(acct: Account) -> str {
+    let count = acct.transaction_count ?? 0u64
+    let noun = if count == 1u64 { "transaction" } else { "transactions" }
+    let linked = acct.source_account_id is .Some(_)
+    if count > 0u64 && linked {
+        "Delete ${acct.name}? This will remove all ${count} existing ${noun} for this account. You can restore it later to start syncing again."
+    } else if count > 0u64 {
+        "Delete ${acct.name}? This will remove all ${count} existing ${noun} for this account."
+    } else if linked {
+        "Delete ${acct.name}? It will stop syncing until you restore it."
+    } else {
+        "Delete ${acct.name}?"
+    }
+}
+
+priv fn acct_status_message(s: State) -> str {
+    if !s.accounts_status.is_empty() {
+        s.accounts_status.clone()
+    } else if !s.plaid_status.is_empty() {
+        s.plaid_status.clone()
+    } else {
+        ""
+    }
+}
+
+// ── Header, status & summary ─────────────────────────────────────────────────
+
+priv fn acct_draw_header(
+    s: State,
+    admin: bool,
+    can_edit: bool,
+    any_busy: bool,
+    open_count: u64,
+    closed_count: u64,
+    mut v: web.View<Msg>,
+) {
+    let status_msg = acct_status_message(s)
+    let connecting = s.accounts_busy == "connect" || (s.plaid_busy && s.plaid_mode == "new")
+    let syncing_all = s.accounts_busy == "sync"
+    let refreshing_fx = s.accounts_busy == "fx"
+    let resetting = s.accounts_busy == "reset"
+
+    v.section(class: "r-acct-head") { v =>
+        v.div(class: "r-acct-head-top") { v =>
+            v.div(class: "r-title-wrap") { v =>
+                v.h1(class: "r-title") { v => v.text("Accounts") }
+                if s.accounts_loaded {
+                    let count_lbl = if closed_count > 0u64 {
+                        "${open_count} open · ${closed_count} closed"
+                    } else if open_count == 1u64 {
+                        "1 account"
+                    } else {
+                        "${open_count} accounts"
+                    }
+                    v.span(class: "r-count") { v => v.text(count_lbl) }
+                }
+            }
+
+            v.div(class: "r-acct-actions") { v =>
+                if admin && s.dev_mode {
+                    v.el("button", key: "acct-reset-btn", class: "r-btn-ghost r-btn-danger r-acct-hbtn", disabled: any_busy || s.confirm_reset) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.AskResetWorkspace)
+                        if resetting {
+                            v.span(class: "r-spinner r-spinner-sm", decorative: true) { _v => () }
+                            v.text("Resetting…")
+                        } else {
+                            v.text("Reset")
+                        }
+                    }
+                }
+
+                if closed_count > 0u64 || s.show_closed_accounts {
+                    let closed_lbl = if s.show_closed_accounts {
+                        "Hide closed"
+                    } else {
+                        "Show closed (${closed_count})"
+                    }
+                    v.el("button", key: "acct-toggle-closed", class: "r-btn r-acct-hbtn") { v =>
+                        v.attr("type", "button")
+                        v.attr("data-on", if s.show_closed_accounts { "true" } else { "false" })
+                        v.aria(.Pressed(s.show_closed_accounts))
+                        v.on_click(.ToggleShowClosedAccounts)
+                        v.text(closed_lbl)
+                    }
+                }
+
+                if can_edit {
+                    v.el("button", key: "acct-fx-btn", class: "r-btn r-acct-hbtn", disabled: any_busy) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.RefreshFx)
+                        if refreshing_fx {
+                            v.span(class: "r-spinner r-spinner-sm", decorative: true) { _v => () }
+                            v.text("Refreshing FX…")
+                        } else {
+                            v.text("Refresh FX")
+                        }
+                    }
+
+                    v.el("button", key: "acct-new-toggle", class: "r-btn r-acct-hbtn", disabled: any_busy) { v =>
+                        v.attr("type", "button")
+                        v.aria(.Expanded(s.new_acct_open))
+                        v.on_click(.ToggleNewAccount)
+                        if s.new_acct_open {
+                            v.text("Cancel")
+                        } else {
+                            v.text("Add account")
+                        }
+                    }
+                }
+
+                if admin {
+                    v.el("button", key: "acct-sync-all", class: "r-btn r-acct-hbtn", disabled: any_busy) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.SyncAll)
+                        if syncing_all {
+                            v.span(class: "r-spinner r-spinner-sm", decorative: true) { _v => () }
+                            v.text("Syncing…")
+                        } else {
+                            icon_refresh("12", mut v)
+                            v.text("Sync all")
+                        }
+                    }
+
+                    v.el("button", key: "acct-connect-bank", class: "r-btn r-acct-hbtn", disabled: any_busy) { v =>
+                        v.attr("type", "button")
+                        v.attr("data-pri", "true")
+                        v.on_click(.ConnectBank)
+                        if connecting {
+                            v.span(class: "r-spinner r-spinner-sm r-spinner-inv", decorative: true) { _v => () }
+                            v.text("Connecting…")
+                        } else {
+                            icon_plus("12", mut v)
+                            v.text("Connect bank")
+                        }
+                    }
+                }
+            }
+        }
+
+        v.p(class: "r-acct-lede") { v =>
+            v.text("Connected bank accounts and manual accounts. Deleted synced accounts stop syncing until you restore them.")
+        }
+
+        if !status_msg.is_empty() {
+            v.div(class: "r-acct-status", role: "status") { v =>
+                v.aria(.Busy(true))
+                v.span(class: "r-spinner r-spinner-sm", decorative: true) { _v => () }
+                v.span { v => v.text(status_msg) }
+            }
+        }
+    }
+}
+
+priv fn acct_draw_reset_confirm(any_busy: bool, mut v: web.View<Msg>) {
+    v.div(class: "r-acct-confirm-bar", role: "alert") { v =>
+        v.span(class: "r-acct-confirm-msg") { v =>
+            v.text("Reset this workspace? All bank connections, accounts, and transactions will be wiped (dev mode only).")
+        }
+        v.div(class: "r-acct-confirm-btns") { v =>
+            v.el("button", key: "acct-reset-cancel", class: "r-btn", disabled: any_busy) { v =>
+                v.attr("type", "button")
+                v.on_click(.CancelResetWorkspace)
+                v.text("Cancel")
+            }
+            v.el("button", key: "acct-reset-confirm", class: "r-btn r-btn-danger-solid", disabled: any_busy) { v =>
+                v.attr("type", "button")
+                v.on_click(.ConfirmResetWorkspace)
+                v.text("Reset workspace")
+            }
+        }
+    }
+}
+
+priv fn acct_draw_summary(totals: AcctTotals, base_cur: str, mut v: web.View<Msg>) {
+    let nw_txt = format_fixed4(totals.net_worth, base_cur, false, false)
+    let assets_txt = format_fixed4(totals.assets, base_cur, false, false)
+    let liab_txt = format_fixed4(totals.liabilities, base_cur, false, false)
+    let assets_sub = if totals.asset_count == 1u64 { "1 open account" } else { "${totals.asset_count} open accounts" }
+    let liab_sub = if totals.liability_count == 1u64 { "1 open account" } else { "${totals.liability_count} open accounts" }
+
+    v.section(class: "r-acct-summary", label: "Balance summary") { v =>
+        v.div(class: "r-acct-kpi") { v =>
+            v.span(class: "r-acct-kpi-label") { v => v.text("Net worth") }
+            v.span(class: "r-acct-kpi-val r-acct-kpi-hero") { v => v.text(nw_txt) }
+            let nw_sub = if totals.unpriced_fx > 0u64 {
+                "Assets + liabilities · ${totals.unpriced_fx} unpriced FX"
+            } else {
+                "Assets + liabilities"
+            }
+            v.span(class: "r-acct-kpi-sub") { v => v.text(nw_sub) }
+        }
+        v.div(class: "r-acct-kpi") { v =>
+            v.span(class: "r-acct-kpi-label") { v => v.text("Assets") }
+            v.span(class: "r-acct-kpi-val") { v => v.text(assets_txt) }
+            v.span(class: "r-acct-kpi-sub") { v => v.text(assets_sub) }
+        }
+        v.div(class: "r-acct-kpi") { v =>
+            v.span(class: "r-acct-kpi-label") { v => v.text("Liabilities") }
+            v.span(class: "r-acct-kpi-val") { v =>
+                if totals.liabilities < 0i64 { v.attr("data-neg", "true") }
+                v.text(liab_txt)
+            }
+            v.span(class: "r-acct-kpi-sub") { v => v.text(liab_sub) }
+        }
+    }
+}
+
+// ── Add manual account form ──────────────────────────────────────────────────
+
+priv fn acct_draw_new_form(s: State, base_cur: str, any_busy: bool, mut v: web.View<Msg>) {
+    let creating = s.accounts_busy == "create"
+    let liability = s.new_acct_kind == "liability"
+    let can_submit = !any_busy && !s.new_acct_name.trim().is_empty()
+
+    v.section(class: "r-acct-form-card") { v =>
+        v.div(class: "r-acct-form-head") { v =>
+            v.h2(class: "r-sec-title") { v => v.text("Add manual account") }
+            v.el("button", key: "new-acct-close", class: "r-btn-ghost", label: "Close form") { v =>
+                v.attr("type", "button")
+                v.on_click(.ToggleNewAccount)
+                icon_close("12", mut v)
+            }
+        }
+        v.form("new-acct-form", "", { move _f => .SubmitNewAccount }) { v =>
+            v.attr("class", "r-acct-form")
+            v.div(class: "r-acct-form-grid") { v =>
+                v.label(class: "r-acct-field r-acct-field-wide") { v =>
+                    v.span(class: "r-acct-field-lbl") { v => v.text("Name") }
+                    v.el("input", key: "new-acct-name", class: "r-acct-input", autofocus: true) { v =>
+                        v.attr("type", "text")
+                        v.attr("name", "name")
+                        v.attr("required", "")
+                        v.attr("placeholder", "e.g. Emergency Fund")
+                        v.value(s.new_acct_name)
+                        v.on(web.INPUT) { ev =>
+                            if ev.composing { .None } else { .Some(.SetNewAccountName(ev.value.clone())) }
+                        }
+                    }
+                }
+
+                v.label(class: "r-acct-field") { v =>
+                    v.span(class: "r-acct-field-lbl") { v => v.text("Kind") }
+                    v.div(class: "r-select-wrap r-acct-select-wrap") { v =>
+                        v.select(key: "new-acct-kind", class: "r-select r-acct-select", label: "Account kind") { v =>
+                            v.value(s.new_acct_kind)
+                            v.on_change { move val => .SetNewAccountKind(move val) }
+                            v.option("asset", "Asset", !liability)
+                            v.option("liability", "Liability", liability)
+                        }
+                        icon_chevron_down("11", "", mut v)
+                    }
+                }
+
+                v.label(class: "r-acct-field") { v =>
+                    v.span(class: "r-acct-field-lbl") { v => v.text("Type") }
+                    v.div(class: "r-select-wrap r-acct-select-wrap") { v =>
+                        v.select(key: "new-acct-subtype", class: "r-select r-acct-select", label: "Account type") { v =>
+                            v.value(s.new_acct_subtype)
+                            v.on_change { move val => .SetNewAccountSubtype(move val) }
+                            acct_draw_subtype_options(liability, s.new_acct_subtype, mut v)
+                        }
+                        icon_chevron_down("11", "", mut v)
+                    }
+                }
+
+                v.label(class: "r-acct-field") { v =>
+                    v.span(class: "r-acct-field-lbl") { v => v.text("Currency") }
+                    v.el("input", key: "new-acct-currency", class: "r-acct-input") { v =>
+                        v.attr("type", "text")
+                        v.attr("name", "currency")
+                        v.attr("maxlength", "10")
+                        v.attr("placeholder", base_cur)
+                        v.value(s.new_acct_currency)
+                        v.on(web.INPUT) { ev =>
+                            if ev.composing { .None } else { .Some(.SetNewAccountCurrency(ev.value.clone())) }
+                        }
+                    }
+                }
+
+                v.label(class: "r-acct-field") { v =>
+                    v.span(class: "r-acct-field-lbl") { v => v.text("Opening balance") }
+                    let ob_ph = if liability { "-1250.00" } else { "0.00" }
+                    v.el("input", key: "new-acct-opening", class: "r-acct-input r-num") { v =>
+                        v.attr("type", "text")
+                        v.attr("name", "opening_balance")
+                        v.attr("inputmode", "decimal")
+                        v.attr("placeholder", ob_ph)
+                        v.value(s.new_acct_opening)
+                        v.on(web.INPUT) { ev =>
+                            if ev.composing { .None } else { .Some(.SetNewAccountOpening(ev.value.clone())) }
+                        }
+                    }
+                }
+
+                v.label(class: "r-acct-field r-acct-field-wide") { v =>
+                    v.span(class: "r-acct-field-lbl") { v => v.text("Description") }
+                    v.el("input", key: "new-acct-desc", class: "r-acct-input") { v =>
+                        v.attr("type", "text")
+                        v.attr("name", "description")
+                        v.attr("placeholder", "Optional note")
+                        v.value(s.new_acct_desc)
+                        v.on(web.INPUT) { ev =>
+                            if ev.composing { .None } else { .Some(.SetNewAccountDesc(ev.value.clone())) }
+                        }
+                    }
+                }
+            }
+
+            v.div(class: "r-acct-form-foot") { v =>
+                let hint = if liability {
+                    "Enter balances owed as negative numbers (e.g. -1250.00)."
+                } else {
+                    "Leave opening balance blank to start at zero."
+                }
+                v.span(class: "r-acct-form-hint") { v => v.text(hint) }
+                v.div(class: "r-acct-confirm-btns") { v =>
+                    v.el("button", key: "new-acct-cancel", class: "r-btn r-acct-hbtn", disabled: creating) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.ToggleNewAccount)
+                        v.text("Cancel")
+                    }
+                    v.el("button", key: "new-acct-submit", class: "r-btn r-acct-hbtn", disabled: !can_submit) { v =>
+                        v.attr("type", "submit")
+                        v.attr("data-pri", "true")
+                        if creating {
+                            v.span(class: "r-spinner r-spinner-sm r-spinner-inv", decorative: true) { _v => () }
+                            v.text("Creating…")
+                        } else {
+                            v.text("Create account")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn acct_draw_subtype_options(liability: bool, cur: str, mut v: web.View<Msg>) {
+    let matched = false
+    if liability {
+        v.option("credit_card", "Credit card", cur == "credit_card")
+        v.option("loan", "Loan", cur == "loan")
+        v.option("mortgage", "Mortgage", cur == "mortgage")
+        v.option("auto", "Auto loan", cur == "auto")
+        v.option("student", "Student loan", cur == "student")
+        v.option("line_of_credit", "Line of credit", cur == "line_of_credit")
+        v.option("other", "Other", cur == "other")
+        matched = cur == "credit_card" || cur == "loan" || cur == "mortgage"
+            || cur == "auto" || cur == "student" || cur == "line_of_credit" || cur == "other"
+    } else {
+        v.option("checking", "Checking", cur == "checking")
+        v.option("savings", "Savings", cur == "savings")
+        v.option("cash", "Cash", cur == "cash")
+        v.option("money_market", "Money market", cur == "money_market")
+        v.option("cd", "CD", cur == "cd")
+        v.option("hsa", "HSA", cur == "hsa")
+        v.option("investment", "Investment", cur == "investment")
+        v.option("brokerage", "Brokerage", cur == "brokerage")
+        v.option("retirement", "Retirement", cur == "retirement")
+        v.option("property", "Property", cur == "property")
+        v.option("prepaid", "Prepaid", cur == "prepaid")
+        v.option("other", "Other", cur == "other")
+        matched = cur == "checking" || cur == "savings" || cur == "cash"
+            || cur == "money_market" || cur == "cd" || cur == "hsa"
+            || cur == "investment" || cur == "brokerage" || cur == "retirement"
+            || cur == "property" || cur == "prepaid" || cur == "other"
+    }
+    if !matched && !cur.is_empty() {
+        let fallback_lbl = format_subtype(cur)
+        v.option(cur, fallback_lbl, true)
+    }
+}
+
+// ── Connected institution sections ───────────────────────────────────────────
+
+priv fn acct_draw_connection_section(
+    s: State,
+    ws: Workspace,
+    conn: Connection,
+    accts: [Account],
+    closed_in_conn: u64,
+    base_cur: str,
+    admin: bool,
+    can_edit: bool,
+    any_busy: bool,
+    mut v: web.View<Msg>,
+) {
+    let sec_key = "conn-${conn.id}"
+    let syncing = connection_syncing(s, conn)
+    let disconnected = conn.disconnected_at is .Some(_)
+    let confirming = s.confirm_disconnect_id == conn.id
+    let inst_name = if conn.institution_name.is_empty() { "Connected bank" } else { conn.institution_name.clone() }
+    let initials = initials_for(inst_name)
+    let cid = conn.id.clone()
+
+    v.section(key: sec_key, class: "r-section r-acct-section") { v =>
+        v.div(class: "r-inst-head") { v =>
+            v.div(class: "r-inst-left") { v =>
+                v.span(class: "r-inst-avatar", decorative: true) { v => v.text(initials) }
+                v.h2(class: "r-inst-name") { v => v.text(inst_name) }
+                if syncing {
+                    let sync_lbl = "Syncing ${inst_name}"
+                    v.span(class: "r-inst-sync", role: "status", label: sync_lbl, title: sync_lbl) { v =>
+                        v.span(class: "r-spinner r-spinner-sm", decorative: true) { _v => () }
+                        v.text("Syncing…")
+                    }
+                } else if disconnected {
+                    draw_badge("Disconnected", "muted", mut v)
+                } else if conn.healthy {
+                    draw_badge("Healthy", "ok", mut v)
+                    let ago = format_ago_opt(conn.last_synced_at, s.now_ms)
+                    let synced_txt = if conn.last_synced_at is .Some(_) { "Synced ${ago}" } else { "Never synced" }
+                    v.span(class: "r-inst-meta") { v => v.text(synced_txt) }
+                } else {
+                    let tone = if conn.status_kind == "Error" { "err" } else { "warn" }
+                    let badge_txt = if conn.status_label.is_empty() { "Needs attention" } else { conn.status_label.clone() }
+                    draw_badge(badge_txt, tone, mut v)
+                    if conn.last_synced_at is .Some(_) {
+                        let ago = format_ago_opt(conn.last_synced_at, s.now_ms)
+                        v.span(class: "r-inst-meta") { v => v.text("Synced ${ago}") }
+                    }
+                }
+            }
+
+            if admin && !disconnected {
+                let k_reconn = "reconn-${cid}"
+                let k_sync = "sync-${cid}"
+                let k_disc = "disc-${cid}"
+                let conn_busy = s.accounts_busy == cid
+                let reconnecting = s.plaid_busy && s.plaid_conn_id == cid
+                v.div(class: "r-inst-actions") { v =>
+                    if !conn.healthy && !syncing {
+                        v.el("button", key: k_reconn, class: "r-btn", disabled: any_busy) { v =>
+                            v.attr("type", "button")
+                            v.on_click(.ReconnectBank(cid.clone()))
+                            if reconnecting {
+                                v.span(class: "r-spinner r-spinner-sm", decorative: true) { _v => () }
+                                v.text("Reconnecting…")
+                            } else {
+                                v.text("Reconnect")
+                            }
+                        }
+                    }
+                    v.el("button", key: k_sync, class: "r-btn-ghost", disabled: any_busy || syncing) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.SyncConnection(cid.clone()))
+                        if (conn_busy && !reconnecting) || syncing {
+                            v.span(class: "r-spinner r-spinner-sm", decorative: true) { _v => () }
+                        } else {
+                            v.text("Sync")
+                        }
+                    }
+                    v.el("button", key: k_disc, class: "r-btn-ghost r-btn-danger", disabled: any_busy || confirming) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.AskDisconnect(cid.clone()))
+                        v.text("Disconnect")
+                    }
+                }
+            }
+        }
+
+        if admin && !disconnected && confirming {
+            let k_cancel = "disc-cancel-${cid}"
+            let k_ok = "disc-ok-${cid}"
+            let prompt = "Disconnect ${inst_name}? Its accounts stop syncing; history stays."
+            v.div(class: "r-acct-confirm-bar", role: "alert") { v =>
+                v.span(class: "r-acct-confirm-msg") { v => v.text(prompt) }
+                v.div(class: "r-acct-confirm-btns") { v =>
+                    v.el("button", key: k_cancel, class: "r-btn", disabled: any_busy) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.CancelDisconnect)
+                        v.text("Cancel")
+                    }
+                    v.el("button", key: k_ok, class: "r-btn r-btn-danger-solid", disabled: any_busy) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.ConfirmDisconnect(cid.clone()))
+                        v.text("Disconnect")
+                    }
+                }
+            }
+        }
+
+        if s.accounts_loaded {
+            if accts.len() > 0u64 {
+                acct_draw_table(s, ws, accts, base_cur, can_edit, any_busy, mut v)
+            } else if closed_in_conn > 0u64 && !s.show_closed_accounts {
+                v.p(class: "r-acct-group-empty") { v =>
+                    v.text("All accounts from this institution are closed.")
+                }
+            } else {
+                v.p(class: "r-acct-group-empty") { v =>
+                    v.text("No active accounts linked to this connection.")
+                }
+            }
+        }
+    }
+}
+
+// ── Accounts table (shared by connected & manual groups) ─────────────────────
+
+priv fn acct_draw_table(
+    s: State,
+    ws: Workspace,
+    accts: [Account],
+    base_cur: str,
+    can_edit: bool,
+    any_busy: bool,
+    mut v: web.View<Msg>,
+) {
+    v.div(class: "r-acct-table-wrap") { v =>
+        v.table(class: "r-acct-table") { v =>
+            v.tag("colgroup") { v =>
+                v.void_tag("col", "r-acol-name")
+                v.void_tag("col", "r-acol-kind")
+                v.void_tag("col", "r-acol-bank")
+                v.void_tag("col", "r-acol-book")
+                v.void_tag("col", "r-acol-act")
+            }
+            v.thead { v =>
+                v.tr { v =>
+                    v.th { v => v.text("Account") }
+                    v.th(class: "r-ath-kind") { v => v.text("Type") }
+                    v.th(class: "r-ath-num r-ath-bank") { v => v.text("Bank balance") }
+                    v.th(class: "r-ath-num") { v => v.text("Book balance") }
+                    v.th(class: "r-ath-act") { v =>
+                        v.span(class: "r-sr-only") { v => v.text("Actions") }
+                    }
+                }
+            }
+            v.tbody { v =>
+                for i in 0u64..accts.len() {
+                    let a = accts[i]
+                    if can_edit && s.edit_acct_id == a.id {
+                        acct_draw_edit_row(s, a, any_busy, mut v)
+                    } else {
+                        acct_draw_row(s, ws, a, base_cur, can_edit, any_busy, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn acct_draw_row(
+    s: State,
+    ws: Workspace,
+    acct: Account,
+    base_cur: str,
+    can_edit: bool,
+    any_busy: bool,
+    mut v: web.View<Msg>,
+) {
+    let aid = acct.id.clone()
+    let r_key = "acct-${aid}"
+    let mask = account_mask(s, acct)
+    let display_name = clean_account_name(acct.name, mask)
+    let show_mask = !mask.is_empty() && !display_name.contains(mask)
+    let syncing = account_syncing(s, acct)
+    let row_busy = s.accounts_busy == aid
+    let confirming_del = can_edit && s.confirm_delete_account_id == aid
+    let href = v2_account_txs_href(ws.slug, aid)
+    let kind_lbl = acct_kind_label(acct)
+    let acct_cur = acct_currency_of(acct.commodity, base_cur)
+    let bank_cur = acct_currency_of(acct.bank_currency, acct_cur)
+    let bank_txt = format_money_opt(acct.bank_balance, bank_cur, false)
+    let book_txt = format_money(acct.book_balance, acct_cur, false)
+
+    v.tr(key: r_key, class: "r-acct-row") { v =>
+        if acct.closed { v.attr("data-closed", "true") }
+        if confirming_del { v.attr("data-confirming", "true") }
+
+        v.td(class: "r-atd-name") { v =>
+            v.div(class: "r-acct-title-line") { v =>
+                v.link(href, class: "r-acct-link") { v =>
+                    v.text(display_name)
+                }
+                if show_mask {
+                    let mask_txt = "··${mask}"
+                    v.span(class: "r-acct-mask") { v => v.text(mask_txt) }
+                }
+                if acct.closed {
+                    draw_badge("Closed", "muted", mut v)
+                }
+                if syncing {
+                    let sync_lbl = "Syncing ${display_name}"
+                    v.span(class: "r-spinner r-spinner-sm", role: "status", label: sync_lbl, title: sync_lbl) { _v => () }
+                }
+            }
+            if acct.description is .Some(desc) {
+                if !desc.is_empty() {
+                    v.div(class: "r-acct-desc") { v => v.text(desc) }
+                }
+            }
+        }
+
+        v.td(class: "r-atd-kind") { v => v.text(kind_lbl) }
+
+        v.td(class: "r-atd-num r-atd-bank") { v => v.text(bank_txt) }
+
+        v.td(class: "r-atd-num r-atd-book") { v =>
+            v.div(class: "r-acct-bal-stack") { v =>
+                v.span(class: "r-acct-bal-main") { v => v.text(book_txt) }
+                if acct_cur != base_cur {
+                    if acct.base_balance is .Some(bb) {
+                        if !bb.is_empty() {
+                            let base_txt = format_money(bb, base_cur, false)
+                            v.span(class: "r-amt-base") { v => v.text(base_txt) }
+                        }
+                    }
+                }
+            }
+        }
+
+        v.td(class: "r-atd-act") { v =>
+            if can_edit {
+                if row_busy {
+                    v.span(class: "r-spinner r-spinner-sm", role: "status", label: "Saving") { _v => () }
+                } else if !confirming_del {
+                    let k_edit = "edit-${aid}"
+                    let k_close = "close-${aid}"
+                    let k_del = "del-${aid}"
+                    let close_lbl = if acct.closed { "Reopen" } else { "Close" }
+                    let next_closed = !acct.closed
+                    v.div(class: "r-acct-row-btns") { v =>
+                        v.el("button", key: k_edit, class: "r-btn-ghost", disabled: any_busy) { v =>
+                            v.attr("type", "button")
+                            v.on_click(.StartEditAccount(aid.clone()))
+                            v.text("Edit")
+                        }
+                        v.el("button", key: k_close, class: "r-btn-ghost", disabled: any_busy) { v =>
+                            v.attr("type", "button")
+                            v.on_click(.SetAccountClosed(aid.clone(), next_closed))
+                            v.text(close_lbl)
+                        }
+                        v.el("button", key: k_del, class: "r-btn-ghost r-btn-danger", disabled: any_busy) { v =>
+                            v.attr("type", "button")
+                            v.on_click(.AskDeleteAccount(aid.clone()))
+                            v.text("Delete")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if confirming_del {
+        let c_key = "acct-del-${aid}"
+        let k_cancel = "del-cancel-${aid}"
+        let k_ok = "del-ok-${aid}"
+        let prompt = acct_delete_prompt(acct)
+        v.tr(key: c_key, class: "r-acct-confirm-row") { v =>
+            v.td { v =>
+                v.attr("colspan", "5")
+                v.div(class: "r-acct-confirm-inline", role: "alert") { v =>
+                    v.span(class: "r-acct-confirm-msg") { v => v.text(prompt) }
+                    v.div(class: "r-acct-confirm-btns") { v =>
+                        v.el("button", key: k_cancel, class: "r-btn", disabled: any_busy) { v =>
+                            v.attr("type", "button")
+                            v.on_click(.CancelDeleteAccount)
+                            v.text("Cancel")
+                        }
+                        v.el("button", key: k_ok, class: "r-btn r-btn-danger-solid", disabled: any_busy) { v =>
+                            v.attr("type", "button")
+                            v.on_click(.ConfirmDeleteAccount(aid.clone()))
+                            v.text("Delete account")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn acct_draw_edit_row(s: State, acct: Account, any_busy: bool, mut v: web.View<Msg>) {
+    let aid = acct.id.clone()
+    let r_key = "acct-edit-${aid}"
+    let f_key = "edit-form-${aid}"
+    let k_name = "edit-name-${aid}"
+    let k_desc = "edit-desc-${aid}"
+    let k_cancel = "edit-cancel-${aid}"
+    let k_save = "edit-save-${aid}"
+    let saving = s.accounts_busy == aid
+    let can_save = !any_busy && !s.edit_acct_name.trim().is_empty()
+
+    v.tr(key: r_key, class: "r-acct-edit-row") { v =>
+        v.td { v =>
+            v.attr("colspan", "5")
+            v.form(f_key, "", { move _f => .SubmitEditAccount }) { v =>
+                v.attr("class", "r-acct-edit-form")
+                v.el("input", key: k_name, class: "r-acct-input r-acct-edit-name", label: "Account name", autofocus: true) { v =>
+                    v.attr("type", "text")
+                    v.attr("name", "name")
+                    v.attr("required", "")
+                    v.attr("placeholder", "Account name")
+                    v.value(s.edit_acct_name)
+                    v.on(web.INPUT) { ev =>
+                        if ev.composing { .None } else { .Some(.SetEditAccountName(ev.value.clone())) }
+                    }
+                }
+                v.el("input", key: k_desc, class: "r-acct-input r-acct-edit-desc", label: "Description") { v =>
+                    v.attr("type", "text")
+                    v.attr("name", "description")
+                    v.attr("placeholder", "Description (optional)")
+                    v.value(s.edit_acct_desc)
+                    v.on(web.INPUT) { ev =>
+                        if ev.composing { .None } else { .Some(.SetEditAccountDesc(ev.value.clone())) }
+                    }
+                }
+                v.div(class: "r-acct-confirm-btns") { v =>
+                    v.el("button", key: k_cancel, class: "r-btn", disabled: saving) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.CancelEditAccount)
+                        v.text("Cancel")
+                    }
+                    v.el("button", key: k_save, class: "r-btn", disabled: !can_save) { v =>
+                        v.attr("type", "submit")
+                        v.attr("data-pri", "true")
+                        if saving {
+                            v.span(class: "r-spinner r-spinner-sm r-spinner-inv", decorative: true) { _v => () }
+                            v.text("Saving…")
+                        } else {
+                            v.text("Save")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Deleted synced accounts ──────────────────────────────────────────────────
+
+priv fn acct_draw_deleted_section(
+    s: State,
+    deleted: [Account],
+    base_cur: str,
+    can_edit: bool,
+    any_busy: bool,
+    mut v: web.View<Msg>,
+) {
+    v.section(class: "r-section r-acct-section r-acct-deleted") { v =>
+        v.div(class: "r-sec-head") { v =>
+            v.h2(class: "r-sec-title") { v =>
+                v.text("Deleted synced accounts")
+                let n_lbl = "${deleted.len()}"
+                v.span(class: "r-sec-meta") { v => v.text(n_lbl) }
+            }
+        }
+        v.p(class: "r-acct-lede r-acct-sub-lede") { v =>
+            v.text("Still reported by your bank, but deleted locally and not syncing. Restore one to sync it again.")
+        }
+        v.div(class: "r-acct-table-wrap") { v =>
+            v.table(class: "r-acct-table") { v =>
+                v.tag("colgroup") { v =>
+                    v.void_tag("col", "r-dcol-name")
+                    v.void_tag("col", "r-dcol-kind")
+                    v.void_tag("col", "r-dcol-bank")
+                    v.void_tag("col", "r-dcol-act")
+                }
+                v.thead { v =>
+                    v.tr { v =>
+                        v.th { v => v.text("Account") }
+                        v.th(class: "r-ath-kind") { v => v.text("Type") }
+                        v.th(class: "r-ath-num") { v => v.text("Bank balance") }
+                        v.th(class: "r-ath-act") { v =>
+                            v.span(class: "r-sr-only") { v => v.text("Actions") }
+                        }
+                    }
+                }
+                v.tbody { v =>
+                    for i in 0u64..deleted.len() {
+                        let a = deleted[i]
+                        let aid = a.id.clone()
+                        let r_key = "del-acct-${aid}"
+                        let k_restore = "restore-${aid}"
+                        let mask = account_mask(s, a)
+                        let display_name = clean_account_name(a.name, mask)
+                        let show_mask = !mask.is_empty() && !display_name.contains(mask)
+                        let kind_lbl = acct_kind_label(a)
+                        let acct_cur = acct_currency_of(a.commodity, base_cur)
+                        let bank_cur = acct_currency_of(a.bank_currency, acct_cur)
+                        let bank_txt = format_money_opt(a.bank_balance, bank_cur, false)
+                        let restoring = s.accounts_busy == aid
+
+                        v.tr(key: r_key, class: "r-acct-row") { v =>
+                            v.attr("data-closed", "true")
+                            v.td(class: "r-atd-name") { v =>
+                                v.div(class: "r-acct-title-line") { v =>
+                                    v.span(class: "r-acct-del-name") { v => v.text(display_name) }
+                                    if show_mask {
+                                        let mask_txt = "··${mask}"
+                                        v.span(class: "r-acct-mask") { v => v.text(mask_txt) }
+                                    }
+                                }
+                                if a.institution_name is .Some(inst) {
+                                    if !inst.is_empty() {
+                                        v.div(class: "r-acct-desc") { v => v.text(inst) }
+                                    }
+                                }
+                            }
+                            v.td(class: "r-atd-kind") { v => v.text(kind_lbl) }
+                            v.td(class: "r-atd-num r-atd-bank-vis") { v => v.text(bank_txt) }
+                            v.td(class: "r-atd-act") { v =>
+                                v.el("button", key: k_restore, class: "r-btn", disabled: !can_edit || any_busy) { v =>
+                                    v.attr("type", "button")
+                                    v.on_click(.RestoreAccount(aid.clone()))
+                                    if restoring {
+                                        v.span(class: "r-spinner r-spinner-sm", decorative: true) { _v => () }
+                                        v.text("Restoring…")
+                                    } else {
+                                        v.text("Restore")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

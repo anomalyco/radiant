@@ -86,6 +86,26 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } fails { App
         Option.Some(v) => v,
         Option.None => "".clone(),
     }
+    let plaid_redirect_uri: Option<str> = match env_nonempty("PLAID_REDIRECT_URI") {
+        Option.Some(v) => {
+            let trimmed: str = std.text.trim(v)
+            if trimmed.len() > 0u64 { Option.Some(trimmed) } else { Option<str>.None }
+        }
+        Option.None => Option<str>.None,
+    }
+    let plaid_country_codes: Vec<str> = match env_nonempty("PLAID_COUNTRY_CODES") {
+        Option.Some(raw) => {
+            let parsed: Vec<str> = []
+            for part in std.text.split(raw, ",") {
+                let code: str = std.text.upper(std.text.trim(part))
+                if code.len() > 0u64 {
+                    parsed.push(code)
+                }
+            }
+            if parsed.len() > 0u64 { parsed } else { ["US", "CA"] }
+        }
+        Option.None => ["US", "CA"],
+    }
     let key_b64: str = match env_nonempty("ENCRYPTION_KEY") {
         Option.Some(v) => v,
         Option.None => fail .Config { message: "ENCRYPTION_KEY is required" },
@@ -106,7 +126,13 @@ pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } fails { App
         db_path: db_path,
         database_url: database_url,
         base_url: base_url,
-        plaid: PlaidConfig.new(plaid_env, client_id, secret),
+        plaid: PlaidConfig {
+            env_name: plaid_env,
+            client_id: client_id,
+            secret: secret,
+            redirect_uri: plaid_redirect_uri,
+            country_codes: plaid_country_codes,
+        },
         crypto: crypto,
         base_path: base_path,
         web_dist_dir: web_dist_dir,
@@ -421,6 +447,9 @@ priv struct ConsentFieldsView {
 @derive(std.Json)
 priv struct MeView {
     workspaces: Vec<BootWorkspaceView>,
+    @std.Json(omit_empty: true) user: Option<BootUserView> = Option.None,
+    dev_mode: bool = false,
+    base_url: str = "",
 }
 
 
@@ -1106,6 +1135,7 @@ const R_LOAN_DELETE: u64 = 88u64
 const R_LOAN_LINK: u64 = 89u64
 const R_LOANS_MATCH: u64 = 90u64
 const R_DEV_PLAID_SYNC: u64 = 91u64
+const R_PLAID_OAUTH: u64 = 92u64
 
 @derive(std.Json)
 priv struct AcceptProposalBody {
@@ -1268,6 +1298,7 @@ pub fn api_routes() -> Vec<http.Endpoint> {
     routes.push(http.post_route("/api/v1/workspaces/{ws}/loans/{id}/link"))
     routes.push(http.post_route("/api/v1/workspaces/{ws}/loans/match"))
     routes.push(http.post_route("/api/v1/workspaces/{ws}/dev/plaid-sync"))
+    routes.push(http.get_route("/plaid/oauth"))
     routes
 }
 
@@ -2447,7 +2478,9 @@ priv fn handle_route_fallible(
     headers: Vec<(str, str)>,
     body: str,
 ) -> http.Response needs { sql.Db, PlaidClient, PlaidWebhookCache, FxClient, Embedder, std.sys.Clock, std.sys.Random, OidcClient, std.sys.Fs } fails { AppError } {
-    if index == R_DEV_PLAID_SYNC {
+    if index == R_PLAID_OAUTH {
+        handle_route_oauth_web(config, index, ws, id, slug, tab, token, file, query, headers, body)?
+    } else if index == R_DEV_PLAID_SYNC {
         handle_dev_plaid_sync(config, ws, headers, body)?
     } else if index >= R_INBOX_GET {
         handle_route_inbox_loans(index, ws, id, query, headers, body)?
@@ -2507,11 +2540,24 @@ priv fn handle_route_core_conn(
                         },
                         Option.None => "Connection requires reauthentication".clone(),
                     }
-                    if code == "ITEM_LOGIN_REQUIRED" || code == "PENDING_EXPIRATION" || code == "USER_PERMISSION_REVOKED" {
+                    if code == "ITEM_LOGIN_REQUIRED"
+                        || code == "PENDING_EXPIRATION"
+                        || code == "USER_PERMISSION_REVOKED"
+                        || code == "PENDING_DISCONNECT"
+                    {
                         match payload.item_id.clone() {
                             Option.Some(item_id) => {
                                 if item_id.len() > 0u64 {
                                     let _ = mark_connection_reauth(.Plaid, item_id, code.clone(), message.clone())?
+                                }
+                            }
+                            Option.None => (),
+                        }
+                    } else if code == "LOGIN_REPAIRED" {
+                        match payload.item_id.clone() {
+                            Option.Some(item_id) => {
+                                if item_id.len() > 0u64 {
+                                    let _ = mark_sync_dirty(.Plaid, item_id)?
                                 }
                             }
                             Option.None => (),
@@ -2640,7 +2686,7 @@ priv fn handle_route_core_conn(
         }
         let webhook_url: str = "${config.base_url.clone()}/webhooks/plaid"
         let started: ConnectStart = try {
-            provider_start_connect(provider, ws.clone(), existing_secret, webhook_url)?
+            provider_start_connect(provider, ws.clone(), existing_secret, webhook_url, config.plaid.clone())?
         } catch {
             err => fail http_provider_error(err),
         }
@@ -2673,25 +2719,62 @@ priv fn handle_route_core_conn(
             }
             Option.None => (),
         }
-        let finish: ConnectFinish = match mut_provider {
-            ProviderKind.Plaid => {
-                let public_token: str = require_field(req.public_token.clone(), "public_token")?
-                ConnectFinish.Plaid { public_token: public_token }
-            }
-            ProviderKind.Mx => {
-                let user_guid: str = require_field(req.user_guid.clone(), "user_guid")?
-                let member_guid: str = require_field(req.member_guid.clone(), "member_guid")?
-                ConnectFinish.Mx { user_guid: user_guid, member_guid: member_guid }
-            }
-            ProviderKind.SimpleFin => {
-                let setup_token: str = require_field(req.setup_token.clone(), "setup_token")?
-                ConnectFinish.SimpleFin { setup_token: setup_token }
-            }
+        let is_update: bool = update_conn_id is Option.Some(_)
+        let plaid_update: bool = match mut_provider {
+            ProviderKind.Plaid => is_update,
+            _ => false,
         }
-        let connected: ConnectedProvider = try {
-            provider_finish_connect(finish)?
-        } catch {
-            err => fail http_provider_error(err),
+        let prev_last_synced_at: Option<str> = Option<str>.None
+        let prev_cursor: Option<SyncCursor> = Option<SyncCursor>.None
+        let connected: ConnectedProvider = if plaid_update {
+            let existing_id: str = match update_conn_id.clone() {
+                Option.Some(cid) => cid,
+                Option.None => fail .Validation { message: "connection_id is required" },
+            }
+            let existing: V2Connection = v2_get_connection(ws.clone(), existing_id.clone())?
+            if existing.disconnected_at is Option.Some(_) {
+                fail .NotFound { resource: "connection" }
+            }
+            match existing.provider {
+                ProviderKind.Plaid => (),
+                _ => fail .Validation { message: "connection provider mismatch" },
+            }
+            let existing_secret: ProviderSecret = v2_load_connection_secret(ws.clone(), existing_id, config.crypto.clone())?
+            let refreshed_consent: Option<str> = provider_plaid_refresh_consent(
+                existing_secret.clone(),
+                existing.consent_expires_at.clone(),
+            )
+            prev_last_synced_at = existing.last_synced_at.clone()
+            prev_cursor = existing.sync_cursor.clone()
+            ConnectedProvider {
+                provider: ProviderKind.Plaid,
+                ext_connection_id: existing.external_id.clone(),
+                institution_id: existing.institution_id.clone(),
+                institution_name: existing.institution_name.clone(),
+                secret: existing_secret,
+                consent_expires_at: refreshed_consent,
+            }
+        } else {
+            let finish: ConnectFinish = match mut_provider {
+                ProviderKind.Plaid => {
+                    let public_token: str = require_field(req.public_token.clone(), "public_token")?
+                    ConnectFinish.Plaid { public_token: public_token }
+                }
+                ProviderKind.Mx => {
+                    let user_guid: str = require_field(req.user_guid.clone(), "user_guid")?
+                    let member_guid: str = require_field(req.member_guid.clone(), "member_guid")?
+                    ConnectFinish.Mx { user_guid: user_guid, member_guid: member_guid }
+                }
+                ProviderKind.SimpleFin => {
+                    let setup_token: str = require_field(req.setup_token.clone(), "setup_token")?
+                    ConnectFinish.SimpleFin { setup_token: setup_token }
+                }
+            }
+            try {
+                provider_finish_connect(finish)?
+            } catch {
+                err => fail http_provider_error(err),
+            }
         }
         let provider: ProviderKind = connected.provider
         let ext_connection_id: str = connected.ext_connection_id.clone()
@@ -2699,7 +2782,6 @@ priv fn handle_route_core_conn(
         let institution_name: str = connected.institution_name.clone()
         let secret: ProviderSecret = connected.secret.clone()
         let consent_expires_at: Option<str> = connected.consent_expires_at.clone()
-        let is_update: bool = update_conn_id is Option.Some(_)
         let conn_id: str = match update_conn_id {
             Option.Some(existing_id) => {
                 v2_update_connection_credentials(
@@ -2709,23 +2791,54 @@ priv fn handle_route_core_conn(
                 existing_id
             }
             Option.None => v2_save_new_connection(
-                ws.clone(), auth.user_id.raw.clone(), provider, ext_connection_id,
+                ws.clone(), auth.user_id.raw.clone(), provider, ext_connection_id.clone(),
                 institution_id.clone(), institution_name.clone(), secret, consent_expires_at, config.crypto.clone(),
             )?,
         }
         let trigger: SyncTrigger = if is_update { SyncTrigger.Manual } else { SyncTrigger.Initial }
-        let summary: V2SyncRunSummary = http_run_sync_with_emb(
-            ws.clone(), conn_id.clone(), trigger, false, 60000u64, config.crypto.clone(),
-        )?
-        if summary.touched_tx_ids.len() > 0u64 || summary.new_source_account_ids.len() > 0u64 {
-            let _ = sync_refresh_fx_and_rematch(Id.new<WorkspaceTag>(ws.clone()))
+        let sync_res: Result<V2SyncRunSummary, AppError> = try {
+            Result<V2SyncRunSummary, AppError>.Ok {
+                value: http_run_sync_with_emb(
+                    ws.clone(), conn_id.clone(), trigger, false, 300000u64, config.crypto.clone(),
+                )?,
+            }
+        } catch {
+            err => Result<V2SyncRunSummary, AppError>.Err { error: err },
+        }
+        let sync_view: SyncRunSummaryView = match sync_res {
+            Result.Ok { value } => {
+                if value.touched_tx_ids.len() > 0u64 || value.new_source_account_ids.len() > 0u64 {
+                    let _ = sync_refresh_fx_and_rematch(Id.new<WorkspaceTag>(ws.clone()))
+                }
+                summary_view(value)
+            }
+            Result.Err { error } => {
+                if provider_plaid_app_error_product_not_ready(provider, error.clone()) {
+                    mark_connection_healthy(ws.clone(), conn_id.clone(), prev_last_synced_at)?
+                    let _ = mark_sync_dirty(provider, ext_connection_id.clone())?
+                    let cursor: SyncCursor = match prev_cursor {
+                        Option.Some(c) => c,
+                        Option.None => SyncCursor.Plaid { cursor: Option<str>.None },
+                    }
+                    SyncRunSummaryView {
+                        sync_run_id: "".clone(),
+                        connection_id: conn_id.clone(),
+                        added: 0u64,
+                        modified: 0u64,
+                        removed: 0u64,
+                        cursor: cursor,
+                    }
+                } else {
+                    fail error
+                }
+            }
         }
         return http.Response.json(200u16, FinishConnectionView {
             connection_id: conn_id,
             provider: provider.as_str().clone(),
             institution_id: institution_id,
             institution_name: institution_name,
-            sync: summary_view(summary),
+            sync: sync_view,
         })
     }
     fail .NotFound { resource: "route" }
@@ -2772,10 +2885,19 @@ priv fn handle_route_source_ledger_a(
         let auth: AuthContext = authenticate_headers(headers)?
         let _ = authorize_workspace(auth, ws.clone(), .Admin)?
         let secret: ProviderSecret = v2_load_connection_secret(ws.clone(), id.clone(), config.crypto.clone())?
+        let secret_provider: ProviderKind = match secret.clone() {
+            ProviderSecret.Plaid { .. } => ProviderKind.Plaid,
+            ProviderSecret.Mx { .. } => ProviderKind.Mx,
+            ProviderSecret.SimpleFin { .. } => ProviderKind.SimpleFin,
+        }
         try {
             provider_disconnect(secret)?
         } catch {
-            err => fail http_provider_error(err),
+            err => {
+                if !provider_plaid_is_missing_item(secret_provider, err.clone()) {
+                    fail http_provider_error(err)
+                }
+            }
         }
         v2_mark_disconnected(ws.clone(), id.clone())?
         return http.Response.json(200u16, OkView { ok: true })
@@ -3778,8 +3900,18 @@ priv fn handle_route_oauth_web(
     }
     if index == R_ME {
         let auth: AuthContext = authenticate_headers(headers)?
+        let user: Option<BootUserView> = if auth.email.len() > 0u64 {
+            Option.Some(BootUserView { email: auth.email.clone(), name: auth.name.clone() })
+        } else {
+            Option<BootUserView>.None
+        }
         let rows: Vec<V2WorkspaceListing> = http_list_workspaces_for_auth(auth)?
-        let view: MeView = MeView { workspaces: boot_workspaces(rows) }
+        let view: MeView = MeView {
+            workspaces: boot_workspaces(rows),
+            user: user,
+            dev_mode: config.dev_mode,
+            base_url: config.base_url.clone(),
+        }
         return http.Response.json(200u16, view)
     }
     if index == R_WORKSPACE_PATCH {
@@ -3857,6 +3989,19 @@ priv fn handle_route_oauth_web(
         let ws_row: V2Workspace = http_get_workspace(peek.workspace_id.clone())?
         let ws_view: BootWorkspaceView = boot_workspace_from_ws(ws_row, role)
         let boot: str = boot_connect_json(config.clone(), user, ws_view, token.clone(), peek.mode.clone(), peek.connection_id.clone())
+        return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 200u16)
+    }
+    if index == R_PLAID_OAUTH {
+        let user: V2SessionUser = match resolve_browser_session(headers.clone()) {
+            Option.Some(u) => u,
+            Option.None => {
+                let base_path: str = config.base_path.clone()
+                let return_to: str = if query.len() == 0u64 { "${base_path}/plaid/oauth" } else { "${base_path}/plaid/oauth?${query}" }
+                return redirect_302("${base_path}/auth/login?return_to=${http_url_encode(return_to)}")
+            }
+        }
+        let rows: Vec<V2WorkspaceListing> = http_list_workspaces(user.user_id.clone())?
+        let boot: str = boot_app_json(config.clone(), user, rows, Option<str>.None)
         return web_serve_shell(config.web_dist_dir.clone(), config.base_url.clone(), config.base_path.clone(), boot, false, 200u16)
     }
     if index == R_DEV_RESET {

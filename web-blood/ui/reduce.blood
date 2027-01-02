@@ -3,7 +3,8 @@ namespace radiant.ui
 
 @derive(Eq, Show)
 pub enum Msg {
-    Routed(Route)
+    // Shell / navigation / auth / toast
+    Routed(NavTarget)
     SwitchWorkspace(str)
     HttpReply(u64, Result<web.Response, web.NetError>)
     ThemeLoaded(Option<str>)
@@ -12,14 +13,17 @@ pub enum Msg {
     CloseMenu
     SignOut
     DismissError
+    DismissToast
+    ToastExpired(u64)
+    CopyText(str, str)
     Retry
 
-    // Filters
+    // Transactions filters
     Search(str)
     SetFilter(TxFilter)
     SetAccountFilter(str)
 
-    // Inspector
+    // Inspector (Home, Inbox, Transactions)
     ToggleSelectTx(str)
     ToggleExpandProposal(str)
     SelectTx(str)
@@ -27,11 +31,75 @@ pub enum Msg {
     EscapePressed
     StepRow(i32)
 
-    // Mutations
+    // Inbox & transaction mutations
     SetCategory(str, str)
     AcceptProposal(str)
     AcceptProposalWithCategory(str, str)
+    AcceptProposalWithReason(str, str)
     RejectProposal(str)
+    SetInboxFilter(str)
+    SetInboxLoanReason(str, str)
+    RunPipeline
+
+    // Accounts & Plaid Link
+    ConnectBank
+    ReconnectBank(str)
+    PlaidBridgeResult(str)
+    SyncAll
+    SyncConnection(str)
+    AskDisconnect(str)
+    CancelDisconnect
+    ConfirmDisconnect(str)
+    ToggleShowClosedAccounts
+    ToggleNewAccount
+    SetNewAccountName(str)
+    SetNewAccountKind(str)
+    SetNewAccountSubtype(str)
+    SetNewAccountCurrency(str)
+    SetNewAccountOpening(str)
+    SetNewAccountDesc(str)
+    SubmitNewAccount
+    StartEditAccount(str)
+    CancelEditAccount
+    SetEditAccountName(str)
+    SetEditAccountDesc(str)
+    SubmitEditAccount
+    SetAccountClosed(str, bool)
+    AskDeleteAccount(str)
+    CancelDeleteAccount
+    ConfirmDeleteAccount(str)
+    RestoreAccount(str)
+    RefreshFx
+    AskResetWorkspace
+    CancelResetWorkspace
+    ConfirmResetWorkspace
+
+    // Categories
+    ToggleShowClosedCategories
+    RefreshCategories
+
+    // Activity
+    UndoActivity(str)
+    RefreshActivity
+
+    // Settings & CreateWorkspace
+    SetSettingsName(str)
+    SaveWorkspaceName
+    SetSettingsCurrency(str)
+    SaveWorkspaceCurrency
+    SetSettingsMode(str)
+    SetSettingsDefaultExpense(str)
+    SetSettingsDefaultIncome(str)
+    SaveCategorization
+    SetTokenName(str)
+    CreateToken
+    DismissTokenSecret
+    AskRevokeToken(str)
+    CancelRevokeToken
+    ConfirmRevokeToken(str)
+    SetNewWorkspaceName(str)
+    SetNewWorkspaceCurrency(str)
+    CreateWorkspace
 
     // Home chart
     ChartResize(f32)
@@ -40,10 +108,13 @@ pub enum Msg {
 }
 
 pub fn init(move p: Props) -> State {
-    let route = parse_route(p.path)
+    let target = parse_nav_target(p.path)
+    let acct = target.account_id.clone()
     State {
-        route,
+        route: target.route,
         initial_path: move p.path,
+        account_filter: acct.clone(),
+        pending_account_filter: acct,
     }
 }
 
@@ -55,8 +126,12 @@ pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
     }
     if !env.path.is_empty() {
         s.initial_path = full.clone()
-        s.route = parse_route(full)
+        let target = parse_nav_target(full)
+        s.route = target.route
+        s.account_filter = target.account_id.clone()
+        s.pending_account_filter = target.account_id
     }
+    s.now_ms = env.now_ms
     let (y, m, d) = ymd_from_epoch_ms(env.now_ms)
     if y >= 2020i32 {
         s.today_year = y
@@ -69,28 +144,144 @@ pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
-    sub.route<Route, Msg> { move r => .Routed(move r) }
+    sub.route<NavTarget, Msg> { move t => .Routed(move t) }
     sub.responses { id, move res => .HttpReply(id.raw(), move res) }
     sub.storage(THEME_KEY) { move val => .ThemeLoaded(move val) }
 
-    if s.menu_open || !s.selected_tx_id.is_empty() {
+    if !s.toast.is_empty() {
+        let seq = s.toast_seq
+        let tkey = "toast-${seq}"
+        sub.after(tkey, std.time.millis(4000), .ToastExpired(seq))
+    }
+
+    let has_dismissible = s.menu_open
+        || !s.selected_tx_id.is_empty()
+        || !s.confirm_disconnect_id.is_empty()
+        || !s.confirm_delete_account_id.is_empty()
+        || !s.confirm_revoke_token_id.is_empty()
+        || s.confirm_reset
+        || !s.edit_acct_id.is_empty()
+        || s.new_acct_open
+    if has_dismissible {
         sub.shortcut("Escape", .EscapePressed)
     }
-    if s.auth is .Ready && ws_ready(s) && !s.menu_open {
+
+    let steppable = match s.route {
+        .Home(_) | .Transactions(_) | .Inbox(_) => true,
+        _ => false,
+    }
+    if s.auth is .Ready && ws_ready(s) && !s.menu_open && steppable {
         sub.shortcut("ArrowDown", .StepRow(1i32))
         if !s.selected_tx_id.is_empty() {
             sub.shortcut("ArrowUp", .StepRow(-1i32))
         }
     }
-    if s.auth is .Ready && s.route is .Home(_) && ws_ready(s) {
+
+    let showing_home = match s.route {
+        .Home(_) => true,
+        .Inbox(_) => match current_workspace(s) {
+            .Some(ws) => workspace_hands_off(ws),
+            .None => false,
+        },
+        _ => false,
+    }
+    if s.auth is .Ready && showing_home && ws_ready(s) {
         sub.resize("chart", .Select(".r-chart-host")) { ev => .ChartResize(ev.width) }
     }
+}
+
+// ── Small helpers & loaders ──────────────────────────────────────────────────
+
+priv fn opt_nonempty(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() { .None } else { .Some(t.clone()) }
+}
+
+priv fn show_toast(mut s: State, msg: str, tone: str) {
+    s.toast = msg.clone()
+    s.toast_tone = tone.clone()
+    s.toast_seq += 1u64
+}
+
+priv fn net_error_message(err: web.NetError, fallback: str) -> str {
+    match err {
+        .Status(code, body) => parse_api_error(body, code, fallback),
+        .Offline => "Offline — check your connection.",
+        .Timeout => "${fallback} (request timed out).",
+        _ => "Network error: ${fallback}.",
+    }
+}
+
+priv fn sync_settings_form(mut s: State, ws: Workspace) {
+    s.settings_name = ws.name.clone()
+    s.settings_currency = if ws.currency.is_empty() { "USD" } else { ws.currency.clone() }
+    s.settings_mode = if ws.categorize_mode.is_empty() { "balanced" } else { ws.categorize_mode.clone() }
+    s.settings_default_expense_id = ws.default_expense_category_id.clone() ?? ""
+    s.settings_default_income_id = ws.default_income_category_id.clone() ?? ""
+}
+
+priv fn clear_plaid_state(mut s: State) {
+    s.plaid_busy = false
+    s.plaid_status = ""
+    s.plaid_conn_id = ""
+    s.accounts_busy = ""
+    s.accounts_status = ""
+    s.syncing_conn_ids = []
 }
 
 priv fn start_auth_load(mut s: State, mut c: web.Cmds<Msg>) {
     s.auth = .Loading
     s.error_banner = ""
     s.req_me = c.fetch(web.Request.get("${API_BASE}/me")).raw()
+}
+
+priv fn fetch_accounts_url(wid: str) -> str {
+    "${API_BASE}/workspaces/${wid}/accounts?include_closed=true&include_system=true&include_deleted=true"
+}
+
+priv fn fetch_categories_bal(mut s: State, wid: str, mut c: web.Cmds<Msg>) {
+    s.categories_balances_loading = true
+    s.req_categories_bal = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/categories?include_closed=true&include_system=true&include_balances=true")).raw()
+}
+
+priv fn fetch_activity(mut s: State, wid: str, mut c: web.Cmds<Msg>) {
+    s.activity_loading = true
+    s.req_activity = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/activity")).raw()
+}
+
+priv fn ensure_tab_data(mut s: State, ws: Workspace, mut c: web.Cmds<Msg>) {
+    let wid = url_encode(ws.id)
+    match s.route {
+        .Accounts(_) => {
+            if !s.connections_loaded && s.req_connections == 0u64 {
+                s.req_connections = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/connections")).raw()
+            }
+        },
+        .Categories(_) => {
+            if !s.categories_balances_loaded && s.req_categories_bal == 0u64 {
+                fetch_categories_bal(mut s, wid, mut c)
+            }
+        },
+        .Activity(_) => {
+            if !s.activity_loaded && s.req_activity == 0u64 {
+                fetch_activity(mut s, wid, mut c)
+            }
+        },
+        .Settings(_) => {
+            if !s.members_loaded && s.req_members == 0u64 {
+                s.req_members = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/members")).raw()
+            }
+            if workspace_admin(ws) && !s.tokens_loaded && s.req_tokens == 0u64 {
+                s.req_tokens = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/tokens")).raw()
+            }
+        },
+        .Inbox(_) => {
+            if !workspace_hands_off(ws) && !s.inbox_loaded && s.req_inbox == 0u64 {
+                s.req_inbox = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/inbox")).raw()
+            }
+        },
+        _ => (),
+    }
 }
 
 priv fn start_workspace_load(mut s: State, ws: Workspace, mut c: web.Cmds<Msg>) {
@@ -101,23 +292,55 @@ priv fn start_workspace_load(mut s: State, ws: Workspace, mut c: web.Cmds<Msg>) 
     s.categories = []
     s.transactions = []
     s.inbox = InboxResult {}
+    s.connections = []
+    s.activity = []
+    s.members = []
+    s.tokens = []
     s.accounts_loaded = false
     s.categories_loaded = false
+    s.categories_balances_loaded = false
+    s.categories_balances_loading = false
     s.txs_loaded = false
     s.inbox_loaded = false
+    s.connections_loaded = false
+    s.activity_loaded = false
+    s.activity_loading = false
+    s.members_loaded = false
+    s.tokens_loaded = false
+    s.req_categories_bal = 0u64
+    s.req_connections = 0u64
+    s.req_activity = 0u64
+    s.req_members = 0u64
+    s.req_tokens = 0u64
     s.selected_tx_id = ""
     s.expanded_proposal_id = ""
+    s.inbox_loan_reasons = []
+    s.inbox_busy_id = ""
     s.detail = .None
     s.source_tx = .None
     s.detail_error = ""
-    s.account_filter = ""
+    s.account_filter = s.pending_account_filter.clone()
+    s.pending_account_filter = ""
+    s.confirm_disconnect_id = ""
+    s.confirm_delete_account_id = ""
+    s.confirm_revoke_token_id = ""
+    s.confirm_reset = false
+    s.new_acct_open = false
+    s.edit_acct_id = ""
+    s.settings_token_secret = ""
+    s.settings_token_name = ""
     s.hover_day = .None
     s.error_banner = ""
+    sync_settings_form(mut s, ws)
 
     let wid = url_encode(ws.id)
-    s.req_accounts = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/accounts?include_closed=true&include_system=true")).raw()
+    s.req_accounts = c.fetch(web.Request.get(fetch_accounts_url(wid))).raw()
     s.req_source_accounts = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/source/accounts")).raw()
-    s.req_categories = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/categories?include_closed=true&include_system=true&include_balances=false")).raw()
+    if s.route is .Categories(_) {
+        s.req_categories = 0u64
+    } else {
+        s.req_categories = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/categories?include_closed=true&include_system=true&include_balances=false")).raw()
+    }
     s.req_txs = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/transactions?limit=500")).raw()
     if !workspace_hands_off(ws) {
         s.req_inbox = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/inbox")).raw()
@@ -125,6 +348,7 @@ priv fn start_workspace_load(mut s: State, ws: Workspace, mut c: web.Cmds<Msg>) 
         s.req_inbox = 0u64
         s.inbox_loaded = true
     }
+    ensure_tab_data(mut s, ws, mut c)
 }
 
 priv fn refresh_after_mutation(mut s: State, mut c: web.Cmds<Msg>) {
@@ -133,6 +357,43 @@ priv fn refresh_after_mutation(mut s: State, mut c: web.Cmds<Msg>) {
     s.req_txs = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/transactions?limit=500")).raw()
     if !workspace_hands_off(ws) {
         s.req_inbox = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/inbox")).raw()
+    }
+    s.categories_balances_loaded = false
+    if s.route is .Categories(_) {
+        fetch_categories_bal(mut s, wid, mut c)
+    }
+    s.activity_loaded = false
+    if s.route is .Activity(_) {
+        fetch_activity(mut s, wid, mut c)
+    }
+    if !s.selected_tx_id.is_empty() {
+        let tid = s.selected_tx_id.clone()
+        start_detail_load(mut s, tid, mut c)
+    }
+}
+
+priv fn refresh_all_ledger(mut s: State, include_activity: bool, include_connections: bool, mut c: web.Cmds<Msg>) {
+    let .Some(ws) = current_workspace(s) else { return }
+    let wid = url_encode(ws.id)
+    s.req_accounts = c.fetch(web.Request.get(fetch_accounts_url(wid))).raw()
+    if include_connections {
+        s.req_source_accounts = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/source/accounts")).raw()
+        s.req_connections = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/connections")).raw()
+    }
+    s.req_txs = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/transactions?limit=500")).raw()
+    if !workspace_hands_off(ws) {
+        s.req_inbox = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/inbox")).raw()
+    }
+    s.categories_balances_loaded = false
+    if s.route is .Categories(_) {
+        fetch_categories_bal(mut s, wid, mut c)
+    } else {
+        s.req_categories = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/categories?include_closed=true&include_system=true&include_balances=false")).raw()
+    }
+    if include_activity || s.route is .Activity(_) {
+        fetch_activity(mut s, wid, mut c)
+    } else {
+        s.activity_loaded = false
     }
     if !s.selected_tx_id.is_empty() {
         let tid = s.selected_tx_id.clone()
@@ -164,6 +425,8 @@ priv fn sync_route_workspace(mut s: State, mut c: web.Cmds<Msg>) {
         c.navigate(route_href(next), replace: true)
         if s.loaded_ws_id != first.id {
             start_workspace_load(mut s, first, mut c)
+        } else {
+            ensure_tab_data(mut s, first, mut c)
         }
         return
     }
@@ -171,6 +434,9 @@ priv fn sync_route_workspace(mut s: State, mut c: web.Cmds<Msg>) {
         .Some(ws) => {
             if s.loaded_ws_id != ws.id {
                 start_workspace_load(mut s, ws, mut c)
+            } else {
+                s.pending_account_filter = ""
+                ensure_tab_data(mut s, ws, mut c)
             }
         },
         .None => {
@@ -180,6 +446,8 @@ priv fn sync_route_workspace(mut s: State, mut c: web.Cmds<Msg>) {
             c.navigate(route_href(next), replace: true)
             if s.loaded_ws_id != first.id {
                 start_workspace_load(mut s, first, mut c)
+            } else {
+                ensure_tab_data(mut s, first, mut c)
             }
         },
     }
@@ -187,23 +455,139 @@ priv fn sync_route_workspace(mut s: State, mut c: web.Cmds<Msg>) {
 
 priv fn update_title(s: State, mut c: web.Cmds<Msg>) {
     let title = match s.route {
-        .Transactions(_) => "Transactions · Radiant",
         .Home(_) => "Home · Radiant",
+        .Inbox(_) => {
+            let ho = match current_workspace(s) {
+                .Some(ws) => workspace_hands_off(ws),
+                .None => false,
+            }
+            if ho { "Home · Radiant" } else { "Inbox · Radiant" }
+        },
+        .Transactions(_) => "Transactions · Radiant",
+        .Accounts(_) => "Accounts · Radiant",
+        .Categories(_) => "Categories · Radiant",
+        .Activity(_) => "Activity · Radiant",
+        .Settings(_) => "Settings · Radiant",
         _ => "Radiant",
     }
     c.set_title(title)
 }
 
+priv fn start_plaid_connect(mut s: State, mode: str, conn_id: str, mut c: web.Cmds<Msg>) {
+    if s.active_ws_id.is_empty() || s.plaid_busy || !s.accounts_busy.is_empty() {
+        c.skip_draw()
+        return
+    }
+    s.plaid_mode = mode.clone()
+    s.plaid_conn_id = conn_id.clone()
+    s.plaid_busy = true
+    let msg = if mode == "update" { "Opening Plaid Link to reconnect…" } else { "Opening Plaid Link…" }
+    s.plaid_status = msg.clone()
+    s.accounts_status = msg
+    s.accounts_busy = if conn_id.is_empty() { "connect" } else { conn_id.clone() }
+    let wid = url_encode(s.active_ws_id)
+    let body = StartConnectionReq {
+        provider: "plaid",
+        mode: mode.clone(),
+        connection_id: opt_nonempty(conn_id),
+    }
+    s.req_plaid_start = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/connections/start", body)).raw()
+}
+
+priv fn start_next_sync(mut s: State, mut c: web.Cmds<Msg>) {
+    if s.sync_queue.len() == 0u64 {
+        let parts = ""
+        if s.sync_added > 0u64 { parts.push("${s.sync_added} added") }
+        if s.sync_modified > 0u64 {
+            if !parts.is_empty() { parts.push(", ") }
+            parts.push("${s.sync_modified} updated")
+        }
+        if s.sync_removed > 0u64 {
+            if !parts.is_empty() { parts.push(", ") }
+            parts.push("${s.sync_removed} removed")
+        }
+        let msg = if parts.is_empty() { "Synced — already up to date" } else { "Synced — ${parts}" }
+        s.syncing_conn_ids = []
+        s.accounts_busy = ""
+        s.accounts_status = ""
+        show_toast(mut s, msg, "ok")
+        refresh_all_ledger(mut s, false, true, mut c)
+        return
+    }
+    let cid = s.sync_queue[0].clone()
+    let rest: Vec<str> = []
+    for i in 1u64..s.sync_queue.len() {
+        rest.push(s.sync_queue[i].clone())
+    }
+    s.sync_queue = move rest
+    let name = match find_connection(s, cid) {
+        .Some(conn) => conn.institution_name,
+        .None => "bank",
+    }
+    let step = s.sync_done + 1u64
+    s.accounts_status = if s.sync_total > 1u64 {
+        "Syncing ${name} (${step}/${s.sync_total})…"
+    } else {
+        "Syncing ${name}…"
+    }
+    let wid = url_encode(s.active_ws_id)
+    let ec = url_encode(cid)
+    s.req_sync = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/connections/${ec}/sync", EmptyObj {})).raw()
+}
+
+priv fn begin_sync(mut s: State, only_conn_id: str, mut c: web.Cmds<Msg>) {
+    if s.active_ws_id.is_empty() || !s.accounts_busy.is_empty() {
+        c.skip_draw()
+        return
+    }
+    let targets: Vec<str> = []
+    for i in 0u64..s.connections.len() {
+        let conn = s.connections[i]
+        if conn.disconnected_at is .Some(_) { continue }
+        if only_conn_id.is_empty() || conn.id == only_conn_id {
+            targets.push(conn.id.clone())
+        }
+    }
+    if targets.len() == 0u64 {
+        show_toast(mut s, "No active bank connections to sync", "ok")
+        return
+    }
+    s.accounts_busy = if only_conn_id.is_empty() { "sync" } else { only_conn_id.clone() }
+    s.sync_total = targets.len()
+    s.sync_done = 0u64
+    s.sync_added = 0u64
+    s.sync_modified = 0u64
+    s.sync_removed = 0u64
+    s.syncing_conn_ids = targets.clone()
+    s.sync_queue = move targets
+    start_next_sync(mut s, mut c)
+}
+
+// ── Message reducer ──────────────────────────────────────────────────────────
+
 pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
     match move msg {
-        .Routed(next) => {
+        .Routed(target) => {
             s.menu_open = false
             s.hover_day = .None
-            if next == s.route { c.skip_draw(); return }
+            let next = target.route
+            let next_acct = target.account_id
+            let same_acct = if next is .Transactions(_) { next_acct == s.account_filter } else { true }
+            if next == s.route && same_acct { c.skip_draw(); return }
             s.route = move next
+            if s.route is .Transactions(_) {
+                s.account_filter = next_acct.clone()
+                s.pending_account_filter = next_acct
+            } else {
+                s.pending_account_filter = ""
+            }
             s.selected_tx_id = ""
             s.detail = .None
             s.source_tx = .None
+            s.confirm_disconnect_id = ""
+            s.confirm_delete_account_id = ""
+            s.confirm_revoke_token_id = ""
+            s.confirm_reset = false
             update_title(s, mut c)
             if s.auth is .Ready {
                 sync_route_workspace(mut s, mut c)
@@ -211,22 +595,18 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .SwitchWorkspace(slug) => {
             s.menu_open = false
-            let next = match s.route {
-                .Transactions(_) => Route.Transactions(slug),
-                _ => Route.Home(slug),
-            }
+            let tab = route_tab(s.route)
+            let next = route_for_tab(slug, tab)
             s.route = next.clone()
+            s.pending_account_filter = ""
             c.navigate(route_href(next))
             update_title(s, mut c)
             sync_route_workspace(mut s, mut c)
         },
         .ThemeLoaded(val) => {
             if val is .Some(v) {
-                if v == "dark" {
-                    s.dark = true
-                } else if v == "light" {
-                    s.dark = false
-                }
+                if v == "dark" { s.dark = true }
+                else if v == "light" { s.dark = false }
             } else {
                 c.skip_draw()
             }
@@ -238,9 +618,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             c.set_doc_style("color-scheme", v)
             c.storage_set(THEME_KEY, v)
         },
-        .ToggleMenu => {
-            s.menu_open = !s.menu_open
-        },
+        .ToggleMenu => s.menu_open = !s.menu_open,
         .CloseMenu => {
             if !s.menu_open { c.skip_draw(); return }
             s.menu_open = false
@@ -249,21 +627,20 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.menu_open = false
             s.req_logout = c.fetch(web.Request.post("${V1_BASE}/auth/logout")).raw()
         },
-        .DismissError => {
-            s.error_banner = ""
+        .DismissError => s.error_banner = "",
+        .DismissToast => s.toast = "",
+        .ToastExpired(seq) => {
+            if s.toast_seq == seq { s.toast = "" } else { c.skip_draw() }
         },
-        .Retry => {
-            start_auth_load(mut s, mut c)
+        .CopyText(text, label) => {
+            c.clipboard_write(text)
+            let msg = if label.is_empty() { "Copied" } else { label }
+            show_toast(mut s, msg, "ok")
         },
-        .Search(q) => {
-            s.query = move q
-        },
-        .SetFilter(f) => {
-            s.filter = f
-        },
-        .SetAccountFilter(aid) => {
-            s.account_filter = move aid
-        },
+        .Retry => start_auth_load(mut s, mut c),
+        .Search(q) => s.query = move q,
+        .SetFilter(f) => s.filter = f,
+        .SetAccountFilter(aid) => s.account_filter = move aid,
         .ToggleSelectTx(id) => {
             if s.selected_tx_id == id {
                 s.selected_tx_id = ""
@@ -275,11 +652,8 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             }
         },
         .ToggleExpandProposal(pid) => {
-            if s.expanded_proposal_id == pid {
-                s.expanded_proposal_id = ""
-            } else {
-                s.expanded_proposal_id = move pid
-            }
+            if s.expanded_proposal_id == pid { s.expanded_proposal_id = "" }
+            else { s.expanded_proposal_id = move pid }
         },
         .SelectTx(id) => {
             if s.selected_tx_id == id { c.skip_draw(); return }
@@ -291,79 +665,11 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.source_tx = .None
             s.detail_error = ""
         },
-        .EscapePressed => {
-            if s.menu_open {
-                s.menu_open = false
-            } else if !s.selected_tx_id.is_empty() {
-                s.selected_tx_id = ""
-                s.detail = .None
-                s.source_tx = .None
-                s.detail_error = ""
-            } else {
-                c.skip_draw()
-            }
-        },
-        .StepRow(delta) => {
-            let ids = active_list_ids(s)
-            if ids.len() == 0u64 { c.skip_draw(); return }
-            if s.selected_tx_id.is_empty() {
-                if delta > 0i32 {
-                    let target = ids[0].clone()
-                    start_detail_load(mut s, target, mut c)
-                } else {
-                    c.skip_draw()
-                }
-                return
-            }
-            let cur_idx = -1i64
-            for i in 0u64..ids.len() {
-                if ids[i] == s.selected_tx_id {
-                    cur_idx = i.to_i64()
-                    break
-                }
-            }
-            if cur_idx < 0i64 { c.skip_draw(); return }
-            let next_idx = cur_idx + (delta.to_i64())
-            if next_idx < 0i64 || next_idx >= (ids.len().to_i64()) { c.skip_draw(); return }
-            let target = ids[next_idx.to_u64()].clone()
-            start_detail_load(mut s, target, mut c)
-        },
-        .SetCategory(tx_id, cat_id) => {
-            if cat_id.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
-            s.busy_key = "cat:${tx_id}"
-            let wid = url_encode(s.active_ws_id)
-            let tid = url_encode(tx_id)
-            let body = PatchCategoryReq { category_id: cat_id }
-            s.req_mutate = c.fetch(web.Request.patch_json("${API_BASE}/workspaces/${wid}/transactions/${tid}", body)).raw()
-        },
-        .AcceptProposal(pid) => {
-            if s.active_ws_id.is_empty() { c.skip_draw(); return }
-            s.busy_key = "prop:${pid}"
-            let wid = url_encode(s.active_ws_id)
-            let ep = url_encode(pid)
-            s.req_mutate = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/proposals/${ep}/accept", EmptyObj {})).raw()
-        },
-        .AcceptProposalWithCategory(pid, cat_id) => {
-            if cat_id.is_empty() || pid.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
-            s.busy_key = "prop:${pid}"
-            let wid = url_encode(s.active_ws_id)
-            let ep = url_encode(pid)
-            let body = PatchCategoryReq { category_id: cat_id }
-            s.req_mutate = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/proposals/${ep}/accept", body)).raw()
-        },
-        .RejectProposal(pid) => {
-            if s.active_ws_id.is_empty() { c.skip_draw(); return }
-            s.busy_key = "prop:${pid}"
-            let wid = url_encode(s.active_ws_id)
-            let ep = url_encode(pid)
-            s.req_mutate = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/proposals/${ep}/reject", EmptyObj {})).raw()
-        },
+        .EscapePressed => on_escape(mut s, mut c),
+        .StepRow(delta) => on_step_row(mut s, delta, mut c),
         .ChartResize(w) => {
             let wf = w.to_f64()
-            if wf < 100.0 || std.f64.abs(wf - s.chart_width) < 1.5 {
-                c.skip_draw()
-                return
-            }
+            if wf < 100.0 || std.f64.abs(wf - s.chart_width) < 1.5 { c.skip_draw(); return }
             s.chart_width = wf
         },
         .ChartHover(local_x, width, total_days) => {
@@ -372,203 +678,653 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             let cf = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
             let day = 1i32 + (std.f64.to_i64(std.f64.round(cf * ((total_days - 1i32).to_f64()))).to_i32())
             let clamped = if day < 1i32 { 1i32 } else if day > total_days { total_days } else { day }
-            if s.hover_day == Option<i32>.Some(clamped) {
-                c.skip_draw()
-                return
-            }
+            if s.hover_day == Option<i32>.Some(clamped) { c.skip_draw(); return }
             s.hover_day = .Some(clamped)
         },
         .ChartLeave => {
             if s.hover_day is .None { c.skip_draw(); return }
             s.hover_day = .None
         },
-        .HttpReply(id, res) => {
-            handle_http(mut s, id, move res, mut c)
-        },
+        .HttpReply(id, res) => handle_http(mut s, id, move res, mut c),
+        other => on_page_msg(mut s, move other, mut c),
     }
 }
+
+priv fn on_escape(mut s: State, mut c: web.Cmds<Msg>) {
+    if s.menu_open {
+        s.menu_open = false
+    } else if !s.selected_tx_id.is_empty() {
+        s.selected_tx_id = ""
+        s.detail = .None
+        s.source_tx = .None
+        s.detail_error = ""
+    } else if !s.confirm_disconnect_id.is_empty() {
+        s.confirm_disconnect_id = ""
+    } else if !s.confirm_delete_account_id.is_empty() {
+        s.confirm_delete_account_id = ""
+    } else if !s.confirm_revoke_token_id.is_empty() {
+        s.confirm_revoke_token_id = ""
+    } else if s.confirm_reset {
+        s.confirm_reset = false
+    } else if !s.edit_acct_id.is_empty() {
+        s.edit_acct_id = ""
+    } else if s.new_acct_open {
+        s.new_acct_open = false
+    } else {
+        c.skip_draw()
+    }
+}
+
+priv fn on_step_row(mut s: State, delta: i32, mut c: web.Cmds<Msg>) {
+    let ids = active_list_ids(s)
+    if ids.len() == 0u64 { c.skip_draw(); return }
+    if s.selected_tx_id.is_empty() {
+        if delta > 0i32 {
+            let target = ids[0].clone()
+            start_detail_load(mut s, target, mut c)
+        } else {
+            c.skip_draw()
+        }
+        return
+    }
+    let cur_idx = -1i64
+    for i in 0u64..ids.len() {
+        if ids[i] == s.selected_tx_id {
+            cur_idx = i.to_i64()
+            break
+        }
+    }
+    if cur_idx < 0i64 { c.skip_draw(); return }
+    let next_idx = cur_idx + (delta.to_i64())
+    if next_idx < 0i64 || next_idx >= (ids.len().to_i64()) { c.skip_draw(); return }
+    let target = ids[next_idx.to_u64()].clone()
+    start_detail_load(mut s, target, mut c)
+}
+
+priv fn on_page_msg(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .SetCategory(tx_id, cat_id) => {
+            if cat_id.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.busy_key = "cat:${tx_id}"
+            s.inbox_busy_id = "cat:${tx_id}"
+            s.mutate_toast = "Categorized"
+            let wid = url_encode(s.active_ws_id)
+            let tid = url_encode(tx_id)
+            let body = PatchCategoryReq { category_id: cat_id }
+            s.req_mutate = c.fetch(web.Request.patch_json("${API_BASE}/workspaces/${wid}/transactions/${tid}", body)).raw()
+        },
+        .AcceptProposal(pid) => {
+            if pid.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.busy_key = "prop:${pid}"
+            s.inbox_busy_id = "accept:${pid}"
+            s.mutate_toast = "Proposal accepted"
+            for i in 0u64..s.inbox.items.len() {
+                if s.inbox.items[i].proposal.id == pid && s.inbox.items[i].proposal.payload_kind == "LinkTransfer" {
+                    s.mutate_toast = "Transfer linked"
+                    break
+                }
+            }
+            let wid = url_encode(s.active_ws_id)
+            let ep = url_encode(pid)
+            s.req_mutate = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/proposals/${ep}/accept", EmptyObj {})).raw()
+        },
+        .AcceptProposalWithCategory(pid, cat_id) => {
+            if cat_id.is_empty() || pid.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.busy_key = "prop:${pid}"
+            s.inbox_busy_id = "accept:${pid}"
+            s.mutate_toast = "Categorized"
+            for i in 0u64..s.inbox.items.len() {
+                let it = s.inbox.items[i]
+                if it.proposal.id == pid && it.count > 1u64 {
+                    s.mutate_toast = "Categorized ${it.count} transactions"
+                    break
+                }
+            }
+            let wid = url_encode(s.active_ws_id)
+            let ep = url_encode(pid)
+            let body = PatchCategoryReq { category_id: cat_id }
+            s.req_mutate = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/proposals/${ep}/accept", body)).raw()
+        },
+        .AcceptProposalWithReason(pid, reason) => {
+            if pid.is_empty() || reason.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.busy_key = "prop:${pid}"
+            s.inbox_busy_id = "accept:${pid}"
+            s.mutate_toast = "Proposal accepted"
+            let wid = url_encode(s.active_ws_id)
+            let ep = url_encode(pid)
+            let body = AcceptProposalReasonReq { reason }
+            s.req_mutate = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/proposals/${ep}/accept", body)).raw()
+        },
+        .RejectProposal(pid) => {
+            if pid.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.busy_key = "prop:${pid}"
+            s.inbox_busy_id = "reject:${pid}"
+            s.mutate_toast = "Proposal rejected"
+            let wid = url_encode(s.active_ws_id)
+            let ep = url_encode(pid)
+            s.req_mutate = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/proposals/${ep}/reject", EmptyObj {})).raw()
+        },
+        .SetInboxFilter(f) => s.inbox_filter = move f,
+        .SetInboxLoanReason(pid, reason) => set_inbox_loan_reason(mut s, pid, reason),
+        .RunPipeline => {
+            if s.active_ws_id.is_empty() || s.pipeline_busy { c.skip_draw(); return }
+            s.pipeline_busy = true
+            s.inbox_busy_id = "pipeline"
+            let wid = url_encode(s.active_ws_id)
+            s.req_pipeline = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/transactions/categorize", EmptyObj {})).raw()
+        },
+        .ToggleShowClosedCategories => s.show_closed_categories = !s.show_closed_categories,
+        .RefreshCategories => {
+            if s.active_ws_id.is_empty() { c.skip_draw(); return }
+            let wid = url_encode(s.active_ws_id)
+            fetch_categories_bal(mut s, wid, mut c)
+        },
+        .UndoActivity(aid) => {
+            if aid.is_empty() || s.active_ws_id.is_empty() || !s.activity_busy_id.is_empty() { c.skip_draw(); return }
+            s.activity_busy_id = aid.clone()
+            s.activity_undo_label = "Undone"
+            for i in 0u64..s.activity.len() {
+                if s.activity[i].id == aid && activity_is_redo(s.activity[i]) {
+                    s.activity_undo_label = "Redone"
+                    break
+                }
+            }
+            let wid = url_encode(s.active_ws_id)
+            let ea = url_encode(aid)
+            s.req_undo = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/activity/${ea}/undo", EmptyObj {})).raw()
+        },
+        .RefreshActivity => {
+            if s.active_ws_id.is_empty() { c.skip_draw(); return }
+            let wid = url_encode(s.active_ws_id)
+            fetch_activity(mut s, wid, mut c)
+        },
+        other => on_accounts_or_settings(mut s, move other, mut c),
+    }
+}
+
+priv fn on_accounts_or_settings(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .ConnectBank => start_plaid_connect(mut s, "new", "", mut c),
+        .ReconnectBank(cid) => start_plaid_connect(mut s, "update", cid, mut c),
+        .PlaidBridgeResult(raw) => on_plaid_bridge_result(mut s, raw, mut c),
+        .SyncAll => begin_sync(mut s, "", mut c),
+        .SyncConnection(cid) => begin_sync(mut s, cid, mut c),
+        .AskDisconnect(cid) => s.confirm_disconnect_id = move cid,
+        .CancelDisconnect => s.confirm_disconnect_id = "",
+        .ConfirmDisconnect(cid) => {
+            if cid.is_empty() || s.active_ws_id.is_empty() || !s.accounts_busy.is_empty() { c.skip_draw(); return }
+            s.confirm_disconnect_id = ""
+            s.accounts_busy = cid.clone()
+            let name = match find_connection(s, cid) {
+                .Some(conn) => conn.institution_name,
+                .None => "bank",
+            }
+            s.accounts_status = "Disconnecting ${name}…"
+            let wid = url_encode(s.active_ws_id)
+            let ec = url_encode(cid)
+            s.req_disconnect = c.fetch(web.Request.delete("${API_BASE}/workspaces/${wid}/connections/${ec}")).raw()
+        },
+        .ToggleShowClosedAccounts => s.show_closed_accounts = !s.show_closed_accounts,
+        .ToggleNewAccount => {
+            s.new_acct_open = !s.new_acct_open
+            if s.new_acct_open && s.new_acct_currency.is_empty() {
+                s.new_acct_currency = ws_currency(s)
+            }
+        },
+        .SetNewAccountName(v) => s.new_acct_name = move v,
+        .SetNewAccountKind(v) => {
+            s.new_acct_kind = v.clone()
+            if v == "liability" && s.new_acct_subtype == "checking" {
+                s.new_acct_subtype = "credit_card"
+            } else if v == "asset" && s.new_acct_subtype == "credit_card" {
+                s.new_acct_subtype = "checking"
+            }
+        },
+        .SetNewAccountSubtype(v) => s.new_acct_subtype = move v,
+        .SetNewAccountCurrency(v) => s.new_acct_currency = move v,
+        .SetNewAccountOpening(v) => s.new_acct_opening = move v,
+        .SetNewAccountDesc(v) => s.new_acct_desc = move v,
+        .SubmitNewAccount => {
+            let name = s.new_acct_name.trim().clone()
+            if name.is_empty() || s.active_ws_id.is_empty() || !s.accounts_busy.is_empty() { c.skip_draw(); return }
+            let cur_raw = s.new_acct_currency.trim()
+            let cur = if cur_raw.is_empty() { ws_currency(s) } else { std.text.upper(cur_raw) }
+            let body = CreateAccountReq {
+                name,
+                kind: if s.new_acct_kind == "liability" { "liability" } else { "asset" },
+                subtype: opt_nonempty(s.new_acct_subtype),
+                commodity: .Some(cur),
+                description: opt_nonempty(s.new_acct_desc),
+                opening_balance: opt_nonempty(s.new_acct_opening),
+            }
+            s.accounts_busy = "create"
+            s.acct_mutate_toast = "Account created"
+            let wid = url_encode(s.active_ws_id)
+            s.req_acct_mutate = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/accounts", body)).raw()
+        },
+        .StartEditAccount(aid) => {
+            let .Some(a) = find_account(s, aid) else { c.skip_draw(); return }
+            s.edit_acct_id = a.id
+            s.edit_acct_name = a.name
+            s.edit_acct_desc = a.description ?? ""
+        },
+        .CancelEditAccount => s.edit_acct_id = "",
+        .SetEditAccountName(v) => s.edit_acct_name = move v,
+        .SetEditAccountDesc(v) => s.edit_acct_desc = move v,
+        .SubmitEditAccount => {
+            let name = s.edit_acct_name.trim().clone()
+            if s.edit_acct_id.is_empty() || name.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
+            let aid = s.edit_acct_id.clone()
+            s.accounts_busy = aid.clone()
+            s.acct_mutate_toast = "Account updated"
+            let body = PatchAccountEditReq { name, description: opt_nonempty(s.edit_acct_desc) }
+            let wid = url_encode(s.active_ws_id)
+            let ea = url_encode(aid)
+            s.req_acct_mutate = c.fetch(web.Request.patch_json("${API_BASE}/workspaces/${wid}/accounts/${ea}", body)).raw()
+        },
+        .SetAccountClosed(aid, closed) => {
+            if aid.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.accounts_busy = aid.clone()
+            s.acct_mutate_toast = if closed { "Account closed" } else { "Account reopened" }
+            let body = PatchAccountClosedReq { closed }
+            let wid = url_encode(s.active_ws_id)
+            let ea = url_encode(aid)
+            s.req_acct_mutate = c.fetch(web.Request.patch_json("${API_BASE}/workspaces/${wid}/accounts/${ea}", body)).raw()
+        },
+        .AskDeleteAccount(aid) => s.confirm_delete_account_id = move aid,
+        .CancelDeleteAccount => s.confirm_delete_account_id = "",
+        .ConfirmDeleteAccount(aid) => {
+            if aid.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.confirm_delete_account_id = ""
+            s.accounts_busy = aid.clone()
+            s.acct_mutate_toast = "Account deleted"
+            let wid = url_encode(s.active_ws_id)
+            let ea = url_encode(aid)
+            s.req_acct_mutate = c.fetch(web.Request.delete("${API_BASE}/workspaces/${wid}/accounts/${ea}")).raw()
+        },
+        .RestoreAccount(aid) => {
+            if aid.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.accounts_busy = aid.clone()
+            s.acct_mutate_toast = "Account restored — sync to reload transactions"
+            let wid = url_encode(s.active_ws_id)
+            let ea = url_encode(aid)
+            s.req_acct_mutate = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/accounts/${ea}/restore", EmptyObj {})).raw()
+        },
+        .RefreshFx => {
+            if s.active_ws_id.is_empty() || !s.accounts_busy.is_empty() { c.skip_draw(); return }
+            s.accounts_busy = "fx"
+            s.accounts_status = "Refreshing FX rates…"
+            let wid = url_encode(s.active_ws_id)
+            s.req_fx_refresh = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/fx/refresh", EmptyObj {})).raw()
+        },
+        .AskResetWorkspace => {
+            if !s.dev_mode { c.skip_draw(); return }
+            s.confirm_reset = true
+        },
+        .CancelResetWorkspace => s.confirm_reset = false,
+        .ConfirmResetWorkspace => {
+            if !s.dev_mode || s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.confirm_reset = false
+            s.accounts_busy = "reset"
+            s.settings_busy = "reset"
+            s.accounts_status = "Resetting workspace…"
+            let wid = url_encode(s.active_ws_id)
+            s.req_reset = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/dev/reset", EmptyObj {})).raw()
+        },
+        other => on_settings_msg(mut s, move other, mut c),
+    }
+}
+
+priv fn on_plaid_bridge_result(mut s: State, raw: str, mut c: web.Cmds<Msg>) {
+    let .Some(p) = parse_plaid_bridge_result(raw) else { c.skip_draw(); return }
+    if !s.plaid_busy || p.nonce != s.plaid_nonce { c.skip_draw(); return }
+    c.remove_doc_attr("data-plaid-open")
+    if !p.error.is_empty() {
+        clear_plaid_state(mut s)
+        show_toast(mut s, p.error, "err")
+        return
+    }
+    if p.cancelled || p.public_token.is_empty() {
+        clear_plaid_state(mut s)
+        return
+    }
+    if !s.plaid_conn_id.is_empty() {
+        s.syncing_conn_ids = [s.plaid_conn_id.clone()]
+    }
+    let status = "Connecting bank and syncing initial accounts & transactions…"
+    s.plaid_status = status.clone()
+    s.accounts_status = status
+    let wid = url_encode(s.active_ws_id)
+    let body = FinishConnectionReq {
+        provider: "plaid",
+        public_token: p.public_token,
+        connection_id: opt_nonempty(s.plaid_conn_id),
+    }
+    s.req_plaid_finish = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/connections/finish", body)).raw()
+}
+
+priv fn on_settings_msg(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .SetSettingsName(v) => s.settings_name = move v,
+        .SaveWorkspaceName => {
+            let name = s.settings_name.trim().clone()
+            if name.is_empty() || s.active_ws_id.is_empty() || !s.settings_busy.is_empty() { c.skip_draw(); return }
+            s.settings_busy = "rename"
+            s.ws_patch_toast = "Workspace renamed"
+            let wid = url_encode(s.active_ws_id)
+            s.req_ws_patch = c.fetch(web.Request.patch_json("${API_BASE}/workspaces/${wid}", PatchWorkspaceNameReq { name })).raw()
+        },
+        .SetSettingsCurrency(v) => s.settings_currency = move v,
+        .SaveWorkspaceCurrency => {
+            let cur = std.text.upper(s.settings_currency.trim())
+            if cur.is_empty() || s.active_ws_id.is_empty() || !s.settings_busy.is_empty() { c.skip_draw(); return }
+            s.settings_busy = "currency"
+            s.ws_patch_toast = "Workspace currency updated"
+            let wid = url_encode(s.active_ws_id)
+            s.req_ws_patch = c.fetch(web.Request.patch_json("${API_BASE}/workspaces/${wid}", PatchWorkspaceCurrencyReq { currency: cur })).raw()
+        },
+        .SetSettingsMode(v) => s.settings_mode = move v,
+        .SetSettingsDefaultExpense(v) => s.settings_default_expense_id = move v,
+        .SetSettingsDefaultIncome(v) => s.settings_default_income_id = move v,
+        .SaveCategorization => {
+            if s.active_ws_id.is_empty() || !s.settings_busy.is_empty() { c.skip_draw(); return }
+            if s.settings_mode == "hands_off" && (s.settings_default_expense_id.is_empty() || s.settings_default_income_id.is_empty()) {
+                show_toast(mut s, "Choose both a default expense and income category for Hands off mode.", "err")
+                return
+            }
+            s.settings_busy = "cat"
+            s.ws_patch_toast = "Categorization settings saved"
+            let body = PatchWorkspaceCategorizeReq {
+                categorize_mode: s.settings_mode.clone(),
+                default_expense_category_id: opt_nonempty(s.settings_default_expense_id),
+                default_income_category_id: opt_nonempty(s.settings_default_income_id),
+            }
+            let wid = url_encode(s.active_ws_id)
+            s.req_ws_patch = c.fetch(web.Request.patch_json("${API_BASE}/workspaces/${wid}", body)).raw()
+        },
+        .SetTokenName(v) => s.settings_token_name = move v,
+        .CreateToken => {
+            if s.active_ws_id.is_empty() || !s.settings_busy.is_empty() { c.skip_draw(); return }
+            let raw = s.settings_token_name.trim()
+            let name = if raw.is_empty() { "script" } else { raw.clone() }
+            s.settings_busy = "token"
+            let wid = url_encode(s.active_ws_id)
+            s.req_token_create = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/tokens", CreateTokenReq { name, role: "member" })).raw()
+        },
+        .DismissTokenSecret => s.settings_token_secret = "",
+        .AskRevokeToken(tid) => s.confirm_revoke_token_id = move tid,
+        .CancelRevokeToken => s.confirm_revoke_token_id = "",
+        .ConfirmRevokeToken(tid) => {
+            if tid.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.confirm_revoke_token_id = ""
+            s.settings_busy = "revoke:${tid}"
+            let wid = url_encode(s.active_ws_id)
+            let et = url_encode(tid)
+            s.req_token_revoke = c.fetch(web.Request.delete("${API_BASE}/workspaces/${wid}/tokens/${et}")).raw()
+        },
+        .SetNewWorkspaceName(v) => s.new_ws_name = move v,
+        .SetNewWorkspaceCurrency(v) => s.new_ws_currency = move v,
+        .CreateWorkspace => {
+            if s.new_ws_busy { c.skip_draw(); return }
+            let raw = s.new_ws_name.trim()
+            let name = if raw.is_empty() { "Personal" } else { raw.clone() }
+            let cur_raw = s.new_ws_currency.trim()
+            let currency = if cur_raw.is_empty() { "USD" } else { std.text.upper(cur_raw) }
+            s.new_ws_busy = true
+            s.req_ws_create = c.fetch(web.Request.post_json("${API_BASE}/workspaces", CreateWorkspaceReq { name, currency })).raw()
+        },
+        _ => c.skip_draw(),
+    }
+}
+
+// ── HTTP reply handlers ──────────────────────────────────────────────────────
 
 priv fn handle_http(mut s: State, id: u64, move res: Result<web.Response, web.NetError>, mut c: web.Cmds<Msg>) {
     if id == 0u64 { c.skip_draw(); return }
 
+    if id == s.req_logout || id == s.req_boot || id == s.req_me || id == s.req_me_refresh {
+        handle_http_auth(mut s, id, move res, mut c)
+        return
+    }
+    if id == s.req_accounts || id == s.req_source_accounts || id == s.req_categories
+        || id == s.req_categories_bal || id == s.req_txs || id == s.req_inbox
+        || id == s.req_detail || id == s.req_source_tx || id == s.req_mutate
+        || id == s.req_pipeline || id == s.req_activity || id == s.req_undo {
+        handle_http_ledger(mut s, id, move res, mut c)
+        return
+    }
+    if id == s.req_connections || id == s.req_plaid_start || id == s.req_plaid_finish
+        || id == s.req_sync || id == s.req_disconnect || id == s.req_acct_mutate
+        || id == s.req_fx_refresh || id == s.req_reset {
+        handle_http_accounts(mut s, id, move res, mut c)
+        return
+    }
+    if id == s.req_members || id == s.req_tokens || id == s.req_ws_patch
+        || id == s.req_ws_create || id == s.req_token_create || id == s.req_token_revoke {
+        handle_http_settings(mut s, id, move res, mut c)
+        return
+    }
+    c.skip_draw()
+}
+
+priv fn apply_me_fields(mut s: State, me: MeResponse) -> bool {
+    s.dev_mode = me.dev_mode
+    if !me.base_url.is_empty() {
+        s.base_url = me.base_url.clone()
+    }
+    match me.user {
+        .Some(u) => {
+            s.user = UserInfo { email: u.email.clone(), name: u.name.clone() ?? "" }
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn handle_http_auth(mut s: State, id: u64, move res: Result<web.Response, web.NetError>, mut c: web.Cmds<Msg>) {
     if id == s.req_logout {
         s.req_logout = 0u64
         c.load("${V1_BASE}/")
         return
     }
-
     if id == s.req_boot {
         s.req_boot = 0u64
         if res is .Ok(resp) {
             if resp.status == 200u16 {
                 if extract_boot_json(resp.text()) is .Some(raw) {
-                    if parse_boot_user(raw) is .Some(u) {
-                        s.user = u
-                        return
-                    }
+                    let (u_opt, dm, bu) = parse_boot_meta(raw)
+                    if u_opt is .Some(u) { s.user = u }
+                    if dm { s.dev_mode = true }
+                    if s.base_url.is_empty() && !bu.is_empty() { s.base_url = bu }
+                    return
                 }
             }
         }
         c.skip_draw()
         return
     }
-
-    if id == s.req_me {
-        s.req_me = 0u64
-        match res {
-            .Ok(resp) => {
-                if resp.status == 401u16 {
-                    s.auth = .SignedOut
-                    c.load(login_href(s.initial_path))
+    if id == s.req_me_refresh {
+        s.req_me_refresh = 0u64
+        if res is .Ok(resp) {
+            let dec: Result<MeResponse, std.json.Bad> = try { std.json.decode<MeResponse>(resp.text())? }
+            if dec is .Ok(me) {
+                let _ = apply_me_fields(mut s, me)
+                s.workspaces = move me.workspaces
+                if !s.pending_ws_slug.is_empty() {
+                    let slug = s.pending_ws_slug.clone()
+                    s.pending_ws_slug = ""
+                    let next = Route.Accounts(slug)
+                    s.route = next.clone()
+                    c.navigate(route_href(next))
+                    update_title(s, mut c)
+                    sync_route_workspace(mut s, mut c)
                     return
                 }
-                if resp.status != 200u16 {
-                    s.auth = .Failed("Could not load session (HTTP ${resp.status}).")
-                    return
+                if current_workspace(s) is .Some(ws) {
+                    sync_settings_form(mut s, ws)
+                    update_title(s, mut c)
+                    if workspace_hands_off(ws) {
+                        s.inbox = InboxResult {}
+                        s.inbox_loaded = true
+                    } else if s.req_inbox == 0u64 {
+                        let wid = url_encode(ws.id)
+                        s.req_inbox = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/inbox")).raw()
+                    }
                 }
-                let dec: Result<MeResponse, std.json.Bad> = try { std.json.decode<MeResponse>(resp.text())? }
-                match dec {
-                    .Ok(me) => {
-                        s.workspaces = move me.workspaces
-                        s.auth = .Ready
-                        update_title(s, mut c)
-                        sync_route_workspace(mut s, mut c)
-                        // Fetch the active workspace's v1 HTML shell (200 OK, no 302 redirect)
-                        // solely to read `user: { email, name }` from `#radiant-boot`, since
-                        // `GET /api/v1/me` returns only `{ workspaces }`.
-                        if s.user.email.is_empty() && s.workspaces.len() > 0u64 {
-                            let boot_slug = match current_workspace(s) {
-                                .Some(ws) => ws.slug,
-                                .None => s.workspaces[0].slug.clone(),
-                            }
-                            s.req_boot = c.fetch(web.Request.get("${V1_BASE}/w/${url_encode(boot_slug)}")).raw()
-                        }
-                    },
-                    .Err(bad) => {
-                        s.auth = .Failed("Could not decode /me: ${bad.format()}")
-                    },
-                }
-            },
-            .Err(.Status(code, _)) => {
-                if code == 401u16 {
-                    s.auth = .SignedOut
-                    c.load(login_href(s.initial_path))
-                } else {
-                    s.auth = .Failed("Could not load session (HTTP ${code}).")
-                }
-            },
-            .Err(err) => {
-                s.auth = .Failed("Network error loading session: ${err}")
-            },
+                return
+            }
         }
+        c.skip_draw()
         return
     }
+    // req_me
+    s.req_me = 0u64
+    match res {
+        .Ok(resp) => {
+            if resp.status == 401u16 {
+                s.auth = .SignedOut
+                c.load(login_href(s.initial_path))
+                return
+            }
+            if resp.status != 200u16 {
+                s.auth = .Failed("Could not load session (HTTP ${resp.status}).")
+                return
+            }
+            let dec: Result<MeResponse, std.json.Bad> = try { std.json.decode<MeResponse>(resp.text())? }
+            match dec {
+                .Ok(me) => {
+                    let had_user = apply_me_fields(mut s, me)
+                    s.workspaces = move me.workspaces
+                    s.auth = .Ready
+                    update_title(s, mut c)
+                    sync_route_workspace(mut s, mut c)
+                    // `#radiant-boot` fallback ONLY when `me.user` is `None`.
+                    if !had_user && s.user.email.is_empty() && s.workspaces.len() > 0u64 {
+                        let boot_slug = match current_workspace(s) {
+                            .Some(ws) => ws.slug,
+                            .None => s.workspaces[0].slug.clone(),
+                        }
+                        s.req_boot = c.fetch(web.Request.get("${V1_BASE}/w/${url_encode(boot_slug)}")).raw()
+                    }
+                },
+                .Err(bad) => s.auth = .Failed("Could not decode /me: ${bad.format()}"),
+            }
+        },
+        .Err(.Status(code, _)) => {
+            if code == 401u16 {
+                s.auth = .SignedOut
+                c.load(login_href(s.initial_path))
+            } else {
+                s.auth = .Failed("Could not load session (HTTP ${code}).")
+            }
+        },
+        .Err(err) => s.auth = .Failed("Network error loading session: ${err}"),
+    }
+}
 
+priv fn handle_http_ledger(mut s: State, id: u64, move res: Result<web.Response, web.NetError>, mut c: web.Cmds<Msg>) {
     if id == s.req_accounts {
         s.req_accounts = 0u64
         s.accounts_loaded = true
-        if res is .Ok(resp) {
-            if resp.status == 200u16 {
+        match res {
+            .Ok(resp) => {
                 let dec: Result<Vec<Account>, std.json.Bad> = try { std.json.decode<Vec<Account>>(resp.text())? }
                 match dec {
                     .Ok(list) => s.accounts = move list,
                     .Err(bad) => s.error_banner = "Accounts decode error: ${bad.format()}",
                 }
-            } else {
-                s.error_banner = "Failed to load accounts (HTTP ${resp.status})."
-            }
-        } else {
-            s.error_banner = "Network error loading accounts."
+            },
+            .Err(err) => s.error_banner = net_error_message(err, "Failed to load accounts"),
         }
         return
     }
-
     if id == s.req_source_accounts {
         s.req_source_accounts = 0u64
         if res is .Ok(resp) {
-            if resp.status == 200u16 {
-                let dec: Result<Vec<SourceAccount>, std.json.Bad> = try { std.json.decode<Vec<SourceAccount>>(resp.text())? }
-                if dec is .Ok(list) {
-                    s.source_accounts = move list
-                }
-            }
+            let dec: Result<Vec<SourceAccount>, std.json.Bad> = try { std.json.decode<Vec<SourceAccount>>(resp.text())? }
+            if dec is .Ok(list) { s.source_accounts = move list }
         }
         return
     }
-
     if id == s.req_categories {
         s.req_categories = 0u64
         s.categories_loaded = true
-        if res is .Ok(resp) {
-            if resp.status == 200u16 {
+        match res {
+            .Ok(resp) => {
                 let dec: Result<Vec<Account>, std.json.Bad> = try { std.json.decode<Vec<Account>>(resp.text())? }
                 match dec {
-                    .Ok(list) => s.categories = move list,
+                    .Ok(list) => {
+                        if !s.categories_balances_loaded { s.categories = move list }
+                    },
                     .Err(bad) => s.error_banner = "Categories decode error: ${bad.format()}",
                 }
-            } else {
-                s.error_banner = "Failed to load categories (HTTP ${resp.status})."
-            }
-        } else {
-            s.error_banner = "Network error loading categories."
+            },
+            .Err(err) => s.error_banner = net_error_message(err, "Failed to load categories"),
         }
         return
     }
-
+    if id == s.req_categories_bal {
+        s.req_categories_bal = 0u64
+        s.categories_balances_loading = false
+        s.categories_loaded = true
+        match res {
+            .Ok(resp) => {
+                let dec: Result<Vec<Account>, std.json.Bad> = try { std.json.decode<Vec<Account>>(resp.text())? }
+                match dec {
+                    .Ok(list) => {
+                        s.categories = move list
+                        s.categories_balances_loaded = true
+                    },
+                    .Err(bad) => s.error_banner = "Categories decode error: ${bad.format()}",
+                }
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Failed to load category balances"), "err"),
+        }
+        return
+    }
     if id == s.req_txs {
         s.req_txs = 0u64
         s.txs_loaded = true
-        if res is .Ok(resp) {
-            if resp.status == 200u16 {
+        match res {
+            .Ok(resp) => {
                 let dec: Result<Vec<Transaction>, std.json.Bad> = try { std.json.decode<Vec<Transaction>>(resp.text())? }
                 match dec {
                     .Ok(list) => s.transactions = move list,
                     .Err(bad) => s.error_banner = "Transactions decode error: ${bad.format()}",
                 }
-            } else {
-                s.error_banner = "Failed to load transactions (HTTP ${resp.status})."
-            }
-        } else {
-            s.error_banner = "Network error loading transactions."
+            },
+            .Err(err) => s.error_banner = net_error_message(err, "Failed to load transactions"),
         }
         return
     }
-
     if id == s.req_inbox {
         s.req_inbox = 0u64
         s.inbox_loaded = true
         if res is .Ok(resp) {
-            if resp.status == 200u16 {
-                match parse_inbox(resp.text()) {
-                    .Ok(ib) => {
-                        if !s.expanded_proposal_id.is_empty() {
-                            let still_open = false
-                            for i in 0u64..ib.items.len() {
-                                if ib.items[i].proposal.id == s.expanded_proposal_id && ib.items[i].count > 1u64 {
-                                    still_open = true
-                                    break
-                                }
+            match parse_inbox(resp.text()) {
+                .Ok(ib) => {
+                    if !s.expanded_proposal_id.is_empty() {
+                        let still_open = false
+                        for i in 0u64..ib.items.len() {
+                            if ib.items[i].proposal.id == s.expanded_proposal_id && ib.items[i].count > 1u64 {
+                                still_open = true
+                                break
                             }
-                            if !still_open { s.expanded_proposal_id = "" }
                         }
-                        s.inbox = move ib
-                    },
-                    .Err(msg) => s.error_banner = msg,
-                }
+                        if !still_open { s.expanded_proposal_id = "" }
+                    }
+                    s.inbox = move ib
+                },
+                .Err(msg) => s.error_banner = msg,
             }
         }
         return
     }
-
     if id == s.req_detail {
         s.req_detail = 0u64
         s.detail_loading = false
         match res {
             .Ok(resp) => {
-                if resp.status != 200u16 {
-                    s.detail_error = "Could not load transaction (HTTP ${resp.status})."
-                    return
-                }
                 let dec: Result<Transaction, std.json.Bad> = try { std.json.decode<Transaction>(resp.text())? }
                 match dec {
                     .Ok(tx) => {
@@ -584,51 +1340,350 @@ priv fn handle_http(mut s: State, id: u64, move res: Result<web.Response, web.Ne
                     .Err(bad) => s.detail_error = "Decode error: ${bad.format()}",
                 }
             },
-            .Err(.Status(code, _)) => s.detail_error = "Could not load transaction (HTTP ${code}).",
-            .Err(_) => s.detail_error = "Network error loading transaction.",
+            .Err(err) => s.detail_error = net_error_message(err, "Could not load transaction"),
         }
         return
     }
-
     if id == s.req_source_tx {
         s.req_source_tx = 0u64
         s.source_loading = false
         if res is .Ok(resp) {
-            if resp.status == 200u16 {
-                if parse_source_tx(resp.text()) is .Ok(src) {
-                    s.source_tx = .Some(move src)
-                }
-            }
+            if parse_source_tx(resp.text()) is .Ok(src) { s.source_tx = .Some(move src) }
         }
         return
     }
-
     if id == s.req_mutate {
         s.req_mutate = 0u64
         s.busy_key = ""
+        s.inbox_busy_id = ""
+        let ok_msg = s.mutate_toast.clone()
+        s.mutate_toast = ""
         match res {
-            .Ok(resp) => {
-                if resp.status >= 200u16 && resp.status < 300u16 {
-                    refresh_after_mutation(mut s, mut c)
-                } else {
-                    s.error_banner = "Update failed (HTTP ${resp.status})."
-                }
+            .Ok(_) => {
+                if !ok_msg.is_empty() { show_toast(mut s, ok_msg, "ok") }
+                refresh_after_mutation(mut s, mut c)
             },
-            .Err(.Status(code, _)) => s.error_banner = "Update failed (HTTP ${code}).",
-            .Err(_) => s.error_banner = "Network error saving change.",
+            .Err(err) => show_toast(mut s, net_error_message(err, "Update failed"), "err"),
         }
         return
     }
+    if id == s.req_pipeline {
+        s.req_pipeline = 0u64
+        s.pipeline_busy = false
+        s.inbox_busy_id = ""
+        match res {
+            .Ok(resp) => {
+                let dec: Result<CategorizeResultView, std.json.Bad> = try { std.json.decode<CategorizeResultView>(resp.text())? }
+                let msg = match dec {
+                    .Ok(r) => {
+                        let n = r.categorized_count + r.payment_count + r.refund_count
+                        if n > 0u64 { "Pipeline categorized ${n} transactions" } else { "Pipeline finished — nothing new to categorize" }
+                    },
+                    .Err(_) => "Pipeline finished",
+                }
+                show_toast(mut s, msg, "ok")
+                refresh_after_mutation(mut s, mut c)
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Pipeline failed"), "err"),
+        }
+        return
+    }
+    if id == s.req_activity {
+        s.req_activity = 0u64
+        s.activity_loading = false
+        s.activity_loaded = true
+        match res {
+            .Ok(resp) => {
+                let dec: Result<ActivityResponse, std.json.Bad> = try { std.json.decode<ActivityResponse>(resp.text())? }
+                match dec {
+                    .Ok(ar) => s.activity = move ar.items,
+                    .Err(bad) => show_toast(mut s, "Activity decode error: ${bad.format()}", "err"),
+                }
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Failed to load activity"), "err"),
+        }
+        return
+    }
+    if id == s.req_undo {
+        s.req_undo = 0u64
+        s.activity_busy_id = ""
+        let label = s.activity_undo_label.clone()
+        match res {
+            .Ok(_) => {
+                show_toast(mut s, if label.is_empty() { "Undone" } else { label }, "ok")
+                refresh_all_ledger(mut s, true, false, mut c)
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Undo failed"), "err"),
+        }
+    }
+}
 
-    c.skip_draw()
+priv fn handle_http_accounts(mut s: State, id: u64, move res: Result<web.Response, web.NetError>, mut c: web.Cmds<Msg>) {
+    if id == s.req_connections {
+        s.req_connections = 0u64
+        s.connections_loaded = true
+        match res {
+            .Ok(resp) => match parse_connections(resp.text()) {
+                .Ok(list) => s.connections = move list,
+                .Err(msg) => show_toast(mut s, msg, "err"),
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Failed to load connections"), "err"),
+        }
+        return
+    }
+    if id == s.req_plaid_start {
+        s.req_plaid_start = 0u64
+        match res {
+            .Ok(resp) => match parse_connection_start(resp.text()) {
+                .Ok(token) => {
+                    let .Some(ws) = current_workspace(s) else {
+                        clear_plaid_state(mut s)
+                        return
+                    }
+                    s.plaid_nonce += 1u64
+                    let payload = encode_plaid_open(s.plaid_nonce, token, ws.id, ws.slug, s.plaid_mode, s.plaid_conn_id)
+                    c.set_doc_attr("data-plaid-open", payload)
+                },
+                .Err(msg) => {
+                    clear_plaid_state(mut s)
+                    show_toast(mut s, msg, "err")
+                },
+            },
+            .Err(err) => {
+                clear_plaid_state(mut s)
+                show_toast(mut s, net_error_message(err, "Could not start Plaid Link"), "err")
+            },
+        }
+        return
+    }
+    if id == s.req_plaid_finish {
+        s.req_plaid_finish = 0u64
+        clear_plaid_state(mut s)
+        match res {
+            .Ok(resp) => {
+                let (name, added) = parse_connection_finish(resp.text())
+                let msg = if added > 0u64 { "Connected ${name} (${added} transactions synced)" } else { "Connected ${name}" }
+                show_toast(mut s, msg, "ok")
+                refresh_all_ledger(mut s, false, true, mut c)
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Could not finish bank connection"), "err"),
+        }
+        return
+    }
+    if id == s.req_sync {
+        s.req_sync = 0u64
+        match res {
+            .Ok(resp) => {
+                let sum = parse_sync_summary(resp.text())
+                s.sync_added += sum.added
+                s.sync_modified += sum.modified
+                s.sync_removed += sum.removed
+                s.sync_done += 1u64
+                s.syncing_conn_ids = s.sync_queue.clone()
+                start_next_sync(mut s, mut c)
+            },
+            .Err(err) => {
+                s.sync_queue = []
+                s.syncing_conn_ids = []
+                s.accounts_busy = ""
+                s.accounts_status = ""
+                show_toast(mut s, net_error_message(err, "Sync failed"), "err")
+                refresh_all_ledger(mut s, false, true, mut c)
+            },
+        }
+        return
+    }
+    if id == s.req_disconnect {
+        s.req_disconnect = 0u64
+        s.accounts_busy = ""
+        s.accounts_status = ""
+        match res {
+            .Ok(_) => {
+                show_toast(mut s, "Disconnected", "ok")
+                refresh_all_ledger(mut s, false, true, mut c)
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Disconnect failed"), "err"),
+        }
+        return
+    }
+    if id == s.req_acct_mutate {
+        s.req_acct_mutate = 0u64
+        let was_create = s.accounts_busy == "create"
+        let ok_msg = s.acct_mutate_toast.clone()
+        s.accounts_busy = ""
+        s.acct_mutate_toast = ""
+        match res {
+            .Ok(_) => {
+                if was_create {
+                    s.new_acct_open = false
+                    s.new_acct_name = ""
+                    s.new_acct_opening = ""
+                    s.new_acct_desc = ""
+                }
+                s.edit_acct_id = ""
+                if !ok_msg.is_empty() { show_toast(mut s, ok_msg, "ok") }
+                refresh_all_ledger(mut s, false, false, mut c)
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Account update failed"), "err"),
+        }
+        return
+    }
+    if id == s.req_fx_refresh {
+        s.req_fx_refresh = 0u64
+        s.accounts_busy = ""
+        s.accounts_status = ""
+        match res {
+            .Ok(resp) => {
+                let dec: Result<RefreshFxResponse, std.json.Bad> = try { std.json.decode<RefreshFxResponse>(resp.text())? }
+                let msg = match dec {
+                    .Ok(r) => "FX rates refreshed (${r.rates_saved} saved)",
+                    .Err(_) => "FX rates refreshed",
+                }
+                show_toast(mut s, msg, "ok")
+                refresh_all_ledger(mut s, false, false, mut c)
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "FX refresh failed"), "err"),
+        }
+        return
+    }
+    if id == s.req_reset {
+        s.req_reset = 0u64
+        s.accounts_busy = ""
+        s.settings_busy = ""
+        s.accounts_status = ""
+        match res {
+            .Ok(_) => {
+                show_toast(mut s, "Workspace reset", "ok")
+                refresh_all_ledger(mut s, true, true, mut c)
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Reset failed"), "err"),
+        }
+    }
+}
+
+priv fn handle_http_settings(mut s: State, id: u64, move res: Result<web.Response, web.NetError>, mut c: web.Cmds<Msg>) {
+    if id == s.req_members {
+        s.req_members = 0u64
+        s.members_loaded = true
+        match res {
+            .Ok(resp) => {
+                let dec: Result<Vec<Member>, std.json.Bad> = try { std.json.decode<Vec<Member>>(resp.text())? }
+                match dec {
+                    .Ok(list) => s.members = move list,
+                    .Err(bad) => show_toast(mut s, "Members decode error: ${bad.format()}", "err"),
+                }
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Failed to load members"), "err"),
+        }
+        return
+    }
+    if id == s.req_tokens {
+        s.req_tokens = 0u64
+        s.tokens_loaded = true
+        match res {
+            .Ok(resp) => {
+                let dec: Result<Vec<ApiToken>, std.json.Bad> = try { std.json.decode<Vec<ApiToken>>(resp.text())? }
+                match dec {
+                    .Ok(list) => s.tokens = move list,
+                    .Err(bad) => show_toast(mut s, "Tokens decode error: ${bad.format()}", "err"),
+                }
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Failed to load API tokens"), "err"),
+        }
+        return
+    }
+    if id == s.req_ws_patch {
+        s.req_ws_patch = 0u64
+        let was_currency = s.settings_busy == "currency"
+        let ok_msg = s.ws_patch_toast.clone()
+        s.settings_busy = ""
+        s.ws_patch_toast = ""
+        match res {
+            .Ok(_) => {
+                if !ok_msg.is_empty() { show_toast(mut s, ok_msg, "ok") }
+                s.req_me_refresh = c.fetch(web.Request.get("${API_BASE}/me")).raw()
+                if was_currency {
+                    refresh_all_ledger(mut s, false, false, mut c)
+                }
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Could not save settings"), "err"),
+        }
+        return
+    }
+    if id == s.req_ws_create {
+        s.req_ws_create = 0u64
+        s.new_ws_busy = false
+        match res {
+            .Ok(resp) => {
+                let dec: Result<CreatedWorkspaceResponse, std.json.Bad> = try { std.json.decode<CreatedWorkspaceResponse>(resp.text())? }
+                match dec {
+                    .Ok(created) => {
+                        s.new_ws_name = ""
+                        s.pending_ws_slug = created.slug
+                        show_toast(mut s, "Workspace created", "ok")
+                        s.req_me_refresh = c.fetch(web.Request.get("${API_BASE}/me")).raw()
+                    },
+                    .Err(bad) => show_toast(mut s, "Could not decode workspace: ${bad.format()}", "err"),
+                }
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Could not create workspace"), "err"),
+        }
+        return
+    }
+    if id == s.req_token_create {
+        s.req_token_create = 0u64
+        s.settings_busy = ""
+        match res {
+            .Ok(resp) => {
+                let dec: Result<CreatedTokenResponse, std.json.Bad> = try { std.json.decode<CreatedTokenResponse>(resp.text())? }
+                match dec {
+                    .Ok(created) => {
+                        s.settings_token_secret = created.token
+                        s.settings_token_name = ""
+                        show_toast(mut s, "API token created", "ok")
+                        if !s.active_ws_id.is_empty() {
+                            let wid = url_encode(s.active_ws_id)
+                            s.req_tokens = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/tokens")).raw()
+                        }
+                    },
+                    .Err(bad) => show_toast(mut s, "Could not decode token: ${bad.format()}", "err"),
+                }
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Could not create token"), "err"),
+        }
+        return
+    }
+    if id == s.req_token_revoke {
+        s.req_token_revoke = 0u64
+        s.settings_busy = ""
+        match res {
+            .Ok(_) => {
+                show_toast(mut s, "Token revoked", "ok")
+                if !s.active_ws_id.is_empty() {
+                    let wid = url_encode(s.active_ws_id)
+                    s.req_tokens = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/tokens")).raw()
+                }
+            },
+            .Err(err) => show_toast(mut s, net_error_message(err, "Could not revoke token"), "err"),
+        }
+    }
 }
 
 // ── Root View ────────────────────────────────────────────────────────────────
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
+    let hands_off = match current_workspace(s) {
+        .Some(ws) => workspace_hands_off(ws),
+        .None => false,
+    }
     let page_tag = match s.route {
         .Transactions(_) => "transactions",
         .Home(_) => "home",
+        .Inbox(_) => if hands_off { "home" } else { "inbox" },
+        .Accounts(_) => "accounts",
+        .Categories(_) => "categories",
+        .Activity(_) => "activity",
+        .Settings(_) => "settings",
         _ => "shell",
     }
     v.div(class: "r-app") { v =>
@@ -664,36 +1719,53 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                 }
             },
             .Ready => {
-                let .Some(ws) = current_workspace(s) else {
-                    v.div(class: "r-center") { v =>
-                        draw_empty_state("No workspaces", "Create a workspace in the classic UI to get started.", mut v)
-                        v.link("${V1_BASE}/", class: "r-btn r-btn-md") { v =>
-                            v.attr("data-native", "")
-                            v.text("Open Radiant")
+                if s.workspaces.is_empty() {
+                    draw_create_workspace(s, false, mut v)
+                } else if current_workspace(s) is .Some(ws) {
+                    draw_top_bar(s, ws, mut v)
+                    if !s.error_banner.is_empty() {
+                        v.div(class: "r-banner", role: "alert") { v =>
+                            v.span { v => v.text(s.error_banner) }
+                            v.button("dismiss-err", "Dismiss", .DismissError, class: "r-btn-ghost")
                         }
                     }
-                    return
-                }
-                draw_top_bar(s, ws, mut v)
-                if !s.error_banner.is_empty() {
-                    v.div(class: "r-banner", role: "alert") { v =>
-                        v.span { v => v.text(s.error_banner) }
-                        v.button("dismiss-err", "Dismiss", .DismissError, class: "r-btn-ghost")
-                    }
-                }
-                match s.route {
-                    .Transactions(_) => draw_transactions(s, ws, mut v),
-                    .Home(_) | .Root => draw_home(s, ws, mut v),
-                    .NotFound => {
-                        v.div(class: "r-center") { v =>
-                            draw_empty_state("Page not found", "That route does not exist in Radiant v2.", mut v)
-                            v.link(route_href(.Home(ws.slug.clone())), class: "r-btn r-btn-md") { v =>
-                                v.text("Back to Home")
+                    match s.route {
+                        .Transactions(_) => draw_transactions(s, ws, mut v),
+                        .Inbox(_) => {
+                            if workspace_hands_off(ws) {
+                                draw_home(s, ws, mut v)
+                            } else {
+                                draw_inbox(s, ws, mut v)
                             }
-                        }
-                    },
+                        },
+                        .Accounts(_) => draw_accounts(s, ws, mut v),
+                        .Categories(_) => draw_categories(s, ws, mut v),
+                        .Activity(_) => draw_activity(s, ws, mut v),
+                        .Settings(_) => draw_settings(s, ws, mut v),
+                        .Home(_) | .Root => draw_home(s, ws, mut v),
+                        .NotFound => {
+                            v.div(class: "r-center") { v =>
+                                draw_empty_state("Page not found", "That route does not exist in Radiant v2.", mut v)
+                                v.link(route_href(.Home(ws.slug.clone())), class: "r-btn r-btn-md") { v =>
+                                    v.text("Back to Home")
+                                }
+                            }
+                        },
+                    }
                 }
             },
+        }
+
+        if !s.toast.is_empty() {
+            draw_toast(s, mut v)
+        }
+
+        // Permanently mounted sink for `assets/plaid-bridge.js` callbacks.
+        v.el("input", key: "plaid-bridge-out", id: "plaid-bridge-out", hidden: true) { v =>
+            v.attr("type", "text")
+            v.attr("aria-hidden", "true")
+            v.attr("tabindex", "-1")
+            v.on(web.CHANGE) { ev => .Some(.PlaidBridgeResult(ev.value.clone())) }
         }
     }
 }
