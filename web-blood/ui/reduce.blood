@@ -1,0 +1,669 @@
+/// Messages, lifecycle (`init`, `on_mount`, `listen`, `on`), and root `draw`.
+namespace radiant.ui
+
+@derive(Eq, Show)
+pub enum Msg {
+    Routed(Route)
+    SwitchWorkspace(str)
+    HttpReply(u64, Result<web.Response, web.NetError>)
+    ThemeLoaded(Option<str>)
+    ToggleTheme
+    ToggleMenu
+    CloseMenu
+    SignOut
+    DismissError
+    Retry
+
+    // Filters
+    Search(str)
+    SetFilter(TxFilter)
+    SetAccountFilter(str)
+
+    // Inspector
+    ToggleSelectTx(str)
+    SelectTx(str)
+    CloseInspector
+    EscapePressed
+    StepRow(i32)
+
+    // Mutations
+    SetCategory(str, str)
+    AcceptProposal(str)
+    RejectProposal(str)
+
+    // Home chart
+    ChartResize(f32)
+    ChartHover(f32, f32, i32)
+    ChartLeave
+}
+
+pub fn init(move p: Props) -> State {
+    let route = parse_route(p.path)
+    State {
+        route,
+        initial_path: move p.path,
+    }
+}
+
+pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
+    let full = if env.query.is_empty() {
+        env.path.clone()
+    } else {
+        "${env.path}?${env.query}"
+    }
+    if !env.path.is_empty() {
+        s.initial_path = full.clone()
+        s.route = parse_route(full)
+    }
+    let (y, m, d) = ymd_from_epoch_ms(env.now_ms)
+    if y >= 2020i32 {
+        s.today_year = y
+        s.today_month = m
+        s.today_day = d
+    }
+    s.dark = env.dark
+    c.storage_get(THEME_KEY)
+    start_auth_load(mut s, mut c)
+}
+
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    sub.route<Route, Msg> { move r => .Routed(move r) }
+    sub.responses { id, move res => .HttpReply(id.raw(), move res) }
+    sub.storage(THEME_KEY) { move val => .ThemeLoaded(move val) }
+
+    if s.menu_open || !s.selected_tx_id.is_empty() {
+        sub.shortcut("Escape", .EscapePressed)
+    }
+    if s.auth is .Ready && ws_ready(s) && !s.menu_open {
+        sub.shortcut("ArrowDown", .StepRow(1i32))
+        if !s.selected_tx_id.is_empty() {
+            sub.shortcut("ArrowUp", .StepRow(-1i32))
+        }
+    }
+    if s.auth is .Ready && s.route is .Home(_) && ws_ready(s) {
+        sub.resize("chart", .Select(".r-chart-host")) { ev => .ChartResize(ev.width) }
+    }
+}
+
+priv fn start_auth_load(mut s: State, mut c: web.Cmds<Msg>) {
+    s.auth = .Loading
+    s.error_banner = ""
+    s.req_me = c.fetch(web.Request.get("${API_BASE}/me")).raw()
+}
+
+priv fn start_workspace_load(mut s: State, ws: Workspace, mut c: web.Cmds<Msg>) {
+    s.active_ws_id = ws.id.clone()
+    s.loaded_ws_id = ws.id.clone()
+    s.accounts = []
+    s.source_accounts = []
+    s.categories = []
+    s.transactions = []
+    s.inbox = InboxResult {}
+    s.accounts_loaded = false
+    s.categories_loaded = false
+    s.txs_loaded = false
+    s.inbox_loaded = false
+    s.selected_tx_id = ""
+    s.detail = .None
+    s.source_tx = .None
+    s.detail_error = ""
+    s.account_filter = ""
+    s.hover_day = .None
+    s.error_banner = ""
+
+    let wid = url_encode(ws.id)
+    s.req_accounts = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/accounts?include_closed=true&include_system=true")).raw()
+    s.req_source_accounts = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/source/accounts")).raw()
+    s.req_categories = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/categories?include_closed=true&include_system=true&include_balances=false")).raw()
+    s.req_txs = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/transactions?limit=500")).raw()
+    if !workspace_hands_off(ws) {
+        s.req_inbox = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/inbox")).raw()
+    } else {
+        s.req_inbox = 0u64
+        s.inbox_loaded = true
+    }
+}
+
+priv fn refresh_after_mutation(mut s: State, mut c: web.Cmds<Msg>) {
+    let .Some(ws) = current_workspace(s) else { return }
+    let wid = url_encode(ws.id)
+    s.req_txs = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/transactions?limit=500")).raw()
+    if !workspace_hands_off(ws) {
+        s.req_inbox = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/inbox")).raw()
+    }
+    if !s.selected_tx_id.is_empty() {
+        let tid = s.selected_tx_id.clone()
+        start_detail_load(mut s, tid, mut c)
+    }
+}
+
+priv fn start_detail_load(mut s: State, tx_id: str, mut c: web.Cmds<Msg>) {
+    s.selected_tx_id = tx_id.clone()
+    s.detail = .None
+    s.detail_loading = true
+    s.detail_error = ""
+    s.source_tx = .None
+    s.source_loading = false
+    s.req_source_tx = 0u64
+    if s.active_ws_id.is_empty() { return }
+    let wid = url_encode(s.active_ws_id)
+    let tid = url_encode(tx_id)
+    s.req_detail = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/transactions/${tid}?include=postings,changes")).raw()
+}
+
+priv fn sync_route_workspace(mut s: State, mut c: web.Cmds<Msg>) {
+    if s.workspaces.len() == 0u64 { return }
+    let slug = route_slug(s.route)
+    if slug.is_empty() {
+        let first = s.workspaces[0].clone()
+        let next = Route.Home(first.slug.clone())
+        s.route = next.clone()
+        c.navigate(route_href(next), replace: true)
+        if s.loaded_ws_id != first.id {
+            start_workspace_load(mut s, first, mut c)
+        }
+        return
+    }
+    match find_workspace_by_slug(s, slug) {
+        .Some(ws) => {
+            if s.loaded_ws_id != ws.id {
+                start_workspace_load(mut s, ws, mut c)
+            }
+        },
+        .None => {
+            let first = s.workspaces[0].clone()
+            let next = Route.Home(first.slug.clone())
+            s.route = next.clone()
+            c.navigate(route_href(next), replace: true)
+            if s.loaded_ws_id != first.id {
+                start_workspace_load(mut s, first, mut c)
+            }
+        },
+    }
+}
+
+priv fn update_title(s: State, mut c: web.Cmds<Msg>) {
+    let title = match s.route {
+        .Transactions(_) => "Transactions · Radiant",
+        .Home(_) => "Home · Radiant",
+        _ => "Radiant",
+    }
+    c.set_title(title)
+}
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Routed(next) => {
+            s.menu_open = false
+            s.hover_day = .None
+            if next == s.route { c.skip_draw(); return }
+            s.route = move next
+            s.selected_tx_id = ""
+            s.detail = .None
+            s.source_tx = .None
+            update_title(s, mut c)
+            if s.auth is .Ready {
+                sync_route_workspace(mut s, mut c)
+            }
+        },
+        .SwitchWorkspace(slug) => {
+            s.menu_open = false
+            let next = match s.route {
+                .Transactions(_) => Route.Transactions(slug),
+                _ => Route.Home(slug),
+            }
+            s.route = next.clone()
+            c.navigate(route_href(next))
+            update_title(s, mut c)
+            sync_route_workspace(mut s, mut c)
+        },
+        .ThemeLoaded(val) => {
+            if val is .Some(v) {
+                if v == "dark" {
+                    s.dark = true
+                } else if v == "light" {
+                    s.dark = false
+                }
+            } else {
+                c.skip_draw()
+            }
+        },
+        .ToggleTheme => {
+            s.dark = !s.dark
+            let v = if s.dark { "dark" } else { "light" }
+            c.set_doc_attr("data-theme", v)
+            c.set_doc_style("color-scheme", v)
+            c.storage_set(THEME_KEY, v)
+        },
+        .ToggleMenu => {
+            s.menu_open = !s.menu_open
+        },
+        .CloseMenu => {
+            if !s.menu_open { c.skip_draw(); return }
+            s.menu_open = false
+        },
+        .SignOut => {
+            s.menu_open = false
+            s.req_logout = c.fetch(web.Request.post("${V1_BASE}/auth/logout")).raw()
+        },
+        .DismissError => {
+            s.error_banner = ""
+        },
+        .Retry => {
+            start_auth_load(mut s, mut c)
+        },
+        .Search(q) => {
+            s.query = move q
+        },
+        .SetFilter(f) => {
+            s.filter = f
+        },
+        .SetAccountFilter(aid) => {
+            s.account_filter = move aid
+        },
+        .ToggleSelectTx(id) => {
+            if s.selected_tx_id == id {
+                s.selected_tx_id = ""
+                s.detail = .None
+                s.source_tx = .None
+                s.detail_error = ""
+            } else {
+                start_detail_load(mut s, id, mut c)
+            }
+        },
+        .SelectTx(id) => {
+            if s.selected_tx_id == id { c.skip_draw(); return }
+            start_detail_load(mut s, id, mut c)
+        },
+        .CloseInspector => {
+            s.selected_tx_id = ""
+            s.detail = .None
+            s.source_tx = .None
+            s.detail_error = ""
+        },
+        .EscapePressed => {
+            if s.menu_open {
+                s.menu_open = false
+            } else if !s.selected_tx_id.is_empty() {
+                s.selected_tx_id = ""
+                s.detail = .None
+                s.source_tx = .None
+                s.detail_error = ""
+            } else {
+                c.skip_draw()
+            }
+        },
+        .StepRow(delta) => {
+            let ids = active_list_ids(s)
+            if ids.len() == 0u64 { c.skip_draw(); return }
+            if s.selected_tx_id.is_empty() {
+                if delta > 0i32 {
+                    let target = ids[0].clone()
+                    start_detail_load(mut s, target, mut c)
+                } else {
+                    c.skip_draw()
+                }
+                return
+            }
+            let cur_idx = -1i64
+            for i in 0u64..ids.len() {
+                if ids[i] == s.selected_tx_id {
+                    cur_idx = i.to_i64()
+                    break
+                }
+            }
+            if cur_idx < 0i64 { c.skip_draw(); return }
+            let next_idx = cur_idx + (delta.to_i64())
+            if next_idx < 0i64 || next_idx >= (ids.len().to_i64()) { c.skip_draw(); return }
+            let target = ids[next_idx.to_u64()].clone()
+            start_detail_load(mut s, target, mut c)
+        },
+        .SetCategory(tx_id, cat_id) => {
+            if cat_id.is_empty() || s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.busy_key = "cat:${tx_id}"
+            let wid = url_encode(s.active_ws_id)
+            let tid = url_encode(tx_id)
+            let body = PatchCategoryReq { category_id: cat_id }
+            s.req_mutate = c.fetch(web.Request.patch_json("${API_BASE}/workspaces/${wid}/transactions/${tid}", body)).raw()
+        },
+        .AcceptProposal(pid) => {
+            if s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.busy_key = "prop:${pid}"
+            let wid = url_encode(s.active_ws_id)
+            let ep = url_encode(pid)
+            s.req_mutate = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/proposals/${ep}/accept", EmptyObj {})).raw()
+        },
+        .RejectProposal(pid) => {
+            if s.active_ws_id.is_empty() { c.skip_draw(); return }
+            s.busy_key = "prop:${pid}"
+            let wid = url_encode(s.active_ws_id)
+            let ep = url_encode(pid)
+            s.req_mutate = c.fetch(web.Request.post_json("${API_BASE}/workspaces/${wid}/proposals/${ep}/reject", EmptyObj {})).raw()
+        },
+        .ChartResize(w) => {
+            let wf = w.to_f64()
+            if wf < 100.0 || std.f64.abs(wf - s.chart_width) < 1.5 {
+                c.skip_draw()
+                return
+            }
+            s.chart_width = wf
+        },
+        .ChartHover(local_x, width, total_days) => {
+            if width <= 1.0f32 || total_days <= 0i32 { c.skip_draw(); return }
+            let frac = (local_x.to_f64()) / (width.to_f64())
+            let cf = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+            let day = 1i32 + (std.f64.to_i64(std.f64.round(cf * ((total_days - 1i32).to_f64()))).to_i32())
+            let clamped = if day < 1i32 { 1i32 } else if day > total_days { total_days } else { day }
+            if s.hover_day == Option<i32>.Some(clamped) {
+                c.skip_draw()
+                return
+            }
+            s.hover_day = .Some(clamped)
+        },
+        .ChartLeave => {
+            if s.hover_day is .None { c.skip_draw(); return }
+            s.hover_day = .None
+        },
+        .HttpReply(id, res) => {
+            handle_http(mut s, id, move res, mut c)
+        },
+    }
+}
+
+priv fn handle_http(mut s: State, id: u64, move res: Result<web.Response, web.NetError>, mut c: web.Cmds<Msg>) {
+    if id == 0u64 { c.skip_draw(); return }
+
+    if id == s.req_logout {
+        s.req_logout = 0u64
+        c.load("${V1_BASE}/")
+        return
+    }
+
+    if id == s.req_boot {
+        s.req_boot = 0u64
+        if res is .Ok(resp) {
+            if resp.status == 200u16 {
+                if extract_boot_json(resp.text()) is .Some(raw) {
+                    if parse_boot_user(raw) is .Some(u) {
+                        s.user = u
+                        return
+                    }
+                }
+            }
+        }
+        c.skip_draw()
+        return
+    }
+
+    if id == s.req_me {
+        s.req_me = 0u64
+        match res {
+            .Ok(resp) => {
+                if resp.status == 401u16 {
+                    s.auth = .SignedOut
+                    c.load(login_href(s.initial_path))
+                    return
+                }
+                if resp.status != 200u16 {
+                    s.auth = .Failed("Could not load session (HTTP ${resp.status}).")
+                    return
+                }
+                let dec: Result<MeResponse, std.json.Bad> = try { std.json.decode<MeResponse>(resp.text())? }
+                match dec {
+                    .Ok(me) => {
+                        s.workspaces = move me.workspaces
+                        s.auth = .Ready
+                        update_title(s, mut c)
+                        sync_route_workspace(mut s, mut c)
+                        // Fetch the active workspace's v1 HTML shell (200 OK, no 302 redirect)
+                        // solely to read `user: { email, name }` from `#radiant-boot`, since
+                        // `GET /api/v1/me` returns only `{ workspaces }`.
+                        if s.user.email.is_empty() && s.workspaces.len() > 0u64 {
+                            let boot_slug = match current_workspace(s) {
+                                .Some(ws) => ws.slug,
+                                .None => s.workspaces[0].slug.clone(),
+                            }
+                            s.req_boot = c.fetch(web.Request.get("${V1_BASE}/w/${url_encode(boot_slug)}")).raw()
+                        }
+                    },
+                    .Err(bad) => {
+                        s.auth = .Failed("Could not decode /me: ${bad.format()}")
+                    },
+                }
+            },
+            .Err(.Status(code, _)) => {
+                if code == 401u16 {
+                    s.auth = .SignedOut
+                    c.load(login_href(s.initial_path))
+                } else {
+                    s.auth = .Failed("Could not load session (HTTP ${code}).")
+                }
+            },
+            .Err(err) => {
+                s.auth = .Failed("Network error loading session: ${err}")
+            },
+        }
+        return
+    }
+
+    if id == s.req_accounts {
+        s.req_accounts = 0u64
+        s.accounts_loaded = true
+        if res is .Ok(resp) {
+            if resp.status == 200u16 {
+                let dec: Result<Vec<Account>, std.json.Bad> = try { std.json.decode<Vec<Account>>(resp.text())? }
+                match dec {
+                    .Ok(list) => s.accounts = move list,
+                    .Err(bad) => s.error_banner = "Accounts decode error: ${bad.format()}",
+                }
+            } else {
+                s.error_banner = "Failed to load accounts (HTTP ${resp.status})."
+            }
+        } else {
+            s.error_banner = "Network error loading accounts."
+        }
+        return
+    }
+
+    if id == s.req_source_accounts {
+        s.req_source_accounts = 0u64
+        if res is .Ok(resp) {
+            if resp.status == 200u16 {
+                let dec: Result<Vec<SourceAccount>, std.json.Bad> = try { std.json.decode<Vec<SourceAccount>>(resp.text())? }
+                if dec is .Ok(list) {
+                    s.source_accounts = move list
+                }
+            }
+        }
+        return
+    }
+
+    if id == s.req_categories {
+        s.req_categories = 0u64
+        s.categories_loaded = true
+        if res is .Ok(resp) {
+            if resp.status == 200u16 {
+                let dec: Result<Vec<Account>, std.json.Bad> = try { std.json.decode<Vec<Account>>(resp.text())? }
+                match dec {
+                    .Ok(list) => s.categories = move list,
+                    .Err(bad) => s.error_banner = "Categories decode error: ${bad.format()}",
+                }
+            } else {
+                s.error_banner = "Failed to load categories (HTTP ${resp.status})."
+            }
+        } else {
+            s.error_banner = "Network error loading categories."
+        }
+        return
+    }
+
+    if id == s.req_txs {
+        s.req_txs = 0u64
+        s.txs_loaded = true
+        if res is .Ok(resp) {
+            if resp.status == 200u16 {
+                let dec: Result<Vec<Transaction>, std.json.Bad> = try { std.json.decode<Vec<Transaction>>(resp.text())? }
+                match dec {
+                    .Ok(list) => s.transactions = move list,
+                    .Err(bad) => s.error_banner = "Transactions decode error: ${bad.format()}",
+                }
+            } else {
+                s.error_banner = "Failed to load transactions (HTTP ${resp.status})."
+            }
+        } else {
+            s.error_banner = "Network error loading transactions."
+        }
+        return
+    }
+
+    if id == s.req_inbox {
+        s.req_inbox = 0u64
+        s.inbox_loaded = true
+        if res is .Ok(resp) {
+            if resp.status == 200u16 {
+                match parse_inbox(resp.text()) {
+                    .Ok(ib) => s.inbox = move ib,
+                    .Err(msg) => s.error_banner = msg,
+                }
+            }
+        }
+        return
+    }
+
+    if id == s.req_detail {
+        s.req_detail = 0u64
+        s.detail_loading = false
+        match res {
+            .Ok(resp) => {
+                if resp.status != 200u16 {
+                    s.detail_error = "Could not load transaction (HTTP ${resp.status})."
+                    return
+                }
+                let dec: Result<Transaction, std.json.Bad> = try { std.json.decode<Transaction>(resp.text())? }
+                match dec {
+                    .Ok(tx) => {
+                        let src_id = tx.source_transaction_id.clone() ?? ""
+                        s.detail = .Some(move tx)
+                        if !src_id.is_empty() && !s.active_ws_id.is_empty() {
+                            s.source_loading = true
+                            let wid = url_encode(s.active_ws_id)
+                            let sid = url_encode(src_id)
+                            s.req_source_tx = c.fetch(web.Request.get("${API_BASE}/workspaces/${wid}/source/transactions/${sid}")).raw()
+                        }
+                    },
+                    .Err(bad) => s.detail_error = "Decode error: ${bad.format()}",
+                }
+            },
+            .Err(.Status(code, _)) => s.detail_error = "Could not load transaction (HTTP ${code}).",
+            .Err(_) => s.detail_error = "Network error loading transaction.",
+        }
+        return
+    }
+
+    if id == s.req_source_tx {
+        s.req_source_tx = 0u64
+        s.source_loading = false
+        if res is .Ok(resp) {
+            if resp.status == 200u16 {
+                if parse_source_tx(resp.text()) is .Ok(src) {
+                    s.source_tx = .Some(move src)
+                }
+            }
+        }
+        return
+    }
+
+    if id == s.req_mutate {
+        s.req_mutate = 0u64
+        s.busy_key = ""
+        match res {
+            .Ok(resp) => {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    refresh_after_mutation(mut s, mut c)
+                } else {
+                    s.error_banner = "Update failed (HTTP ${resp.status})."
+                }
+            },
+            .Err(.Status(code, _)) => s.error_banner = "Update failed (HTTP ${code}).",
+            .Err(_) => s.error_banner = "Network error saving change.",
+        }
+        return
+    }
+
+    c.skip_draw()
+}
+
+// ── Root View ────────────────────────────────────────────────────────────────
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    let page_tag = match s.route {
+        .Transactions(_) => "transactions",
+        .Home(_) => "home",
+        _ => "shell",
+    }
+    v.div(class: "r-app") { v =>
+        v.attr("data-page", page_tag)
+        match s.auth {
+            .Loading => {
+                v.div(class: "r-center") { v =>
+                    draw_spinner("Loading Radiant…", mut v)
+                }
+            },
+            .SignedOut => {
+                v.div(class: "r-center") { v =>
+                    v.div(class: "r-auth-card") { v =>
+                        draw_brand_mark(mut v)
+                        v.h1 { v => v.text("Sign in to Radiant") }
+                        v.p { v => v.text("Redirecting to sign in…") }
+                        v.link(login_href(s.initial_path), class: "r-btn r-btn-md") { v =>
+                            v.attr("data-native", "")
+                            v.attr("data-pri", "true")
+                            v.text("Continue to sign in")
+                        }
+                    }
+                }
+            },
+            .Failed(why) => {
+                v.div(class: "r-center") { v =>
+                    v.div(class: "r-auth-card") { v =>
+                        draw_brand_mark(mut v)
+                        v.h1 { v => v.text("Could not load Radiant") }
+                        v.p { v => v.text(why) }
+                        v.button("retry", "Try again", .Retry, class: "r-btn r-btn-md")
+                    }
+                }
+            },
+            .Ready => {
+                let .Some(ws) = current_workspace(s) else {
+                    v.div(class: "r-center") { v =>
+                        draw_empty_state("No workspaces", "Create a workspace in the classic UI to get started.", mut v)
+                        v.link("${V1_BASE}/", class: "r-btn r-btn-md") { v =>
+                            v.attr("data-native", "")
+                            v.text("Open Radiant")
+                        }
+                    }
+                    return
+                }
+                draw_top_bar(s, ws, mut v)
+                if !s.error_banner.is_empty() {
+                    v.div(class: "r-banner", role: "alert") { v =>
+                        v.span { v => v.text(s.error_banner) }
+                        v.button("dismiss-err", "Dismiss", .DismissError, class: "r-btn-ghost")
+                    }
+                }
+                match s.route {
+                    .Transactions(_) => draw_transactions(s, ws, mut v),
+                    .Home(_) | .Root => draw_home(s, ws, mut v),
+                    .NotFound => {
+                        v.div(class: "r-center") { v =>
+                            draw_empty_state("Page not found", "That route does not exist in Radiant v2.", mut v)
+                            v.link(route_href(.Home(ws.slug.clone())), class: "r-btn r-btn-md") { v =>
+                                v.text("Back to Home")
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
