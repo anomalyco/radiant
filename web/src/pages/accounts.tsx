@@ -3,7 +3,7 @@ import { Avatar } from "@opencode/ui/avatar"
 import { Button } from "@opencode/ui/button"
 import { wsApi, wsRead } from "../api"
 import type { BootWorkspace } from "../boot"
-import { formatAgo, formatMoney } from "../format"
+import { accountMask, formatAgo, formatMoney } from "../format"
 import { follow, hrefFor } from "../route"
 import type { Account, Connection } from "../types"
 import { attempt, toastSuccess } from "../ui/feedback"
@@ -14,6 +14,7 @@ type Props = { workspace: BootWorkspace; devMode?: boolean }
 interface SourceAccountRef {
   readonly id: string
   readonly connection_id: string
+  readonly mask?: string | null
 }
 
 interface SyncSummary {
@@ -79,6 +80,19 @@ export function Accounts(props: Props) {
     }
     return map
   })
+
+  const sourceToMask = createMemo(() => {
+    const map = new Map<string, string>()
+    for (const raw of sourceAccounts.error ? [] : sourceAccounts.latest ?? []) {
+      if (raw.mask) map.set(raw.id, raw.mask)
+    }
+    return map
+  })
+
+  const maskFor = (account: Account) => {
+    const mask = account.source_account_id ? sourceToMask().get(account.source_account_id) ?? null : null
+    return accountMask({ name: account.name, nickname: null, mask })
+  }
 
   const isConnectionSyncing = (connection: Connection) => syncingIds().has(connection.id) || isLeasedNow(connection)
 
@@ -384,6 +398,9 @@ export function Accounts(props: Props) {
                                 <strong>{account.name}</strong>
                               </a>
                             </Show>
+                            <Show when={maskFor(account)}>
+                              {(mask) => <span class="mono muted">••{mask()}</span>}
+                            </Show>
                             <Show when={syncing()}>
                               <span class="spinner" role="status" aria-label={`Syncing ${account.name}`} title={`Syncing ${account.name}`} />
                             </Show>
@@ -453,7 +470,12 @@ export function Accounts(props: Props) {
                     <tr>
                       <td>
                         <span class="cell-title">
-                          <strong>{account.name}</strong>
+                          <div class="cell-title-row">
+                            <strong>{account.name}</strong>
+                            <Show when={maskFor(account)}>
+                              {(mask) => <span class="mono muted">••{mask()}</span>}
+                            </Show>
+                          </div>
                           <Show when={account.institution_name}>
                             <span>{account.institution_name}</span>
                           </Show>
