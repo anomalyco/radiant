@@ -3,7 +3,7 @@ import { boot } from "./state"
 
 // Transactions themselves are read and edited over MCP; the app covers setup: accounts, history and access.
 // "transactions" is only exposed in dev mode for quick inspection.
-export const TABS = ["accounts", "inbox", "transactions", "activity", "settings"] as const
+export const TABS = ["accounts", "inbox", "transactions", "categories", "activity", "settings"] as const
 export type Tab = (typeof TABS)[number]
 
 export type Route =

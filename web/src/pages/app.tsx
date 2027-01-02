@@ -9,6 +9,7 @@ import { attempt, toastSuccess } from "../ui/feedback"
 import { Frame } from "../ui/frame"
 import { Accounts } from "./accounts"
 import { Activity } from "./activity"
+import { Categories } from "./categories"
 import { Inbox } from "./inbox"
 import { Settings } from "./settings"
 import { Transactions } from "./transactions"
@@ -19,6 +20,7 @@ const LABELS: Record<Tab, string> = {
   accounts: "Accounts",
   inbox: "Inbox",
   transactions: "Transactions",
+  categories: "Categories",
   activity: "Activity",
   settings: "Settings",
 }
@@ -133,6 +135,9 @@ export function App(props: Props) {
               </Match>
               <Match when={tab() === "transactions"}>
                 <Transactions workspace={current()} />
+              </Match>
+              <Match when={tab() === "categories"}>
+                <Categories workspace={current()} />
               </Match>
               <Match when={tab() === "activity"}>
                 <Activity workspace={current()} />
