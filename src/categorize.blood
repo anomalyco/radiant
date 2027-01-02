@@ -43,6 +43,8 @@ pub enum TxDirection {
 pub enum CatVote {
     Category { account_id: str }
     Split
+    Transfer
+    Payment
 }
 
 @derive(Eq, Show)
@@ -65,6 +67,7 @@ pub struct CatHistoryRow {
     pub descriptor_key: str,
     pub vote: CatVote,
     pub user_owned: bool,
+    pub transfer_like: bool = false,
 }
 
 @derive(Eq, Show)
@@ -77,8 +80,12 @@ pub struct CatTarget {
     pub descriptor_key: str,
     pub category_primary: Option<str>,
     pub category_detailed: Option<str>,
-    pub transfer_hold: bool = false,
-    pub transfer_expired: bool = false,
+    pub category_kind: ProviderCategoryKind = ProviderCategoryKind.Normal,
+    pub category_description: Option<str> = Option.None,
+    pub transfer_like: bool = false,
+    pub payee_transfer_hold: bool = false,
+    pub can_hold: bool = false,
+    pub expired_hold: bool = false,
 }
 
 @derive(Eq, Show, Copy)
@@ -193,6 +200,8 @@ pub struct CatPlan {
     pub fallback_count: u64 = 0u64,
     pub unmatched_count: u64,
     pub suggestions: Vec<CatSuggestion> = [],
+    pub holds: Vec<(str, str)> = [],
+    pub payments: Vec<(str, str)> = [],
 }
 
 // ---------------------------------------------------------------------------
@@ -240,8 +249,26 @@ priv fn cat_trim_ascii_lower(raw: str) -> str {
     let trimmed: str = cat_trim_ascii(raw)
     let n: u64 = trimmed.len()
     let out: str = std.text.with_capacity(n)
-    for i in 0u64..n {
-        out.push_byte(cat_ascii_lower_byte(std.text.byte(trimmed, i)))
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = std.text.byte(trimmed, i)
+        if b < 128u8 {
+            out.push_byte(cat_ascii_lower_byte(b))
+            i += 1u64
+        } else {
+            let want: u64 = if b >= 240u8 {
+                4u64
+            } else if b >= 224u8 {
+                3u64
+            } else if b >= 192u8 {
+                2u64
+            } else {
+                1u64
+            }
+            let step: u64 = if i + want <= n { want } else { n - i }
+            std.text.push(mut out, trimmed[i..(i + step)].clone())
+            i += step
+        }
     }
     out
 }
@@ -283,33 +310,6 @@ priv fn cat_vec_contains(items: Vec<str>, needle: str) -> bool {
         if items[i] == needle { return true }
     }
     false
-}
-
-// ---------------------------------------------------------------------------
-// Provider category helpers
-// ---------------------------------------------------------------------------
-
-pub fn cat_transfer_provider_category(category_primary: Option<str>) -> bool {
-    match category_primary {
-        Option.None => false,
-        Option.Some(raw) => {
-            let upper: str = cat_trim_ascii_upper(raw)
-            upper == "TRANSFER_IN"
-                || upper == "TRANSFER_OUT"
-                || upper == "LOAN_PAYMENTS"
-                || upper == "LOAN_DISBURSEMENTS"
-        }
-    }
-}
-
-/// Pure account-to-account provider codes that have no income/expense category
-/// and should never be matched by Tier 3 (even after 14-day in-transit expiry).
-pub fn cat_strict_account_transfer_code(detailed_upper: str) -> bool {
-    detailed_upper == "TRANSFER_IN_ACCOUNT_TRANSFER"
-        || detailed_upper == "TRANSFER_OUT_ACCOUNT_TRANSFER"
-        || detailed_upper == "TRANSFER_IN_SAVINGS"
-        || detailed_upper == "TRANSFER_OUT_SAVINGS"
-        || detailed_upper == "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT"
 }
 
 // ---------------------------------------------------------------------------
@@ -369,9 +369,24 @@ priv fn cat_strip_prefixes(s: str) -> str {
 priv fn cat_clean_punct(s: str) -> str {
     let n: u64 = s.len()
     let out: str = std.text.with_capacity(n)
-    for i in 0u64..n {
+    let i: u64 = 0u64
+    while i < n {
         let b: u8 = std.text.byte(s, i)
+        // UTF-8 bullet U+2022 ('•'): 0xE2 0x80 0xA2
+        if b == 226u8 && i + 2u64 < n
+            && std.text.byte(s, i + 1u64) == 128u8
+            && std.text.byte(s, i + 2u64) == 162u8
+        {
+            out.push_byte('*')
+            i += 3u64
+            continue
+        }
         if cat_ascii_alnum(b) || b == '#' || b == '/' || b == '-' || b == ' ' {
+            out.push_byte(b)
+        } else if (b == '.' || b == '*')
+            && ((i > 0u64 && std.text.byte(s, i - 1u64) == b)
+                || (i + 1u64 < n && std.text.byte(s, i + 1u64) == b))
+        {
             out.push_byte(b)
         } else if b == '\'' {
             let inside: bool = i > 0u64
@@ -384,6 +399,7 @@ priv fn cat_clean_punct(s: str) -> str {
         } else {
             out.push_byte(' ')
         }
+        i += 1u64
     }
     out
 }
@@ -446,18 +462,49 @@ priv fn cat_iso_date_token(tok: str) -> bool {
         && cat_all_digits_range(tok, 8u64, 10u64)
 }
 
-priv fn cat_masked_card_token(tok: str) -> bool {
-    let n: u64 = tok.len()
-    if tok.starts_with("xxxx") && cat_all_digits_range(tok, 4u64, n) {
-        return true
-    }
-    if tok.starts_with("xxx") && cat_all_digits_range(tok, 3u64, n) {
-        return true
-    }
-    false
+priv fn cat_account_cue_word(tok: str) -> bool {
+    tok == "card"
+        || tok == "crd"
+        || tok == "chk"
+        || tok == "sav"
+        || tok == "checking"
+        || tok == "savings"
+        || tok == "acct"
+        || tok == "account"
+        || tok == "ending"
+        || tok == "in"
+        || tok == "to"
+        || tok == "from"
 }
 
-priv fn cat_keep_subtoken(sub: str) -> bool {
+/// If `tok` is a masked account/card token (`xxx...1234`, `..1234`, `**1234`),
+/// returns `Some(last4)` (or `Some("")` when fewer than 3 trailing digits).
+priv fn cat_masked_card_last4(tok: str) -> Option<str> {
+    let n: u64 = tok.len()
+    if n == 0u64 { return Option<str>.None }
+    let first: u8 = std.text.byte(tok, 0u64)
+    if first != 'x' && first != '.' && first != '*' {
+        return Option<str>.None
+    }
+    let min_mask: u64 = if first == 'x' { 3u64 } else { 2u64 }
+    let mask_len: u64 = 0u64
+    while mask_len < n && std.text.byte(tok, mask_len) == first {
+        mask_len += 1u64
+    }
+    if mask_len < min_mask || !cat_all_digits_range(tok, mask_len, n) {
+        return Option<str>.None
+    }
+    let digits: u64 = n - mask_len
+    if digits >= 4u64 {
+        Option.Some(tok[n - 4u64..n].clone())
+    } else if digits == 3u64 {
+        Option.Some(tok[mask_len..n].clone())
+    } else {
+        Option.Some("".clone())
+    }
+}
+
+priv fn cat_keep_subtoken(sub: str, prev_cue: bool) -> bool {
     let n: u64 = sub.len()
     if n == 0u64 { return false }
     let has_alpha: bool = false
@@ -468,7 +515,7 @@ priv fn cat_keep_subtoken(sub: str) -> bool {
         else if cat_ascii_digit(b) { has_digit = true }
     }
     if !has_alpha && has_digit && n >= 3u64 {
-        return false
+        return prev_cue && (n == 3u64 || n == 4u64)
     }
     if n >= 5u64 && has_alpha && has_digit {
         return false
@@ -484,22 +531,31 @@ priv fn cat_push_filtered_token(mut out: Vec<str>, tok: str) {
     }
     if cat_slash_date_token(tok) { return }
     if cat_iso_date_token(tok) { return }
-    if cat_masked_card_token(tok) { return }
+    match cat_masked_card_last4(tok) {
+        Option.Some(last4) => {
+            if last4.len() > 0u64 {
+                out.push(last4)
+            }
+            return
+        }
+        Option.None => {}
+    }
 
     let i: u64 = 0u64
     while i < n {
         while i < n {
             let b: u8 = std.text.byte(tok, i)
-            if b == '#' || b == '/' || b == '-' { i += 1u64 } else { break }
+            if b == '#' || b == '/' || b == '-' || b == '.' || b == '*' { i += 1u64 } else { break }
         }
         let start: u64 = i
         while i < n {
             let b: u8 = std.text.byte(tok, i)
-            if b == '#' || b == '/' || b == '-' { break } else { i += 1u64 }
+            if b == '#' || b == '/' || b == '-' || b == '.' || b == '*' { break } else { i += 1u64 }
         }
         if i > start {
             let sub: str = tok[start..i].clone()
-            if cat_keep_subtoken(sub.clone()) {
+            let prev_cue: bool = out.len() > 0u64 && cat_account_cue_word(out[out.len() - 1u64])
+            if cat_keep_subtoken(sub.clone(), prev_cue) {
                 out.push(sub)
             }
         }
@@ -578,8 +634,21 @@ priv fn cat_descriptor_key_once(raw: str) -> str {
     }
     let keep: u64 = tokens.len()
     while keep >= 3u64
+        && tokens[keep - 1u64] == "id"
+        && (tokens[keep - 2u64] == "ppd"
+            || tokens[keep - 2u64] == "web"
+            || tokens[keep - 2u64] == "ccd"
+            || tokens[keep - 2u64] == "ach"
+            || tokens[keep - 2u64] == "tel"
+            || tokens[keep - 2u64] == "pos")
+    {
+        keep -= 2u64
+    }
+    while keep >= 3u64
         && cat_us_state_no_co(tokens[keep - 1u64].clone())
         && cat_city_like(tokens[keep - 2u64].clone())
+        && tokens[keep - 3u64] != "to"
+        && tokens[keep - 3u64] != "from"
     {
         keep -= 2u64
     }
@@ -712,6 +781,11 @@ priv enum CatOutcome {
     Decide { account_id: str, guessed: bool }
     SkipSplit
     SkipAmbiguous { account_id: str }
+    Payment
+    Transfer
+    MixedTransferPayment
+    MixedPayment
+    MixedTransfer
 }
 
 priv fn cat_find_label(eligible: Vec<CatOption>, account_id: str) -> Option<str> {
@@ -740,20 +814,48 @@ priv fn cat_eligible_options(options: Vec<CatOption>, dir: TxDirection) -> Vec<C
 priv fn cat_eligible_vote(row: CatHistoryRow, target: CatTarget, eligible: Vec<CatOption>) -> bool {
     if row.tx_id == target.tx_id { return false }
     if row.direction != target.direction { return false }
+    if target.transfer_like && !row.transfer_like { return false }
     match row.vote {
         CatVote.Split => true,
+        CatVote.Transfer => true,
+        CatVote.Payment => true,
         CatVote.Category { account_id } => cat_find_label(eligible, account_id) is Option.Some,
     }
 }
 
-priv fn cat_prefer_user_owned(cands: Vec<CatHistoryRow>) -> Vec<CatHistoryRow> {
-    let owned: Vec<CatHistoryRow> = []
+/// Drop only pipeline-owned `Category` rows dated on or before the newest
+/// user-owned row. Newer rows and `Transfer`/`Payment`/`Split` rows are kept.
+priv fn cat_supersede_older_pipeline(cands: Vec<CatHistoryRow>) -> Vec<CatHistoryRow> {
+    let newest_user_date: Option<str> = Option<str>.None
     for i in 0u64..cands.len() {
         if cands[i].user_owned {
-            owned.push(cands[i].clone())
+            let d: str = cands[i].date.clone()
+            match newest_user_date.clone() {
+                Option.None => { newest_user_date = Option.Some(d) }
+                Option.Some(cur) => {
+                    if cat_str_cmp(d.clone(), cur) > 0i64 {
+                        newest_user_date = Option.Some(d)
+                    }
+                }
+            }
         }
     }
-    if owned.len() > 0u64 { owned } else { cands.clone() }
+    match newest_user_date {
+        Option.None => cands.clone(),
+        Option.Some(cutoff) => {
+            let out: Vec<CatHistoryRow> = []
+            for i in 0u64..cands.len() {
+                let r: CatHistoryRow = cands[i].clone()
+                let drop_row: bool = !r.user_owned
+                    && (r.vote is CatVote.Category)
+                    && cat_str_cmp(r.date.clone(), cutoff.clone()) <= 0i64
+                if !drop_row {
+                    out.push(r)
+                }
+            }
+            out
+        }
+    }
 }
 
 /// Sort candidates by (dist ASC, date DESC, tx_id ASC) and return the first CATEGORY_WINDOW rows.
@@ -780,7 +882,13 @@ priv fn cat_window_rule(cands: Vec<CatHistoryRow>, target_date: str, guess: bool
         match w[0u64].vote.clone() {
             CatVote.Category { account_id } => CatOutcome.Decide { account_id, guessed: false },
             CatVote.Split => CatOutcome.SkipSplit,
+            CatVote.Payment => CatOutcome.Payment,
+            CatVote.Transfer => CatOutcome.Transfer,
         }
+    } else if ((w[0u64].vote is CatVote.Transfer) && (w[1u64].vote is CatVote.Payment))
+        || ((w[0u64].vote is CatVote.Payment) && (w[1u64].vote is CatVote.Transfer))
+    {
+        CatOutcome.MixedTransferPayment
     } else {
         match w[0u64].vote.clone() {
             CatVote.Category { account_id } => {
@@ -791,6 +899,8 @@ priv fn cat_window_rule(cands: Vec<CatHistoryRow>, target_date: str, guess: bool
                 }
             }
             CatVote.Split => CatOutcome.SkipSplit,
+            CatVote.Payment => CatOutcome.MixedPayment,
+            CatVote.Transfer => CatOutcome.MixedTransfer,
         }
     }
 }
@@ -799,8 +909,8 @@ priv fn cat_match_word(count: u64) -> str {
     if count == 1u64 { "match" } else { "matches" }
 }
 
-/// Returns `true` when the target was handled (decided or skipped), or `false`
-/// when `HandsOff` mode should fall through from a `Split` vote to Tier 3.
+/// Returns `true` when the target was handled (decided, held, payment, or skipped),
+/// or `false` when `HandsOff` mode should fall through from a `Split` vote to Tier 3.
 priv fn cat_apply_history_tier(
     mut plan: CatPlan,
     t: CatTarget,
@@ -810,8 +920,9 @@ priv fn cat_apply_history_tier(
     tier_label: str,
     force_guess: bool,
     hands_off: bool,
+    default_opt: Option<CatOption>,
 ) -> bool {
-    let cands: Vec<CatHistoryRow> = cat_prefer_user_owned(raw_cands)
+    let cands: Vec<CatHistoryRow> = cat_supersede_older_pipeline(raw_cands)
     let total: u64 = cands.len()
     match cat_window_rule(cands, t.date.clone(), force_guess) {
         CatOutcome.Decide { account_id, guessed } => {
@@ -862,6 +973,50 @@ priv fn cat_apply_history_tier(
                 score: 500i64,
                 evidence: "Mixed history; closest match is ${label}",
             })
+            true
+        }
+        CatOutcome.Payment => {
+            let word: str = cat_match_word(total)
+            plan.payments.push((t.tx_id.clone(), "Payment (${tier_label}, ${total} ${word})"))
+            true
+        }
+        CatOutcome.Transfer => {
+            let word: str = cat_match_word(total)
+            if t.can_hold && !t.expired_hold {
+                plan.holds.push((t.tx_id.clone(), "In transit: ${tier_label} (${total} ${word})"))
+            } else {
+                plan.payments.push((t.tx_id.clone(), "Payment: unlinked transfer (${tier_label})"))
+            }
+            true
+        }
+        CatOutcome.MixedTransferPayment => {
+            if t.can_hold && !t.expired_hold {
+                plan.holds.push((t.tx_id.clone(), "In transit: mixed transfer/payment history".clone()))
+            } else {
+                plan.payments.push((t.tx_id.clone(), "Payment: unlinked transfer (mixed history)".clone()))
+            }
+            true
+        }
+        CatOutcome.MixedPayment => {
+            if hands_off {
+                let word: str = cat_match_word(total)
+                plan.payments.push((t.tx_id.clone(), "Payment (${tier_label}, ${total} ${word})"))
+            } else {
+                plan.skipped_ambiguous_count += 1u64
+            }
+            true
+        }
+        CatOutcome.MixedTransfer => {
+            if hands_off {
+                match default_opt {
+                    Option.Some(def_opt) => cat_emit_default_fallback(mut plan, t.tx_id.clone(), def_opt),
+                    Option.None => {
+                        plan.payments.push((t.tx_id.clone(), "Payment: unlinked transfer (${tier_label})"))
+                    }
+                }
+            } else {
+                plan.skipped_ambiguous_count += 1u64
+            }
             true
         }
     }
@@ -1186,7 +1341,12 @@ priv fn cat_add_query_text(mut terms: Vec<CatQueryTerm>, raw: str, weight: f64) 
     }
 }
 
-priv fn cat_build_query(primary_upper: str, detailed_upper: str, desc_key: str) -> Vec<CatQueryTerm> {
+priv fn cat_build_query(
+    primary_upper: str,
+    detailed_upper: str,
+    category_description: Option<str>,
+    desc_key: str,
+) -> Vec<CatQueryTerm> {
     let terms: Vec<CatQueryTerm> = []
     let suffix: str = if primary_upper.len() > 0u64 && detailed_upper.len() > 0u64 {
         let prefix: str = "${primary_upper}_"
@@ -1200,11 +1360,11 @@ priv fn cat_build_query(primary_upper: str, detailed_upper: str, desc_key: str) 
     }
     cat_add_query_text(mut terms, suffix, 3.0)
     cat_add_query_text(mut terms, primary_upper, 1.5)
-    if detailed_upper.len() > 0u64 {
-        match pfc_v2_description(detailed_upper) {
-            Option.Some(d) => { cat_add_query_text(mut terms, d, 1.0) }
-            Option.None => {}
+    match category_description {
+        Option.Some(d) => {
+            if d.len() > 0u64 { cat_add_query_text(mut terms, d, 1.0) }
         }
+        Option.None => {}
     }
     cat_add_query_text(mut terms, desc_key, 0.5)
     terms
@@ -1295,13 +1455,14 @@ priv fn cat_lex_scores(
     want: AccountKind,
     primary_upper: str,
     detailed_upper: str,
+    category_description: Option<str>,
     desc_key: str,
 ) -> Vec<f64> {
     let out: Vec<f64> = []
     for _i in 0u64..docs.len() {
         out.push(0.0)
     }
-    let terms: Vec<CatQueryTerm> = cat_build_query(primary_upper, detailed_upper, desc_key)
+    let terms: Vec<CatQueryTerm> = cat_build_query(primary_upper, detailed_upper, category_description, desc_key)
     if terms.len() == 0u64 {
         return out
     }
@@ -1485,6 +1646,7 @@ priv fn cat_apply_match_tier(
     syns: Vec<Vec<str>>,
     primary_upper: str,
     detailed_upper: str,
+    category_description: Option<str>,
     mode: CategorizeMode,
     force_guess: bool,
     default_opt: Option<CatOption>,
@@ -1500,6 +1662,7 @@ priv fn cat_apply_match_tier(
         want.clone(),
         primary_upper.clone(),
         detailed_upper.clone(),
+        category_description,
         t.descriptor_key.clone(),
     )
     let code_label: str = if detailed_upper.len() > 0u64 { detailed_upper.clone() } else { primary_upper.clone() }
@@ -1550,23 +1713,15 @@ pub fn plan_categorize_with_emb(
 
     for ti in 0u64..sorted_targets.len() {
         let t: CatTarget = sorted_targets[ti].clone()
-        let detected_transfer: bool = t.transfer_hold || cat_transfer_provider_category(t.category_primary.clone())
-        if detected_transfer && !t.transfer_expired {
-            plan.skipped_transfer_count += 1u64
-            continue
-        }
         let eligible: Vec<CatOption> = cat_eligible_options(options.clone(), t.direction)
-        if eligible.len() == 0u64 {
-            plan.unmatched_count += 1u64
-            continue
-        }
+        let default_opt: Option<CatOption> = cat_default_option(policy.clone(), eligible.clone(), t.direction)
 
         let handled: bool = false
         let skip_tier2: bool = false
-        let skip_history: bool = detected_transfer && t.transfer_expired
+        let skip_tier1: bool = provider_cat_skip_merchant_id(t.category_kind) || t.payee_transfer_hold
 
         // Tier 1: merchant_id
-        if !skip_history {
+        if !skip_tier1 {
             match t.merchant_id.clone() {
                 Option.Some(mid) => {
                     if mid.len() > 0u64 {
@@ -1583,7 +1738,8 @@ pub fn plan_categorize_with_emb(
                             skip_tier2 = true
                             handled = cat_apply_history_tier(
                                 mut plan, t.clone(), eligible.clone(),
-                                cands, CatReason.MerchantHistory, "merchant history", force_guess, hands_off,
+                                cands, CatReason.MerchantHistory, "merchant history",
+                                force_guess, hands_off, default_opt.clone(),
                             )
                         }
                     }
@@ -1593,7 +1749,7 @@ pub fn plan_categorize_with_emb(
         }
 
         // Tier 2: descriptor_key
-        if !skip_history && !handled && !skip_tier2 && t.descriptor_key.len() > 0u64 {
+        if !handled && !skip_tier2 && t.descriptor_key.len() > 0u64 {
             let cands: Vec<CatHistoryRow> = []
             for i in 0u64..history.len() {
                 let row: CatHistoryRow = history[i].clone()
@@ -1606,33 +1762,86 @@ pub fn plan_categorize_with_emb(
             if cands.len() > 0u64 {
                 handled = cat_apply_history_tier(
                     mut plan, t.clone(), eligible.clone(),
-                    cands, CatReason.PayeeHistory, "payee history", force_guess, hands_off,
+                    cands, CatReason.PayeeHistory, "payee history",
+                    force_guess, hands_off, default_opt.clone(),
                 )
             }
         }
 
-        // Tier 3: hybrid (embedding + lexical) or lexical-only matcher
+        // No history: transfer/loan routing or Tier 3 matcher
         if !handled {
-            let tier3_force: bool = if t.transfer_expired { hands_off } else { force_guess }
-            let tier3_mode: CategorizeMode = if t.transfer_expired && !hands_off {
-                CategorizeMode.HandsOn
-            } else {
-                policy.mode
-            }
-            let default_opt: Option<CatOption> = cat_default_option(policy.clone(), eligible, t.direction)
             let primary_upper: str = cat_opt_upper(t.category_primary.clone())
             let detailed_upper: str = cat_opt_upper(t.category_detailed.clone())
-            let strict_xfer: bool = t.transfer_expired && cat_strict_account_transfer_code(detailed_upper.clone())
-            if !strict_xfer && (primary_upper.len() > 0u64 || detailed_upper.len() > 0u64) {
-                let emb_row_opt: Option<Vec<f64>> = cat_find_emb_row(emb_scores, t.tx_id, docs.len())
-                cat_apply_match_tier(
-                    mut plan, t, docs.clone(), syns.clone(),
-                    primary_upper, detailed_upper, tier3_mode, tier3_force, default_opt, emb_row_opt,
-                )
+            let code_label: str = if detailed_upper.len() > 0u64 {
+                detailed_upper.clone()
+            } else if primary_upper.len() > 0u64 {
+                primary_upper.clone()
             } else {
+                "payee".clone()
+            }
+            if t.category_kind == ProviderCategoryKind.AccountTransfer || t.payee_transfer_hold || t.expired_hold {
+                if t.can_hold && !t.expired_hold {
+                    let msg: str = if t.category_kind == ProviderCategoryKind.AccountTransfer {
+                        "In transit: provider category ${code_label}"
+                    } else {
+                        "In transit: payee matches tracked account".clone()
+                    }
+                    plan.holds.push((t.tx_id.clone(), msg))
+                } else {
+                    let msg: str = if t.expired_hold {
+                        "Payment: transfer hold expired (3d)".clone()
+                    } else {
+                        "Payment: unlinked transfer (${code_label})"
+                    }
+                    plan.payments.push((t.tx_id.clone(), msg))
+                }
+            } else if t.category_kind == ProviderCategoryKind.OtherTransfer {
                 match default_opt {
-                    Option.Some(def_opt) => cat_emit_default_fallback(mut plan, t.tx_id, def_opt),
+                    Option.Some(def_opt) => cat_emit_default_fallback(mut plan, t.tx_id.clone(), def_opt),
                     Option.None => { plan.unmatched_count += 1u64 }
+                }
+            } else if t.category_kind == ProviderCategoryKind.LoanPayment {
+                let matched: bool = false
+                if eligible.len() > 0u64 && (primary_upper.len() > 0u64 || detailed_upper.len() > 0u64) {
+                    let loan_mode: CategorizeMode = if policy.mode is CategorizeMode.HandsOn {
+                        CategorizeMode.HandsOn
+                    } else {
+                        CategorizeMode.Balanced
+                    }
+                    let before_dec: u64 = plan.decisions.len()
+                    let before_low: u64 = plan.skipped_low_confidence_count
+                    let before_unm: u64 = plan.unmatched_count
+                    let emb_row_opt: Option<Vec<f64>> = cat_find_emb_row(emb_scores, t.tx_id.clone(), docs.len())
+                    let cat_desc: Option<str> = t.category_description.clone()
+                    cat_apply_match_tier(
+                        mut plan, t.clone(), docs.clone(), syns.clone(),
+                        primary_upper, detailed_upper, cat_desc,
+                        loan_mode, false, Option<CatOption>.None, emb_row_opt,
+                    )
+                    if plan.decisions.len() > before_dec {
+                        matched = true
+                    } else {
+                        plan.skipped_low_confidence_count = before_low
+                        plan.unmatched_count = before_unm
+                    }
+                }
+                if !matched {
+                    plan.payments.push((t.tx_id.clone(), "Payment: untracked loan payment (${code_label})"))
+                }
+            } else {
+                if eligible.len() > 0u64 && (primary_upper.len() > 0u64 || detailed_upper.len() > 0u64) {
+                    let emb_row_opt: Option<Vec<f64>> = cat_find_emb_row(emb_scores, t.tx_id.clone(), docs.len())
+                    let cat_desc: Option<str> = t.category_description.clone()
+                    cat_apply_match_tier(
+                        mut plan, t, docs.clone(), syns.clone(),
+                        primary_upper, detailed_upper, cat_desc,
+                        policy.mode, force_guess, default_opt, emb_row_opt,
+                    )
+                } else {
+                    match default_opt {
+                        Option.Some(def_opt) => cat_emit_default_fallback(mut plan, t.tx_id, def_opt),
+                        Option.None => { plan.unmatched_count += 1u64 }
+                    }
                 }
             }
         }

@@ -79,8 +79,13 @@ export function Inbox(props: Props) {
     return { labelById, expense, income }
   })
 
-  const optionsFor = (item: InboxItem): ReadonlyArray<CategoryOption> =>
-    isOutflow(item.amount) ? categoryData().expense : categoryData().income
+  const paymentAccount = () => (accounts.latest ?? []).find((a) => a.system_kind === "payment")
+
+  const optionsFor = (item: InboxItem): ReadonlyArray<CategoryOption> => {
+    const base = isOutflow(item.amount) ? categoryData().expense : categoryData().income
+    const pay = paymentAccount()
+    return pay ? [...base, { id: pay.id, label: "Payment" }] : base
+  }
 
   const openProposals = (item: InboxItem): ReadonlyArray<Proposal> =>
     item.proposals.filter((p) => p.status === "open")

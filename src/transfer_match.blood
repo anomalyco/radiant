@@ -43,6 +43,11 @@ pub struct TmCandidate {
     pub pending: bool = false,
     pub text: str,
     pub category_primary: Option<str> = Option.None,
+    pub provider_transfer: bool = false,
+    pub in_transit: bool = false,
+    pub pipeline_categorized: bool = false,
+    pub user_owned: bool = false,
+    pub rule_target_account_id: Option<str> = Option.None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -89,6 +94,7 @@ priv struct TmEdge {
     pub from_idx: u64,
     pub to_idx: u64,
     pub strict: bool,
+    pub force_propose: bool = false,
     pub score: i64,
     pub pair: TmPair,
 }
@@ -133,10 +139,6 @@ priv fn tm_lower_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
 
-priv fn tm_upper_byte(b: u8) -> u8 {
-    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
-}
-
 priv fn tm_trim_ascii(raw: str) -> str {
     let n: u64 = raw.len()
     let start: u64 = 0u64
@@ -155,16 +157,6 @@ priv fn tm_ascii_lower(raw: str) -> str {
     let out: str = std.text.with_capacity(n)
     for i in 0u64..n {
         out.push_byte(tm_lower_byte(std.text.byte(raw, i)))
-    }
-    out
-}
-
-priv fn tm_trim_ascii_upper(raw: str) -> str {
-    let trimmed: str = tm_trim_ascii(raw)
-    let n: u64 = trimmed.len()
-    let out: str = std.text.with_capacity(n)
-    for i in 0u64..n {
-        out.push_byte(tm_upper_byte(std.text.byte(trimmed, i)))
     }
     out
 }
@@ -475,14 +467,107 @@ pub fn tm_refund_or_waiver(text_lower: str) -> bool {
     tm_contains_any(head, words)
 }
 
-pub fn tm_provider_transfer_tag(cat_pri: Option<str>) -> bool {
-    match cat_pri {
-        Option.None => false,
-        Option.Some(raw) => {
-            let upper: str = tm_trim_ascii_upper(raw)
-            upper == "TRANSFER_IN" || upper == "TRANSFER_OUT" || upper == "LOAN_PAYMENTS"
+priv fn tm_all_digits(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 { return false }
+    for i in 0u64..n {
+        if !tm_ascii_digit(std.text.byte(s, i)) { return false }
+    }
+    true
+}
+
+priv fn tm_masked_last4(tok: str) -> Option<str> {
+    let n: u64 = tok.len()
+    if n < 6u64 { return Option<str>.None }
+    let tail_start: u64 = n - 4u64
+    let tail: str = tok[tail_start..n].clone()
+    if !tm_all_digits(tail) { return Option<str>.None }
+    let m: u8 = std.text.byte(tok, n - 5u64)
+    if m == '.' || m == '*' {
+        if std.text.byte(tok, n - 6u64) == m {
+            return Option.Some(tail)
+        }
+        return Option<str>.None
+    }
+    if m == 'x' {
+        for i in 0u64..tail_start {
+            if std.text.byte(tok, i) != 'x' {
+                return Option<str>.None
+            }
+        }
+        return Option.Some(tail)
+    }
+    Option<str>.None
+}
+
+pub fn tm_extract_cued_last4s(tl: str) -> Vec<str> {
+    let cues: Vec<str> = [
+        "card", "crd", "chk", "sav", "checking",
+        "savings", "acct", "account", "ending", "in",
+    ]
+    let out: Vec<str> = []
+    let n: u64 = tl.len()
+    let i: u64 = 0u64
+    let prev_cue: bool = false
+    while i < n {
+        let b: u8 = std.text.byte(tl, i)
+        if !tm_ascii_alnum(b) && b != '.' && b != '*' {
+            i += 1u64
+            continue
+        }
+        let start: u64 = i
+        while i < n {
+            let cb: u8 = std.text.byte(tl, i)
+            if !tm_ascii_alnum(cb) && cb != '.' && cb != '*' {
+                break
+            }
+            i += 1u64
+        }
+        let end: u64 = i
+        while end > start && std.text.byte(tl, end - 1u64) == '.' {
+            end -= 1u64
+        }
+        if end == start {
+            prev_cue = false
+            continue
+        }
+        let tok: str = tl[start..end].clone()
+        match tm_masked_last4(tok) {
+            Option.Some(l4) => {
+                tm_push_unique(mut out, l4)
+                prev_cue = false
+            }
+            Option.None => {
+                if prev_cue && tok.len() == 4u64 && tm_all_digits(tok) {
+                    tm_push_unique(mut out, tok)
+                    prev_cue = false
+                } else {
+                    prev_cue = tm_vec_contains(cues.clone(), tok)
+                }
+            }
         }
     }
+    out
+}
+
+priv fn tm_has_rule_target(a: TmCandidate, b: TmCandidate) -> bool {
+    let a_hits: bool = match a.rule_target_account_id.clone() {
+        Option.Some(t) => t == b.account_id,
+        Option.None => false,
+    }
+    if a_hits { return true }
+    match b.rule_target_account_id.clone() {
+        Option.Some(t) => t == a.account_id,
+        Option.None => false,
+    }
+}
+
+priv fn tm_leg_has_signal(c: TmCandidate, tl: str) -> bool {
+    c.provider_transfer
+        || c.in_transit
+        || (c.rule_target_account_id is Option.Some(_))
+        || tm_has_explicit_transfer_phrase(tl)
+        || tm_has_payment_phrase(tl)
 }
 
 // ---------------------------------------------------------------------------
@@ -509,15 +594,21 @@ pub fn tm_looks_like_transfer_hold(text: str, own_account_id: str, accounts: Vec
             break
         }
     }
+    let cued_last4s: Vec<str> = tm_extract_cued_last4s(tl)
+    let card_words: Vec<str> = ["card", "crd"]
     for i in 0u64..accounts.len() {
         let other: TmAccount = accounts[i].clone()
         if other.id == own_account_id {
             continue
         }
-        match tm_account_last4(other.clone()) {
+        let other_last4: Option<str> = tm_account_last4(other.clone())
+        match other_last4.clone() {
             Option.Some(l4) => {
                 if tm_has_last4(tl, l4) {
                     return true
+                }
+                if cued_last4s.len() > 0u64 && !tm_vec_contains(cued_last4s.clone(), l4) {
+                    continue
                 }
             }
             Option.None => {}
@@ -526,8 +617,12 @@ pub fn tm_looks_like_transfer_hold(text: str, own_account_id: str, accounts: Vec
         for j in 0u64..issuers.len() {
             let iss: str = issuers[j].clone()
             if tm_has_word(tl, iss) {
-                let _shared_issuer: bool = tm_vec_contains(own_issuers.clone(), iss)
-                if other.kind is AccountKind.Liability {
+                let shared_issuer: bool = tm_vec_contains(own_issuers.clone(), iss)
+                if shared_issuer {
+                    if has_xfer || ((other.kind is AccountKind.Liability) && tm_contains_any(tl, card_words.clone())) {
+                        return true
+                    }
+                } else if other.kind is AccountKind.Liability {
                     if has_xfer || has_pmt {
                         return true
                     }
@@ -922,7 +1017,7 @@ priv fn tm_resolve_same_currency_edges(
             let e: TmEdge = chosen[k].clone()
             used[e.from_idx] = true
             used[e.to_idx] = true
-            if (cluster_len == 1u64 && e.strict) || hands_off {
+            if hands_off || (cluster_len == 1u64 && e.strict && !e.force_propose) {
                 plan.links.push(e.pair)
             } else {
                 plan.suggestions.push(e.pair)
@@ -969,7 +1064,7 @@ priv fn tm_prepare_pool(
         }
         let inflow: bool = c.amount.gt(decimal.Decimal.ZERO)
         if (metas[acc_idx].acc.kind is AccountKind.Liability) && inflow {
-            if !tm_has_payment_phrase(tl) && !tm_provider_transfer_tag(c.category_primary.clone()) {
+            if !tm_has_payment_phrase(tl) && !c.provider_transfer {
                 vetoed_count += 1u64
                 continue
             }
@@ -1021,19 +1116,33 @@ priv fn tm_build_card_edges(
                 mut clues, a.text_lower, b.text_lower,
                 metas[a.acc_idx].clone(), metas[b.acc_idx].clone(),
             )
-            if tm_provider_transfer_tag(a.cand.category_primary.clone())
-                || tm_provider_transfer_tag(b.cand.category_primary.clone())
-            {
+            if a.cand.provider_transfer || b.cand.provider_transfer {
                 tm_push_unique(mut clues, "provider_transfer")
+            }
+            if tm_has_rule_target(a.cand.clone(), b.cand.clone()) {
+                tm_push_unique(mut clues, "rule_target")
+            }
+            let user_owned: bool = a.cand.user_owned || b.cand.user_owned
+            if a.cand.pipeline_categorized || b.cand.pipeline_categorized || user_owned {
+                if !tm_leg_has_signal(a.cand.clone(), a.text_lower)
+                    && !tm_leg_has_signal(b.cand.clone(), b.text_lower)
+                    && clues.len() == 0u64
+                {
+                    continue
+                }
             }
             let gap_cal: i64 = tm_abs_i64(cal_diff)
             let gap_biz: i64 = tm_abs_i64(biz_diff)
             let score: i64 = 200i64 + clues.len().to_i64() * 100i64 - gap_cal
+            if user_owned {
+                tm_push_unique(mut clues, "user_categorized")
+            }
             let reason: str = tm_format_reason("card payment", gap_cal, clues.clone())
             edges.push(TmEdge {
                 from_idx: i,
                 to_idx: j,
                 strict: true,
+                force_propose: user_owned,
                 score: score,
                 pair: TmPair {
                     from_tx_id: a.cand.tx_id.clone(),
@@ -1061,6 +1170,14 @@ priv fn tm_build_generic_edges(
     for i in 0u64..n {
         if used[i] || !pool[i].outflow { continue }
         let a: TmPrep = pool[i].clone()
+        if (metas[a.acc_idx].acc.kind is AccountKind.Liability) && a.cand.amount.is_negative() {
+            let allow_liab_out: bool = a.cand.provider_transfer
+                || a.cand.in_transit
+                || (a.cand.rule_target_account_id is Option.Some(_))
+                || tm_has_explicit_transfer_phrase(a.text_lower)
+                || tm_has_balance_transfer_phrase(a.text_lower)
+            if !allow_liab_out { continue }
+        }
         for j in 0u64..n {
             if used[j] || pool[j].outflow { continue }
             let b: TmPrep = pool[j].clone()
@@ -1083,19 +1200,33 @@ priv fn tm_build_generic_edges(
                 mut clues, a.text_lower, b.text_lower,
                 metas[a.acc_idx].clone(), metas[b.acc_idx].clone(),
             )
-            if tm_provider_transfer_tag(a.cand.category_primary.clone())
-                && tm_provider_transfer_tag(b.cand.category_primary.clone())
-            {
+            if a.cand.provider_transfer && b.cand.provider_transfer {
                 tm_push_unique(mut clues, "provider_transfer")
+            }
+            if tm_has_rule_target(a.cand.clone(), b.cand.clone()) {
+                tm_push_unique(mut clues, "rule_target")
             }
             let strict: bool = gap_biz <= TM_GENERIC_STRICT_BIZ_DAYS
             if !strict && clues.len() == 0u64 { continue }
+            let user_owned: bool = a.cand.user_owned || b.cand.user_owned
+            if a.cand.pipeline_categorized || b.cand.pipeline_categorized || user_owned {
+                if !tm_leg_has_signal(a.cand.clone(), a.text_lower)
+                    && !tm_leg_has_signal(b.cand.clone(), b.text_lower)
+                    && clues.len() == 0u64
+                {
+                    continue
+                }
+            }
             let score: i64 = 1000i64 + clues.len().to_i64() * 100i64 - gap_cal
+            if user_owned {
+                tm_push_unique(mut clues, "user_categorized")
+            }
             let reason: str = tm_format_reason("generic", gap_cal, clues.clone())
             edges.push(TmEdge {
                 from_idx: i,
                 to_idx: j,
                 strict: strict,
+                force_propose: user_owned,
                 score: score,
                 pair: TmPair {
                     from_tx_id: a.cand.tx_id.clone(),
@@ -1175,9 +1306,7 @@ priv fn tm_resolve_cross_currency_suggestions(
                 mut clues, a.text_lower, b.text_lower,
                 metas[a.acc_idx].clone(), metas[b.acc_idx].clone(),
             )
-            if tm_provider_transfer_tag(a.cand.category_primary.clone())
-                || tm_provider_transfer_tag(b.cand.category_primary.clone())
-            {
+            if a.cand.provider_transfer || b.cand.provider_transfer {
                 tm_push_unique(mut clues, "provider_transfer")
             }
             if tm_has_explicit_transfer_phrase(a.text_lower)
@@ -1185,7 +1314,13 @@ priv fn tm_resolve_cross_currency_suggestions(
             {
                 tm_push_unique(mut clues, "transfer_phrase")
             }
+            if tm_has_rule_target(a.cand.clone(), b.cand.clone()) {
+                tm_push_unique(mut clues, "rule_target")
+            }
             if clues.len() == 0u64 { continue }
+            if a.cand.user_owned || b.cand.user_owned {
+                tm_push_unique(mut clues, "user_categorized")
+            }
             let diff: decimal.Decimal = match tm_fx_within_tolerance(ba, bb) {
                 Option.Some(d) => d,
                 Option.None => continue,
