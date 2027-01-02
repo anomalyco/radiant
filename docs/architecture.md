@@ -17,7 +17,7 @@ lives in [docs/deferred.md](deferred.md).
 ## Database: 26 provider-neutral tables
 
 All schema creation lives in `src/schema_v2.blood` (`init_schema_v2()`), which is idempotent
-and creates exactly these 26 tables (279 fields, +1 MySQL virtual column `posting.primary_flag`) and 43 indexes
+and creates exactly these 26 tables (281 fields, +2 MySQL virtual columns `posting.primary_flag` and `proposal.open_dedupe_key`) and 44 indexes
 (9 ledger — 6 ledger/FX + `rule`, `proposal`, `loan` beside the ledger — 7 sync, 5 tenant, 5 OAuth).
 Monetary amounts are stored in major units as MySQL `DECIMAL(28, 10)` (Blood `pkg/decimal`,
 serialized as strict JSON decimal strings on REST/MCP, e.g. `"-50.00"`); FX rates
@@ -174,12 +174,17 @@ and sets `undoable: false` + `undo_blocked_reason` on `GET /activity`.
   `workspace_id`, `id`, `name`, `matcher_json`, `action_json`, `priority`, `enabled`,
   `origin_json`, `created_at`, and `updated_at`, with primary key `(workspace_id, id)` and index
   `idx_rule_ws_priority (workspace_id, enabled, priority DESC, id)`.
-- `proposal` — workspace-scoped review proposals stored beside the ledger (11 columns; not in
-  `change`, untouched by `rebuild_workspace_ledger`, cleared on `dev/reset`): `workspace_id`,
-  `id` (deterministic `prop_<24 hex>`), `kind` (`transfer | category | split | loan | loan_change`),
-  `status` (`open | applied | accepted | rejected | withdrawn`), `tx_ids_json`, `payload_json`,
-  `evidence_json`, `score`, `batch_id` (nullable), `created_at`, and `updated_at`, with primary key
-  `(workspace_id, id)` and index `idx_proposal_ws_status (workspace_id, status, kind, id)`.
+- `proposal` — workspace-scoped review proposals stored beside the ledger (13 columns, plus MySQL
+  virtual column `open_dedupe_key`; not in `change`, untouched by `rebuild_workspace_ledger`,
+  cleared on `dev/reset`): `workspace_id`, `id` (deterministic `prop_<24 hex>`), `kind`
+  (`transfer | category | split | loan | loan_change`), `status`
+  (`open | applied | accepted | rejected | withdrawn`), `reason` (default `''`), `dedupe_key`
+  (nullable; MySQL adds virtual `open_dedupe_key = CASE WHEN status = 'open' THEN dedupe_key ELSE NULL END`),
+  `tx_ids_json`, `payload_json`, `evidence_json`, `score`, `batch_id` (nullable), `created_at`, and
+  `updated_at`, with primary key `(workspace_id, id)`, index
+  `idx_proposal_ws_status (workspace_id, status, kind, id)`, and unique index
+  `uq_proposal_open_dedupe` (SQLite partial unique index on `(workspace_id, dedupe_key) WHERE status = 'open' AND dedupe_key IS NOT NULL`;
+  MySQL `UNIQUE KEY (workspace_id, open_dedupe_key)`).
 - `loan` — workspace-scoped tracked loan metadata and escrow schedules stored beside the ledger
   (8 columns; not in `change`, untouched by `rebuild_workspace_ledger`, cleared on `dev/reset`):
   `workspace_id`, `account_id`, `interest_category_id`, `escrow_category_id` (nullable),
@@ -306,18 +311,29 @@ Inbox & proposals (`src/inbox.blood` + `src/inbox_store.blood`, stored beside th
 - **Wiring:** populated by transfer matching (including cross-currency and ambiguous transfer
   suggestions), loan matching (`loan` and `loan_change`), structural rules (`ask` prompts and
   `wait_for_link`), and the auto-categorizer (below-threshold `SetCategory` and `SplitNeeded`).
-- **Inbox visibility & auto-withdrawal:** `build_inbox_items` includes only `open` proposals,
-  sorted by `date DESC, transaction_id ASC` (proposals by `score DESC, id ASC`). Rows matched by
-  `wait_for_link` are hidden from the inbox for up to 14 days (`WAIT_FOR_LINK_MAX_DAYS`); once
-  `today - tx.date > 14` days they surface with reason `"wait_for_link_expired"` (unlinked loan
-  credits are never hidden, and secondary credits covered by an open `ExplainLoanChange` proposal
-  are folded under the primary credit). Each `InboxItem` also carries `latest_log` (omitted when
-  empty). Open
-  proposals touching a transaction are automatically withdrawn when a user edits, categorizes,
-  splits, deletes, or links that transaction.
-- **Web UI:** exposed in the `Inbox` tab (`web/src/pages/inbox.tsx`) with reason badges, proposal
-  evidence, Accept/Reject actions (with inline category or loan-change reason `<select>` when
-  required), and inline `"Parent > Child"` categorization for uncategorized items.
+- **Proposal-based inbox & schema deduping:** `GET /api/v1/workspaces/{ws}/inbox` (and MCP
+  `inbox_list`) returns a list of `open` `proposal` rows (`InboxResult { items, total, transaction_count }`,
+  sorted by `date_max DESC, proposal.id ASC`), one `InboxItem` per open proposal with its
+  `transactions` summaries (`count`, `date_min`, `date_max`, representative transaction fields, and
+  optional `latest_log`). Open proposals are deduped on insert via `proposal.dedupe_key` and
+  `uq_proposal_open_dedupe`, grouping matching `category` transactions into a single proposal's
+  `tx_ids_json`. Rows matched by `wait_for_link` are hidden from the inbox for up to 14 days
+  (`WAIT_FOR_LINK_MAX_DAYS`); once `today - tx.date > 14` days they surface with reason
+  `"wait_for_link_expired"` (unlinked loan credits are never hidden, and secondary credits covered
+  by an open `ExplainLoanChange` proposal are folded under the primary credit).
+- **Single-tx shrink, batch accept & reject:** resolving a single transaction (e.g.
+  `PATCH /transactions/{tx_id}` with `{ category_id }`) removes only that `tx_id` from a grouped
+  proposal's `tx_ids_json`, withdrawing the proposal only when `tx_ids` reaches `0`; open proposals
+  touching an edited, split, deleted, or linked transaction are otherwise shrunk or withdrawn
+  automatically. Accepting a `category` proposal (`POST /proposals/{id}/accept`, optional/required
+  `{ category_id }`, including `sys_payment_<ws>`) categorizes all live `tx_ids` in one undoable
+  `bat_` batch. Rejecting a `LinkTransfer` proposal marks it `rejected`, releases unlinked
+  `in_transit` legs to `Uncategorized`, and opens/merges their `category` proposals when not
+  `hands_off`.
+- **Web UI:** exposed in the `Inbox` tab (`web/src/pages/inbox.tsx`) as one row per open proposal,
+  with expandable grouped `category` rows (per-row and whole-group categorization), single-row
+  `LinkTransfer` rows (stacked amounts for cross-currency), reason badges, proposal evidence, and
+  Accept/Reject actions (with inline category or loan-change reason `<select>` when required).
 
 Rules (`src/rules.blood` + `src/rules_patterns_store.blood`, ported from Cost's `docs/rules.md`,
 projected from `change` with `entity_type = 'rule'` via `RuleOp` `Create`/`Update`/`Delete`,

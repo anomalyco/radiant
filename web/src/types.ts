@@ -232,6 +232,8 @@ export interface Proposal {
   readonly id: string
   readonly kind: ProposalKind
   readonly status: ProposalStatus
+  readonly reason: string
+  readonly dedupe_key?: string | null
   readonly tx_ids: ReadonlyArray<string>
   readonly payload: ProposalPayload
   readonly evidence: ReadonlyArray<string>
@@ -241,8 +243,8 @@ export interface Proposal {
   readonly updated_at: string
 }
 
-export interface InboxItem {
-  readonly transaction_id: string
+export interface InboxTxSummary {
+  readonly id: string
   readonly account_id: string
   readonly date: string
   readonly payee: string | null
@@ -250,12 +252,27 @@ export interface InboxItem {
   readonly commodity: string
   readonly amount: string
   readonly pending: boolean
-  readonly reasons: ReadonlyArray<string>
-  readonly proposals: ReadonlyArray<Proposal>
   readonly latest_log?: string | null
+}
+
+export interface InboxItem {
+  readonly proposal: Proposal
+  readonly reason: string
+  readonly count: number
+  readonly date_min: string
+  readonly date_max: string
+  readonly account_id: string
+  readonly payee: string | null
+  readonly bank_text: string | null
+  readonly commodity: string
+  readonly amount: string
+  readonly pending: boolean
+  readonly latest_log?: string | null
+  readonly transactions: ReadonlyArray<InboxTxSummary>
 }
 
 export interface InboxResult {
   readonly items: ReadonlyArray<InboxItem>
   readonly total: number
+  readonly transaction_count: number
 }
