@@ -1,9 +1,10 @@
-import { createMemo, createResource, For, Show } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, For, Show } from "solid-js"
 import { wsRead } from "../api"
 import type { BootWorkspace } from "../boot"
 import { formatCategoryName, formatMoney } from "../format"
 import { follow, hrefFor } from "../route"
 import type { Account, Transaction } from "../types"
+import { TransactionDrawer } from "../ui/transaction-drawer"
 
 type Props = {
   workspace: BootWorkspace
@@ -71,8 +72,29 @@ export function Transactions(props: Props) {
     return "—"
   }
 
+  const [selectedId, setSelectedId] = createSignal<string | null>(null)
+  createEffect(() => {
+    ws()
+    accountId()
+    setSelectedId(null)
+  })
+
   const loading = () => transactions.loading && !transactions.latest
   const rows = () => transactions.latest ?? []
+  const selectedPreview = createMemo(() => {
+    const id = selectedId()
+    if (!id) return null
+    return rows().find((r) => r.id === id) ?? null
+  })
+  const stepSelection = (delta: -1 | 1) => {
+    const list = rows()
+    const id = selectedId()
+    if (!id || list.length === 0) return
+    const idx = list.findIndex((r) => r.id === id)
+    if (idx === -1) return
+    const next = list[idx + delta]
+    if (next) setSelectedId(next.id)
+  }
   const accountCommodity = () => selectedAccount()?.commodity ?? props.workspace.currency
   const settledSum = createMemo(() => {
     const accId = accountId()
@@ -203,7 +225,12 @@ export function Transactions(props: Props) {
                       ? { kind: "workspace" as const, slug: props.workspace.slug, tab: "accounts" as const, accountId: tx.account_id }
                       : null
                   return (
-                    <tr data-dim={tx.pending || Boolean(tx.deleted_at) ? "" : undefined}>
+                    <tr
+                      data-clickable=""
+                      data-selected={selectedId() === tx.id ? "" : undefined}
+                      data-dim={tx.pending || Boolean(tx.deleted_at) ? "" : undefined}
+                      onClick={() => setSelectedId((cur) => (cur === tx.id ? null : tx.id))}
+                    >
                       <td class="mono muted" style={{ "white-space": "nowrap" }}>{tx.date}</td>
                       <td>
                         <span class="cell-title">
@@ -217,7 +244,14 @@ export function Transactions(props: Props) {
                         <td class="hide-narrow muted">
                           <Show when={accTarget()} fallback="—">
                             {(target) => (
-                              <a class="row-link" href={hrefFor(target())} onClick={follow(target())}>
+                              <a
+                                class="row-link"
+                                href={hrefFor(target())}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  follow(target())(e)
+                                }}
+                              >
                                 {nameById().get(tx.account_id!) ?? tx.account_id}
                               </a>
                             )}
@@ -243,6 +277,18 @@ export function Transactions(props: Props) {
           </Show>
         </div>
       </section>
+
+      <TransactionDrawer
+        workspaceId={props.workspace.id}
+        workspaceSlug={props.workspace.slug}
+        workspaceCurrency={props.workspace.currency}
+        transactionId={selectedId()}
+        preview={selectedPreview()}
+        nameById={nameById()}
+        onClose={() => setSelectedId(null)}
+        onSelectTransaction={(id) => setSelectedId(id)}
+        onStep={stepSelection}
+      />
     </main>
   )
 }

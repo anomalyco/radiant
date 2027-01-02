@@ -78,7 +78,63 @@ export interface Transaction {
   readonly category_id: string | null
   readonly splits: ReadonlyArray<TransactionSplit> | null
   readonly transfer: TransactionTransfer | null
+  readonly postings?: ReadonlyArray<Posting> | null
   readonly latest_log?: string | null
+  readonly logs?: ReadonlyArray<TxLogEntry> | null
+  readonly source_transaction_id?: string | null
+  readonly external_id?: string | null
+  readonly changes?: ReadonlyArray<TxChangeEntry> | null
+}
+
+export interface Posting {
+  readonly id: string
+  readonly account_id: string
+  readonly commodity: string
+  readonly amount: string
+  readonly transfer_id: string | null
+  readonly primary: boolean
+}
+
+export interface TxLogEntry {
+  readonly message: string
+  readonly batch_id: string
+  readonly created_at: string
+}
+
+export interface TxChangeEntry {
+  readonly id: number
+  readonly batch_id: string
+  readonly batch_source: string
+  readonly active: boolean
+  readonly op_json: string
+  readonly created_at: string
+}
+
+export interface SourceTransaction {
+  readonly workspace_id: string
+  readonly id: string
+  readonly source_account_id: string
+  readonly connection_id: string
+  readonly provider: string
+  readonly external_id: string
+  readonly status: unknown
+  readonly amount: string
+  readonly currency: string
+  readonly date: string
+  readonly authorized_date: string | null
+  readonly merchant_name: string | null
+  readonly merchant_name_raw: string | null
+  readonly category_primary: string | null
+  readonly category_detailed: string | null
+  readonly merchant_id: string | null
+  readonly merchant_category_code: string | null
+  readonly merchant_logo_url: string | null
+  readonly merchant_website: string | null
+  readonly transaction_code: string | null
+  readonly check_number: string | null
+  readonly meta: unknown | null
+  readonly created_at: string
+  readonly updated_at: string
 }
 
 export interface ActivityItem {
