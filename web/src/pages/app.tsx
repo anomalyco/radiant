@@ -2,11 +2,13 @@ import { createEffect, createSignal, For, Match, onMount, Show, Switch } from "s
 import { Button } from "@opencode/ui/button"
 import { Select } from "@opencode/ui/select"
 import { TextInput } from "@opencode/ui/text-input"
-import { api } from "../api"
+import { api, wsApi } from "../api"
 import type { Boot, BootWorkspace } from "../boot"
-import { follow, hrefFor, navigate, route, TABS, type Tab } from "../route"
+import { follow, hrefFor, navigate, navigateUrl, route, TABS, type Tab } from "../route"
+import { boot } from "../state"
 import { attempt, toastSuccess } from "../ui/feedback"
 import { Frame } from "../ui/frame"
+import { clearPlaidOAuth, openPlaid, readPlaidOAuth } from "../ui/plaid"
 import { Accounts } from "./accounts"
 import { Activity } from "./activity"
 import { Categories } from "./categories"
@@ -104,6 +106,9 @@ export function App(props: Props) {
       }
     >
       <Switch>
+        <Match when={route().kind === "plaid-oauth"}>
+          <PlaidOAuthCallback workspaces={workspaces()} />
+        </Match>
         <Match when={workspaces().length === 0}>
           <CreateWorkspace
             onCreated={async (slug) => {
@@ -150,6 +155,84 @@ export function App(props: Props) {
         </Match>
       </Switch>
     </Frame>
+  )
+}
+
+function PlaidOAuthCallback(props: { workspaces: ReadonlyArray<BootWorkspace> }) {
+  const [status, setStatus] = createSignal("Finishing bank connection…")
+  const [error, setError] = createSignal<string | null>(null)
+  const [fallbackSlug, setFallbackSlug] = createSignal<string>("")
+
+  const backToWorkspace = () => {
+    const slug = fallbackSlug() || props.workspaces[0]?.slug
+    if (slug) navigate({ kind: "workspace", slug, tab: "accounts" }, { replace: true })
+    else navigate({ kind: "home" }, { replace: true })
+  }
+
+  onMount(() => {
+    void (async () => {
+      const saved = readPlaidOAuth()
+      if (!saved) {
+        setError("We couldn't find an in-progress bank connection. Please start connecting again from your workspace.")
+        return
+      }
+      setFallbackSlug(saved.workspaceSlug)
+      try {
+        let publicToken: string | null
+        try {
+          publicToken = await openPlaid(saved.linkToken, window.location.href)
+        } finally {
+          clearPlaidOAuth()
+        }
+        if (!publicToken) {
+          setError("Bank connection was cancelled before finishing.")
+          return
+        }
+        setStatus("Syncing accounts and transactions…")
+        await wsApi(saved.workspaceId, "/connections/finish", {
+          body: {
+            provider: "plaid",
+            public_token: publicToken,
+            connection_id: saved.connectionId ?? null,
+            ...(saved.connectToken ? { connect_token: saved.connectToken } : {}),
+          },
+        })
+        const validReturnTo =
+          saved.returnTo.startsWith(`${boot.basePath}/`) && !saved.returnTo.startsWith("//")
+            ? saved.returnTo
+            : null
+        if (validReturnTo) {
+          if (validReturnTo.startsWith(`${boot.basePath}/v2/`)) {
+            location.assign(validReturnTo)
+          } else {
+            navigateUrl(validReturnTo, { replace: true })
+          }
+        } else if (saved.workspaceSlug) {
+          navigate({ kind: "workspace", slug: saved.workspaceSlug, tab: "accounts" }, { replace: true })
+        } else {
+          backToWorkspace()
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
+    })()
+  })
+
+  return (
+    <main class="shell narrow fade-in">
+      <div class="hero">
+        <p class="eyebrow">Plaid</p>
+        <h1>{error() ? "Couldn't finish connecting" : "Connecting your bank"}</h1>
+        <p>{error() ?? status()}</p>
+        <Show when={error()}>
+          <div class="actions">
+            <Button variant="contrast" onClick={backToWorkspace}>
+              Back to workspace
+            </Button>
+          </div>
+        </Show>
+      </div>
+    </main>
   )
 }
 

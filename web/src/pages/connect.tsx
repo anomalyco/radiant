@@ -4,7 +4,7 @@ import { wsApi } from "../api"
 import type { Boot } from "../boot"
 import { boot } from "../state"
 import { Frame } from "../ui/frame"
-import { openPlaid } from "../ui/plaid"
+import { clearPlaidOAuth, openPlaid, savePlaidOAuth } from "../ui/plaid"
 
 type Props = { boot: Extract<Boot, { page: "connect" }> }
 
@@ -34,19 +34,40 @@ export function Connect(props: Props) {
     setBusy(true)
     setStatus("Opening Plaid Link…")
     try {
+      const mode = update() ? "update" : "new"
+      const connectionId = update() ? props.boot.itemId : null
+      const connectToken = props.boot.mode === "update" && linked().length > 0 ? null : props.boot.connectToken
       const started = await wsApi<{ link_token?: string; PlaidLink?: { link_token: string } }>(workspace().id, "/connections/start", {
-        body: { provider: "plaid", mode: update() ? "update" : "new", connection_id: update() ? props.boot.itemId : null },
+        body: { provider: "plaid", mode, connection_id: connectionId },
       })
       const link_token = started.PlaidLink?.link_token ?? started.link_token
       if (!link_token) throw new Error("Server did not return a Plaid link token")
-      const publicToken = await openPlaid(link_token)
+      savePlaidOAuth({
+        linkToken: link_token,
+        workspaceId: workspace().id,
+        workspaceSlug: workspace().slug,
+        mode,
+        connectionId,
+        connectToken,
+        returnTo: `${boot.basePath}/w/${encodeURIComponent(workspace().slug)}/accounts`,
+      })
+      let publicToken: string | null
+      try {
+        publicToken = await openPlaid(link_token)
+      } finally {
+        clearPlaidOAuth()
+      }
       if (!publicToken) {
         setStatus(linked().length ? "Connect another bank, or go back to your agent." : "Plaid Link closed. Open it again when you're ready.")
         return
       }
       setStatus("Syncing accounts and transactions…")
       const result = await wsApi<Linked>(workspace().id, "/connections/finish", {
-        body: { provider: "plaid", public_token: publicToken, connect_token: props.boot.connectToken },
+        body: {
+          provider: "plaid",
+          public_token: publicToken,
+          ...(connectToken ? { connect_token: connectToken } : {}),
+        },
       })
       setLinked([...linked(), result])
       setStatus("Connected. Connect another bank, or go back to your agent.")

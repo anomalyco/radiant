@@ -8,9 +8,13 @@ export type Tab = (typeof TABS)[number]
 
 export type Route =
   | { readonly kind: "home" }
+  | { readonly kind: "plaid-oauth" }
   | { readonly kind: "workspace"; readonly slug: string; readonly tab: Tab; readonly accountId?: string }
 
 function parse(pathname: string, search: string): Route {
+  if (pathname.endsWith("/plaid/oauth") && new URLSearchParams(search).has("oauth_state_id")) {
+    return { kind: "plaid-oauth" }
+  }
   const path = pathname.startsWith(boot.basePath) ? pathname.slice(boot.basePath.length) : pathname
   const parts = path.split("/").filter(Boolean)
   if (parts[0] === "w" && parts[1]) {
@@ -27,6 +31,7 @@ export { route }
 
 export const hrefFor = (next: Route) => {
   if (next.kind === "home") return `${boot.basePath}/`
+  if (next.kind === "plaid-oauth") return `${boot.basePath}/plaid/oauth`
   const base = `${boot.basePath}/w/${encodeURIComponent(next.slug)}${next.tab === "accounts" && !next.accountId ? "" : `/${next.tab}`}`
   if (next.tab === "accounts" && next.accountId) {
     return `${base}?account=${encodeURIComponent(next.accountId)}`
@@ -39,6 +44,14 @@ export function navigate(next: Route, options: { replace?: boolean } = {}) {
   if (options.replace) history.replaceState(null, "", href)
   else history.pushState(null, "", href)
   setRoute(next)
+  window.scrollTo({ top: 0 })
+}
+
+export function navigateUrl(href: string, options: { replace?: boolean } = {}) {
+  const url = new URL(href, location.origin)
+  if (options.replace) history.replaceState(null, "", href)
+  else history.pushState(null, "", href)
+  setRoute(parse(url.pathname, url.search))
   window.scrollTo({ top: 0 })
 }
 

@@ -7,7 +7,7 @@ import { accountMask, formatAgo, formatMoney } from "../format"
 import { follow, hrefFor } from "../route"
 import type { Account, Connection } from "../types"
 import { attempt, toastSuccess } from "../ui/feedback"
-import { openPlaid } from "../ui/plaid"
+import { clearPlaidOAuth, openPlaid, savePlaidOAuth } from "../ui/plaid"
 
 type Props = { workspace: BootWorkspace; devMode?: boolean }
 
@@ -121,7 +121,21 @@ export function Accounts(props: Props) {
         })
         const link_token = started.PlaidLink?.link_token ?? started.link_token
         if (!link_token) throw new Error("Server did not return a Plaid link token")
-        const publicToken = await openPlaid(link_token)
+        savePlaidOAuth({
+          linkToken: link_token,
+          workspaceId: props.workspace.id,
+          workspaceSlug: props.workspace.slug,
+          mode,
+          connectionId: connectionId ?? null,
+          connectToken: null,
+          returnTo: `${location.pathname}${location.search}`,
+        })
+        let publicToken: string | null
+        try {
+          publicToken = await openPlaid(link_token)
+        } finally {
+          clearPlaidOAuth()
+        }
         if (!publicToken) return
         if (connectionId) setSyncingIds(new Set([connectionId]))
         setStatusMessage("Connecting bank and syncing initial accounts & transactions…")

@@ -81,7 +81,7 @@ Below is the candid critique, split strictly into (1) fundamental architectural 
   - Offer an Elm-style `View.lazy` / subtree-skip keyed by a `u64` version/hash (or document how to split interactive charts into separate islands or `web.slots`).
 
 ### 1.7 Toolchain coupling & multi-package boilerplate for standalone apps
-- **Observation:** `radiant-blood` is on Blood `0.0.21` while `blood-web` tracks `0.0.30` with no tagged releases (only `branch: "dev"`). We had to isolate `web-blood/` as its own `workspace.blood` with **3 separate member packages** (`ui/`, `wasm/`, `site/`) just to keep `ui` and `site` free of `ffi: Ffi { symbols: ["bw_call"] }`, repeating the full `Dep { name: "web", source: .Git { url: ..., branch: "dev", path: "pkg/web" } }` stanza in every member's `package.blood`.
+- **Observation:** Root `radiant-blood` is on Blood `0.0.30` (only this machine's global `~/.local/bin/blood` is `0.0.21`), while `blood-web` tracks `0.0.30` with no tagged releases (only `branch: "dev"`). We had to isolate `web-blood/` as its own `workspace.blood` with **3 separate member packages** (`ui/`, `wasm/`, `site/`) just to keep `ui` and `site` free of `ffi: Ffi { symbols: ["bw_call"] }`, repeating the full `Dep { name: "web", source: .Git { url: ..., branch: "dev", path: "pkg/web" } }` stanza in every member's `package.blood`.
 - **Concrete proposal:**
   - Publish versioned git tags matching Blood releases (e.g. `v0.1.0` for Blood `0.0.30`).
   - Support workspace-level shared `deps` (or `blood-web build` generating the `wasm` `bw_call` shim automatically without requiring a committed `wasm/` package in every repo).
@@ -124,3 +124,56 @@ Below is the candid critique, split strictly into (1) fundamental architectural 
     - Native build of `radiant.site.main` emitted: `warning: Clang 23.1.5 has a known loop-vectorization miscompile at -O2/-O3; upgrade to Clang 23.1.8+ or set BLOOD_CC to another Clang 16+ driver`.
 11. **Radiant backend gap (not `blood-web`):**
     - `GET /radiant-blood/api/v1/me` returns only `{ workspaces }` with no `user` (`email`, `name`). Without editing `radiant-blood/src/`, v2 fetches `GET /radiant-blood/w/<slug>` (which returns `200 OK` HTML, avoiding the `302` to absolute `https://` on `GET /radiant-blood/`) and parses `<script id="radiant-boot" type="application/json">` for `user`. Adding `user: { email, name }` to `MeView` would remove that extra request.
+
+---
+
+## 3. Update — Full 7-tab port + Plaid Link bridge (`s57`, 2027-01-02)
+
+`s57` ported all remaining tabs into `web-blood/` (`Inbox`, `Accounts`, `Categories`, `Activity`, `Settings`, plus standalone `CreateWorkspace` onboarding) and added the minimal `assets/plaid-bridge.js` adapter for Plaid Link. The entire 7-tab app passed `blood check --all-errors` with only 1 caller error (`Head.Tag.script` takes a positional `bool`, not `module: false`), passed 9/9 native unit tests, and rendered all 7 tabs of `demo-plaid-hh-0001` in headless Chromium (`1440×900`, light + dark) with 0 console errors, 0 page errors, 0 failed network requests, and 0 horizontal overflow.
+
+### 3.1 Bundle size comparison (`--opt z --lto full`, `gzip -9`)
+
+| Asset | 2-page `s55` (raw / gz-9) | 7-tab `s57` (raw / gz-9) | Delta (raw / gz-9) |
+| --- | ---: | ---: | ---: |
+| `radiant.<hash>.wasm` | 390,603 B / 153,847 B | 686,336 B / 267,319 B | +295,733 B / +113,472 B |
+| `plaid-bridge.<hash>.js` (user JS) | 0 B / 0 B | 3,024 B / 1,213 B | +3,024 B / +1,213 B |
+| `blood-boot.<hash>.js` | 36,439 B / 13,967 B | 36,439 B / 13,967 B | 0 / 0 |
+| `blood-theme.<hash>.js` | 353 B / 292 B | 353 B / 292 B | 0 / 0 |
+| `blood-net.<hash>.js` (lazy, fetched) | 7,445 B / 2,983 B | 7,445 B / 2,983 B | 0 / 0 |
+| `blood-host.<hash>.js` (lazy, fetched) | 38,588 B / 13,471 B | 38,588 B / 13,471 B | 0 / 0 |
+| `blood-motion.<hash>.js` (lazy, unfetched) | 17,803 B / 6,844 B | 17,803 B / 6,844 B | 0 / 0 |
+| `styles.<hash>.css` | 27,743 B / 5,814 B | 53,361 B / 9,606 B | +25,618 B / +3,792 B |
+| `index.html` | 1,283 B / 654 B | 1,447 B / 716 B | +164 B / +62 B |
+| **Total fetched JS + WASM (excl. font & CSS)** | **473,428 B / 184,560 B** | **772,185 B / 299,245 B** | **+298,757 B / +114,685 B** |
+
+*(Note: `s56` immediately prior to `s57` was `427,792 B` raw / `175,737 B` gz-9 WASM and `29,916 B` raw / `6,210 B` gz-9 CSS. `InterVariable.b42cd608c35d.woff2` is unchanged at `352,240 B` raw / `351,704 B` gz-9, and `favicon.7bab13b4c809.svg` is `275 B` raw / `220 B` gz-9. `Site.build()`'s internal gzip estimator reported `user_js=3024B (1181B gz)` and `wasm=686336B (269471B gz)`; the table above uses `gzip -9 -c`.)*
+
+Going from 2 pages to all 7 tabs (~2.8× the UI surface, plus all CRUD/sync/Plaid/settings DTOs and forms) added **+113.5 KB gz-9** of WASM (~22.7 KB gz-9 per added tab) with zero increase in `blood-web` runtime JS, and only **3,024 B raw / 1,213 B gz-9** of user JS for Plaid Link.
+
+### 3.2 How the `plaid-bridge.js` workaround worked in practice
+
+We implemented option 2 from §1.1 in `web-blood/assets/plaid-bridge.js` (79 lines, `3,024 B` raw / `1,213 B` gz-9), registered via `site.add_asset("plaid-bridge.js", ...)` and injected as `<script src=".../plaid-bridge.<hash>.js" defer></script>` via `Head.more: [web.Head.Tag.script(plaid_url, false).attr("defer", "")]`:
+
+- **WASM → JS:** `Cmds.set_doc_attr("data-plaid-open", json)` writes `{ nonce, token, workspaceId, workspaceSlug, mode, connectionId }` onto `<html>`. A `MutationObserver` with `attributeFilter: ["data-plaid-open"]` deduplicates on a monotonic `nonce` (so re-opening or re-rendering cannot double-fire), persists `radiant_plaid_oauth` in `localStorage` for the OAuth redirect return flow (`returnTo: "/radiant-blood/v2/w/<slug>/accounts"`), lazy-loads `https://cdn.plaid.com/link/v2/stable/link-initialize.js`, and calls `Plaid.create(...).open()`.
+- **JS → WASM:** `onSuccess`, `onExit`, and load errors serialize `{ nonce, public_token, cancelled, error }` into a permanently mounted `<input id="plaid-bridge-out" hidden type="text" aria-hidden="true" tabindex="-1">` (present even in the SSR shell) and dispatch `new Event("change", { bubbles: true })`, which `blood-web` delivers to the reducer via `v.on(web.CHANGE)`.
+- **Assessment:** It works cleanly without leaving the SPA and adds zero WASM imports, so it is viable in production — but it remains noticeably hacky: it requires a monotonic `nonce` protocol, a permanently mounted hidden `<input>` in the root view, JSON encoding/decoding on both sides, and still needs the host server's CSP to allow `https://cdn.plaid.com` / `https://*.plaid.com` in `script-src`, `connect-src`, and `frame-src`. A first-class `Cmds.emit_port` / `Subs.port` (plus `CspOptions.script_src` / `frame_src`) would replace all of the DOM-smuggling plumbing.
+
+### 3.3 New `blood-web` & Blood stdlib friction points from `s57`
+
+1. **No `Head.scripts` field, split `Head` definition, and positional-only `Head.Tag.script`:** Adding a deferred script requires `Head.more: [web.Head.Tag.script(url, false).attr("defer", "")]`. `Head` and `Head.Tag` live in `pkg/web/types.blood` while `Head.validate` / `Head.Tag.weight` live in `pkg/web/head.blood`. Passing `module: false` as a labeled argument fails with `unsupported_type: inferred struct literal .{ ... } (or labeled call argument): expected bool, not a struct; pass a plain positional argument`.
+2. **One-shot timers are subscription-only (`Subs.after`), not `Cmds`:** Auto-dismissing a toast requires storing a monotonic `toast_seq` in `State` and keying `sub.after("toast-${seq}", std.time.millis(4000), .ToastExpired(seq))` in `listen` rather than returning a delayed command from `on`.
+3. **No `View.form` `Attrs` and no `web.SUBMIT` `On<E>` constant:** `events.blood` defines `EV_SUBMIT = 36u8` without exporting a `pub const SUBMIT: On<...>`. `View.form(key, action, send, body)` takes no `class:`/`Attrs`, always emits `method="post"` + `action`, and always parses `FormData` into `Form`, so controlled SPA forms must write `v.form(key, "", { move _f => .Submit }) { v => v.attr("class", "...") ... }`.
+4. **No `View.radio` or `View.checked(bool)` controlled property helper:** `View` exposes `View.value(str)` and `View.checkbox` (backed by private `ViewCore.set_bool_prop("checked", on)`), while `View.core` is `priv` and `View.attr("checked", "")` only updates the HTML attribute rather than the live DOM `.checked` property after interaction or workspace switches. Worked around in `settings.blood` using `<button type="button" role="radio">` + `v.aria(.Checked(selected))` + `data-selected`.
+5. **`View.on_click` and `View.on_change` omit `stop: bool`:** Both hardcode listener flags `0u8`, so interactive controls inside clickable table rows must drop down to `v.on(web.CLICK, stop: true)` (and a `<select>` inside a clickable row needs an extra `v.on(web.CLICK, stop: true) { _ev => .None }` alongside `v.on_change`).
+6. **`View.on_change` returns `M` rather than `Option<M>`:** Reset-to-empty action `<select>`s (e.g. inline `Categorize…` in `Inbox`) cannot ignore the `""` placeholder at the view site without switching to `v.on(web.CHANGE)`; otherwise the reducer must guard `if val.is_empty() { c.skip_draw(); return }`.
+7. **No `View.on_input` shorthand matching `View.on_change`:** Controlled text inputs across `Accounts` and `Settings` repeatedly write `v.on(web.INPUT) { ev => if ev.composing { .None } else { .Some(.Msg(ev.value.clone())) } }`.
+8. **No `colgroup` / `col` helpers on `View`:** Fixed-layout tables must mix `v.tag("colgroup")` and `v.void_tag("col", "...")` with the typed `table`/`thead`/`tbody`/`tr`/`th`/`td` helpers.
+9. **No `Cmds.confirm` / `window.confirm` helper:** Classic `settings.tsx`'s `confirm()` on token revocation (plus account delete, disconnect, and workspace reset) had to be modeled as explicit 2-step inline confirmation state (`Ask`/`Cancel`/`Confirm` `Msg` variants). (Inline confirms are better UX anyway, though worth noting for quick ports.)
+10. **Verbose `Attrs` `view str` pre-binding scales poorly on dense CRUD tables (follow-up to §2.1):** Keyed rows with multiple inline-edit controls and action buttons (e.g. `accounts.blood`) require 6+ `let k_... = "...-${id}"` bindings per row solely to avoid `view_escapes` on `key:`, `label:`, and `title:`.
+11. **No URL query-string / `url_decode` helper on `web.Route` (follow-up to §1.3):** Because `blood-net.js` passes `pathname + search` to `Route.parse`, supporting `?account=<id>` while keeping `Route` clean required a `NavTarget` wrapper plus hand-rolled `query_param` and `url_decode` (accumulating `Vec<u8>` + `std.text.from_utf8_lossy` to avoid `str.push_byte` on bytes `>= 128u8`).
+12. **No `std.time` ISO/RFC 3339 parser or relative-time formatter:** Computing `format_ago` and checking `sync_leased_until` required manual `days_from_civil` + `epoch_ms_from_timestamp` against `env.now_ms` captured at mount.
+13. **Polymorphic/tagged-object JSON & partial-`PATCH` ergonomics:** `Connection.status` (string or `{ NeedsReauth: { code } }`) and `Proposal.payload` require manual `std.json.Value.parse` decoders; backend `PATCH` endpoints that distinguish omitted vs `null` (`json_field_present`) require separate per-action request structs (e.g. `PatchAccountClosedReq` vs `PatchAccountEditReq`, `PatchWorkspaceNameReq` vs `PatchWorkspaceCategorizeReq`).
+
+### 3.4 Resolved from §2.11 (`GET /api/v1/me`)
+
+- **§2.11 is now fixed on the backend:** `MeView` (`src/http_api.blood`, `R_ME`) now returns `user: Option<BootUserView>` (`email`, `name`, `omit_empty: true`), `dev_mode: bool`, and `base_url: str` alongside `workspaces`, removing the need for the extra `GET /radiant-blood/w/<slug>` `#radiant-boot` HTML scrape once the staged `s57` backend binary is deployed (v2 keeps `parse_boot_meta` as a fallback while talking to older backends). `src/web_shell.blood` also now maps `.wasm` to `application/wasm` and includes `'wasm-unsafe-eval'` in `script-src`.
